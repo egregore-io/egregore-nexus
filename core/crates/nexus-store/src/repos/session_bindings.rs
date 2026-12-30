@@ -700,6 +700,17 @@ impl<'a> SessionBindings<'a> {
         operator_pub: &[u8; 32],
         now_ms: i64,
     ) -> Result<UpdateAuthOutcome, NexusError> {
+        self.update_auth_with_commit(req, operator_pub, now_ms, false)
+            .await
+    }
+
+    async fn update_auth_with_commit(
+        &self,
+        req: &UpdateSessionBindingAuth,
+        operator_pub: &[u8; 32],
+        now_ms: i64,
+        #[cfg_attr(not(test), allow(unused_variables))] fail_commit_for_test: bool,
+    ) -> Result<UpdateAuthOutcome, NexusError> {
         let agent_id = validate_binding_agent_id(&req.agent_id)?;
         let verified_level = verify_signed_tier(&agent_id, &req.signed_tier, operator_pub)?;
 
@@ -833,15 +844,25 @@ impl<'a> SessionBindings<'a> {
             let binding = query_binding_tx(&tx, &agent_id)
                 .await?
                 .ok_or_else(|| NexusError::Store("session_binding vanished after update_auth".into()))?;
+            let tier_downgraded = previous_tier.is_some_and(|prev| verified_level < prev);
+            let must_restrict_first = tier_downgraded || !newly_revoked_keys.is_empty();
             let effective_tier = match binding.effective_tier() {
                 Tier::Admin => "admin",
                 Tier::System => "system",
                 Tier::Agent => "agent",
             };
-            // Keep `session_bindings` and live `sessions.tier` in lockstep: in unified mode
-            // both tables share `tx`; in split-authority mode, run the transport UPDATE before
-            // committing `tx` so a failed session write rolls back the binding update.
-            if self.store.identity_authority.is_some() {
+            // Unified mode: both tables share `tx`, so the update is strictly atomic.
+            // Split-authority mode: order by direction so a failed commit never grants an
+            // unapproved rank — downgrades/revocations update `sessions` before commit, while
+            // upgrades commit `session_bindings` first and update `sessions` after.
+            let deferred_split_session_tier = if self.store.identity_authority.is_none() {
+                tx.execute(
+                    "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
+                    params![effective_tier, agent_id.clone()],
+                )
+                .await?;
+                None
+            } else if must_restrict_first {
                 self.store
                     .conn
                     .execute(
@@ -850,25 +871,44 @@ impl<'a> SessionBindings<'a> {
                     )
                     .await
                     .map_err(|e| NexusError::Store(format!("update live session tier: {e}")))?;
+                None
             } else {
-                tx.execute(
-                    "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
-                    params![effective_tier, agent_id.clone()],
-                )
-                .await?;
-            }
-            let tier_downgraded = previous_tier.is_some_and(|prev| verified_level < prev);
-            Ok(UpdateAuthOutcome {
-                binding,
-                previous_tier,
-                tier_downgraded,
-                newly_revoked_keys,
-            })
+                Some(effective_tier)
+            };
+            Ok((
+                UpdateAuthOutcome {
+                    binding,
+                    previous_tier,
+                    tier_downgraded,
+                    newly_revoked_keys,
+                },
+                deferred_split_session_tier,
+            ))
         }
         .await;
         match result {
-            Ok(outcome) => {
+            Ok((outcome, deferred_split_session_tier)) => {
+                #[cfg(test)]
+                if fail_commit_for_test {
+                    let injected = NexusError::Store("injected binding commit failure".into());
+                    let _ = tx.rollback(&injected).await;
+                    return Err(injected);
+                }
                 tx.commit().await?;
+                if let Some(effective_tier) = deferred_split_session_tier {
+                    self.store
+                        .conn
+                        .execute(
+                            "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
+                            params![effective_tier, agent_id],
+                        )
+                        .await
+                        .map_err(|e| {
+                            NexusError::Store(format!(
+                                "session binding committed, but failed to update live session tier: {e}"
+                            ))
+                        })?;
+                }
                 Ok(outcome)
             }
             Err(error) => match tx.rollback(&error).await {
@@ -1108,5 +1148,70 @@ mod tests {
         let after = repo.get(agent_id).await.unwrap().unwrap();
         assert_eq!(after.tier, IdentityTierLevel::Privileged);
         assert_eq!(after.tier_version, 1);
+    }
+
+    #[tokio::test]
+    async fn split_authority_upgrade_keeps_old_session_tier_when_commit_fails() {
+        let transport = Store::open(":memory:").await.unwrap();
+        transport.migrate().await.unwrap();
+        let identity = std::sync::Arc::new(Store::open(":memory:").await.unwrap());
+        identity.migrate().await.unwrap();
+        let split = Store::with_identity_authority(&transport, identity);
+        let repo = SessionBindings::new(&split);
+        let (op_sk, op_pk) = test_operator_key(21);
+        let (_, agent_pk) = test_operator_key(22);
+        let agent_id = "agt_split_upgrade";
+
+        transport
+            .conn
+            .execute(
+                "INSERT INTO sessions (session_id, name, agent, kind, tier, agent_id, presence, paused, created_at, project) \
+                 VALUES ('s_split', 'split-agent', 'claude', 'agent', 'agent', ?1, 'online', 0, 1000, 'default')",
+                params![agent_id],
+            )
+            .await
+            .unwrap();
+
+        let initial = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "agent", 1, "2026-12-14T10:00:00Z"),
+        };
+        repo.update_auth(&initial, &op_pk, 1001).await.unwrap();
+
+        let upgrade = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "privileged", 2, "2026-12-14T10:01:00Z"),
+        };
+        assert!(
+            repo.update_auth_with_commit(&upgrade, &op_pk, 1002, true)
+                .await
+                .is_err(),
+            "failed commit must report error"
+        );
+
+        // Neither the binding nor the live session row may advance to admin/privileged.
+        let binding_after = repo.get(agent_id).await.unwrap().unwrap();
+        assert_eq!(binding_after.tier, IdentityTierLevel::Agent);
+        assert_eq!(binding_after.tier_version, 1);
+
+        let mut rows = transport
+            .conn
+            .query(
+                "SELECT tier FROM sessions WHERE session_id = 's_split'",
+                (),
+            )
+            .await
+            .unwrap();
+        let tier: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(
+            tier, "agent",
+            "live session must not gain admin tier when binding commit fails"
+        );
     }
 }

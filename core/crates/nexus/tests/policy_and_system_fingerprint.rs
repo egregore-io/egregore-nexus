@@ -531,6 +531,9 @@ fn real_nexus_binary_cli_identity_audit_and_policy_lens_gate() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut env = native_fixture::ScratchEnv::new();
+    ProcessIdentityPolicy::log_only()
+        .save_atomic(&env.nexus_home)
+        .unwrap();
     fs::write(
         env.nexus_home.join("nexus.toml"),
         "revive_on_startup = false\n",
