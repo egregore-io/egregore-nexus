@@ -123,8 +123,11 @@ async fn main() {
     );
     println!("TAMPERED_PROOF_REFUSED ok=true ({})", tampered.unwrap_err());
 
-    // 4. Sequential signed orders against real daemon.
+    // 4. Sequential signed orders against real daemon (with per-stage microsecond breakdown).
     let mut seq_us = Vec::with_capacity(seq_count);
+    let mut sign_us = Vec::with_capacity(seq_count);
+    let mut wire_us = Vec::with_capacity(seq_count);
+    let mut disk_us = Vec::with_capacity(seq_count);
     for i in 0..seq_count {
         let call_id = format!("bench_seq_{i}_{}", Uuid::new_v4());
         let t0 = Instant::now();
@@ -136,29 +139,48 @@ async fn main() {
                 att.clone(),
             )
             .unwrap();
-        let res = send_correlated(
-            &tx,
-            json!({
+        let t_sign = t0.elapsed();
+        let request_id = Uuid::new_v4().to_string();
+        let frame = json!({
+            "version": 1,
+            "token": tx.endpoint().token,
+            "requestId": request_id,
+            "call": {
                 "mode": "query",
                 "method": "live.command.status",
                 "params": {
                     "callId": call_id,
                     "operatorProof": proof
                 }
-            }),
-        )
-        .await
-        .expect("signed sequential live.command.status failed");
+            }
+        });
+        let bytes = serde_json::to_vec(&frame).unwrap();
+        let t_d0 = Instant::now();
+        let _ = nexus_transport::read_daemon_ipc_endpoint(tx.nexus_home());
+        let t_disk = t_d0.elapsed();
+        let t_w0 = Instant::now();
+        let reply_bytes = tx.write_raw(&bytes, || true).await.expect("write_raw failed");
+        let t_wire = t_w0.elapsed();
+        let reply: Value = serde_json::from_slice(&reply_bytes).unwrap();
+        assert_eq!(reply["result"]["ok"].as_bool(), Some(true));
         seq_us.push(t0.elapsed().as_micros());
-        assert_eq!(res.get("ok").and_then(Value::as_bool), Some(true));
+        sign_us.push(t_sign.as_micros());
+        disk_us.push(t_disk.as_micros());
+        wire_us.push(t_wire.as_micros());
     }
     seq_us.sort_unstable();
+    sign_us.sort_unstable();
+    disk_us.sort_unstable();
+    wire_us.sort_unstable();
     println!(
-        "SEQ_SIGNED n={} p50={:.3}ms p95={:.3}ms max={:.3}ms",
+        "SEQ_SIGNED n={} p50={:.3}ms p95={:.3}ms max={:.3}ms (sign_p50={:.3}ms single_manifest_p50={:.3}ms write_raw_p50={:.3}ms)",
         seq_count,
         seq_us[seq_count / 2] as f64 / 1000.0,
         seq_us[(seq_count * 95) / 100] as f64 / 1000.0,
-        seq_us[seq_count - 1] as f64 / 1000.0
+        seq_us[seq_count - 1] as f64 / 1000.0,
+        sign_us[seq_count / 2] as f64 / 1000.0,
+        disk_us[seq_count / 2] as f64 / 1000.0,
+        wire_us[seq_count / 2] as f64 / 1000.0,
     );
 
     // 5. Concurrent signed orders (default 50 at once) against real daemon.

@@ -303,7 +303,7 @@ impl OperatorSigner {
     /// Deterministic clock variant used by tests; still validates `attestation` against
     /// `daemon_boot_id`, this signer's public key, `expected_pid`, and `issued_at_ms` before
     /// signing.
-    pub fn sign_proof_with_pid_at(
+    fn sign_proof_with_pid_at(
         &self,
         daemon_boot_id: &str,
         action: &str,

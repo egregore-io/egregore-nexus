@@ -227,9 +227,9 @@ impl NexusTransport {
                 payload.len()
             )));
         }
-        if !current() || !self.endpoint_matches_disk() {
+        if !current() {
             return Err(TransportError::not_reached(
-                "Nexus endpoint or grant changed before write",
+                "Nexus grant changed before write",
             ));
         }
         let mut sent = false;
@@ -270,9 +270,9 @@ impl NexusTransport {
                 payload.len()
             )));
         }
-        if !current() || !self.endpoint_matches_disk() {
+        if !current() {
             return Err(TransportError::not_reached(
-                "Nexus endpoint or grant changed before write",
+                "Nexus grant changed before write",
             ));
         }
         let mut sent = false;
