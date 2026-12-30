@@ -187,7 +187,7 @@ pub async fn agent_proxy_enabled_in_store(store: &Store, agent_id: &str) -> bool
 }
 
 /// Read the durable per-agent proxy package choice from `agents.metadata_json` (defaults to
-/// [`ProxySlot::Legacy`]).
+/// [`ProxySlot::Generic`]).
 pub async fn agent_proxy_choice_in_store(
     store: &Store,
     agent_id: &str,
@@ -202,11 +202,11 @@ pub async fn agent_proxy_choice_in_store(
                 nexus_store::repos::resolve_agent_proxy_choice(row.metadata_json.as_deref()),
             )
         })
-        .unwrap_or(crate::daemon::proxy_control::lifecycle::ProxySlot::Legacy)
+        .unwrap_or(crate::daemon::proxy_control::lifecycle::ProxySlot::Generic)
 }
 
 /// Single source of truth for whether `agent_id`'s selected proxy slot is enabled:
-/// checks ONLY the agent's own slot (`Legacy` by default or `Generic`), never the other slot
+/// checks ONLY the agent's own slot (`Generic` by default or explicit `Legacy`), never the other slot
 /// or "either slot", combined with the durable per-agent `proxyEnabled` metadata flag.
 pub async fn resolve_agent_proxy_slot_enabled(
     store: &Store,

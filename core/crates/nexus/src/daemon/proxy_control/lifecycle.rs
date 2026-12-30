@@ -304,7 +304,7 @@ impl ProxyTurnStopReason {
 fn attached_proxy_slot_for_session(state: &AppState, session: &SessionId) -> Option<ProxySlot> {
     state.session_proxy_slot(session).or_else(|| {
         if state.has_attached_proxy_route(session) {
-            Some(ProxySlot::Legacy)
+            Some(ProxySlot::Generic)
         } else {
             None
         }
@@ -914,7 +914,7 @@ pub async fn build_proxy_status_response(
                 let slot = ProxySlot::parse(nexus_store::repos::resolve_agent_proxy_choice(
                     row.metadata_json.as_deref(),
                 ))
-                .unwrap_or(ProxySlot::Legacy);
+                .unwrap_or(ProxySlot::Generic);
                 per_agent.push(agent_report_from_slot(
                     row.agent_id,
                     row.name,
@@ -1010,7 +1010,7 @@ pub async fn build_mode_response_for(
         ),
         None => (None, None),
     };
-    let effective_slot = explicit_slot.or(agent_proxy_choice).unwrap_or(ProxySlot::Legacy);
+    let effective_slot = explicit_slot.or(agent_proxy_choice).unwrap_or(ProxySlot::Generic);
     let lc = state.proxy_lifecycle_for(effective_slot);
     ProxyModeResponse {
         mode: lc.mode(),
@@ -1351,7 +1351,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(agent_off.agent_proxy_enabled, Some(false));
-        assert_eq!(agent_off.agent_proxy_choice, Some(ProxySlot::Legacy));
+        assert_eq!(agent_off.agent_proxy_choice, Some(ProxySlot::Generic));
         assert!(agent_off.global_enabled);
 
         // Single-agent back on and switched to generic proxy.
@@ -1425,9 +1425,11 @@ mod tests {
         let state = AppState::wire(store, &Config::default());
         let op = local_operator();
 
-        state.proxy_lifecycle.set_global_enabled(true, None);
-        state.proxy_lifecycle.mark_healthy();
-        state.plugin_runtime.set_proxy_routing_endpoint(None);
+        state.generic_proxy_lifecycle.set_global_enabled(true, None);
+        state.generic_proxy_lifecycle.mark_healthy();
+        state
+            .plugin_runtime
+            .set_proxy_routing_endpoint_for(ProxySlot::Generic, None);
         let without_endpoint = handle_mode_get_rpc(
             &state,
             &op,
@@ -1442,7 +1444,7 @@ mod tests {
 
         state
             .plugin_runtime
-            .set_proxy_routing_endpoint(Some("http://127.0.0.1:4198".into()));
+            .set_proxy_routing_endpoint_for(ProxySlot::Generic, Some("http://127.0.0.1:4198".into()));
         let with_endpoint = handle_mode_get_rpc(
             &state,
             &op,
@@ -1456,7 +1458,7 @@ mod tests {
         assert!(with_endpoint.proxy_on);
 
         state
-            .proxy_lifecycle
+            .generic_proxy_lifecycle
             .set_global_enabled(false, Some("disabled".into()));
         let global_disabled = handle_mode_get_rpc(
             &state,
@@ -1521,14 +1523,14 @@ mod tests {
                 .unwrap();
         }
 
-        // Switch only agent_generic_slot to generic; agent_legacy_slot remains legacy by default.
+        // Switch only agent_legacy_slot to legacy; agent_generic_slot remains generic by default.
         handle_mode_set_rpc(
             &state,
             &op,
             ProxyModeSetRequest {
                 enabled: None,
-                agent_id: Some("agent_generic_slot".into()),
-                proxy_choice: Some("generic".into()),
+                agent_id: Some("agent_legacy_slot".into()),
+                proxy_choice: Some("legacy".into()),
                 reason: None,
             },
         )
@@ -1582,7 +1584,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let (slot, _mode) = state.wait_for_agent_proxy_settled("agent_unsupervised").await;
-        assert_eq!(slot, ProxySlot::Legacy);
+        assert_eq!(slot, ProxySlot::Generic);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "unsupervised lifecycle must not block launches waiting for a non-existent supervisor"

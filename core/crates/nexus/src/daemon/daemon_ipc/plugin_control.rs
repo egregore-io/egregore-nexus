@@ -1187,8 +1187,32 @@ pub(super) async fn handle_query(
                             };
                         }
                     }
+                    let event_meta = {
+                        let mut meta = serde_json::Map::new();
+                        if let Some(ref acct) = decision.account_ref {
+                            meta.insert("accountRef".to_string(), Value::String(acct.clone()));
+                        }
+                        if let Some(ref handle) = decision.login_handle {
+                            meta.insert(
+                                "accountLoginHandle".to_string(),
+                                Value::String(handle.clone()),
+                            );
+                        }
+                        if let Some(ref name) = decision.login_name {
+                            meta.insert(
+                                "accountLoginName".to_string(),
+                                Value::String(name.clone()),
+                            );
+                        }
+                        (!meta.is_empty()).then_some(meta)
+                    };
                     match serde_json::to_value(decision) {
-                        Ok(val) => DaemonIpcResponse::success(request_id, val),
+                        Ok(mut val) => {
+                            if let (Some(obj), Some(meta)) = (val.as_object_mut(), event_meta) {
+                                obj.insert("eventMeta".to_string(), Value::Object(meta));
+                            }
+                            DaemonIpcResponse::success(request_id, val)
+                        }
                         Err(err) => failure(
                             request_id,
                             codes::INTERNAL_ERROR,

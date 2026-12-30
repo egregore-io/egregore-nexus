@@ -999,3 +999,33 @@ async fn thread_metadata_refuses_ambiguous_id_vs_name_collision() {
         "expected Ambiguous when untyped identifier matches one thread's id and another's name, got: {err:?}"
     );
 }
+
+#[test]
+fn normalize_proxy_choice_token_maps_default_and_current_to_generic_only() {
+    use nexus_store::repos::{normalize_proxy_choice_token, resolve_agent_proxy_choice};
+
+    assert_eq!(normalize_proxy_choice_token("legacy"), Some("legacy"));
+    assert_eq!(normalize_proxy_choice_token(" LEGACY "), Some("legacy"));
+    assert_eq!(normalize_proxy_choice_token("default"), Some("generic"));
+    assert_eq!(normalize_proxy_choice_token("current"), Some("generic"));
+    assert_eq!(normalize_proxy_choice_token("generic"), Some("generic"));
+    assert_eq!(normalize_proxy_choice_token("native"), Some("generic"));
+    assert_eq!(normalize_proxy_choice_token("new"), Some("generic"));
+    assert_eq!(normalize_proxy_choice_token("passthrough"), Some("generic"));
+    assert_eq!(normalize_proxy_choice_token("unknown"), None);
+
+    assert_eq!(resolve_agent_proxy_choice(None), "generic");
+    assert_eq!(resolve_agent_proxy_choice(Some("{}")), "generic");
+    assert_eq!(
+        resolve_agent_proxy_choice(Some(r#"{"proxyChoice":"default"}"#)),
+        "generic"
+    );
+    assert_eq!(
+        resolve_agent_proxy_choice(Some(r#"{"proxyChoice":"current"}"#)),
+        "generic"
+    );
+    assert_eq!(
+        resolve_agent_proxy_choice(Some(r#"{"proxyChoice":"legacy"}"#)),
+        "legacy"
+    );
+}
