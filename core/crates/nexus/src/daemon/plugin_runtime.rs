@@ -260,7 +260,7 @@ struct Program {
     id: String,
     start: Option<u64>,
     // A lifecycle hook can run before the new manifest is published.
-    migration: Option<(PathBuf, String)>,
+    pinned: Option<(PathBuf, String)>,
 }
 
 /// Known as a program of its plugin until dropped.
@@ -275,12 +275,12 @@ impl RunningProgram {
         Self::track(programs, child.id(), plugin_id, None)
     }
 
-    fn track(programs: &RunningPrograms, pid: Option<u32>, id: &str, migration: Option<(PathBuf, String)>) -> Self {
+    fn track(programs: &RunningPrograms, pid: Option<u32>, id: &str, pinned: Option<(PathBuf, String)>) -> Self {
         use crate::operator_provenance::{OsProcessProvenanceProbe, ProcessProvenanceProbe};
         let entry = Arc::new(Program {
             id: id.to_owned(),
             start: pid.and_then(|pid| OsProcessProvenanceProbe.process_start_ticks(pid)),
-            migration,
+            pinned,
         });
         if let Some(pid) = pid {
             programs.write().unwrap_or_else(|p| p.into_inner()).insert(pid, entry.clone());
@@ -438,7 +438,7 @@ impl PluginWorkerPool {
         RunningProgram::new(&self.programs, child, id)
     }
 
-    pub(crate) fn track_hook(&self, pid: u32, id: &str, path: &Path, digest: String) -> RunningProgram {
+    pub(crate) fn track_pinned(&self, pid: u32, id: &str, path: &Path, digest: String) -> RunningProgram {
         RunningProgram::track(&self.programs, Some(pid), id, Some((path.to_owned(), digest)))
     }
 
@@ -449,19 +449,23 @@ impl PluginWorkerPool {
         let Some(program) = self.programs.read().unwrap_or_else(|p| p.into_inner()).get(&pid).cloned() else {
             return Ok(None);
         };
-        if !matches!(program.id.as_str(), "accounts" | "lens" | "gateway") {
+        if !matches!(program.id.as_str(), "accounts" | "lens" | "gateway" | "proxy") {
             return Ok(None);
         }
         let start = program.start.ok_or("missing plugin process start")?;
         if probe.process_start_ticks(pid) != Some(start) {
             return Err("plugin process changed");
         }
-        let (path, digest) = program.migration.clone().or_else(|| manager.active_program(&program.id))
+        let (path, digest) = program.pinned.clone().or_else(|| manager.active_program(&program.id))
             .ok_or("plugin is not active")?;
         let exe = probe.process_exe(pid).ok_or("missing plugin executable")?;
         let js = crate::gateway_lifecycle::is_js_script_path(&path);
         let expected = if js {
+            #[cfg(not(windows))]
             let snapshot = probe.inspect_process(pid).map_err(|_| "missing plugin command")?;
+            // Windows reports only the executable name. The script is pinned by
+            // the daemon at spawn, never inferred from a caller-supplied argument.
+            #[cfg(not(windows))]
             if snapshot.cmdline.get(1).map(Path::new) != Some(path.as_path()) {
                 return Err("unexpected plugin script");
             }
@@ -478,7 +482,7 @@ impl PluginWorkerPool {
                 return Err("plugin image replaced");
             }
         }
-        if expected.canonicalize().ok().as_ref() != Some(&exe)
+        if expected.canonicalize().map_err(|_| "missing plugin path")? != exe.canonicalize().map_err(|_| "missing plugin image")?
             || probe.file_sha256(&path).as_deref() != Some(digest.as_str())
             || probe.process_start_ticks(pid) != Some(start) {
             return Err("plugin executable changed");

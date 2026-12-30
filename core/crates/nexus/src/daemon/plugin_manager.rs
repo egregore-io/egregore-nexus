@@ -554,6 +554,19 @@ impl PluginManager {
         Some((active.binary_path.clone(), digest.clone()))
     }
 
+    /// A proxy can launch before the boot migration barrier publishes the snapshot.
+    pub(crate) fn registered_proxy_digest(&self, relative: &str) -> Option<String> {
+        if let Some(active) = self.snapshot.read().unwrap_or_else(|p| p.into_inner()).active.get("proxy") {
+            return active.manifest.files.get(relative).cloned();
+        }
+        let registry = load_registry(&self.nexus_home).ok()?;
+        let record = registry.plugins.get("proxy")?;
+        if record.state != PluginState::Enabled {
+            return None;
+        }
+        record.manifest.files.get(relative).cloned()
+    }
+
     pub fn is_enabled(&self, plugin_id: &str) -> bool {
         let snap = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
         snap.active.contains_key(plugin_id)
@@ -2890,7 +2903,7 @@ fn call_lifecycle_hook(
     let call = PluginCall::new(env("NEXUS_PLUGIN_ID"), env("NEXUS_PLUGIN_PHASE"), &rpc);
     let result = run_lifecycle_hook_with_env(
         binary, hook_args, nexus_home, nexus_bin, extra_args, extra_env,
-        |pid| registration.map(|(pool, id, digest)| pool.track_hook(pid, &id, binary, digest)),
+        |pid| registration.map(|(pool, id, digest)| pool.track_pinned(pid, &id, binary, digest)),
     );
     match &result {
         Ok(()) => call.ended(Ended::Done, "ok"),

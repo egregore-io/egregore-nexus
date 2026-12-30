@@ -2581,6 +2581,7 @@ mod proxy_access_control_tests {
         })).unwrap());
         state.plugin_manager.install_test_active_plugins(BTreeMap::from([
             ("accounts".to_string(), accounts), ("lens".to_string(), lens),
+            ("proxy".to_string(), active_plugin("proxy", &[], &["proxy.routing"], None)),
         ]));
         let pool = state.plugin_manager.worker_pool();
         let registration = pool.track_worker(&child, "accounts");
@@ -2604,14 +2605,20 @@ mod proxy_access_control_tests {
         }
         drop(registration);
         assert!(check(pid, "account_binding.get").await.is_err());
-        let bad = pool.track_hook(pid, "accounts", &path, "wrong".into());
+        let bad = pool.track_pinned(pid, "accounts", &path, "wrong".into());
         assert!(check(pid, "account_binding.get").await.is_err());
         drop(bad);
         let bridge = pool.track_worker(&child, "lens");
         assert_eq!(check(pid, "live.subscribe").await.unwrap().kind, Kind::System);
         assert!(check(pid, "account_binding.get").await.is_err());
         drop(bridge);
-        let _migration = pool.track_hook(pid, "gateway", &path, digest);
+        let proxy = pool.track_pinned(pid, "proxy", &path, digest.clone());
+        for method in ["plugin.proxy.evaluate_request", "plugin.proxy.evaluate_response"] {
+            assert_eq!(check(pid, method).await.unwrap().kind, Kind::System);
+        }
+        assert!(check(pid, "account_binding.list").await.is_err());
+        drop(proxy);
+        let _migration = pool.track_pinned(pid, "gateway", &path, digest);
         assert_eq!(check(pid, "plugin.legacy.export_gateway_store").await.unwrap().kind, Kind::System);
         assert!(check(pid, "plugin.enable").await.is_err());
     }

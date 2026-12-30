@@ -2698,6 +2698,18 @@ async fn run_supervisor_loop(
         };
 
         let child_pid = child.id();
+        // The supervisor launches a staged copy. Pin its bytes to the registered
+        // native program, never to a hash supplied by the child or its directory.
+        let _program = child_pid.and_then(|pid| {
+            let manager = &state.plugin_manager;
+            let relative = if crate::gateway_lifecycle::is_js_script_path(&provisioned.bin_entry) {
+                "bin/nexus-proxy.mjs"
+            } else {
+                native_proxy_bin_rel()
+            };
+            let digest = manager.registered_proxy_digest(relative)?;
+            Some(manager.worker_pool().track_pinned(pid, "proxy", &provisioned.bin_entry, digest))
+        });
         // Hold the write end of stdin open for the child's entire lifetime so an ungraceful
         // daemon crash (`kill -9` / Windows crash) immediately delivers EOF to the proxy child,
         // and so the supervisor can signal `open_model_listener` once active routes are rebound.

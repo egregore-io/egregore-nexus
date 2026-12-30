@@ -425,10 +425,11 @@ pub(crate) fn is_verified_gateway_peer(
     forwarder_pid == Some(peer_pid) || is_gateway_service_process(peer_pid, probe)
 }
 
+#[cfg(not(target_os = "linux"))]
 /// Lazily verify a standalone Gateway candidate off the async IPC worker when `gateway.json` and
 /// `nexus-gateway.service` did not already match. Short-circuits with zero disk work when either
 /// `script_path` or `script_sha256` is absent.
-pub(crate) async fn is_verified_standalone_gateway_candidate(
+pub(crate) async fn is_verified_gateway_candidate(
     nexus_home: std::path::PathBuf,
     peer_creds: &crate::operator_provenance::PeerCredentialsSummary,
 ) -> bool {
@@ -450,6 +451,83 @@ pub(crate) async fn is_verified_standalone_gateway_candidate(
     })
     .await
     .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn gateway_user_service(cgroup: &str, uid: u32) -> bool {
+    let user = format!("/user.slice/user-{uid}.slice/user@{uid}.service/");
+    cgroup.lines().any(|line| {
+        let Some(path) = line.splitn(3, ':').nth(2) else { return false };
+        matches!(path.strip_prefix(&user), Some("app.slice/nexus-gateway.service" | "nexus-gateway.service"))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn installed_gateway_script(
+    home: &std::path::Path,
+    runtime: &std::path::Path,
+    script: &std::path::Path,
+    digest: &str,
+) -> bool {
+    use crate::cli::plugin_registry::{load_registry, sha256_file, PluginState, PluginTier};
+    const ENTRY: &str = "scripts/nexus-gateway.mjs";
+    let Ok(registry) = load_registry(home) else { return false };
+    let Some(record) = registry.plugins.get("gateway") else { return false };
+    let manifest = &record.manifest;
+    let Some(pin) = manifest.files.get(ENTRY) else { return false };
+    let package = runtime.join("gateway");
+    let expected = package.join(ENTRY);
+    let Ok(installation) = std::fs::canonicalize(&record.install_dir) else { return false };
+    let managed = crate::cli::plugin_registry::plugins_root(home).join("gateway");
+    if installation != package && installation != managed { return false; }
+    record.state == PluginState::Enabled
+        && record.id == "gateway"
+        && manifest.id == "gateway"
+        && manifest.tier == PluginTier::Privileged
+        && manifest.capabilities.iter().any(|cap| cap == "gateway.remote")
+        && manifest.binary == ENTRY
+        && script.canonicalize().ok().as_ref() == Some(&expected)
+        && pin.eq_ignore_ascii_case(digest)
+        && sha256_file(&expected).is_ok_and(|actual| actual.eq_ignore_ascii_case(pin))
+}
+
+/// Linux Gateway proof is independent of discovery, including the first request at boot.
+#[cfg(target_os = "linux")]
+pub(crate) async fn is_verified_gateway_candidate(
+    nexus_home: std::path::PathBuf,
+    peer: &crate::operator_provenance::PeerCredentialsSummary,
+) -> bool {
+    use crate::operator_provenance::{extract_script_path_from_process, OsProcessProvenanceProbe};
+    use std::path::Path;
+    let (Some(pid), Some(uid), Some(script), Some(digest)) =
+        (peer.pid, peer.uid, peer.script_path.clone(), peer.script_sha256.clone())
+    else { return false };
+    if peer.harness_ancestor.is_some() || peer.cgroup_scope.is_some() {
+        return false;
+    }
+    tokio::task::spawn_blocking(move || {
+        let probe = OsProcessProvenanceProbe;
+        if probe.current_euid() != Some(uid) { return false; }
+        let Some(start) = probe.process_start_ticks(pid).filter(|t| *t > 0) else { return false };
+        let Ok(process) = probe.inspect_process(pid) else { return false };
+        let supervised = process.ppid == Some(std::process::id())
+            && super::gateway_supervisor::supervises(pid, start);
+        let service = process.cgroup_text.as_deref()
+            .is_some_and(|text| gateway_user_service(text, uid));
+        if !supervised && !service { return false; }
+        let Ok(daemon) = std::env::current_exe().and_then(std::fs::canonicalize) else { return false };
+        let Some(runtime) = daemon.parent().and_then(Path::parent) else { return false };
+        let Some(node) = probe.process_exe(pid) else { return false };
+        let bundled = [runtime.join("node-runtime/node"), runtime.join("node/node")];
+        if !bundled.contains(&node) && node != Path::new("/usr/bin/node")
+            && node != Path::new("/usr/local/bin/node") {
+            return false;
+        }
+        let cwd = probe.process_cwd(pid);
+        extract_script_path_from_process(&process, cwd.as_deref(), Some(&node)).as_ref() == Some(&script)
+            && installed_gateway_script(&nexus_home, runtime, Path::new(&script), &digest)
+            && probe.process_start_ticks(pid) == Some(start)
+    }).await.unwrap_or(false)
 }
 
 /// Check whether `peer_pid` is the verified enabled `mcp.hub` plugin forwarder.
@@ -482,7 +560,12 @@ pub fn verify_handle_binding_for_requirement(
     let Some(peer_pid) = peer_pid_for_binding(provenance)? else {
         return Ok(HandleBindingOutcome::Unbound);
     };
-    if is_verified_gateway_peer(peer_pid, forwarder_pid, probe)
+    // Linux ingress supplies only the PID that passed the full async check.
+    #[cfg(target_os = "linux")]
+    let verified_gateway = forwarder_pid == Some(peer_pid);
+    #[cfg(not(target_os = "linux"))]
+    let verified_gateway = is_verified_gateway_peer(peer_pid, forwarder_pid, probe);
+    if verified_gateway
         || (allow_mcp_hub && is_verified_mcp_hub_peer(peer_pid, hub_identity, probe))
     {
         return Ok(HandleBindingOutcome::Forwarder);
@@ -576,4 +659,47 @@ fn verify_handle_binding_inner(
         return Ok(());
     }
     Err(HandleBindingDenied::NotDescendant { peer_pid, root_pid })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn gateway_installation_accepts_current_runtime_and_rejects_copies() {
+    use crate::cli::plugin_registry::{registry_path, sha256_file};
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let runtime = home.join("runtime");
+    let package = runtime.join("gateway");
+    let script = package.join("scripts/nexus-gateway.mjs");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, b"// installed entrypoint").unwrap();
+    let digest = sha256_file(&script).unwrap();
+    let registry = serde_json::json!({
+        "schemaVersion": 1,
+        "plugins": {"gateway": {
+            "id": "gateway", "state": "enabled", "installDir": package,
+            "stateDir": "gateway-plugin", "installedAt": 1, "updatedAt": 1,
+            "manifest": {
+                "schemaVersion": 2, "id": "gateway", "package": "@egregore/nexus-gateway",
+                "version": "0.0.0", "tier": "privileged", "binary": "scripts/nexus-gateway.mjs",
+                "capabilities": ["gateway.remote"], "files": {"scripts/nexus-gateway.mjs": digest}
+            }
+        }}
+    });
+    fs::create_dir_all(registry_path(home).parent().unwrap()).unwrap();
+    fs::write(registry_path(home), registry.to_string()).unwrap();
+    let current = home.join("current");
+    std::os::unix::fs::symlink(&runtime, &current).unwrap();
+    let entry = current.join("gateway/scripts/nexus-gateway.mjs");
+    assert!(installed_gateway_script(home, &runtime, &entry, &digest));
+    let copy = home.join("copy.mjs");
+    fs::copy(&entry, &copy).unwrap();
+    assert!(!installed_gateway_script(home, &runtime, &copy, &digest));
+    fs::write(&script, b"// changed").unwrap();
+    assert!(!installed_gateway_script(home, &runtime, &entry, &digest));
+
+    let unit = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service";
+    assert!(gateway_user_service(unit, 1000));
+    assert!(!gateway_user_service(unit, 1001));
+    assert!(!gateway_user_service(&format!("{unit}/child.scope"), 1000));
 }

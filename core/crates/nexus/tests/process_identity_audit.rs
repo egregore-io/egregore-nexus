@@ -677,7 +677,7 @@ async fn session_key_proof_switch_enforces_ed25519_proof_and_allows_gateway_forw
     .await;
     assert_eq!(replayed.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
 
-    // Verified Gateway forwarder (nexus-gateway.service) still ALLOWED without direct client proof.
+    // A service name alone does not establish an installed Gateway on Linux.
     let gw_fwd = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
@@ -688,6 +688,9 @@ async fn session_key_proof_switch_enforces_ed25519_proof_and_allows_gateway_forw
         None,
     )
     .await;
+    #[cfg(target_os = "linux")]
+    assert!(gw_fwd.error.is_some());
+    #[cfg(not(target_os = "linux"))]
     assert!(gw_fwd.error.is_none(), "verified Gateway forwarder must remain allowed: {gw_fwd:?}");
 }
 
@@ -1508,11 +1511,16 @@ async fn gateway_service_capability_token_preserves_app_kind_under_enforced_prov
         None,
     )
     .await;
-    assert!(gw_resp.error.is_none(), "verified gateway service probe must succeed: {gw_resp:?}");
-    let gw_result = gw_resp.result.expect("probe result");
-    assert_eq!(gw_result["status"], "migrating");
-    assert_eq!(gw_result["pluginId"], "gateway");
-    assert_eq!(gw_result["migrationCompleted"], false);
+    #[cfg(target_os = "linux")]
+    assert!(gw_resp.error.is_some(), "missing installed entrypoint must refuse");
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(gw_resp.error.is_none(), "verified gateway service probe must succeed: {gw_resp:?}");
+        let gw_result = gw_resp.result.expect("probe result");
+        assert_eq!(gw_result["status"], "migrating");
+        assert_eq!(gw_result["pluginId"], "gateway");
+        assert_eq!(gw_result["migrationCompleted"], false);
+    }
 
     // 2. Managed agent scope claiming `gateway-service` is strictly refused.
     let agent_resp = daemon_ipc::handle_request_with_key_proof(
@@ -1773,30 +1781,30 @@ async fn standalone_gateway_bootstrap_requires_enabled_privileged_sha_verified_e
         None,
     )
     .await;
-    let unit_resp = probe_call(913, "req-gw-unit-ok").await;
-    assert!(unit_resp.error.is_none(), "unit peer must succeed: {unit_resp:?}");
+    assert_eq!(
+        nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home),
+        before
+    );
+    let unit_resp = probe_call(913, "req-gw-unit").await;
     std::fs::write(
         nexus_home.join("gateway.json"),
         serde_json::to_string(&json!({ "pid": 911 })).unwrap(),
     )
     .unwrap();
-    let pid_resp = probe_call(911, "req-gw-pid-ok").await;
-    assert!(pid_resp.error.is_none(), "gateway.json PID peer must succeed: {pid_resp:?}");
+    let pid_resp = probe_call(911, "req-gw-pid").await;
     std::fs::remove_file(nexus_home.join("gateway.json")).unwrap();
-    assert_eq!(
-        nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home),
-        before,
-        "ordinary requests and established unit/PID peers must trigger zero standalone disk verifications"
-    );
-
-    // 1. Enabled privileged SHA-verified entrypoint succeeds even with no gateway.json/service unit.
-    let ok_resp = probe_call(911, "req-gw-boot-ok").await;
-    assert!(ok_resp.error.is_none(), "verified standalone gateway entrypoint must succeed: {ok_resp:?}");
-    assert_eq!(ok_resp.result.unwrap()["status"], "migrating");
-    assert_eq!(
-        nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home),
-        before + 1
-    );
+    let standalone = probe_call(911, "req-gw-boot").await;
+    #[cfg(target_os = "linux")]
+    for response in [unit_resp, pid_resp, standalone] {
+        assert!(response.error.is_some(), "no supervised child or installed service");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(unit_resp.error.is_none());
+        assert!(pid_resp.error.is_none());
+        assert_eq!(standalone.result.unwrap()["status"], "migrating");
+        assert_eq!(nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home), before + 1);
+    }
 
     // 2. Identical bytes outside plugins/gateway are refused.
     let decoy_resp = probe_call(912, "req-gw-boot-decoy").await;
