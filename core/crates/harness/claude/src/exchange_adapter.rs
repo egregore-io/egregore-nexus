@@ -1696,8 +1696,7 @@ mod tests {
 
         // 4. Explicit consumed A or explicit missing ID while B is pending MUST NOT fall through
         //    to same-text B even on a newly appended user message.
-        let req2 = anthropic_request(
-            "claude-sonnet-4-6",
+        let req2 = make_messages_req(
             "You are Claude Code.",
             json!([
                 { "role": "user", "content": "continue" },
