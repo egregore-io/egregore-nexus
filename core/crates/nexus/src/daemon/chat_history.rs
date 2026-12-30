@@ -83,7 +83,7 @@ pub(super) async fn resume(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Destination {
+pub(crate) enum Destination {
     Pact,
     Plain,
     Incomplete,
@@ -112,7 +112,7 @@ pub(super) async fn sealed_tool(
 }
 
 /// Called under the lane lock, before offering any piece to the recorder.
-pub(super) async fn record(
+pub(crate) async fn record(
     store: &Store,
     session: &SessionId,
     kind: AgentUpdateKind,

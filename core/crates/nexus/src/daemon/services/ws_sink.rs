@@ -1043,6 +1043,14 @@ impl WsSink {
         data: &serde_json::Value,
         created: i64,
     ) -> Destination {
+        if let Some(gateway) = &self.gateway_stream {
+            if gateway.is_session_proxy_seen_owned(store, sid).await {
+                gateway
+                    .observe_agent_output_tools_only(store, sid, kind, data)
+                    .await;
+                return Destination::Pact;
+            }
+        }
         let mut destination = Destination::Pact;
         if store.has_split_authority()
             && (data.get("pieceSeq").is_some()

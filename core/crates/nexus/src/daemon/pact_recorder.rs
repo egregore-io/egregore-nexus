@@ -2050,16 +2050,17 @@ impl PactRecorderFeeder {
         kind: AgentUpdateKind,
         data: &Value,
     ) {
-        self.observe_with_source(
-            store,
-            session_id,
-            kind,
-            data,
-            RecorderPieceSource::Reported,
-            None,
-            None,
-        )
-        .await;
+        let _ = self
+            .observe_with_source(
+                store,
+                session_id,
+                kind,
+                data,
+                RecorderPieceSource::Reported,
+                None,
+                None,
+            )
+            .await;
     }
 
     /// Observe one normalized proxy-originated piece (`source = "seen"`, carrying `exchange_id`

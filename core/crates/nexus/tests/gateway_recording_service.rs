@@ -3947,4 +3947,462 @@ else:
 
         feeder.shutdown().await;
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proxy_feed_claude_gzip_multi_exchange_turn_commits_to_pact_and_acks_after_commit() {
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use base64::Engine as _;
+        use nexus::daemon::proxy_control::recorder_feed::{
+            load_recorder_feed_cursor, spawn_proxy_recorder_feed_client,
+            AdapterRegistryExchangeHandler, ProxyRecorderFeedClientConfig, RecorderFeedEndpoint,
+            RECORDER_FEED_ENDPOINT_FILENAME,
+        };
+        use nexus_harness_core::wire::prompt_text_sha256;
+        use nexus_store::DaemonStore;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_util::sync::CancellationToken;
+
+        // Minimal RFC 1952 gzip encoder using deflate stored blocks (0 compression) so the test
+        // exercises real `flate2::MultiGzDecoder` without adding extra test-crate dependencies.
+        fn gzip_stored(data: &[u8]) -> Vec<u8> {
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            crc = !crc;
+            let mut out = Vec::with_capacity(data.len() + 32);
+            // Gzip header (ID1, ID2, CM=8, FLG=0, MTIME=0, XFL=0, OS=255)
+            out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+            let mut pos = 0usize;
+            loop {
+                let remaining = data.len().saturating_sub(pos);
+                let chunk_len = remaining.min(65_535);
+                let is_last = pos + chunk_len >= data.len();
+                out.push(if is_last { 0x01 } else { 0x00 });
+                let len16 = chunk_len as u16;
+                out.extend_from_slice(&len16.to_le_bytes());
+                out.extend_from_slice(&(!len16).to_le_bytes());
+                out.extend_from_slice(&data[pos..pos + chunk_len]);
+                pos += chunk_len;
+                if is_last {
+                    break;
+                }
+            }
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nexus_home = dir.path().join("nexus-home");
+        let runtime_dir = nexus_home.join("runtime");
+        make_private_dir(&nexus_home);
+        make_private_dir(&runtime_dir);
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        let log_path = dir.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
+
+        let cfg = resolve_pact_writer_config_with_explicit_binary(
+            &nexus_home,
+            Some(fake_bin),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let daemon_store = DaemonStore::open_with_transport(
+            &nexus_home.join("nexus.db").to_string_lossy(),
+            &nexus_home.join("transport.db").to_string_lossy(),
+        )
+        .await
+        .expect("open split DaemonStore");
+        let store = Arc::new(daemon_store.compatibility_store());
+        let sid = SessionId("s_proxy_claude_join".to_string());
+        let aid = "a_proxy_claude_join";
+        seed_agent_session(&store, aid, &sid, "proxy-claude-join").await;
+
+        let hub = Arc::new(CoreEventHub::new());
+        let (sub, _snap) = hub.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let feeder = PactRecorderFeeder::start_with_sinks(
+            cfg.clone(),
+            Some(store.clone()),
+            Some(hub.clone()),
+        )
+        .await
+        .expect("start feeder");
+
+        let sock_path = runtime_dir.join("proxy-recorder-feed.sock");
+        let token_path = runtime_dir.join("recorder-feed.token");
+        let expected_token = "fedcba9876543210fedcba9876543210";
+        fs::write(&token_path, expected_token).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let endpoint = RecorderFeedEndpoint {
+            version: 1,
+            transport: "unix".into(),
+            address: sock_path.to_string_lossy().into_owned(),
+            token_path: token_path.to_string_lossy().into_owned(),
+        };
+        fs::write(
+            runtime_dir.join(RECORDER_FEED_ENDPOINT_FILENAME),
+            serde_json::to_vec(&endpoint).unwrap(),
+        )
+        .unwrap();
+
+        let prompt_text = "Check Cargo.toml and report crate name.";
+        let prompt_hash = prompt_text_sha256(prompt_text);
+
+        let req1 = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "system": "You are Claude Code.",
+            "max_tokens": 4096,
+            "stream": true,
+            "tools": [
+                { "name": "Bash", "input_schema": {} },
+                { "name": "Edit", "input_schema": {} }
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "<system-reminder>cwd=/workspace</system-reminder>" },
+                        { "type": "text", "text": prompt_text }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let sse1 = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_j1\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":200}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Reading manifest.\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_join_1\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"cat Cargo.toml\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":30}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let sse1_gz = gzip_stored(sse1.as_bytes());
+
+        let probe_req = serde_json::to_vec(&json!({
+            "model": "claude-haiku-4-5",
+            "max_tokens": 1,
+            "stream": false,
+            "tools": [],
+            "messages": [{ "role": "user", "content": "quota" }]
+        }))
+        .unwrap();
+        let probe_resp = br#"{"type":"message","id":"msg_probe","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#;
+
+        let req2 = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "system": "You are Claude Code.",
+            "max_tokens": 4096,
+            "stream": true,
+            "tools": [
+                { "name": "Bash", "input_schema": {} },
+                { "name": "Edit", "input_schema": {} }
+            ],
+            "messages": [
+                { "role": "user", "content": prompt_text },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_join_1", "name": "Bash", "input": { "command": "cat Cargo.toml" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_join_1", "content": "name = \"egregore-nexus\"" }] }
+            ]
+        }))
+        .unwrap();
+        let sse2 = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_j2\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":300}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Crate is egregore-nexus.\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let sse2_gz = gzip_stored(sse2.as_bytes());
+
+        let frames = vec![
+            // Exchange 1 (Claude tool_use, gzip SSE, promptRefs matched)
+            json!({
+                "spoolSeq": 1, "kind": "request_start", "exchangeId": "ex-join-1", "bindingId": "b-1",
+                "binding": { "agentId": aid, "sessionId": sid.0, "program": "claude" },
+                "attempt": 1, "method": "POST", "path": "/v1/messages", "query": "beta=true",
+                "headers": [["content-type", "application/json"]],
+                "step": { "stepNumber": 11 },
+                "promptRefs": [{ "clientMessageId": "cm_proxy_join_1", "textSha256": prompt_hash }],
+                "ts": 1_798_610_000_000i64
+            }),
+            json!({ "spoolSeq": 2, "kind": "request_piece", "exchangeId": "ex-join-1", "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(&req1), "ts": 1_798_610_000_001i64 }),
+            json!({ "spoolSeq": 3, "kind": "response_head", "exchangeId": "ex-join-1", "bindingId": "b-1", "attempt": 1, "status": 200, "headers": [["content-type", "text/event-stream"], ["content-encoding", "gzip"]], "ts": 1_798_610_000_002i64 }),
+            json!({ "spoolSeq": 4, "kind": "response_piece", "exchangeId": "ex-join-1", "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(&sse1_gz), "ts": 1_798_610_000_003i64 }),
+            json!({ "spoolSeq": 5, "kind": "exchange_end", "exchangeId": "ex-join-1", "bindingId": "b-1", "attempt": 1, "ok": true, "status": 200, "ts": 1_798_610_000_004i64 }),
+            // Interleaved quota check (must NOT emit recorder pieces or disrupt active turn)
+            json!({
+                "spoolSeq": 6, "kind": "request_start", "exchangeId": "ex-join-probe", "bindingId": "b-1",
+                "binding": { "agentId": aid, "sessionId": sid.0, "program": "claude" },
+                "attempt": 1, "method": "POST", "path": "/v1/messages", "query": "",
+                "headers": [["content-type", "application/json"]], "ts": 1_798_610_000_100i64
+            }),
+            json!({ "spoolSeq": 7, "kind": "request_piece", "exchangeId": "ex-join-probe", "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(&probe_req), "ts": 1_798_610_000_101i64 }),
+            json!({ "spoolSeq": 8, "kind": "response_head", "exchangeId": "ex-join-probe", "bindingId": "b-1", "attempt": 1, "status": 200, "headers": [["content-type", "application/json"]], "ts": 1_798_610_000_102i64 }),
+            json!({ "spoolSeq": 9, "kind": "response_piece", "exchangeId": "ex-join-probe", "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(probe_resp), "ts": 1_798_610_000_103i64 }),
+            json!({ "spoolSeq": 10, "kind": "exchange_end", "exchangeId": "ex-join-probe", "bindingId": "b-1", "attempt": 1, "ok": true, "status": 200, "ts": 1_798_610_000_104i64 }),
+            // Exchange 2 (Claude tool_result continuation -> end_turn, gzip SSE)
+            json!({
+                "spoolSeq": 11, "kind": "request_start", "exchangeId": "ex-join-2", "bindingId": "b-1",
+                "binding": { "agentId": aid, "sessionId": sid.0, "program": "claude" },
+                "attempt": 1, "method": "POST", "path": "/v1/messages", "query": "beta=true",
+                "headers": [["content-type", "application/json"]],
+                "step": { "stepNumber": 12 },
+                "ts": 1_798_610_001_000i64
+            }),
+            json!({ "spoolSeq": 12, "kind": "request_piece", "exchangeId": "ex-join-2", "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(&req2), "ts": 1_798_610_001_001i64 }),
+            json!({ "spoolSeq": 13, "kind": "response_head", "exchangeId": "ex-join-2", "bindingId": "b-1", "attempt": 1, "status": 200, "headers": [["content-type", "text/event-stream"], ["content-encoding", "gzip"]], "ts": 1_798_610_001_002i64 }),
+            json!({ "spoolSeq": 14, "kind": "response_piece", "exchangeId": "ex-join-2", "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(&sse2_gz), "ts": 1_798_610_001_003i64 }),
+            json!({ "spoolSeq": 15, "kind": "exchange_end", "exchangeId": "ex-join-2", "bindingId": "b-1", "attempt": 1, "ok": true, "status": 200, "ts": 1_798_610_001_004i64 }),
+        ];
+
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind unix socket");
+        let max_ack = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let max_ack_srv = max_ack.clone();
+        let release_exchange2 = Arc::new(tokio::sync::Notify::new());
+        let release_exchange2_srv = release_exchange2.clone();
+        let server_task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (mut r, mut w) = tokio::io::split(stream);
+            let len = r.read_u32().await.unwrap() as usize;
+            let mut hs = vec![0u8; len];
+            r.read_exact(&mut hs).await.unwrap();
+            let hs_val: serde_json::Value = serde_json::from_slice(&hs).unwrap();
+            assert_eq!(hs_val["token"], expected_token);
+
+            let ready = json!({
+                "version": 1, "ok": true, "instanceId": "proxy-join-1",
+                "oldestAvailableSeq": 1, "lastAckedSeq": 0
+            })
+            .to_string();
+            w.write_all(&(ready.len() as u32).to_be_bytes()).await.unwrap();
+            w.write_all(ready.as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+
+            // Stream Exchange 1 + interleaved probe (spoolSeq 1..=10).
+            for f in &frames[..10] {
+                let bytes = f.to_string().into_bytes();
+                w.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
+                w.write_all(&bytes).await.unwrap();
+            }
+            w.flush().await.unwrap();
+
+            // Spawn background ack reader so ack=10 is observed before Exchange 2 streams.
+            let max_ack_reader = max_ack_srv.clone();
+            let ack_reader = tokio::spawn(async move {
+                while let Ok(Ok(ack_len)) =
+                    tokio::time::timeout(Duration::from_secs(10), r.read_u32()).await
+                {
+                    let mut buf = vec![0u8; ack_len as usize];
+                    if r.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) {
+                        if let Some(seq) = v["ack"].as_u64() {
+                            max_ack_reader.fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
+                            if seq >= 15 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            // Wait until the test kills the recorder mid-turn, then stream Exchange 2 (11..=15).
+            release_exchange2_srv.notified().await;
+            for f in &frames[10..] {
+                let bytes = f.to_string().into_bytes();
+                w.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
+                w.write_all(&bytes).await.unwrap();
+            }
+            w.flush().await.unwrap();
+            let _ = ack_reader.await;
+        });
+
+        let shutdown = CancellationToken::new();
+        let handler = Arc::new(AdapterRegistryExchangeHandler::new(
+            nexus::harness_registry::builtin_model_exchange_adapters(),
+        ));
+        let client_task = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+            nexus_home: nexus_home.clone(),
+            store: store.clone(),
+            feeder: feeder.clone(),
+            handler,
+            core_events: Some(hub.clone()),
+            shutdown: shutdown.clone(),
+        });
+
+        // Wait for Exchange 1 (3 pieces) to commit and proxy ack to reach seq 10.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let committed: usize = read_committed_batches(&cfg.hooks_root)
+                    .iter()
+                    .map(|b| b["events"].as_array().map_or(0, Vec::len))
+                    .sum();
+                if committed >= 3 && max_ack.load(std::sync::atomic::Ordering::Acquire) >= 10 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("Exchange 1 must commit 3 pieces and ack seq 10 before mid-turn kill");
+
+        // Kill the recorder mid-turn (tearing down hook-runner) BEFORE Exchange 2 arrives.
+        if let Some(sup) = feeder.supervisor() {
+            sup.shutdown().await;
+        }
+        release_exchange2.notify_one();
+
+        // Wait for the certifying `turn_recorded` receipt after recorder respawn & replay!
+        let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                    {
+                        return frame.data;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("stitched multi-exchange Claude turn from proxy feed must emit turn_recorded");
+
+        assert_eq!(receipt["complete"], true);
+        assert_eq!(receipt["expectedPieces"], 6);
+        assert_eq!(receipt["recordedPieces"], 6);
+        assert_eq!(receipt["clientMessageId"], "cm_proxy_join_1");
+        let recorded_turn_id = receipt["turnId"].as_str().expect("turnId").to_string();
+
+        // Proxy MUST have received ack=15 after durable spool commit.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while max_ack.load(std::sync::atomic::Ordering::Acquire) < 15 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("proxy must receive ack=15 after durable spool commit");
+        assert_eq!(load_recorder_feed_cursor(&nexus_home).acked_seq, 15);
+
+        // Secondary "reported" hook attempting to write the same turnId must be rejected cleanly
+        // so the turn is NEVER written twice.
+        let before_batches = read_committed_batches(&cfg.hooks_root);
+        let before_events: usize = before_batches
+            .iter()
+            .map(|b| b["events"].as_array().map_or(0, Vec::len))
+            .sum();
+        assert_eq!(before_events, 6, "exact 6 pieces committed for stitched Claude turn");
+
+        // Verify `chat_turn_owners` settled cleanly (`owner='pact', incomplete=0`) via the proxy
+        // "seen" path, AND emitting a competing native hook turn via `WsSink` on this
+        // `ProxySlot::Generic` adapted session neither double-writes PACT nor leaves a dangling
+        // `chat_turn_owners` row.
+        let mut owner_rows = store
+            .identity_conn()
+            .query(
+                "SELECT turn_id, owner, incomplete FROM chat_turn_owners WHERE session_id = ?1",
+                libsql::params![sid.0.as_str()],
+            )
+            .await
+            .unwrap();
+        let owner_row = owner_rows.next().await.unwrap().expect("proxy seen owner row");
+        assert_eq!(owner_row.get::<String>(0).unwrap(), recorded_turn_id);
+        assert_eq!(owner_row.get::<String>(1).unwrap(), "pact");
+        assert_eq!(owner_row.get::<i64>(2).unwrap(), 0);
+        assert!(owner_rows.next().await.unwrap().is_none());
+
+        let gw = nexus::daemon::gateway_stream_socket::GatewayStreamPublisher::new(64);
+        gw.attach_core_events(hub.clone());
+        gw.attach_daemon_pact_recorder(feeder.clone());
+        let proxy_slots = Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
+            sid.clone(),
+            nexus::daemon::proxy_control::lifecycle::ProxySlot::Generic,
+        )])));
+        gw.attach_proxy_seen_ownership(proxy_slots, vec!["claude".to_string()]);
+        use nexus_contracts::EventSink as _;
+        let sink = nexus::daemon::services::ws_sink::WsSink::new(64, Some(store.clone()))
+            .with_gateway_stream(gw);
+        sink.attach_core_events(hub.clone());
+        sink.emit(nexus_contracts::WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({ "text": "native hook echo of same turn" }),
+        })
+        .await;
+        sink.emit(nexus_contracts::WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::Text,
+            data: json!({ "text": "native hook reply echo" }),
+        })
+        .await;
+        sink.emit(nexus_contracts::WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({}),
+        })
+        .await;
+
+        feeder
+            .observe(
+                &store,
+                &sid,
+                AgentUpdateKind::Text,
+                &json!({ "turnId": recorded_turn_id, "pieceSeq": 1, "text": "duplicate reported" }),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let after_events: usize = read_committed_batches(&cfg.hooks_root)
+            .iter()
+            .map(|b| b["events"].as_array().map_or(0, Vec::len))
+            .sum();
+        assert_eq!(
+            after_events, 6,
+            "secondary reported source must never duplicate a proxy-owned seen turn"
+        );
+        let owner_count: i64 = store
+            .identity_conn()
+            .query(
+                "SELECT COUNT(*) FROM chat_turn_owners WHERE session_id = ?1",
+                libsql::params![sid.0.as_str()],
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            owner_count, 1,
+            "native hooks on a ProxySlot::Generic adapted session must not create dangling owner rows"
+        );
+
+        shutdown.cancel();
+        let _ = client_task.await;
+        let _ = server_task.await;
+        feeder.shutdown().await;
+    }
 }

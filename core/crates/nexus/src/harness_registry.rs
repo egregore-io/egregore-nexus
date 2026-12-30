@@ -139,6 +139,18 @@ pub fn pi_hook_capabilities(
     }
 }
 
+/// Built-in per-program model-exchange adapters consumed by Core's proxy recorder-feed client.
+///
+/// Programs without an adapter registered here keep native hooks as their `"reported"` source.
+pub fn builtin_model_exchange_adapters() -> Vec<std::sync::Arc<dyn nexus_harness_core::ModelExchangeAdapter>> {
+    vec![
+        std::sync::Arc::new(nexus_harness_claude::ClaudeExchangeAdapter::new()),
+        std::sync::Arc::new(nexus_harness_codex::exchange_adapter::CodexExchangeAdapter::new()),
+        std::sync::Arc::new(nexus_harness_opencode::exchange_adapter::OpenCodeExchangeAdapter::new()),
+        std::sync::Arc::new(nexus_harness_antigravity::exchange_adapter::AntigravityExchangeAdapter::new()),
+    ]
+}
+
 /// The built-in harness contracts. This list is the only enumeration of in-tree harnesses.
 fn builtin_contracts() -> [&'static dyn HarnessContract; 7] {
     [

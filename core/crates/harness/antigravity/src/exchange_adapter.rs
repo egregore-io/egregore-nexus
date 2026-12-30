@@ -499,6 +499,9 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
                 attach_exchange_fields(&mut obj, tid, exchange);
                 obj.insert("pieceSeq".into(), json!(end_seq));
                 obj.insert("pieceCount".into(), json!(end_seq));
+                if let Some(ref cid) = state.active_turn_client_message_id {
+                    obj.insert("clientMessageId".into(), json!(cid));
+                }
                 if let Some(ref fr) = parsed.finish_reason {
                     obj.insert("stopReason".into(), json!(fr));
                 }

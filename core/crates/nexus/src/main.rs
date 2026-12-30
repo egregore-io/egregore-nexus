@@ -416,10 +416,37 @@ async fn run_daemon(
     let state = AppState::wire_pty_for_daemon_boot(
         store.clone(),
         &config,
-        Some(gateway_stream),
+        Some(gateway_stream.clone()),
         Some(hook_decisions_broker),
         wait_for_proxy_boot,
     );
+    let proxy_recorder_feed_shutdown = tokio_util::sync::CancellationToken::new();
+    let proxy_recorder_feed_task = pact_recorder_feeder.as_ref().map(|feeder| {
+        let adapters = nexus::harness_registry::builtin_model_exchange_adapters();
+        let adapted_programs: Vec<String> = adapters
+            .iter()
+            .map(|a| a.program().to_string())
+            .collect();
+        gateway_stream.attach_proxy_seen_ownership(
+            state.session_proxy_slots_handle(),
+            adapted_programs,
+        );
+        let handler = Arc::new(
+            nexus::daemon::proxy_control::recorder_feed::AdapterRegistryExchangeHandler::new(
+                adapters,
+            ),
+        );
+        nexus::daemon::proxy_control::recorder_feed::spawn_proxy_recorder_feed_client(
+            nexus::daemon::proxy_control::recorder_feed::ProxyRecorderFeedClientConfig {
+                nexus_home: lifecycle_paths.home.clone(),
+                store: store.clone(),
+                feeder: feeder.clone(),
+                handler,
+                core_events: Some(state.core_events.clone()),
+                shutdown: proxy_recorder_feed_shutdown.clone(),
+            },
+        )
+    });
     struct ProxyBootSettleGuard<'a>(&'a AppState);
     impl Drop for ProxyBootSettleGuard<'_> {
         fn drop(&mut self) {
@@ -759,6 +786,10 @@ async fn run_daemon(
         .saturating_sub(Duration::from_millis(400))
         .min(Duration::from_millis(350));
     let model_result = state.drain_model_reporting_for_shutdown(model_budget).await;
+    proxy_recorder_feed_shutdown.cancel();
+    if let Some(feed_task) = proxy_recorder_feed_task {
+        let _ = tokio::time::timeout(Duration::from_millis(500), feed_task).await;
+    }
     if let Some(feeder) = pact_recorder_feeder {
         feeder.shutdown().await;
     }
