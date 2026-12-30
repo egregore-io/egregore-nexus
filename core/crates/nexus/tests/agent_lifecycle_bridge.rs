@@ -164,9 +164,13 @@ async fn start_test_daemon(
     AppState,
 ) {
     let home = tempfile::tempdir().expect("tempdir");
-    let store = Arc::new(Store::open(":memory:").await.expect("open memory store"));
+    let config = Config {
+        db_path: home.path().join("nexus.db").to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    let store = Arc::new(Store::open(&config.db_path).await.expect("open test store"));
     store.migrate().await.expect("migrate");
-    let state = AppState::wire(store, &Config::default())
+    let state = AppState::wire(store, &config)
         .with_nexus_home(home.path().to_string_lossy().into_owned());
     state
         .wait_for_runtime_identity_ready()
@@ -587,10 +591,29 @@ async fn live_agent_health_delivers_snapshot_and_deduplicates_unchanged_updates(
     seed_agent(&state, "a_health", "s_health", "health-agent").await;
 
     state.store.conn.execute(
-        "UPDATE agent_runtimes SET os_pid = 2147483647, presence = 'quota_exhausted' WHERE runtime_id = 's_health'",
+        "UPDATE agent_runtimes SET os_pid = 2147483647 WHERE runtime_id = 's_health'",
         (),
     ).await.unwrap();
     let sid = SessionId("s_health".into());
+    // Presence can be republished independently of the quota signal. Seed the
+    // same tracked state that a real proxy refusal supplies to doctor.
+    use nexus::daemon::quota_exhausted::{clear_tracked_only, report_quota_exhausted, QuotaExhaustedInfo};
+    let quota = QuotaExhaustedInfo {
+        session_id: sid.clone(),
+        agent_id: Some("a_health".into()),
+        agent_name: Some("health-agent".into()),
+        harness: "claude".into(),
+        provider: None,
+        account_ref: Some("private-account".into()),
+        model: Some("private-model".into()),
+        reset_at: None,
+        retry_after_ms: None,
+        source: "proxy_error".into(),
+        reason: "private quota details".into(),
+        turn_interrupted: false,
+        detected_at_ms: now(),
+    };
+    assert!(report_quota_exhausted(&state, quota).await);
     use nexus::daemon::external_holder::*;
     record_active_holder(ActiveExternalHolderRecord {
         session_id: sid.0.clone(),
@@ -718,4 +741,5 @@ async fn live_agent_health_delivers_snapshot_and_deduplicates_unchanged_updates(
     assert_eq!(cleared["data"]["registryActive"], false);
     assert_eq!(cleared["data"]["healthy"], true);
     assert_eq!(cleared["data"]["discrepancies"], json!([]));
+    clear_tracked_only(&sid);
 }
