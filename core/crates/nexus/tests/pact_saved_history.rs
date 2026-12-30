@@ -1605,6 +1605,8 @@ async fn full_last_sql_page_with_over_32x60_overlapping_pact_records_still_pages
     )
     .await;
     assert_eq!(page1["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(page1["turns"][0]["messages"][1]["blocks"][0]["text"], "sql answer 1");
+    assert_eq!(page1["turns"][1]["messages"][1]["blocks"][0]["text"], "sql answer 0");
     assert_eq!(
         page1["hasMore"], true,
         "full last SQL page must not treat >32*60 overlapping PACT records as EOF"
@@ -4717,11 +4719,16 @@ async fn sqlite_newest_then_older_pact_disable_before_page_two_never_repeats_sql
 
     // Seed newest turn S in SQLite (created_at = 2_000_000_000_000) and older turn P in PACT.
     let msg_repo = AgentSessionMessages::new(&store);
+    let sid = SessionId("sess_sql_dis".into());
+    let sql_turn = msg_repo
+        .begin_or_get_open_turn(&sid, 1, 2_000_000_000_000)
+        .await
+        .unwrap();
     msg_repo
         .upsert_message(NewAgentSessionMessage {
             id: "msg_sql_s_u".into(),
             session_id: "sess_sql_dis".into(),
-            turn_id: "turn_sql_s".into(),
+            turn_id: sql_turn.id.clone(),
             ordinal: 0,
             role: "user".into(),
             author: Some("operator".into()),
@@ -4743,7 +4750,7 @@ async fn sqlite_newest_then_older_pact_disable_before_page_two_never_repeats_sql
         .upsert_message(NewAgentSessionMessage {
             id: "msg_sql_s_a".into(),
             session_id: "sess_sql_dis".into(),
-            turn_id: "turn_sql_s".into(),
+            turn_id: sql_turn.id.clone(),
             ordinal: 1,
             role: "assistant".into(),
             author: None,
@@ -4759,6 +4766,10 @@ async fn sqlite_newest_then_older_pact_disable_before_page_two_never_repeats_sql
             updated_at: 2_000_000_000_011,
             finalized_at: Some(2_000_000_000_011),
         })
+        .await
+        .unwrap();
+    msg_repo
+        .finalize_turn(&sid, 2, 2_000_000_000_011, "final")
         .await
         .unwrap();
 
@@ -4800,7 +4811,7 @@ async fn sqlite_newest_then_older_pact_disable_before_page_two_never_repeats_sql
     )
     .await;
     assert_eq!(p1["turns"].as_array().unwrap().len(), 1);
-    assert_eq!(p1["turns"][0]["turnId"], "turn_sql_s");
+    assert_eq!(p1["turns"][0]["turnId"], sql_turn.id);
     assert_eq!(p1["hasMore"], true);
     let cursor1 = p1["nextBefore"].as_str().expect("nextBefore cursor").to_string();
 
@@ -4984,11 +4995,16 @@ async fn mixed_sqlite_and_sliced_pact_turn_preserves_all_older_pieces_once() {
     // chunk budget of 240 rows) so page 1 merges SQLite S + PACT A's newest slice (`continuesBefore: true`),
     // and page 2 must still deliver every older piece of A down to `pieceSeq == 1`!
     let msg_repo = AgentSessionMessages::new(&store);
+    let sid = SessionId("sess_mix_slice".into());
+    let sql_turn = msg_repo
+        .begin_or_get_open_turn(&sid, 1, 2_000_000_000_000)
+        .await
+        .unwrap();
     msg_repo
         .upsert_message(NewAgentSessionMessage {
             id: "msg_mix_s".into(),
             session_id: "sess_mix_slice".into(),
-            turn_id: "turn_mix_sql".into(),
+            turn_id: sql_turn.id.clone(),
             ordinal: 0,
             role: "assistant".into(),
             author: None,
@@ -5004,6 +5020,10 @@ async fn mixed_sqlite_and_sliced_pact_turn_preserves_all_older_pieces_once() {
             updated_at: 2_000_000_000_001,
             finalized_at: Some(2_000_000_000_001),
         })
+        .await
+        .unwrap();
+    msg_repo
+        .finalize_turn(&sid, 1, 2_000_000_000_001, "final")
         .await
         .unwrap();
 
@@ -5044,7 +5064,7 @@ async fn mixed_sqlite_and_sliced_pact_turn_preserves_all_older_pieces_once() {
         assert!(pages <= 20, "mixed pagination did not terminate");
         for turn in res["turns"].as_array().unwrap() {
             match turn["turnId"].as_str().unwrap_or("") {
-                "turn_mix_sql" => sql_seen += 1,
+                id if id == sql_turn.id => sql_seen += 1,
                 "turn-mix-giant" => {
                     for msg in turn["messages"].as_array().into_iter().flatten() {
                         for blk in msg["blocks"].as_array().into_iter().flatten() {

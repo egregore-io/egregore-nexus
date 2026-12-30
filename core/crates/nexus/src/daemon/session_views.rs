@@ -766,7 +766,12 @@ pub async fn handle_session_history(
                     stream_idx: 1,
                     item_idx: idx,
                     turn_id: None,
-                    complete: false,
+                    // A finalized SQL twin covers the entire unstamped fragment. Let it
+                    // win the tie so its full identity survives into subsequent pages.
+                    // Stamped slices must continue by piece sequence as usual.
+                    complete: item.finalized && matching_pact.is_some_and(|p| {
+                        p.canonical_turn_id.is_none() && p.continues_before
+                    }),
                     continues_before: false,
                     started_at: sort_started_at,
                     last_step: sort_last_step,
@@ -792,7 +797,7 @@ pub async fn handle_session_history(
                 &mut seen_step_nums_order,
                 MAX_MERGED_SEAM_ITEMS,
             );
-            for (stream_idx, item_idx) in emitted {
+            for &(stream_idx, item_idx) in &emitted {
                 if stream_idx == 0 {
                     let t = &pact_items[item_idx];
                     finished_main_steps.extend_from_slice(&t.finished_main_steps);
@@ -857,6 +862,17 @@ pub async fn handle_session_history(
                 // `MergedHistoryCursor` already owns the single authoritative seam sets and
                 // passes them to `fetch_pact_turns_page` via `SeamContext`.
                 pact_cur.strip_seams();
+                // A skipped legacy fragment must not lend its synthetic ID to the
+                // next unrelated turn after all of its older chunks are filtered.
+                if pact_prefix > 0 {
+                    let tail = &pact_items[pact_prefix - 1];
+                    if tail.continues_before
+                        && tail.canonical_turn_id.is_none()
+                        && !emitted.contains(&(0, pact_prefix - 1))
+                    {
+                        pact_cur.continued_legacy_turn_id = None;
+                    }
+                }
             }
 
             has_more = !next_pact_exhausted || !next_sql_exhausted;
@@ -1552,6 +1568,7 @@ fn extract_model_and_effort(
 
 #[derive(Debug, Clone)]
 struct SqlTurnItem {
+    finalized: bool,
     turn_json: Value,
     started_at: i64,
     first_ev: i64,
@@ -1694,6 +1711,7 @@ async fn load_sql_turns_page(
             "messages": msg_values,
         });
         items.push(SqlTurnItem {
+            finalized: turn_is_finalized,
             turn_json,
             started_at: turn.started_at,
             first_ev: turn.first_stream_event_id,
