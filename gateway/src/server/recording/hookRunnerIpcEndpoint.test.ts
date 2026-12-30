@@ -164,12 +164,22 @@ describe("hook-runner NEXUS_DAEMON_IPC_ENDPOINT allowlist", () => {
     chmodSync(fakeBin, 0o755);
 
     const pushRelay = await import("../agui/daemonPushRelay.mjs");
-    let capturedOnEvent: ((ev: unknown) => void) | undefined;
-    let capturedOnReady: (() => void) | undefined;
+    let capturedProbeReady: (() => void) | undefined;
+    let capturedRecorderEvent: ((ev: unknown) => void) | undefined;
+    let capturedRecorderReady: (() => void) | undefined;
     const spy = vi.spyOn(pushRelay, "sharedDaemonPushConnector").mockReturnValue({
-      registerAgentHook: (onEvent: (ev: unknown) => void, _onError: (e: unknown) => void, onReady: () => void) => {
-        capturedOnEvent = onEvent;
-        capturedOnReady = onReady;
+      registerAgentHook: (
+        onEvent: (ev: unknown) => void,
+        _onError: (e: unknown) => void,
+        onReady: () => void,
+        purpose?: string,
+      ) => {
+        if (purpose === "probe") {
+          capturedProbeReady = onReady;
+        } else {
+          capturedRecorderEvent = onEvent;
+          capturedRecorderReady = onReady;
+        }
         return () => undefined;
       },
     } as never);
@@ -196,10 +206,14 @@ describe("hook-runner NEXUS_DAEMON_IPC_ENDPOINT allowlist", () => {
 
     try {
       await vi.waitFor(() => {
-        expect(capturedOnEvent).toBeDefined();
+        expect(capturedProbeReady).toBeDefined();
       }, { timeout: 5_000 });
-      capturedOnReady?.();
-      capturedOnEvent?.({
+      capturedProbeReady?.();
+      await vi.waitFor(() => {
+        expect(capturedRecorderEvent).toBeDefined();
+      }, { timeout: 5_000 });
+      capturedRecorderReady?.();
+      capturedRecorderEvent?.({
         protocol: "nexus.agent-hook/v1",
         invocationId: "inv_attach_1",
         binding: { agentId: "a_test", sessionId: "s_test", runtimeId: "r_test" },
