@@ -467,6 +467,10 @@ const UPDATE_PATCH_KEYS = [
 ] as const;
 
 const UPDATE_KEYS = ['id', ...UPDATE_PATCH_KEYS] as const;
+// Executable fields (program, args, cwd) require explicit one-use main confirmation
+// rather than a listed ScheduledJob ID grant alone; exclude them from renderer permits.
+const EXECUTABLE_UPDATE_KEYS = new Set<string>(['program', 'args', 'cwd']);
+const PERMITTED_UPDATE_KEYS = UPDATE_KEYS.filter(key => !EXECUTABLE_UPDATE_KEYS.has(key));
 const CREATE_KEY_SET = new Set<string>(CREATE_KEYS);
 const UPDATE_PATCH_KEY_SET = new Set<string>(UPDATE_PATCH_KEYS);
 const EXPLICIT_EMPTY_UPDATE_FIELDS = new Set<string>(['message', 'target']);
@@ -523,6 +527,11 @@ function buildUpdateParams(boundId: string, patch: Record<string, unknown>): Rec
   return params;
 }
 
+export interface JobPermitScope {
+  readonly capabilities: readonly string[];
+  lookup(kind: string, id: string): Data | undefined;
+}
+
 export class ScheduledJob extends NexusObject {
   static readonly listMethod = 'jobs.list';
   static readonly getMethod = 'jobs.get';
@@ -545,17 +554,37 @@ export class ScheduledJob extends NexusObject {
     Object.freeze(this);
   }
 
+  static decodeList(value: unknown): readonly ScheduledJobSnapshot[] {
+    if (!record(value) || !Array.isArray(value.jobs)) {
+      throw new TypeError('Invalid scheduled jobs list');
+    }
+    return Object.freeze(value.jobs.map(row => decodeJobRow(row)));
+  }
+
+  static decodeGet(value: unknown, expectedId: string): ScheduledJobSnapshot {
+    return decodeWrappedJob(value, expectedId);
+  }
+
+  static decodeForAgent(value: unknown, expectedAgentId: string): AgentJobsResult {
+    if (!record(value) || !text(value.agentId, 256) || !Array.isArray(value.items)) {
+      throw new TypeError('Invalid jobs.for_agent payload');
+    }
+    const cleanAgentId = expectedAgentId.trim();
+    if (value.agentId.trim() !== cleanAgentId) {
+      throw new TypeError('jobs.for_agent agentId mismatch');
+    }
+    return Object.freeze({
+      agentId: cleanAgentId,
+      items: Object.freeze(value.items.map(decodeAgentJobSource)),
+    });
+  }
+
   static list(binding: ObjectBinding): Promise<Answer<readonly ScheduledJobSnapshot[]>> {
     const root = new ScheduledJob(binding, { id: binding.daemonBootId });
     return root.call(
       ScheduledJob.listMethod,
       {},
-      value => {
-        if (!record(value) || !Array.isArray(value.jobs)) {
-          throw new TypeError('Invalid scheduled jobs list');
-        }
-        return Object.freeze(value.jobs.map(row => decodeJobRow(row)));
-      },
+      ScheduledJob.decodeList,
       { query: true },
     );
   }
@@ -814,7 +843,7 @@ function validOptionalJobFields(p: Data): boolean {
   return true;
 }
 
-export function permitsJob(call: unknown): boolean {
+export function permitsJob(call: unknown, scope?: JobPermitScope): boolean {
   if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
   if (call.method === ScheduledJob.listMethod) return exact(call.params);
   if (call.method === ScheduledJob.getMethod) {
@@ -855,7 +884,8 @@ export function permitsJob(call: unknown): boolean {
   if (
     call.method !== 'live.command' ||
     !exact(call.params, 'callId', 'method', 'params') ||
-    !text(call.params.callId)
+    !text(call.params.callId) ||
+    !scope
   ) {
     return false;
   }
@@ -863,16 +893,22 @@ export function permitsJob(call: unknown): boolean {
   const p = call.params.params;
   if (!record(p)) return false;
 
+  // jobs.create requires a separate one-use main-process confirmation bound to window, generation,
+  // callId, and exact payload; keep renderer live.command create disabled until that exists.
   if (innerMethod === ScheduledJob.createMethod) {
-    return hasOnlyKeys(p, CREATE_KEYS) && text(p.name, 256) && validOptionalJobFields(p);
+    return false;
   }
   if (innerMethod === ScheduledJob.updateMethod) {
-    return (
-      hasOnlyKeys(p, UPDATE_KEYS) &&
-      text(p.id, 256) &&
-      Object.keys(p).length > 1 &&
-      validOptionalJobFields(p)
-    );
+    if (
+      !hasOnlyKeys(p, PERMITTED_UPDATE_KEYS) ||
+      !text(p.id, 256) ||
+      p.id !== p.id.trim() ||
+      Object.keys(p).length <= 1 ||
+      !validOptionalJobFields(p)
+    ) {
+      return false;
+    }
+    return scope.lookup('ScheduledJob', p.id)?.id === p.id;
   }
   if (
     innerMethod === ScheduledJob.pauseMethod ||
@@ -880,15 +916,23 @@ export function permitsJob(call: unknown): boolean {
     innerMethod === ScheduledJob.deleteMethod ||
     innerMethod === ScheduledJob.runNowMethod
   ) {
-    return exact(p, 'id') && text(p.id, 256);
+    if (!exact(p, 'id') || !text(p.id, 256) || p.id !== p.id.trim()) return false;
+    return scope.lookup('ScheduledJob', p.id)?.id === p.id;
   }
   if (innerMethod === ScheduledJob.setMutedMethod) {
-    return (
-      exact(p, 'source', 'agentId', 'enabled') &&
-      text(p.source, 256) &&
-      text(p.agentId, 256) &&
-      typeof p.enabled === 'boolean'
-    );
+    if (
+      !exact(p, 'source', 'agentId', 'enabled') ||
+      !text(p.source, 256) ||
+      !text(p.agentId, 256) ||
+      p.source !== p.source.trim() ||
+      p.agentId !== p.agentId.trim() ||
+      typeof p.enabled !== 'boolean'
+    ) {
+      return false;
+    }
+    const agent = scope.lookup('Agent', p.agentId);
+    const pair = scope.lookup('JobSource', `${p.agentId}\0${p.source}`);
+    return agent?.agentId === p.agentId && pair?.agentId === p.agentId && pair.source === p.source;
   }
   return false;
 }

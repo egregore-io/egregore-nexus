@@ -74,7 +74,7 @@ function decodeLoginUrl(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (typeof value !== 'string') throw new TypeError('Invalid login url');
   const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 4096) {
+  if (!trimmed || trimmed.length > 4096 || !/^https?:\/\//i.test(trimmed)) {
     throw new TypeError('Invalid login url');
   }
   let parsed: URL;
@@ -207,6 +207,57 @@ function decodeAgentProxy(expectedAgentId: string, value: unknown): AgentProxySt
   });
 }
 
+export interface AccountRemovalPlan extends Readonly<Data> {
+  readonly removable: boolean;
+  readonly revision: string;
+  readonly agents: readonly Readonly<Data>[];
+}
+
+export interface AccountLoginHarnessEntry extends Readonly<Data> {
+  readonly harness: AccountLoginHarness;
+}
+
+export interface AccountPermitScope {
+  readonly capabilities: readonly string[];
+  lookup(kind: string, id: string): Data | undefined;
+}
+
+function decodeRemovalPlan(value: unknown): AccountRemovalPlan {
+  if (
+    !record(value) ||
+    typeof value.removable !== 'boolean' ||
+    !text(value.revision) ||
+    !Array.isArray(value.agents) ||
+    !value.agents.every(record)
+  ) {
+    throw new TypeError('Invalid accounts.removal payload');
+  }
+  return Object.freeze({
+    ...value,
+    removable: value.removable,
+    revision: value.revision.trim(),
+    agents: Object.freeze(value.agents.map(entry => Object.freeze({ ...entry }))),
+  });
+}
+
+function decodeLoginHarnessesList(value: unknown): readonly AccountLoginHarnessEntry[] {
+  if (!record(value) || !Array.isArray(value.harnesses)) {
+    throw new TypeError('Invalid accounts.login.harnesses payload');
+  }
+  return Object.freeze(
+    value.harnesses.map(item => {
+      if (!record(item) || !text(item.harness)) {
+        throw new TypeError('Invalid login harness entry');
+      }
+      const canonical = canonicalLoginHarness(item.harness);
+      if (!canonical) {
+        throw new TypeError('Unsupported login harness');
+      }
+      return Object.freeze({ ...item, harness: canonical });
+    }),
+  );
+}
+
 function decodeObject(value: unknown): Readonly<Data> {
   if (!record(value)) throw new TypeError('Expected object response');
   return Object.freeze({ ...value });
@@ -237,6 +288,33 @@ export class Account extends NexusObject {
     Object.freeze(this);
   }
 
+  static decodeList(value: unknown): AccountListResult {
+    return decodeAccountList(value);
+  }
+
+  static decodeGet(value: unknown, expectedId: string): AccountRecord {
+    return decodeWrappedAccount(value, expectedId);
+  }
+
+  static decodeRemoval(value: unknown): AccountRemovalPlan {
+    return decodeRemovalPlan(value);
+  }
+
+  static decodeLoginHarnesses(value: unknown): readonly AccountLoginHarnessEntry[] {
+    return decodeLoginHarnessesList(value);
+  }
+
+  static decodeLoginSnapshot(
+    value: unknown,
+    expected?: { loginId?: string; accountId?: string; harness?: AccountLoginHarness },
+  ): AccountLoginSnapshot {
+    return decodeLoginSnapshot(value, expected);
+  }
+
+  static canonicalHarness(raw: string): AccountLoginHarness | null {
+    return canonicalLoginHarness(raw);
+  }
+
   static list(binding: ObjectBinding): Promise<Answer<AccountListResult>> {
     return new Account(binding, { id: binding.daemonBootId }).call(
       Account.listMethod,
@@ -253,20 +331,15 @@ export class Account extends NexusObject {
     });
   }
 
-  removalPlan(): Promise<Answer<Readonly<Data>>> {
-    return this.call(Account.removalMethod, { id: this.id }, decodeObject, { query: true });
+  removalPlan(): Promise<Answer<AccountRemovalPlan>> {
+    return this.call(Account.removalMethod, { id: this.id }, decodeRemovalPlan, { query: true });
   }
 
-  static loginHarnesses(binding: ObjectBinding): Promise<Answer<readonly Readonly<Data>[]>> {
+  static loginHarnesses(binding: ObjectBinding): Promise<Answer<readonly AccountLoginHarnessEntry[]>> {
     return new Account(binding, { id: binding.daemonBootId }).call(
       Account.loginHarnessesMethod,
       {},
-      value => {
-        if (!record(value) || !Array.isArray(value.harnesses) || !value.harnesses.every(record)) {
-          throw new TypeError('Invalid accounts.login.harnesses payload');
-        }
-        return Object.freeze(value.harnesses.map(item => Object.freeze({ ...item })));
-      },
+      decodeLoginHarnessesList,
       { query: true },
     );
   }
@@ -408,7 +481,7 @@ function hasOnlyKeys(obj: Data, allowed: readonly string[]): boolean {
   return Object.keys(obj).every(k => allowedSet.has(k));
 }
 
-export function permitsAccount(call: unknown): boolean {
+export function permitsAccount(call: unknown, scope?: AccountPermitScope): boolean {
   if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
   if (call.method === Account.listMethod || call.method === Account.loginHarnessesMethod) {
     return exact(call.params);
@@ -417,12 +490,18 @@ export function permitsAccount(call: unknown): boolean {
     return exact(call.params, 'id') && text(call.params.id);
   }
   if (call.method === Account.loginStatusMethod) {
-    return exact(call.params, 'loginId') && text(call.params.loginId);
+    if (!exact(call.params, 'loginId') || !text(call.params.loginId) || call.params.loginId !== call.params.loginId.trim() || !scope) return false;
+    return scope.lookup('AccountLogin', call.params.loginId)?.loginId === call.params.loginId;
   }
   if (call.method === Account.proxyGetMethod) {
     return exact(call.params, 'agentId') && text(call.params.agentId);
   }
-  if (call.method !== 'live.command' || !exact(call.params, 'callId', 'method', 'params') || !text(call.params.callId)) {
+  if (
+    call.method !== 'live.command' ||
+    !exact(call.params, 'callId', 'method', 'params') ||
+    !text(call.params.callId) ||
+    !scope
+  ) {
     return false;
   }
   const innerMethod = call.params.method;
@@ -430,49 +509,97 @@ export function permitsAccount(call: unknown): boolean {
   if (!record(p)) return false;
 
   if (innerMethod === Account.renameMethod) {
-    return exact(p, 'id', 'label') && text(p.id) && text(p.label);
+    if (!exact(p, 'id', 'label') || !text(p.id) || p.id !== p.id.trim() || !text(p.label)) return false;
+    return scope.lookup('Account', p.id)?.id === p.id;
   }
   if (
     innerMethod === Account.pauseMethod ||
     innerMethod === Account.resumeMethod ||
     innerMethod === Account.refreshUsageMethod
   ) {
-    return exact(p, 'id') && text(p.id);
+    if (!exact(p, 'id') || !text(p.id) || p.id !== p.id.trim()) return false;
+    return scope.lookup('Account', p.id)?.id === p.id;
   }
   if (innerMethod === Account.removeMethod) {
-    return exact(p, 'id', 'revision') && text(p.id) && text(p.revision);
+    if (
+      !exact(p, 'id', 'revision') ||
+      !text(p.id) ||
+      p.id !== p.id.trim() ||
+      !text(p.revision) ||
+      p.revision !== p.revision.trim()
+    ) {
+      return false;
+    }
+    const account = scope.lookup('Account', p.id);
+    const removal = scope.lookup('AccountRemoval', p.id);
+    return account?.id === p.id && removal?.id === p.id && removal.revision === p.revision;
   }
   if (innerMethod === Account.proxySetMethod) {
-    return exact(p, 'id', 'proxyUrl') && text(p.id) && (p.proxyUrl === null || text(p.proxyUrl));
+    if (
+      !exact(p, 'id', 'proxyUrl') ||
+      !text(p.id) ||
+      p.id !== p.id.trim() ||
+      !(p.proxyUrl === null || text(p.proxyUrl))
+    ) {
+      return false;
+    }
+    return scope.lookup('Account', p.id)?.id === p.id;
   }
   if (innerMethod === Account.attachMethod) {
-    if (!hasOnlyKeys(p, ['agentId', 'accountId', 'own', 'harness', 'replace']) || !text(p.agentId)) return false;
-    if (p.own === true) {
-      return p.accountId === undefined && p.replace === undefined && (p.harness === undefined || text(p.harness));
+    if (
+      !hasOnlyKeys(p, ['agentId', 'accountId', 'own', 'harness', 'replace']) ||
+      !text(p.agentId) ||
+      p.agentId !== p.agentId.trim()
+    ) {
+      return false;
     }
-    return (
-      p.own === undefined &&
-      p.harness === undefined &&
-      text(p.accountId) &&
-      (p.replace === undefined || typeof p.replace === 'boolean')
-    );
+    if (p.own === true) {
+      if (p.accountId !== undefined || p.replace !== undefined || (p.harness !== undefined && !text(p.harness))) {
+        return false;
+      }
+      return scope.lookup('Agent', p.agentId)?.agentId === p.agentId;
+    }
+    if (
+      p.own !== undefined ||
+      p.harness !== undefined ||
+      !text(p.accountId) ||
+      p.accountId !== p.accountId.trim() ||
+      (p.replace !== undefined && typeof p.replace !== 'boolean')
+    ) {
+      return false;
+    }
+    const agent = scope.lookup('Agent', p.agentId);
+    const account = scope.lookup('Account', p.accountId);
+    return agent?.agentId === p.agentId && account?.id === p.accountId;
   }
   if (innerMethod === Account.detachMethod) {
-    return exact(p, 'agentId', 'harness') && text(p.agentId) && text(p.harness);
+    if (!exact(p, 'agentId', 'harness') || !text(p.agentId) || p.agentId !== p.agentId.trim() || !text(p.harness)) return false;
+    return scope.lookup('Agent', p.agentId)?.agentId === p.agentId;
   }
   if (innerMethod === Account.loginStartMethod) {
     if (!hasOnlyKeys(p, ['harness', 'label', 'accountId', 'proxyUrl', 'preferDeviceCode']) || !text(p.harness)) {
       return false;
     }
-    return (
-      (p.label === undefined || text(p.label)) &&
-      (p.accountId === undefined || text(p.accountId)) &&
-      (p.proxyUrl === undefined || p.proxyUrl === null || text(p.proxyUrl)) &&
-      (p.preferDeviceCode === undefined || typeof p.preferDeviceCode === 'boolean')
-    );
+    if (
+      (p.label !== undefined && !text(p.label)) ||
+      (p.accountId !== undefined && (!text(p.accountId) || p.accountId !== p.accountId.trim())) ||
+      (p.proxyUrl !== undefined && p.proxyUrl !== null && !text(p.proxyUrl)) ||
+      (p.preferDeviceCode !== undefined && typeof p.preferDeviceCode !== 'boolean')
+    ) {
+      return false;
+    }
+    const canonical = canonicalLoginHarness(p.harness);
+    if (!canonical) return false;
+    const offered = scope.lookup('LoginHarness', canonical);
+    if (offered?.harness !== canonical) return false;
+    if (p.accountId !== undefined) {
+      return scope.lookup('Account', p.accountId)?.id === p.accountId;
+    }
+    return true;
   }
   if (innerMethod === Account.loginCancelMethod) {
-    return exact(p, 'loginId') && text(p.loginId);
+    if (!exact(p, 'loginId') || !text(p.loginId) || p.loginId !== p.loginId.trim()) return false;
+    return scope.lookup('AccountLogin', p.loginId)?.loginId === p.loginId;
   }
   return false;
 }
