@@ -30,6 +30,8 @@ jobs:
 
       - uses: taiki-e/install-action@cargo-deny
 
+      - uses: taiki-e/install-action@cargo-audit
+
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -44,19 +46,24 @@ jobs:
           mkdir -p advisory-reports
           failed=0
 
-          for manifest in \
-            core/Cargo.toml \
-            core/crates/nexus-mcp-hub/Cargo.toml; do
-            name=$(echo "$manifest" | tr '/' '_')
-            echo "::group::cargo-deny $manifest"
-            cargo deny --manifest-path "$manifest" --locked check --config deny.toml advisories > "advisory-reports/cargo-deny-${name}.txt" 2>&1
-            rc=$?
-            echo "::endgroup::"
-            if [ "$rc" -ne 0 ]; then
-              echo "::error::cargo-deny reported advisories for $manifest (exit $rc)"
-              failed=1
-            fi
-          done
+          echo "::group::cargo-deny core/Cargo.toml"
+          cargo deny --manifest-path core/Cargo.toml --locked --config deny.toml check advisories > "advisory-reports/cargo-deny-core_Cargo.toml.txt" 2>&1
+          rc=$?
+          echo "::endgroup::"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::cargo-deny reported advisories for core/Cargo.toml (exit $rc)"
+            failed=1
+          fi
+
+          # Lockfile-only scan: nexus-mcp-hub/Cargo.lock is currently out of sync with --locked.
+          echo "::group::cargo-audit core/crates/nexus-mcp-hub/Cargo.lock"
+          cargo audit --file core/crates/nexus-mcp-hub/Cargo.lock --json > advisory-reports/cargo-audit-nexus-mcp-hub.json 2> advisory-reports/cargo-audit-nexus-mcp-hub.err
+          rc=$?
+          echo "::endgroup::"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::cargo-audit reported advisories for core/crates/nexus-mcp-hub/Cargo.lock (exit $rc)"
+            failed=1
+          fi
 
           echo "::group::pnpm audit gateway"
           pnpm --dir gateway audit --audit-level=moderate --json > advisory-reports/pnpm-gateway.json 2> advisory-reports/pnpm-gateway.err
