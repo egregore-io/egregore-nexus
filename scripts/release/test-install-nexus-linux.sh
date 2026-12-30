@@ -853,6 +853,51 @@ assert_selected() {
   }
 }
 
+# Real SQLite files, two recording segments, and a later unrelated push.
+b="$(trial_fixture recording)"
+cache="$b/home/gateway/hotcache"
+mkdir -p "$cache"
+python3 - "$b/home" <<'PY'
+import sqlite3, sys
+from pathlib import Path
+home = Path(sys.argv[1])
+cache = home / "gateway/hotcache"
+with sqlite3.connect(home / "nexus.db") as db:
+    db.execute("CREATE TABLE gateway_hotcache_cursors(consumer_id,epoch,last_seq)")
+    db.execute("INSERT INTO gateway_hotcache_cursors VALUES ('pact-recorder','0123456789abcdef',4)")
+for index, seq, lane in [(1,5,'["session","agent"]'),(2,6,'fanout:push')]:
+    with sqlite3.connect(cache / f"gateway-cache-0123456789abcdef-{index:06}.sqlite") as db:
+        db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, lane_key TEXT)")
+        db.execute("INSERT INTO events VALUES (?,?)",(seq,lane))
+with sqlite3.connect(cache / "stream.db") as db:
+    db.execute("CREATE TABLE gateway_hotcache_batch_journal(consumer_id,epoch,last_seq,status)")
+    db.execute("CREATE TABLE gateway_hotcache_pending_gaps(consumer_id)")
+PY
+rc="$(run_harness replay "$b" "$trial_setup"'
+  start_and_wait_stack() {
+    echo "START $1"
+    if [[ "$1" == rel-old ]]; then
+      python3 -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute(\"UPDATE gateway_hotcache_cursors SET last_seq=5\"); db.commit()" "$NEXUS_HOME/nexus.db"
+    fi
+  }
+  do_install
+')"
+[[ "$rc" == 0 ]] || { cat "$b/output.log"; exit 1; }
+assert_selected "$b" new
+grep -q recording_caught_up "$b/output.log"
+cmp "$cache/stream.db" "$b"/state/rel-new/pre-switch-backup-*/gateway/hotcache/stream.db
+cmp "$cache/gateway-cache-0123456789abcdef-000001.sqlite" "$b"/state/rel-new/pre-switch-backup-*/gateway/hotcache/gateway-cache-0123456789abcdef-000001.sqlite
+python3 - "$cache/stream.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO gateway_hotcache_batch_journal VALUES ('pact-recorder','0123456789abcdef',5,'inflight')")
+PY
+rc="$(run_harness pending "$b" "$trial_setup do_rollback")"
+[[ "$rc" != 0 && "$(grep -c 'step=recording_replay ' "$b/output.log")" == 3 ]] || { cat "$b/output.log"; exit 1; }
+assert_selected "$b" new
+grep -q 'ROLLED_BACK: restored healthy rel-new' "$b/output.log"
+echo "PASS recording replay before install and unresolved journal prevents rollback"
+
 b="$(trial_fixture unknown)"
 rc="$(run_harness unknown "$b" '
   STOP_TIMEOUT_SECS=0

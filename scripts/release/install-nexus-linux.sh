@@ -68,7 +68,7 @@ Safety:
   - Keeps the ${ROLLBACK_ID} runtime untouched in ${ROLLBACK_DIR}.
   - Warns and asks for confirmation before stopping nexus-gateway.service, nexus-daemon.service, and (if active) nexus-mcp-hub.service.
   - Copies nexus.db, transport.db, gateway.db (with -wal/-shm), accounts/registry.sqlite3, lens-bridge/lens.db,
-    plugins/registry.json, and .pact files into ${RELEASE_DIR}/pre-switch-backup-<UTC>/ after services stop and
+    gateway/hotcache, plugins/registry.json, and .pact files into ${RELEASE_DIR}/pre-switch-backup-<UTC>/ after services stop and
     before switching (prints size and duration; last-resort insurance; existing backups are preserved; never
     auto-restored by --rollback).
   - Renames program folders and registry.json inside the real plugins directory with a switch journal (${JOURNAL_FILE}) before offline edits so
@@ -1861,6 +1861,98 @@ show_status() {
   systemctl --user is-active nexus-daemon.service nexus-gateway.service nexus-mcp-hub.service 2>/dev/null || true
 }
 
+# The Gateway locks its batch journal exclusively while running. Inspect
+# segments and journal only after stop. During replay poll just the durable
+# consumer cursor against the stopped high water mark, then inspect again.
+recording_progress() {
+  python3 - "$NEXUS_HOME_DIR/nexus.db" "$1" "${2:-}" <<'PY'
+import contextlib, json, re, sqlite3, sys
+from pathlib import Path
+
+db, root = map(Path, sys.argv[1:3])
+consumer = "pact-recorder"
+def reader(path):
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"Missing or linked recording database: {path}")
+    return contextlib.closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2))
+
+def pact_lane(key):
+    # Same selector as isPactRecordingLaneKey. Projection and push share these files.
+    if not key.startswith("["):
+        return False
+    lane = json.loads(key)
+    return isinstance(lane, list) and len(lane) == 2 and all(isinstance(v, str) and v for v in lane)
+
+if sys.argv[3]:
+    highs = json.loads(sys.argv[3])
+    unsettled = 0
+else:
+    highs = {}
+    unsettled = 0
+    for path in root.glob("gateway-cache-*.sqlite"):
+        match = re.fullmatch(r"gateway-cache-([0-9a-f]{16})-[0-9]{6}\.sqlite", path.name)
+        if not match:
+            raise SystemExit(f"Unknown recording segment: {path}")
+        epoch = match[1]
+        with reader(path) as chunk:
+            for lane, last in chunk.execute("SELECT lane_key, max(seq) FROM events GROUP BY lane_key"):
+                if pact_lane(lane):
+                    highs[epoch] = max(highs.get(epoch, 0), last)
+    with reader(root / "stream.db") as stream:
+        for epoch, last, status in stream.execute(
+            "SELECT epoch,last_seq,status FROM gateway_hotcache_batch_journal WHERE consumer_id=?", (consumer,)
+        ):
+            highs[epoch] = max(highs.get(epoch, 0), last)
+            unsettled += status != "settled"
+        gaps = stream.execute("SELECT count(*) FROM gateway_hotcache_pending_gaps WHERE consumer_id=?", (consumer,)).fetchone()[0]
+        if gaps:
+            raise SystemExit(f"Recording has {gaps} unresolved journal gaps. Refusing release switch.")
+
+if not highs:
+    sys.exit(0)
+with reader(db) as core:
+    cursor = core.execute("SELECT epoch,last_seq FROM gateway_hotcache_cursors WHERE consumer_id=?", (consumer,)).fetchone()
+epoch, seq = cursor or ("", 0)
+if unsettled or any(key != epoch or last > seq for key,last in highs.items()):
+    print(f"Recording cursor {epoch or 'missing'}/{seq}, accepted {highs}, unsettled batches {unsettled}", file=sys.stderr)
+    print(json.dumps(highs))
+PY
+}
+
+drain_recordings() {
+  local label="${1##*/}" cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
+  [[ -e "$cache" || -L "$cache" ]] || return 0
+  [[ -d "$cache" && ! -L "$cache" ]] || return 1
+  local pending remaining attempt start deadline
+  pending="$(recording_progress "$cache")" || return 1
+  [[ -n "$pending" ]] || return 0
+  for attempt in 1 2 3; do
+    start=$SECONDS
+    deadline=$((start + 180))
+    log_step recording_replay 0 "$label attempt $attempt/3, up to 180s"
+    start_and_wait_stack "$label" "$deadline" "$start" || return 1
+    while (( SECONDS < deadline )); do
+      remaining="$(recording_progress "$cache" "$pending")" || return 1
+      [[ -n "$remaining" ]] || break
+      echo "Waiting for recorded turns ($((SECONDS - start))/180s, attempt $attempt/3)"
+      sleep 2
+    done
+    stop_services_and_confirm_stopped 0 recording_recheck || return 1
+    remaining="$(recording_progress "$cache" "$pending")" || return 1
+    pending="$(recording_progress "$cache")" || return 1
+    if [[ -z "$pending" && -n "$remaining" ]]; then
+      echo "Recording rows disappeared before the saved cursor caught up." >&2
+      return 1
+    fi
+    if [[ -z "$pending" ]]; then
+      log_step recording_caught_up 0 "$label attempt $attempt"
+      return 0
+    fi
+  done
+  echo "Recording is still pending after three attempts, so the installer will keep $label." >&2
+  return 1
+}
+
 backup_pre_switch_state() {
   local prefix="${1:-pre-switch-backup}"
   local stamp
@@ -1897,6 +1989,18 @@ backup_pre_switch_state() {
       copied=$((copied + 1))
     fi
   done
+
+  local cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
+  if [[ -e "$cache" || -L "$cache" ]]; then
+    [[ -d "$cache" && ! -L "$cache" ]] || return 1
+    mkdir -m700 "$bdir/gateway" || return 1
+    cp -a -- "$cache" "$bdir/gateway/hotcache" || return 1
+    while IFS= read -r -d '' fsize; do
+      total_bytes=$((total_bytes + fsize))
+      copied=$((copied + 1))
+    done < <(find "$bdir/gateway/hotcache" -type f -printf '%s\0')
+    sync -f "$bdir" || return 1
+  fi
 
   # Also copy .pact files from default recordings, configured [recording].root, pact/, and top-level home.
   local custom_rec_root=""
@@ -2736,6 +2840,17 @@ PY
       log_step "auto_rollback_degraded:failed=plugins" 1
       return 1
     fi
+    if [[ "$actual" == "$target" && ! -L "$NEXUS_HOME_DIR/plugins" &&
+          -d "${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}" ]]; then
+      # A failed health check can follow a real start. Protect recordings
+      # accepted by that release before switching the programs back.
+      backup_pre_switch_state pre-recovery-backup || return 1
+      if ! drain_recordings "$target"; then
+        local now=$SECONDS
+        start_and_wait_stack "${target##*/}" "$((now + WAIT_TIMEOUT_SECS))" "$now" || return 1
+        return 1
+      fi
+    fi
     if [[ ! -L "$NEXUS_HOME_DIR/plugins" ]]; then
       # Undo has its own directory, even after a failure in this process.
       PROGRAM_BACKUP="$(mktemp -d "$NEXUS_HOME_DIR/plugins/.switch.XXXXXXXX")" || return 1
@@ -2891,6 +3006,7 @@ switch_release() {
   else
     backup_pre_switch_state pre-rollback-backup
   fi
+  drain_recordings "$previous"
   bind_plugin_root "$previous"
   digest="$(generation_digest "$previous")"
   PROGRAM_BACKUP="$(mktemp -d "$NEXUS_HOME_DIR/plugins/.switch.XXXXXXXX")"
