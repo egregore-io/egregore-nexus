@@ -3029,7 +3029,7 @@ fn requesting_plugin(
 
 // Construct large dispatch futures outside the caller's stack frame, including in debug builds.
 #[inline(never)]
-fn boxed_dispatch<'a, T: 'a, F>(make: impl FnOnce() -> F)
+pub(super) fn boxed_dispatch<'a, T: 'a, F>(make: impl FnOnce() -> F)
     -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
 where
     F: std::future::Future<Output = T> + Send + 'a,

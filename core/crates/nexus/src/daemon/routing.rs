@@ -3286,7 +3286,19 @@ async fn route_request_inner(
     explicit_action_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let p = &req.params;
-    match req.method.as_str() {
+    // An async match reserves space for its largest arm even for a tiny read.
+    // Construct only the selected handler, outside the shared IPC worker frame.
+    macro_rules! dispatch {
+        ($($pattern:pat $(if $guard:expr)? => $body:block)*) => {
+            match req.method.as_str() {
+                $($pattern $(if $guard)? => {
+                    super::daemon_ipc::boxed_dispatch(|| async move { $body }).await
+                })*
+                other => Err(method_not_found(other)),
+            }
+        };
+    }
+    dispatch! {
         // ---- Unauthenticated ----
         "register" => {
             let r: RegisterRequest = parse(p)?;
@@ -5452,7 +5464,6 @@ async fn route_request_inner(
             Ok(serde_json::to_value(out).unwrap())
         }
 
-        other => Err(method_not_found(other)),
     }
 }
 
