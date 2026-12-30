@@ -483,7 +483,7 @@ impl AdapterLaneState {
             let tail_start = current_user_digests
                 .len()
                 .saturating_sub(MAX_OBSERVED_USER_TAIL);
-            return current_user_digests[tail_start..] != self.last_observed_user_tail.as_slice();
+            return &current_user_digests[tail_start..] != self.last_observed_user_tail.as_slice();
         }
         // Shorter history: reject exact prefix rewinds of previously observed history, while
         // allowing genuinely compacted/new conversations whose prefix changed.
