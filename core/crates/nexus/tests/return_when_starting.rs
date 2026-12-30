@@ -94,12 +94,17 @@ impl Adapter for DelayedOpenAdapter {
         fence: Arc<dyn nexus_contracts::ports::PromptAcceptanceFence>,
         _session_scope: Box<dyn nexus_agent::adapter::SessionAcceptanceScope>,
     ) -> nexus_contracts::ports::PromptAcceptanceOutcome {
-        if matches!(
-            fence.acquire_before_shutdown().await,
-            nexus_contracts::ports::PromptFenceDecision::DeferredForShutdown
-        ) {
-            return nexus_contracts::ports::PromptAcceptanceOutcome::DeferredForShutdown;
-        }
+        let guard = match fence.acquire_before_shutdown().await {
+            nexus_contracts::ports::PromptFenceDecision::DeferredForShutdown => {
+                return nexus_contracts::ports::PromptAcceptanceOutcome::DeferredForShutdown;
+            }
+            nexus_contracts::ports::PromptFenceDecision::Armed(guard) => guard,
+        };
+        assert!(
+            guard.try_enter(),
+            "prompt attempt must enter before injecting"
+        );
+        drop(guard);
         let _ = self.inner.inject(prompt).await;
         fence.notify_turn_released();
         struct ImmediateReceipt;
@@ -274,12 +279,15 @@ async fn return_when_starting_returns_immediately_and_drains_queued_prompt_on_re
         final_row.status, "done",
         "queued prompt must drain and complete once launch becomes ready: {final_row:?}"
     );
+    let injected = mock.injected_prompts();
+    assert_eq!(
+        injected.len(),
+        1,
+        "adapter must inject the queued prompt exactly once: {injected:?}"
+    );
     assert!(
-        mock.injected_prompts()
-            .iter()
-            .any(|p| p.contains("hello while starting")),
-        "adapter must receive the queued prompt text: {:?}",
-        mock.injected_prompts()
+        injected[0].contains("hello while starting"),
+        "adapter must receive the queued prompt text: {injected:?}"
     );
 }
 
