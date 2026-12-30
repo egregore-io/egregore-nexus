@@ -295,8 +295,7 @@ async fn sync_agent_auth_required_and_archive_revoke_fail_while_offline_then_rec
 
     let revoked = vec!["key_old_1".to_string(), "key_old_2".to_string()];
 
-    // 0. Hub discovery absent while mcp.hub plugin IS enabled: reset MUST fail closed so pending
-    //    reset markers are never cleared without grantsReset confirmation.
+    // 0. Disabled / no enabled mcp.hub plugin returns Ok(false) / Ok(()) without confirming reset.
     let no_hub_dir = short_tmp();
     assert_eq!(
         sync_agent_auth_required(no_hub_dir.path(), "agt_r", "agent", 2, &revoked, true)
@@ -304,16 +303,48 @@ async fn sync_agent_auth_required_and_archive_revoke_fail_while_offline_then_rec
             .expect("no enabled mcp.hub plugin returns Ok(false), never confirmed"),
         false
     );
+    assert_eq!(
+        sync_agent_auth_required(no_hub_dir.path(), "agt_r", "agent", 2, &revoked, false)
+            .await
+            .expect("no enabled mcp.hub plugin key-only sync returns Ok(false)"),
+        false
+    );
+    revoke_agent_tokens_required(no_hub_dir.path(), "agt_r")
+        .await
+        .expect("no enabled mcp.hub plugin archive revoke returns Ok(())");
+
+    // Enabled mcp.hub plugin with missing hub.json fails closed for downgrade, key-only rotation,
+    // AND archive revoke (including retries), then reconciles cleanly on recovery.
     let absent_dir = short_tmp();
     let absent_state = register_fake_mcp_hub_plugin(absent_dir.path(), "absent-hub-state");
-    assert!(
-        sync_agent_auth_required(absent_dir.path(), "agt_r", "agent", 2, &revoked, true)
-            .await
-            .is_err(),
-        "missing hub.json with enabled mcp.hub plugin must fail closed for pending reset"
-    );
+    for _attempt in 0..2 {
+        assert!(
+            sync_agent_auth_required(absent_dir.path(), "agt_r", "agent", 2, &revoked, true)
+                .await
+                .is_err(),
+            "missing hub.json with enabled mcp.hub plugin must fail closed for pending reset"
+        );
+        assert!(
+            sync_agent_auth_required(absent_dir.path(), "agt_r", "agent", 2, &revoked, false)
+                .await
+                .is_err(),
+            "missing hub.json with enabled mcp.hub plugin must fail closed for key-only rotation"
+        );
+        assert!(
+            revoke_agent_tokens_required(absent_dir.path(), "agt_r")
+                .await
+                .is_err(),
+            "missing hub.json with enabled mcp.hub plugin must fail closed for archive revoke"
+        );
+    }
     let absent_sock = absent_state.join("hub.sock");
-    let absent_srv = spawn_fake_hub_ipc_socket(absent_sock.clone(), move |_method, _params| {
+    let absent_seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let absent_seen_clone = Arc::clone(&absent_seen);
+    let absent_srv = spawn_fake_hub_ipc_socket(absent_sock.clone(), move |method, params| {
+        absent_seen_clone
+            .lock()
+            .unwrap()
+            .push((method.to_string(), params));
         Ok(json!({ "ok": true, "grantsReset": true }))
     })
     .await;
@@ -330,10 +361,29 @@ async fn sync_agent_auth_required_and_archive_revoke_fail_while_offline_then_rec
     )
     .unwrap();
     assert_eq!(
+        sync_agent_auth_required(absent_dir.path(), "agt_r", "agent", 2, &revoked, false)
+            .await
+            .expect("absent hub recovered key-only rotation must confirm"),
+        true
+    );
+    assert_eq!(
         sync_agent_auth_required(absent_dir.path(), "agt_r", "agent", 2, &revoked, true)
             .await
             .expect("absent hub recovered with grantsReset=true must confirm"),
         true
+    );
+    revoke_agent_tokens_required(absent_dir.path(), "agt_r")
+        .await
+        .expect("absent hub recovered archive revoke must succeed");
+    assert!(
+        absent_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| m == "tokens.revoke" && p.get("keyId").is_none())
+            .count()
+            == 1,
+        "recovered archive revoke must reach Hub exactly once"
     );
     absent_srv.abort();
 

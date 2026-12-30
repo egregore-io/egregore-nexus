@@ -1212,15 +1212,24 @@ fn format_socket_call_error(err: SocketCallError) -> String {
     }
 }
 
-/// Revoke all live MCP Hub tokens for an agent, failing closed if a running hub cannot be reached
-/// or rejects the revocation. Returns `Ok(())` when no hub discovery file exists.
+/// Revoke all live MCP Hub tokens for an agent, failing closed if an enabled `mcp.hub` plugin has
+/// missing/invalid discovery or a running hub cannot be reached or rejects the revocation.
+/// Returns `Ok(())` when no `mcp.hub` plugin is enabled.
 pub async fn revoke_agent_tokens_required(
     nexus_home: &Path,
     agent_id: &str,
 ) -> Result<(), String> {
     let discovery = match read_and_validate_discovery(nexus_home) {
         Ok(Some(d)) => d,
-        Ok(None) => return Ok(()),
+        Ok(None) => {
+            if find_enabled_mcp_hub_plugin(nexus_home).is_some() {
+                return Err(
+                    "MCP Hub discovery is missing while mcp.hub plugin is enabled; token revocation cannot be confirmed"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
         Err(err) => return Err(format!("invalid MCP Hub discovery: {err}")),
     };
     call_hub_socket_raw(
@@ -1240,7 +1249,7 @@ pub async fn revoke_agent_tokens_required(
 /// Returns `Ok(true)` when a live Hub confirmed the sync (including `grantsReset: true` when
 /// `revoke_excess_grants` is set), or `Ok(false)` when no `mcp.hub` plugin is enabled so callers
 /// never clear durable pending reset markers without Hub confirmation. When an `mcp.hub` plugin IS
-/// enabled and discovery is missing while `revoke_excess_grants` is set, returns `Err(...)`.
+/// enabled and discovery is missing, returns `Err(...)` for all syncs (including key-only rotations).
 pub async fn sync_agent_auth_required(
     nexus_home: &Path,
     agent_id: &str,
@@ -1252,9 +1261,9 @@ pub async fn sync_agent_auth_required(
     let discovery = match read_and_validate_discovery(nexus_home) {
         Ok(Some(d)) => d,
         Ok(None) => {
-            if revoke_excess_grants && find_enabled_mcp_hub_plugin(nexus_home).is_some() {
+            if find_enabled_mcp_hub_plugin(nexus_home).is_some() {
                 return Err(
-                    "MCP Hub discovery is missing while mcp.hub plugin is enabled; pending grants reset cannot be confirmed"
+                    "MCP Hub discovery is missing while mcp.hub plugin is enabled; auth sync cannot be confirmed"
                         .to_string(),
                 );
             }
