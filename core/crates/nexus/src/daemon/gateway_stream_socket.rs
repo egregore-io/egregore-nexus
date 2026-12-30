@@ -666,20 +666,12 @@ impl GatewayStreamPublisher {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
-        let safe_session: String = session_id
-            .0
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let safe_session: String = sanitize_backup_spool_session_id(&session_id.0);
         let path = dir.join(format!("{safe_session}.jsonl"));
         let line = match serde_json::to_string(&serde_json::json!({
             "sessionId": session_id.0,
+            "turnId": data.get("turnId").or_else(|| data.get("turn_id")),
+            "clientMessageId": data.get("clientMessageId").or_else(|| data.get("client_message_id")),
             "kind": format!("{kind:?}"),
             "createdAtMs": created_at_ms,
             "data": data,
@@ -702,6 +694,39 @@ impl GatewayStreamPublisher {
             return None;
         }
         Some(path)
+    }
+
+    /// Prune backup spool entries for a turn that is confirmed complete in PACT.
+    /// Never removes any entry while `has_open_seen_turns` is `true` so open-turn pieces
+    /// stay on disk until recorded in PACT. Removes the file entirely when no entries remain.
+    pub(crate) fn prune_proxy_backup_spool(
+        &self,
+        session_id: &SessionId,
+        completed_turn_id: Option<&str>,
+        has_open_seen_turns: bool,
+    ) {
+        if has_open_seen_turns {
+            return;
+        }
+        let Some(nexus_home) = self
+            .daemon_pact_feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|f| f.config().nexus_home.clone())
+        else {
+            return;
+        };
+        prune_backup_spool_file(
+            &nexus_home
+                .join("runtime")
+                .join("proxy-backup-spool")
+                .join(format!(
+                    "{}.jsonl",
+                    sanitize_backup_spool_session_id(&session_id.0)
+                )),
+            completed_turn_id,
+        );
     }
 
     /// Record a warning when a turn closed at the agent hook while staying open in PACT.
@@ -2054,5 +2079,97 @@ impl SubscriptionSet {
                 },
             })
             .collect()
+    }
+}
+
+fn sanitize_backup_spool_session_id(session_id: &str) -> String {
+    session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn prune_backup_spool_file(path: &Path, completed_turn_id: Option<&str>) {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Some(completed) = completed_turn_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        let _ = std::fs::remove_file(path);
+        return;
+    };
+    let kept: Vec<&str> = contents
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                return true;
+            };
+            val.get("turnId").and_then(serde_json::Value::as_str) != Some(completed)
+        })
+        .collect();
+    if kept.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    let body = format!("{}\n", kept.join("\n"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&tmp) {
+        use std::io::Write;
+        if f.write_all(body.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod backup_spool_tests {
+    use super::prune_backup_spool_file;
+    use serde_json::json;
+
+    #[test]
+    fn backup_spool_prunes_completed_turn_and_removes_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s_test.jsonl");
+        let lines = [
+            json!({"sessionId": "s_test", "turnId": "t_done", "kind": "Text", "createdAtMs": 1, "data": {"text": "ok"}}),
+            json!({"sessionId": "s_test", "turnId": "t_done", "kind": "TurnEnd", "createdAtMs": 2, "data": {"turnId": "t_done"}}),
+            json!({"sessionId": "s_test", "turnId": "t_open", "kind": "Text", "createdAtMs": 3, "data": {"text": "still open"}}),
+        ];
+        std::fs::write(
+            &path,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        // Pruning only `t_done` keeps `t_open` intact.
+        prune_backup_spool_file(&path, Some("t_done"));
+        let remaining = std::fs::read_to_string(&path).unwrap();
+        assert!(!remaining.contains("t_done"));
+        assert!(remaining.contains("t_open"));
+
+        // Pruning the last remaining turn removes the spool file completely.
+        prune_backup_spool_file(&path, Some("t_open"));
+        assert!(!path.exists());
     }
 }

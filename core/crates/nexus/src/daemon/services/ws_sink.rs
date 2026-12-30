@@ -1324,6 +1324,10 @@ impl WsSink {
             else {
                 return;
             };
+            if open_turns.is_empty() {
+                gateway.prune_proxy_backup_spool(&sid, native_turn_id.as_deref(), false);
+                return;
+            }
             let spool_str = backup_spool_path.as_ref().map(|p| p.display().to_string());
             let detected_at_ms = nexus_common::now();
             for (turn_id, _started) in open_turns {
