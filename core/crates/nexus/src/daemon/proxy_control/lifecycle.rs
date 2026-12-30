@@ -1608,6 +1608,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn daemon_boot_arms_generic_proxy_wait_before_supervisor_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.db_path = tmp.path().join("nexus.db").to_string_lossy().into_owned();
+        let store = Arc::new(Store::open(&cfg.db_path).await.unwrap());
+        store.migrate().await.unwrap();
+
+        let daemon_no_proxy =
+            AppState::wire_pty_for_daemon_boot(store.clone(), &cfg, None, None, false);
+        assert!(!daemon_no_proxy.generic_proxy_lifecycle.is_supervised());
+
+        // Reproduce immediate `launch --headless --detach --name sample agy` right after
+        // `daemon start`, before `spawn_proxy_supervisor` runs `mark_supervised()`.
+        let state = AppState::wire_pty_for_daemon_boot(store, &cfg, None, None, true);
+        assert!(state.proxy_lifecycle.is_supervised());
+        assert!(state.generic_proxy_lifecycle.is_supervised());
+        assert_eq!(state.generic_proxy_lifecycle.mode(), ProxyMode::Recovering);
+        assert!(
+            !state
+                .plugin_runtime
+                .is_proxy_routing_ready_for(ProxySlot::Generic)
+        );
+
+        let launch_state = state.clone();
+        let waiter = tokio::spawn(async move {
+            launch_state
+                .wait_for_agent_proxy_settled("agent_immediate_boot_launch")
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !waiter.is_finished(),
+            "immediate launch after daemon start must wait for generic proxy instead of failing unready"
+        );
+
+        // Publish endpoint before marking healthy, matching supervisor.rs:2820-2826.
+        state.plugin_runtime.set_proxy_routing_endpoint_for(
+            ProxySlot::Generic,
+            Some("http://127.0.0.1:43997".into()),
+        );
+        state.generic_proxy_lifecycle.mark_healthy();
+        state.mark_proxy_boot_settled();
+
+        let (slot, mode) = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("immediate launch must wake as soon as generic proxy becomes ready")
+            .unwrap();
+        assert_eq!(slot, ProxySlot::Generic);
+        assert_eq!(mode, ProxyMode::On);
+        assert!(
+            state
+                .plugin_runtime
+                .is_proxy_routing_ready_for(ProxySlot::Generic)
+        );
+    }
+
+    #[tokio::test]
     async fn proxy_status_reports_absent_disabled_and_per_agent_selection() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("nexus.db");
