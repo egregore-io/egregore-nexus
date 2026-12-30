@@ -1145,7 +1145,7 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO sessions (session_id, name, agent, kind, tier, agent_id, presence, paused, created_at, project) \
-                 VALUES ('s_txn', 'txn-agent', 'claude', 'agent', 'admin', ?1, 'online', 0, 1000, 'default')",
+                 VALUES ('s_txn', 'txn-agent', 'test-agent', 'agent', 'admin', ?1, 'online', 0, 1000, 'default')",
                 params![agent_id],
             )
             .await
@@ -1204,7 +1204,7 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO sessions (session_id, name, agent, kind, tier, agent_id, presence, paused, created_at, project) \
-                 VALUES ('s_split', 'split-agent', 'claude', 'agent', 'agent', ?1, 'online', 0, 1000, 'default')",
+                 VALUES ('s_split', 'split-agent', 'test-agent', 'agent', 'agent', ?1, 'online', 0, 1000, 'default')",
                 params![agent_id],
             )
             .await
