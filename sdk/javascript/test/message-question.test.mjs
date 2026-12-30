@@ -69,19 +69,36 @@ test('Message reads, searches, lists DM history/recency, sends DM/post, and mark
     }
     if (call.method === 'messages.search') {
       seen.push(['search', call.params]);
-      return ok({ daemonBootId: boot, items: [{ messageId: 'm_1', snippet: 'hi', extra: 1 }] });
+      return ok({
+        daemonBootId: 'live-stream-epoch-1',
+        livePosition: { bootId: 'live-stream-epoch-1', liveSeq: 9 },
+        hits: [{ messageId: 'm_1', snippet: 'hi', extra: 1 }],
+      });
     }
     if (call.method === 'dm.history') {
       seen.push(['dm.history', call.params]);
+      if (call.params.peer === 'bad-epoch') {
+        return ok({
+          daemonBootId: 'live-stream-epoch-1',
+          livePosition: { bootId: 'live-stream-epoch-2', liveSeq: 10 },
+          items: [],
+          hasMore: false,
+        });
+      }
       return ok({
-        daemonBootId: boot,
+        daemonBootId: 'live-stream-epoch-1',
+        livePosition: { bootId: 'live-stream-epoch-1', liveSeq: 10 },
         items: [{ messageId: 'm_dm', from: 'operator', when: 2000, body: 'hello', extraField: 'ok' }],
         hasMore: false,
       });
     }
     if (call.method === 'dm.recency') {
       seen.push(['dm.recency', call.params]);
-      return ok({ daemonBootId: boot, peers: [{ name: 'worker', when: 2000, extra: 42 }] });
+      return ok({
+        daemonBootId: 'live-stream-epoch-1',
+        livePosition: { bootId: 'live-stream-epoch-1', liveSeq: 11 },
+        peers: [{ name: 'worker', when: 2000, extra: 42 }],
+      });
     }
     if (call.method === 'live.command') {
       assert.ok(call.params.operatorProof?.sig);
@@ -121,7 +138,7 @@ test('Message reads, searches, lists DM history/recency, sends DM/post, and mark
 
   const found = await Message.search(binding, 'hello', { limit: 10, thread: 'ops' });
   assert.equal(found.state, 'done');
-  assert.equal(found.value.items.length, 1);
+  assert.equal(found.value.hits.length, 1);
 
   const page = await Message.dmHistory(binding, 'worker', { me: 'operator', limit: 25 });
   assert.equal(page.state, 'done');
@@ -148,10 +165,14 @@ test('Message reads, searches, lists DM history/recency, sends DM/post, and mark
   const badPost = await Message.post(binding, 'other', 'bad', { expectedThreadId: 't_ops', idempotencyKey: 'post-bad' });
   assert.equal(badPost.state, 'not_reached');
 
+  // Mismatched live stream epoch in reply yields unknown instead of trusting mixed rows.
+  const badEpoch = await Message.dmHistory(binding, 'bad-epoch');
+  assert.equal(badEpoch.state, 'unknown');
+
   // Enforced login proof refuses direct query reads.
   enforced = true;
   assert.equal((await Message.dmHistory(binding, 'worker')).state, 'refused');
-  assert.deepEqual(seen.map(([m]) => m), ['read', 'search', 'dm.history', 'dm.recency', 'message.dm', 'message.post', 'unread.seen']);
+  assert.deepEqual(seen.map(([m]) => m), ['read', 'search', 'dm.history', 'dm.recency', 'message.dm', 'message.post', 'unread.seen', 'dm.history']);
 });
 
 test('Question lists pending requests and sends signed answers bound to session and request identity', async t => {

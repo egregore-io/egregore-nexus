@@ -27,7 +27,7 @@ export type MessagePage = Data & {
 
 export type MessageSearchResult = Data & {
   daemonBootId: string;
-  items: Data[];
+  hits: Data[];
 };
 
 export type DmRecencyPeer = Data & {
@@ -74,28 +74,38 @@ function decodeMessageRead(value: unknown): MessageEntry {
   return { ...row, messageId, from: row.from, when, body: row.body };
 }
 
-function decodeMessagePage(binding: ObjectBinding, value: unknown): MessagePage {
-  if (!record(value) || value.daemonBootId !== binding.daemonBootId || !Array.isArray(value.items)
-      || typeof value.hasMore !== 'boolean' || !value.items.every(isMessageEntry)) {
+function decodeLiveEpoch(value: unknown, label: string): Data & { daemonBootId: string } {
+  // The live stream has its own epoch; transport independently fences the IPC boot.
+  if (!record(value) || !text(value.daemonBootId) || !record(value.livePosition)
+      || value.livePosition.bootId !== value.daemonBootId) {
+    throw new TypeError(`Invalid ${label}`);
+  }
+  return { ...value, daemonBootId: value.daemonBootId };
+}
+
+function decodeMessagePage(value: unknown): MessagePage {
+  const base = decodeLiveEpoch(value, 'DM history page');
+  if (!Array.isArray(base.items) || typeof base.hasMore !== 'boolean' || !base.items.every(isMessageEntry)) {
     throw new TypeError('Invalid DM history page');
   }
-  return { ...value, daemonBootId: binding.daemonBootId, items: value.items, hasMore: value.hasMore };
+  return { ...base, items: base.items, hasMore: base.hasMore };
 }
 
-function decodeSearch(binding: ObjectBinding, value: unknown): MessageSearchResult {
-  if (!record(value) || value.daemonBootId !== binding.daemonBootId || !Array.isArray(value.items)
-      || !value.items.every(record)) {
+function decodeSearch(value: unknown): MessageSearchResult {
+  const base = decodeLiveEpoch(value, 'message search result');
+  if (!Array.isArray(base.hits) || !base.hits.every(record)) {
     throw new TypeError('Invalid message search result');
   }
-  return { ...value, daemonBootId: binding.daemonBootId, items: value.items };
+  return { ...base, hits: base.hits };
 }
 
-function decodeDmRecency(binding: ObjectBinding, value: unknown): DmRecencyResult {
-  if (!record(value) || value.daemonBootId !== binding.daemonBootId || !Array.isArray(value.peers)
-      || !value.peers.every(row => record(row) && text(row.name, 256) && finiteNumber(row.when))) {
+function decodeDmRecency(value: unknown): DmRecencyResult {
+  const base = decodeLiveEpoch(value, 'DM recency result');
+  if (!Array.isArray(base.peers)
+      || !base.peers.every(row => record(row) && text(row.name, 256) && finiteNumber(row.when))) {
     throw new TypeError('Invalid DM recency result');
   }
-  return { ...value, daemonBootId: binding.daemonBootId, peers: value.peers };
+  return { ...base, peers: base.peers };
 }
 
 function decodeReceipt(value: unknown): MessageReceipt {
@@ -142,51 +152,55 @@ export class Message extends NexusObject {
   static search(
     binding: ObjectBinding,
     query: string,
-    options: { limit?: number; thread?: string; scope?: string } = {},
+    options: { limit?: number; thread?: string; topic?: string; with?: string; since?: number } = {},
   ): Promise<Answer<MessageSearchResult>> {
     const collection = new Message(binding, { messageId: binding.daemonBootId });
     const params: Data = { query };
     if (options.limit !== undefined) params.limit = options.limit;
     if (options.thread !== undefined) params.thread = options.thread;
-    if (options.scope !== undefined) params.scope = options.scope;
-    return collection.call(Message.searchMethod, params, value => decodeSearch(binding, value), { query: true });
+    if (options.topic !== undefined) params.topic = options.topic;
+    if (options.with !== undefined) params.with = options.with;
+    if (options.since !== undefined) params.since = options.since;
+    return collection.call(Message.searchMethod, params, decodeSearch, { query: true });
   }
 
   static dmHistory(
     binding: ObjectBinding,
     peer: string,
-    options: { agentId?: string; me?: string; limit?: number; before?: string; after?: string } = {},
+    options: { agentId?: string; me?: string; project?: string; limit?: number; before?: string; after?: string } = {},
   ): Promise<Answer<MessagePage>> {
     const collection = new Message(binding, { messageId: binding.daemonBootId });
     const params: Data = { peer };
     if (options.agentId !== undefined) params.agentId = options.agentId;
     if (options.me !== undefined) params.me = options.me;
+    if (options.project !== undefined) params.project = options.project;
     if (options.limit !== undefined) params.limit = options.limit;
     if (options.before !== undefined) params.before = options.before;
     if (options.after !== undefined) params.after = options.after;
-    return collection.call(Message.dmHistoryMethod, params, value => decodeMessagePage(binding, value), { query: true });
+    return collection.call(Message.dmHistoryMethod, params, decodeMessagePage, { query: true });
   }
 
   static dmRecency(
     binding: ObjectBinding,
-    options: { me?: string; limit?: number } = {},
+    options: { me?: string; project?: string; limit?: number } = {},
   ): Promise<Answer<DmRecencyResult>> {
     const collection = new Message(binding, { messageId: binding.daemonBootId });
     const params: Data = {};
     if (options.me !== undefined) params.me = options.me;
+    if (options.project !== undefined) params.project = options.project;
     if (options.limit !== undefined) params.limit = options.limit;
-    return collection.call(Message.dmRecencyMethod, params, value => decodeDmRecency(binding, value), { query: true });
+    return collection.call(Message.dmRecencyMethod, params, decodeDmRecency, { query: true });
   }
 
   static dm(
     binding: ObjectBinding,
     target: { agentId?: string; name?: string },
     body: string,
-    options: { idempotencyKey?: string; metadata?: Data } = {},
+    options: { idempotencyKey?: string; mention?: string[]; metadata?: Data } = {},
   ): Promise<Answer<MessageReceipt>> {
     const collection = new Message(binding, { messageId: target.agentId ?? binding.daemonBootId });
     const idempotencyKey = options.idempotencyKey ?? crypto.randomUUID();
-    const params: Data = { body, mention: [], idempotencyKey };
+    const params: Data = { body, mention: options.mention ?? [], idempotencyKey };
     if (target.agentId !== undefined) params.agentId = target.agentId;
     if (target.name !== undefined) params.name = target.name;
     if (options.metadata !== undefined) params.metadata = options.metadata;
@@ -197,11 +211,11 @@ export class Message extends NexusObject {
     binding: ObjectBinding,
     thread: string,
     body: string,
-    options: { expectedThreadId?: string; idempotencyKey?: string; metadata?: Data } = {},
+    options: { expectedThreadId?: string; idempotencyKey?: string; mention?: string[]; metadata?: Data } = {},
   ): Promise<Answer<MessageReceipt>> {
     const collection = new Message(binding, { messageId: options.expectedThreadId ?? binding.daemonBootId });
     const idempotencyKey = options.idempotencyKey ?? crypto.randomUUID();
-    const params: Data = { thread, body, mention: [], idempotencyKey };
+    const params: Data = { thread, body, mention: options.mention ?? [], idempotencyKey };
     if (options.expectedThreadId !== undefined) params.expectedThreadId = options.expectedThreadId;
     if (options.metadata !== undefined) params.metadata = options.metadata;
     return collection.call(Message.postMethod, params, decodeReceipt, { callId: idempotencyKey });
@@ -255,25 +269,29 @@ export function permitsMessage(call: Data, scope: Scope): boolean {
     return onlyKeys(target, ['id']) && text(target.id, 512);
   }
   if (call.method === Message.searchMethod) {
-    return onlyKeys(target, ['query', 'limit', 'thread', 'scope'])
+    return onlyKeys(target, ['query', 'limit', 'thread', 'topic', 'with', 'since'])
       && text(target.query, 1024)
       && (target.limit === undefined || positiveInt(target.limit))
       && (target.thread === undefined || text(target.thread, 256))
-      && (target.scope === undefined || text(target.scope, 64));
+      && (target.topic === undefined || text(target.topic, 256))
+      && (target.with === undefined || text(target.with, 256))
+      && (target.since === undefined || finiteNumber(target.since));
   }
   if (call.method === Message.dmHistoryMethod) {
-    return onlyKeys(target, ['peer', 'agentId', 'me', 'limit', 'before', 'after'])
+    return onlyKeys(target, ['peer', 'agentId', 'me', 'project', 'limit', 'before', 'after'])
       && text(target.peer, 256)
       && (target.agentId === undefined || text(target.agentId, 256))
       && (target.me === undefined || text(target.me, 256))
+      && (target.project === undefined || text(target.project, 256))
       && (target.limit === undefined || positiveInt(target.limit))
       && (target.before === undefined || text(target.before, 512))
       && (target.after === undefined || text(target.after, 512))
       && !(target.before !== undefined && target.after !== undefined);
   }
   if (call.method === Message.dmRecencyMethod) {
-    return onlyKeys(target, ['me', 'limit'])
+    return onlyKeys(target, ['me', 'project', 'limit'])
       && (target.me === undefined || text(target.me, 256))
+      && (target.project === undefined || text(target.project, 256))
       && (target.limit === undefined || positiveInt(target.limit));
   }
 
@@ -284,7 +302,7 @@ export function permitsMessage(call: Data, scope: Scope): boolean {
   if (target.method === Message.dmMethod) {
     if (!onlyKeys(p, ['agentId', 'name', 'body', 'mention', 'idempotencyKey', 'metadata'])) return false;
     if (!text(p.body, 200000) || !text(p.idempotencyKey, 256) || p.idempotencyKey !== target.callId) return false;
-    if (!Array.isArray(p.mention)) return false;
+    if (!Array.isArray(p.mention) || !p.mention.every(m => text(m, 256))) return false;
     if (p.metadata !== undefined && !record(p.metadata)) return false;
     if (p.agentId !== undefined) {
       if (!text(p.agentId, 256)) return false;
@@ -301,7 +319,7 @@ export function permitsMessage(call: Data, scope: Scope): boolean {
     if (!text(p.thread, 256) || !text(p.body, 200000) || !text(p.idempotencyKey, 256) || p.idempotencyKey !== target.callId) {
       return false;
     }
-    if (!Array.isArray(p.mention)) return false;
+    if (!Array.isArray(p.mention) || !p.mention.every(m => text(m, 256))) return false;
     if (p.metadata !== undefined && !record(p.metadata)) return false;
     if (p.expectedThreadId !== undefined) {
       if (!text(p.expectedThreadId, 256)) return false;
