@@ -9,7 +9,35 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INSTALLER="${SCRIPT_DIR}/install-nexus-linux.sh"
 
+# Do not inherit the desktop Gateway unit, recording roots, or user bus.
+export PATH=/usr/bin:/bin
+readonly original_home="$(realpath -m -- "$HOME")"
+readonly account_home="$(realpath -m -- "$(getent passwd "$(id -u)" | cut -d: -f6)")"
+unset DBUS_SESSION_BUS_ADDRESS NEXUS_RECORDING_ROOT NEXUS_HOTCACHE_ROOT NEXUS_HOME
+unset XDG_CONFIG_DIRS PYTHONPATH PYTHONHOME BASH_ENV
+export PYTHONNOUSERSITE=1
+require_fixture_path() {
+  local path resolved
+  for path in "$@"; do
+    resolved="$(realpath -m -- "$path")" || exit 97
+    if [[ "$resolved" != "$TMP" && "$resolved" != "$TMP/"* ||
+          "$resolved" == "$original_home" || "$resolved" == "$original_home/"* ||
+          "$resolved" == "$account_home" || "$resolved" == "$account_home/"* ]]; then
+      echo "Unsafe installer fixture path: $path" | tee "$TMP/.unsafe" >&2
+      exit 97
+    fi
+  done
+}
+isolate_fixture() {
+  export HOME="$1/user" XDG_CONFIG_HOME="$1/xdg" XDG_STATE_HOME="$1/user-state"
+  export XDG_RUNTIME_DIR="$1/run" NEXUS_HOME="$1/home" TMPDIR="$1/tmp"
+  require_fixture_path "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$NEXUS_HOME" "$TMPDIR"
+  mkdir -pm700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$NEXUS_HOME" "$TMPDIR"
+}
+
 TMP="$(mktemp -d /tmp/nexus-installer-test-XXXXXX)"
+require_fixture_path "$TMP"
+isolate_fixture "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 
 make_fixture() {
@@ -30,11 +58,17 @@ run_harness() {
   local case_name="$1"
   local base="$2"
   local body="$3"
+  require_fixture_path "$base" "$base/output.log"
+  local link
+  while IFS= read -r -d "" link; do
+    require_fixture_path "$link"
+  done < <(find "$base" -type l -print0)
   local out_log="$base/output.log"
   local rc=0
   set +e
   (
     set -euo pipefail
+    isolate_fixture "$base"
     export PATH="$base/bin:$PATH"
     export NEXUS_RELEASE_ID="rel-new"
     export NEXUS_ROLLBACK_ID="rel-old"
@@ -43,15 +77,28 @@ run_harness() {
     export NEXUS_HOME="$base/home"
     export NEXUS_STAGED_RUNTIME="$base/stage"
     export NEXUS_WAIT_TIMEOUT_SECS="5"
+    require_fixture_path "$NEXUS_STATE_ROOT" "$NEXUS_HOME" "$NEXUS_STAGED_RUNTIME"
+    # The backup also searches the recording root parsed from nexus.toml.
+    find() { require_fixture_path "$1"; command find "$@"; }
+    cp() {
+      local arg
+      for arg in "$@"; do
+        if [[ "$arg" == /* ]]; then require_fixture_path "$arg"; fi
+      done
+      command cp "$@"
+    }
     # Source only function definitions from installer (skip trailing case dispatch).
     set --
     eval "$(sed '/^case "\${MODE}" in$/,$d' "$INSTALLER")"
+    cd "$base"
     MODE="--test"
     ASSUME_YES=1
     eval "$body"
   ) >"$out_log" 2>&1
   rc=$?
   set -e
+  if [[ -f "$TMP/.unsafe" ]]; then cat "$TMP/.unsafe" >&2; exit 97; fi
+  if [[ "$rc" == 97 ]]; then cat "$out_log" >&2; exit 97; fi
   echo "$rc"
 }
 
@@ -1150,6 +1197,17 @@ rc="$(run_harness retry "$b" "$trial_setup do_rollback")"
 [[ "$rc" == 0 ]]
 assert_selected "$b" old
 echo "PASS interrupted manual rollback"
+
+b="$(trial_fixture missing_cache)"
+point=select-rel-new
+rc="$(run_harness missing_cache "$b" "$trial_setup$faults do_install")"
+[[ "$rc" == 137 ]]
+echo '{"highs":{"0123456789abcdef":9},"gaps":[]}' > "$b/state/rel-new/switch-journal.json.recording"
+rc="$(run_harness recovery "$b" "$trial_setup do_rollback")"
+[[ "$rc" != 0 ]]
+grep -q SWAPPING "$b/state/rel-new/switch-journal.json"
+assert_selected "$b" new
+echo "PASS missing recording cache with outstanding replay targets blocks recovery"
 
 b="$(trial_fixture missing)"
 point=select-rel-new

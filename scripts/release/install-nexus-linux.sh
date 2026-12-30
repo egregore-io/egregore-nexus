@@ -1949,8 +1949,11 @@ PY
 
 drain_recordings() {
   local label="${1##*/}" cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
-  [[ -e "$cache" || -L "$cache" || -e "$JOURNAL_FILE.recording" ]] || return 0
-  [[ -d "$cache" && ! -L "$cache" ]] || return 1
+  [[ -e "$cache" || -L "$cache" || -e "$JOURNAL_FILE.recording" || -L "$JOURNAL_FILE.recording" ]] || return 0
+  if [[ ! -d "$cache" || -L "$cache" ]]; then
+    echo "Cannot verify pending recordings: cache missing or linked at $cache" >&2
+    return 1
+  fi
   local pending remaining attempt start deadline
   pending="$(recording_progress "$cache")" || return 1
   [[ -n "$pending" ]] || return 0
@@ -2864,7 +2867,8 @@ PY
       return 1
     fi
     if [[ "$actual" == "$target" && ! -L "$NEXUS_HOME_DIR/plugins" &&
-          -d "${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}" ]]; then
+          ( -d "${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}" ||
+            -e "$JOURNAL_FILE.recording" || -L "$JOURNAL_FILE.recording" ) ]]; then
       # A failed health check can follow a real start. Protect recordings
       # accepted by that release before switching the programs back.
       backup_pre_switch_state pre-recovery-backup || return 1
