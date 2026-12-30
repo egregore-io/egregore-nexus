@@ -31,9 +31,34 @@ struct ExchangeClassification {
     reason: &'static str,
 }
 
+fn is_standalone_title_envelope(req_json: Option<&Value>, summary: &AnthropicRequestSummary) -> bool {
+    if summary.tool_count != 0
+        || summary.last_message_is_tool_result
+        || summary.user_texts.len() != 1
+    {
+        return false;
+    }
+    let single_user_message = req_json
+        .and_then(|v| v.get("messages"))
+        .and_then(Value::as_array)
+        .is_some_and(|msgs| {
+            msgs.len() == 1
+                && msgs[0].get("role").and_then(Value::as_str) == Some("user")
+        });
+    if !single_user_message {
+        return false;
+    }
+    let text = summary.user_texts[0].trim();
+    text.starts_with("<tools-used-before-summary>")
+        && text.ends_with("</tools-used-before-summary>")
+        && text.matches("<tools-used-before-summary>").count() == 1
+        && text.matches("</tools-used-before-summary>").count() == 1
+}
+
 fn classify_claude_exchange(
     exchange: &RawProxyExchange,
     format: WireFormat,
+    req_json: Option<&Value>,
     summary: Option<&AnthropicRequestSummary>,
     matched_prompt: Option<&PromptOriginRef>,
     state: &AdapterLaneState,
@@ -327,15 +352,10 @@ fn classify_claude_exchange(
         }
     }
 
-    // Cold-start title-generation envelope observed on a zero-tool request before the main
-    // lane arms its guards. Unknown zero-tool requests stay unlinked Chat turns so a real
-    // tool-less agent turn is never silently dropped.
-    if summary.tool_count == 0
-        && summary
-            .user_texts
-            .iter()
-            .any(|t| t.contains("<tools-used-before-summary>"))
-    {
+    // Cold-start title-generation envelope observed on a standalone zero-tool single-user
+    // request before the main lane arms its guards. Quoted tags or historical messages stay
+    // unlinked Chat turns so a real tool-less agent turn is never silently dropped.
+    if is_standalone_title_envelope(req_json, summary) {
         return ExchangeClassification {
             kind: RequestKind::Helper,
             reason: "title_envelope_no_tools",
@@ -426,6 +446,7 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
         let classification = classify_claude_exchange(
             exchange,
             format,
+            req_json.as_ref(),
             req_summary.as_ref(),
             matched_prompt.as_ref(),
             state,
@@ -1919,5 +1940,94 @@ mod tests {
         assert_eq!(linked.classification_reason, "matched_nexus_prompt");
         assert_eq!(linked.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
         assert_eq!(linked.recorder_pieces[0].data["clientMessageId"], "cm_tl_1");
+    }
+
+    #[test]
+    fn quoted_or_historical_title_tag_stays_chat_turn() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let resp = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q1\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Explained.\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        // Quoted tag inside a real user message -> Chat turn, never dropped.
+        let quoted_req = make_messages_req(
+            "You are Claude Code.",
+            json!([{
+                "role": "user",
+                "content": "Explain <tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>"
+            }]),
+            json!([]),
+            512,
+            true,
+        );
+        let quoted = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-quoted-tag".into(),
+                attempt: 1,
+                step_number: Some(1),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: quoted_req,
+                response_chunks: vec![resp.as_bytes().to_vec()],
+                caller: claude_caller(),
+                occurred_at_ms: 1_798_642_000_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(quoted.request_kind, RequestKind::Chat);
+        assert!(quoted
+            .recorder_pieces
+            .iter()
+            .any(|p| p.kind == AgentUpdateKind::TurnEnd));
+
+        // Standalone envelope in an older message followed by a real turn -> Chat turn.
+        let history_req = make_messages_req(
+            "You are Claude Code.",
+            json!([
+                {
+                    "role": "user",
+                    "content": "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>"
+                },
+                { "role": "assistant", "content": "Noted." },
+                { "role": "user", "content": "Continue" }
+            ]),
+            json!([]),
+            512,
+            true,
+        );
+        let mut hist_state = AdapterLaneState::default();
+        let history = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-history-tag".into(),
+                attempt: 1,
+                step_number: Some(2),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: history_req,
+                response_chunks: vec![resp.as_bytes().to_vec()],
+                caller: claude_caller(),
+                occurred_at_ms: 1_798_642_001_000,
+                ..Default::default()
+            },
+            &mut hist_state,
+        );
+        assert_eq!(history.request_kind, RequestKind::Chat);
+        assert_eq!(history.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(history.recorder_pieces[0].data["text"], "Continue");
+        assert!(history
+            .recorder_pieces
+            .iter()
+            .any(|p| p.kind == AgentUpdateKind::TurnEnd));
     }
 }
