@@ -25,6 +25,49 @@ test gamma_bad ... FAILED
 """
     assert mod.parse_failed_tests(sample) == ["mod_a::beta_bad", "gamma_bad"]
 
+    # Reject aborted/incomplete runs even after a listed unsteady or known failure line.
+    aborted_out = (
+        "running 2 tests\n"
+        "test flaky_test ... FAILED\n"
+        "thread 'sibling' has overflowed its stack\n"
+    )
+    bin_status, parsed, summ = mod.classify_binary_run(-6, aborted_out)
+    assert bin_status == "fail" and summ == ""
+    assert parsed == ["flaky_test", "<incomplete-run:rc=-6>"], parsed
+    errs = mod.evaluate_results(
+        {"flaky_bin": bin_status},
+        {"flaky_bin": parsed},
+        {},
+        {"flaky_bin::flaky_test": {"status": "unsteady", "reason": "timing"}},
+    )
+    assert any("NEW FAIL" in e and "<incomplete-run:rc=-6>" in e for e in errs), errs
+
+    # Reject rc=101 with missing summary or mismatched failed count.
+    assert mod.classify_binary_run(101, "test old_test ... FAILED\n")[1] == [
+        "old_test",
+        "<incomplete-run:rc=101>",
+    ]
+    mismatch_out = (
+        "test old_test ... FAILED\n"
+        "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n"
+    )
+    assert "<incomplete-run:rc=101>" in mod.classify_binary_run(101, mismatch_out)[1]
+
+    # Reject rc=0 without a complete ok summary.
+    assert mod.classify_binary_run(0, "running 1 test\ntest a ... ok\n")[0] == "fail"
+
+    # Accept complete rc=0 and rc=101 libtest runs with matching summary counts.
+    ok_out = (
+        "running 1 test\ntest a ... ok\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+    )
+    assert mod.classify_binary_run(0, ok_out)[:2] == ("pass", [])
+    fail_out = (
+        "running 2 tests\ntest a ... ok\ntest old_test ... FAILED\n"
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n"
+    )
+    assert mod.classify_binary_run(101, fail_out)[:2] == ("fail", ["old_test"])
+
     known = {
         "old_bin::old_test": {"status": "fail", "reason": "pre-existing"},
         "hang_bin::old_sibling_fail": {"status": "fail", "reason": "pre-existing sibling"},

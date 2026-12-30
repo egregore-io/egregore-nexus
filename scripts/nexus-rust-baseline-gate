@@ -40,7 +40,9 @@ import time
 
 BASELINE_REL = ".github/ci-known-failures.json"
 FAILED_TEST_RE = re.compile(r"^test (\S+) \.\.\. FAILED$")
-NONZERO_FALLBACK_TEST = "<exit-nonzero>"
+LIBTEST_SUMMARY_RE = re.compile(
+    r"^test result: (ok|FAILED)\. \d+ passed; (\d+) failed; \d+ ignored; \d+ measured; \d+ filtered out;"
+)
 MAX_UNSTEADY_ENTRIES = 3
 
 
@@ -55,6 +57,37 @@ def parse_failed_tests(output: str) -> list[str]:
                 seen_set.add(name)
                 seen.append(name)
     return seen
+
+
+def find_libtest_summary(output: str) -> tuple[str, re.Match[str] | None]:
+    for raw in reversed(output.splitlines()):
+        line = raw.strip()
+        m = LIBTEST_SUMMARY_RE.match(line)
+        if m:
+            return line, m
+    return "", None
+
+
+def classify_binary_run(returncode: int, output: str) -> tuple[str, list[str], str]:
+    summ, summ_match = find_libtest_summary(output)
+    if returncode == 0:
+        if summ_match and summ_match.group(1) == "ok" and int(summ_match.group(2)) == 0:
+            return "pass", [], summ
+        return "fail", [f"<incomplete-run:rc={returncode}>"], summ
+
+    parsed = parse_failed_tests(output)
+    if (
+        returncode == 101
+        and summ_match
+        and summ_match.group(1) == "FAILED"
+        and len(parsed) > 0
+        and int(summ_match.group(2)) == len(parsed)
+    ):
+        return "fail", parsed, summ
+
+    incomplete = list(parsed)
+    incomplete.append(f"<incomplete-run:rc={returncode}>")
+    return "fail", incomplete, summ
 
 
 def _decode_partial(data: str | bytes | None) -> str:
@@ -294,16 +327,12 @@ def run_suite(
                 )
                 dt = time.monotonic() - t0
                 combined = proc.stdout + "\n" + proc.stderr
-                if proc.returncode == 0:
-                    binary_statuses[name] = "pass"
-                    failed_tests[name] = []
+                bin_status, parsed, summ = classify_binary_run(proc.returncode, combined)
+                binary_statuses[name] = bin_status
+                failed_tests[name] = parsed
+                if bin_status == "pass":
                     marker = "PASS"
                 else:
-                    binary_statuses[name] = "fail"
-                    parsed = parse_failed_tests(combined)
-                    if not parsed:
-                        parsed = [NONZERO_FALLBACK_TEST]
-                    failed_tests[name] = parsed
                     unlisted = [t for t in parsed if f"{name}::{t}" not in known]
                     if unlisted:
                         marker = "FAIL"
@@ -311,14 +340,6 @@ def run_suite(
                         marker = "UNSTEADY"
                     else:
                         marker = "KNOWN-FAIL"
-                summ = next(
-                    (
-                        ln
-                        for ln in reversed(combined.splitlines())
-                        if ln.startswith("test result:")
-                    ),
-                    "",
-                )
                 print(f"[{idx}/{total}] {marker:10s} {name} ({dt:.1f}s) {summ}", flush=True)
                 if marker == "FAIL":
                     tail = "\n".join(combined.splitlines()[-40:])
