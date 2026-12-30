@@ -804,6 +804,20 @@ than the Message Post bus. They require the same authenticated human Principal a
 observe surface; local zero-login mode supplies the local operator, while remote mode requires a
 valid `nexus_human` login cookie.
 
+### `POST /api/conversation/prompt`
+
+For a remote native ACP prompt, send `agentId`, `expectedSessionId`, `text` and a unique
+`clientMessageId` (1–512 bytes). A `201` receipt with `state: "queued"` and
+`admission: "written"` confirms that Nexus flushed the prompt to the program.
+The answer follows separately.
+
+If the receipt is lost, repeat the HTTP request with the same ID. Each request
+opens a fresh ACP channel. A raw ACP channel still allows only one active prompt. Nexus checks
+authorization again and shares the original write outcome for that caller, agent,
+session, runtime and conversation. Changing the prompt under that ID is refused.
+The daemon remembers up to 16,384 IDs and can discard settled entries after one
+hour. After a daemon restart or a change of runtime, check history before resending.
+
 ### `POST /api/conversation/steer`
 
 **Exact-session compatibility boundary:** daemon and Gateway HTTP requests accept

@@ -1,8 +1,8 @@
 //! A bounded ephemeral protocol bridge. Reader, dispatcher, and single writer are independent;
 //! a partially written output frame never prevents ingress of a native callback answer.
 use super::services::acp_channel::{
-    handle_session_queue_request, is_session_queue_method, Authority, FRAME_BYTES, INFLIGHT,
-    QUEUE_BYTES, QUEUE_FRAMES, QUEUE_SNAPSHOT_METHOD,
+    handle_session_queue_request, is_session_queue_method, Authority, PromptClaim, FRAME_BYTES,
+    INFLIGHT, QUEUE_BYTES, QUEUE_FRAMES, QUEUE_SNAPSHOT_METHOD,
 };
 use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use nexus_contracts::{
@@ -70,6 +70,7 @@ async fn write<W: AsyncWrite + Unpin>(writer: &mut W, message: &AcpMessage) -> i
 struct Pending {
     original: Arc<Original>,
     promoting: bool,
+    keyed: bool,
 }
 struct Original {
     message: AcpMessage,
@@ -142,7 +143,23 @@ fn enqueue_settlement(
         })
         .map_err(|_| invalid())
 }
+fn uncertain(request: &AcpMessage) -> io::Result<AcpMessage> {
+    let reply = serde_json::json!({"jsonrpc":"2.0","id":request.id(),
+        "error":{"code":-32009,"message":"Native prompt write outcome unknown","data":{"reason":"unknown"}}});
+    AcpMessage::parse(1, &reply.to_string()).map_err(|_| invalid())
+}
+
+fn written(request: &AcpMessage) -> io::Result<AcpMessage> {
+    let receipt = serde_json::json!({
+        "jsonrpc":"2.0","method":"_nexus/session/reception",
+        "params":{"sessionId":request.value()["params"]["sessionId"],
+                  "requestId":request.id(),"stage":"terminal_received","admission":"written"}
+    });
+    AcpMessage::parse(1, &receipt.to_string()).map_err(|_| invalid())
+}
+
 enum Done {
+    Replay(String, Option<bool>),
     Send(String, AcpPortResult<()>),
     Local(String, io::Result<AcpMessage>),
     Answer(AcpPortResult<()>),
@@ -280,6 +297,7 @@ where
     let mut pending: HashMap<String, Pending> = HashMap::new();
     let mut callbacks: HashMap<String, Callback> = HashMap::new();
     let mut operations = FuturesUnordered::new();
+    let admissions = tokio_util::task::TaskTracker::new();
     let mut prompt_owner: Option<PromptOwner> = None;
     let epoch = uuid::Uuid::new_v4().to_string();
     let mut sequence = 0u64;
@@ -299,6 +317,18 @@ where
                 }
                 done=operations.next(),if !operations.is_empty()=>{
                     match done.expect("nonempty operations") {
+                        Done::Replay(key,accepted)=>{
+                            // A retry never owns the original turn or its cancellation.
+                            let owner=prompt_owner.take().filter(|owner|owner.key==key).ok_or_else(invalid)?;
+                            owner.admission.send_replace(Some(false));
+                            let origin=pending.remove(&key).ok_or_else(invalid)?;
+                            let reply=match accepted {
+                                Some(true)=>written(&origin.original)?,
+                                Some(false)=>rejection(&origin.original,-32602)?,
+                                None=>uncertain(&origin.original)?,
+                            };
+                            enqueue(&egress,&egress_bytes,reply)?;
+                        }
                         Done::Send(key,result)=>{
                             if let Some(owner)=prompt_owner.as_mut().filter(|owner|owner.key==key) {
                                 owner.admission.send_replace(Some(result.is_ok()));
@@ -306,7 +336,9 @@ where
                             }
                             release_finished(&mut prompt_owner);
                             if let Some(origin)=pending.get_mut(&key) {
-                                if result.is_err() {
+                                if result.is_ok() && origin.keyed {
+                                    enqueue(&egress,&egress_bytes,written(&origin.original)?)?;
+                                } else if result.is_err() {
                                     if origin.promoting {return Err(invalid());}
                                     if authority.bootstrap && origin.original.method()==Some("_nexus/resume_initial_launch") {
                                         origin.promoting=true;
@@ -430,7 +462,7 @@ where
                         let bytes=charge(&admission_bytes,&message)?;
                         let retained=charge(&outbound_bytes,&message)?;
                         let original=Arc::new(Original {message,_bytes:retained});
-                        pending.insert(key.clone(),Pending {original,promoting:false});
+                        pending.insert(key.clone(),Pending {original,promoting:false,keyed:false});
                         let authority=authority.clone();
                         operations.push(async move {
                             let _bytes=bytes;
@@ -461,6 +493,8 @@ where
                         }.boxed());
                         continue;
                     }
+                    let keyed=prompt && attachment.profile().backend==nexus_contracts::AcpSessionBackend::NativeAcp
+                        && forwarded.value().pointer("/params/_meta/nexus/clientMessageId").is_some();
                     if message.kind()==AcpMessageKind::Request {
                         let retained=charge(&outbound_bytes,&message)?;
                         let original=Arc::new(Original {message,_bytes:retained});
@@ -468,16 +502,56 @@ where
                             let (admission,_)=tokio::sync::watch::channel(None);
                             prompt_owner=Some(PromptOwner {key:key.clone(),original:original.clone(),admission,finished:false,dependents:0});
                         }
-                        pending.insert(key.clone(),Pending {original,promoting:false});
+                        pending.insert(key.clone(),Pending {original,promoting:false,keyed});
                     }
                     let authority=authority.clone();let sender=sender.clone();
+                    let admissions=admissions.clone();
                     operations.push(async move {
                         let _bytes=bytes;
                         let Ok(gate)=authority.boundary(write).await else {return Done::Send(key,Err(nexus_contracts::AcpPortError::StaleBinding));};
-                        let mut send=Box::pin(sender.send(forwarded));
+                        // Claim under the same authorization as dispatch. Never block the
+                        // dispatcher behind another operation waiting on this lifecycle gate.
+                        let receipt=if keyed {
+                            let params=&forwarded.value()["params"];
+                            let id=params["_meta"]["nexus"]["clientMessageId"].as_str().unwrap_or_default();
+                            match authority.claim_prompt(id,params) {
+                                PromptClaim::Refuse=>return Done::Replay(key,Some(false)),
+                                PromptClaim::Replay(mut rx)=>{
+                                    drop(gate);
+                                    let accepted=rx.wait_for(Option::is_some).await.ok().and_then(|v|*v);
+                                    return Done::Replay(key,accepted);
+                                }
+                                PromptClaim::First(tx)=>Some(tx),
+                            }
+                        } else {None};
+                        let mut send=Box::pin(async move {sender.send(forwarded).await});
                         let first=futures::poll!(send.as_mut());
                         drop(gate);
-                        let result=match first {std::task::Poll::Ready(result)=>result,std::task::Poll::Pending=>send.await};
+                        // Only an already-started keyed admission can outlive dispatch.
+                        // Revocation still fences queued writes. The driver joins the
+                        // bounded stdin write independently of the model's answer.
+                        let result=match (first,receipt) {
+                            (std::task::Poll::Ready(result),tx)=>{
+                                if let Some(tx)=tx {tx.send_replace(Some(result.is_ok()));}
+                                result
+                            }
+                            (std::task::Poll::Pending,None)=>send.await,
+                            (std::task::Poll::Pending,Some(tx))=>{
+                                let admitted=admissions.spawn(async move {
+                                    let _bytes=_bytes;
+                                    if send.await.is_ok() {
+                                        tx.send_replace(Some(true));
+                                        true
+                                    } else {
+                                        // A partial write cannot be retried safely. Leave
+                                        // the receiver closed without a definite verdict.
+                                        false
+                                    }
+                                });
+                                if !matches!(admitted.await,Ok(true)) {return Done::Replay(key,None);}
+                                Ok(())
+                            }
+                        };
                         Done::Send(key,result)
                     }.boxed());
                 }
@@ -572,6 +646,8 @@ where
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     let closed = attachment.close().await;
+    admissions.close();
+    admissions.wait().await;
     // Invalid peer input is a channel close, not an error response to an unknown response.
     if result.is_err() || closed.is_err() {
         tracing::debug!("ACP channel closed: protocol, authority, or attachment boundary refused");

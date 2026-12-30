@@ -14,11 +14,13 @@ use nexus_store::repos::{
     AgentRuntimes, IdentitySessions, Sessions,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::watch;
 
 // Keep the ACP channel contract at 16 MiB (matching Gateway validateAck and the public ingress
 // limitation text), independent of daemon_ipc::MAX_DAEMON_IPC_FRAME_LEN.
@@ -36,10 +38,28 @@ pub fn is_session_queue_method(method: Option<&str>) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct ChannelRegistry(Mutex<(bool, HashMap<uuid::Uuid, AcpSender>)>);
+pub(crate) struct ChannelRegistry {
+    channels: Mutex<(bool, HashMap<uuid::Uuid, AcpSender>)>,
+    receipts: Mutex<HashMap<[u8; 32], NativeReceipt>>,
+}
+
+// A channel can disappear before the phone receives its ACK. Keep only hashes and
+// the native write outcome across attachments, never the prompt or credentials.
+struct NativeReceipt {
+    payload: [u8; 32],
+    outcome: watch::Receiver<Option<bool>>,
+    created: std::time::Instant,
+}
+
+pub(crate) enum PromptClaim {
+    First(watch::Sender<Option<bool>>),
+    Replay(watch::Receiver<Option<bool>>),
+    Refuse,
+}
+
 impl ChannelRegistry {
     fn register(self: &Arc<Self>, sender: AcpSender) -> Result<ChannelLease, ContractError> {
-        let mut registry = self.0.lock().unwrap();
+        let mut registry = self.channels.lock().unwrap();
         if registry.0 || registry.1.len() >= 128 {
             return Err(error(
                 codes::UNAUTHORIZED,
@@ -54,7 +74,7 @@ impl ChannelRegistry {
         })
     }
     pub(crate) fn revoke(&self) {
-        let mut registry = self.0.lock().unwrap();
+        let mut registry = self.channels.lock().unwrap();
         registry.0 = true;
         for sender in registry.1.values() {
             sender.revoke();
@@ -67,7 +87,7 @@ struct ChannelLease {
 }
 impl Drop for ChannelLease {
     fn drop(&mut self) {
-        if let Some(sender) = self.registry.0.lock().unwrap().1.remove(&self.id) {
+        if let Some(sender) = self.registry.channels.lock().unwrap().1.remove(&self.id) {
             sender.revoke();
         }
     }
@@ -136,6 +156,53 @@ pub struct Authority {
     pub(crate) operator_authority: bool,
 }
 impl Authority {
+    pub(crate) fn claim_prompt(&self, id: &str, params: &Value) -> PromptClaim {
+        if id.trim().is_empty() || id.len() > 512 {
+            return PromptClaim::Refuse;
+        }
+        let target = &self.target;
+        let scope = (
+            &self.caller,
+            &target.agent_id,
+            &target.session_id,
+            &target.runtime_id,
+            &target.conversation_id,
+            id,
+        );
+        let key: [u8; 32] =
+            Sha256::digest(serde_json::to_vec(&scope).expect("caller scope")).into();
+        let payload = Sha256::digest(serde_json::to_vec(params).expect("prompt params")).into();
+        let mut receipts = self.state.acp_channel_registry.receipts.lock().unwrap();
+        if let Some(prior) = receipts.get(&key) {
+            return if prior.payload == payload {
+                PromptClaim::Replay(prior.outcome.clone())
+            } else {
+                PromptClaim::Refuse
+            };
+        }
+        // Refuse overload instead of evicting pending or recent writes.
+        const LIMIT: usize = 16384;
+        if receipts.len() >= LIMIT {
+            receipts.retain(|_, r| {
+                r.created.elapsed().as_secs() < 3600
+                    || (r.outcome.borrow().is_none() && r.outcome.has_changed().is_ok())
+            });
+            if receipts.len() >= LIMIT {
+                return PromptClaim::Refuse;
+            }
+        }
+        let (tx, outcome) = watch::channel(None);
+        receipts.insert(
+            key,
+            NativeReceipt {
+                payload,
+                outcome,
+                created: std::time::Instant::now(),
+            },
+        );
+        PromptClaim::First(tx)
+    }
+
     /// Re-resolve retained credential evidence, not a copied principalId or requested access.
     pub async fn validate(&self, write: bool) -> Result<(), ContractError> {
         before_shutdown(&self.state, self.validate_current(write)).await?
