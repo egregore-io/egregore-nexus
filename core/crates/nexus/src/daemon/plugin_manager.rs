@@ -503,7 +503,22 @@ impl PluginManager {
         nexus_bin: &Path,
         change: impl Future<Output = Result<PluginRecord, ContractError>>,
     ) -> Result<PluginRecord, ContractError> {
-        let (result, deaf) = self.change_and_follow(change).await;
+        // The CLI also stages live re-adds through enable. Refresh after
+        // publishing the new image and credential, before notifying followers.
+        let (result, deaf) = self.change_and_follow(async {
+            let record = change.await?;
+            if record.state == PluginState::Enabled {
+                let active = self.snapshot.read().unwrap_or_else(|p| p.into_inner())
+                    .active.get(plugin_id).cloned();
+                if let Some(active) = active {
+                    self.worker_pool
+                        .replace_worker(plugin_id, Some((&self.nexus_home, &active)))
+                        .await
+                        .map_err(err_internal)?;
+                }
+            }
+            Ok::<_, ContractError>(record)
+        }).await;
         let record = result?;
         let Some((_, reason)) = deaf.into_iter().find(|(plugin, _)| plugin == plugin_id) else {
             return Ok(record);
@@ -2269,8 +2284,6 @@ impl PluginManager {
                         engine.revoke_credential(plugin_id);
                     }
                 }
-                // Stop previous version's persistent worker so next call respawns the new binary.
-                self.worker_pool.stop_worker(plugin_id).await;
                 unregister_retention_tables(&self.retention_registry, &old_record.manifest);
                 register_retention_tables(&self.retention_registry, &new_manifest);
                 if let Some(entry) = next_active.get_mut(plugin_id) {

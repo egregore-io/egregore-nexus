@@ -192,6 +192,8 @@ def handle(req):
     return {"jsonrpc": "2.0", "id": req_id, "result": None}
 
 if "--plugin-worker" in sys.argv:
+    with open(os.path.join(os.environ["NEXUS_HOME"], os.environ["NEXUS_PLUGIN_ID"] + ".pid"), "w") as marker:
+        marker.write(str(os.getpid()))
     for raw in sys.stdin:
         raw = raw.strip()
         if not raw:
@@ -611,6 +613,43 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         worker_pid_1,
         "persistent worker should reuse the same child process across calls"
     );
+
+    // A listener cannot wait for another incoming RPC to reconnect.
+    let marker = nexus_home.join("ref-a.pid");
+    let mut previous = worker_pid_1;
+    for action in ["add", "upgrade", "enable"] {
+        fs::remove_file(&marker).unwrap();
+        let source = pkg_a.to_str().unwrap();
+        if action == "upgrade" {
+            state.plugin_manager.upgrade_plugin("ref-a", source, None, true, &nexus_bin)
+                .await.unwrap();
+        } else {
+            if action == "add" {
+                add_plugin(&nexus_home, source, None, true, true, &nexus_bin).await.unwrap();
+            }
+            state.plugin_manager.enable_plugin("ref-a", true, &nexus_bin).await.unwrap();
+        }
+        let pid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(pid) = fs::read_to_string(&marker).ok().and_then(|s| s.parse::<i64>().ok()) {
+                    break pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("worker must reconnect before the next tool call");
+        assert_ne!(pid, previous, "{action} reused the retired process");
+        let reply = daemon_ipc::handle_request(
+            &state,
+            "test-s4-tok",
+            ipc_query(
+                "plugin.mcp.call_tool",
+                json!({ "tool": "demo__echo", "arguments": {}, "forAgentId": "a_agent1" }),
+                Some(local_operator_caller()),
+            ),
+        ).await;
+        assert_eq!(reply.result.unwrap()["result"]["pid"], json!(pid));
+        previous = pid;
+    }
 
     // Hot-disable `ref-a` -> tool IMMEDIATELY disappears & call fails WITHOUT daemon restart!
     state

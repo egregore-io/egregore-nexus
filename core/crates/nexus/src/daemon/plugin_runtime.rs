@@ -537,25 +537,53 @@ impl PluginWorkerPool {
     /// Kill and drop any supervised worker for `plugin_id` (called on hot disable/upgrade/remove),
     /// bumping its generation fence BEFORE acquiring the lock so in-flight callers never revive it.
     pub async fn stop_worker(&self, plugin_id: &str) {
+        let _ = self.replace_worker(plugin_id, None).await;
+    }
+
+    /// Fence queued calls and retire pooled children. Keep an already-started
+    /// persistent listener running across activation, even at the same path.
+    pub(super) async fn replace_worker(
+        &self,
+        plugin_id: &str,
+        replacement: Option<(&Path, &super::plugin_manager::ActivePluginRuntime)>,
+    ) -> Result<(), String> {
         let slot = self
             .workers
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(plugin_id)
             .cloned();
-        if let Some(slot) = slot {
-            slot.generation
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mut guard = slot.worker.lock().await;
-            if let Some(mut worker) = guard.take() {
-                worker.kill().await;
-            }
-            drop(guard);
-            let mut idle = slot.idle_body_workers.lock().await;
-            for mut worker in idle.drain(..) {
-                worker.kill().await;
-            }
+        let Some(slot) = slot else { return Ok(()) };
+        slot.generation.fetch_add(1, Ordering::SeqCst);
+        let mut guard = slot.worker.lock().await;
+        let previous = guard.take();
+        let mut idle = slot.idle_body_workers.lock().await;
+        for mut worker in idle.drain(..) {
+            worker.kill().await;
         }
+        drop(idle);
+        let Some(mut worker) = previous else { return Ok(()) };
+        worker.kill().await;
+        let Some((home, active)) = replacement else { return Ok(()) };
+        let manifest = &active.manifest;
+        if !manifest.provides.iter().any(|b| b.transport == PluginTransportMode::Worker)
+            && !manifest.hooks.iter().any(|h| h.transport == PluginTransportMode::Worker)
+        {
+            return Ok(());
+        }
+        let digest = crate::cli::plugin_registry::sha256_file(&active.binary_path)
+            .map_err(|e| e.message)?;
+        if !manifest.files.get(&manifest.binary).is_some_and(|pin| pin.eq_ignore_ascii_case(&digest)) {
+            return Err(format!("plugin '{plugin_id}' worker image does not match the active manifest"));
+        }
+        *guard = Some(SupervisedWorker::spawn(
+            &active.binary_path,
+            home,
+            plugin_id,
+            active.db_token.as_deref(),
+            &self.programs,
+        ).await?);
+        Ok(())
     }
 
     /// Kill and drop every supervised worker in the pool within `budget`, bumping all generation
