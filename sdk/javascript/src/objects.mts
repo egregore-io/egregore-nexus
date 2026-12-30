@@ -77,7 +77,11 @@ export type AgentStart = {
 
 function validStart(p: Data): boolean {
   if (!text(p.kind)) return false;
+  if (Object.hasOwn(p, 'name')) {
+    if (!text(p.name) || p.name !== p.name.trim() || p.name.startsWith('a_') || p.identityPolicy !== 'freshName') return false;
+  } else if (Object.hasOwn(p, 'identityPolicy')) return false;
   return Object.entries(p).every(([key, value]) => {
+    if (key === 'identityPolicy') return value === 'freshName';
     if (key === 'headless' || key === 'returnWhenStarting') return typeof value === 'boolean';
     if (key === 'launchConfig') return record(value) && Object.entries(value).every(([field, item]) =>
       field === 'standingInstructions' ? typeof item === 'string' :
@@ -115,17 +119,23 @@ export class Agent extends NexusObject {
     return { ...value, agents: value.agents };
   }
   static start(binding: ObjectBinding, input: AgentStart, callId: string = crypto.randomUUID()): Promise<Answer<Data>> {
-    if (!validStart(input)) return Promise.resolve({ state: 'refused', callId, reason: 'Invalid agent launch' });
+    const params = { ...input, ...(input.name !== undefined ? { identityPolicy: 'freshName' } : {}) };
+    if (!validStart(params)) return Promise.resolve({ state: 'refused', callId, reason: 'Invalid agent launch' });
     const collection = new Agent(binding, { agentId: binding.daemonBootId, name: '' });
-    return collection.call(Agent.startMethod, input, value => {
+    return collection.call(Agent.startMethod, params, value => {
       const row = receipt(value);
-      if (!text(row.sessionId) && !text(row.runtimeId)) throw new TypeError('Missing launch session');
+      if (!text(row.sessionId)) throw new TypeError('Missing launch session');
       return row;
     }, { callId });
   }
   resume(callId: string = crypto.randomUUID()): Promise<Answer<unknown>> {
     if (!text(this.sessionId)) return Promise.resolve({ state: 'not_reached', callId });
-    return this.call(Agent.resumeMethod, { sessionId: this.sessionId }, value => value, { callId });
+    const sessionId = this.sessionId;
+    return this.call(Agent.resumeMethod, { sessionId }, value => {
+      const row = receipt(value);
+      if (row.sessionId !== sessionId) throw new TypeError('Unexpected resumed session');
+      return row;
+    }, { callId });
   }
   send(message: string, clientMessageId: string = crypto.randomUUID()): Promise<Answer<Data>> {
     return this.call(Agent.prompt, { name: this.name, agentId: this.id, expectedSessionId: this.sessionId,

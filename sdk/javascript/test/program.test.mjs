@@ -515,7 +515,7 @@ test('one-shot daemon receives no unguarded rename and accepts only signed, boun
   const agent = { agentId: 'a', sessionId: 's', name: 'worker' };
   const thread = { threadId: 't', name: 'old' };
   const seen = [];
-  let enforced = false;
+  let enforced = false, resumed = { sessionId: 's' };
   const daemon = await startFakeDaemon(dir, ({ requestId, call, persistent, caller }, boot) => {
     assert.equal(persistent, undefined);
     const result = value => ({ version: 1, requestId, result: value });
@@ -528,9 +528,10 @@ test('one-shot daemon receives no unguarded rename and accepts only signed, boun
       attestation: { daemonBootId: boot, pubkey: call.params.pubkey, expiresAtMs: Date.now()+60000, pid: process.pid } });
     assert.ok(call.params.operatorProof.sig);
     seen.push(call.params.method);
+    if (call.params.method === 'agent.spawn') assert.equal(call.params.params.identityPolicy, 'freshName');
     return result({ callId: call.params.callId, ok: true, status: 'done',
       result: call.params.method === 'chat.prompt' ? { commandId: 'receipt' } :
-        call.params.method === 'agent.spawn' ? { sessionId: 'new' } : null });
+        call.params.method === 'agent.spawn' ? { sessionId: 'new' } : call.params.method === 'agent.resume' ? resumed : null });
   });
   t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const nexus = await Nexus.connect({ nexusHome: daemon.home });
@@ -545,7 +546,15 @@ test('one-shot daemon receives no unguarded rename and accepts only signed, boun
   assert.equal((await selected.send('hello')).value.commandId, 'receipt');
   assert.equal((await selected.stop()).state, 'done');
   assert.equal((await selected.resume()).state, 'done');
-  assert.equal((await Agent.start(binding, { kind: 'codex', headless: true })).value.sessionId, 'new');
+  for (resumed of [null, { sessionId: 'replacement' }]) assert.equal((await selected.resume()).state, 'unknown');
+  assert.equal((await Agent.start(binding, { kind: 'codex', name: 'fresh', headless: true })).value.sessionId, 'new');
+  assert.equal((await Agent.start(binding, { kind: 'codex', name: 'a_existing', headless: true })).state, 'refused');
+  for (const identityPolicy of [undefined, 'explicitName', 'explicitAgentId']) {
+    const params = { kind: 'codex', name: 'worker', headless: true };
+    if (identityPolicy) params.identityPolicy = identityPolicy;
+    assert.equal(permits({mode: 'query', method: 'live.command', params: {callId: 'duplicate', method: 'agent.spawn', params}},
+      {capabilities: [], lookup: () => ({kind: 'codex', installed: true, launchable: {headless: true}})}), false);
+  }
   assert.equal((await Agent.start(binding, { kind: 'codex' })).state, 'not_reached');
   assert.equal((await Agent.start(binding, { kind: 'codex', headless: true, resume: 'other' })).state, 'refused');
   agent.sessionId = 'other';
@@ -553,7 +562,7 @@ test('one-shot daemon receives no unguarded rename and accepts only signed, boun
   assert.equal((await selected.stop()).state, 'not_reached');
   enforced = true;
   assert.equal((await Agent.list(binding)).state, 'refused');
-  assert.deepEqual(seen, ['chat.prompt', 'agent.stop', 'agent.resume', 'agent.spawn']);
+  assert.deepEqual(seen, ['chat.prompt', 'agent.stop', 'agent.resume', 'agent.resume', 'agent.resume', 'agent.spawn']);
 });
 
 test('durable commands use the supplied delivery key and require verified local policy', async t => {
