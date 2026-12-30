@@ -270,3 +270,72 @@ async fn refuses_non_loopback_malformed_discovery_and_broker_mode_mismatch() {
     assert!(err4.to_string().contains("mismatch"));
     srv.abort();
 }
+
+#[tokio::test]
+async fn sync_agent_auth_required_and_archive_revoke_fail_while_offline_then_reconcile_on_recovery() {
+    use nexus::daemon::mcp_hub_client::{
+        revoke_agent_tokens_required, sync_agent_auth_required,
+    };
+
+    let dir = short_tmp();
+    let state_dir = register_fake_mcp_hub_plugin(dir.path(), "retry-hub-state");
+    let sock_path = state_dir.join("hub.sock");
+    let discovery = json!({
+        "pid": std::process::id(),
+        "mcpUrl": "http://127.0.0.1:4102/mcp",
+        "ipcSocket": sock_path.display().to_string(),
+        "brokerMode": "live",
+        "ready": true
+    });
+    write_private_file_atomic(
+        &state_dir.join("hub.json"),
+        &serde_json::to_string_pretty(&discovery).unwrap(),
+    )
+    .unwrap();
+
+    let revoked = vec!["key_old_1".to_string(), "key_old_2".to_string()];
+
+    // 1. Hub socket unavailable: both initial sync and identical retry fail closed.
+    assert!(sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
+        .await
+        .is_err());
+    assert!(sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
+        .await
+        .is_err());
+    assert!(revoke_agent_tokens_required(dir.path(), "agt_r")
+        .await
+        .is_err());
+
+    // 2. Hub recovers: identical retry reconciles authoritative tier and full revoked key set.
+    let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+    let srv = spawn_fake_hub_ipc_socket(sock_path, move |method, params| {
+        seen_clone.lock().unwrap().push((method.to_string(), params));
+        Ok(json!({ "ok": true }))
+    })
+    .await;
+
+    sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
+        .await
+        .expect("retry after hub recovery must succeed");
+    revoke_agent_tokens_required(dir.path(), "agt_r")
+        .await
+        .expect("archive revoke after hub recovery must succeed");
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded[0].0, "tokens.update_tier");
+    assert_eq!(recorded[0].1["agentId"], "agt_r");
+    assert_eq!(recorded[0].1["tier"], "agent");
+    assert_eq!(recorded[0].1["tierVersion"], 2);
+    assert_eq!(recorded[0].1["revokeExcessGrants"], true);
+    assert_eq!(recorded[1].0, "tokens.revoke");
+    assert_eq!(recorded[1].1["keyId"], "key_old_1");
+    assert_eq!(recorded[2].0, "tokens.revoke");
+    assert_eq!(recorded[2].1["keyId"], "key_old_2");
+    assert_eq!(recorded[3].0, "tokens.revoke");
+    assert_eq!(recorded[3].1["agentId"], "agt_r");
+    assert!(recorded[3].1.get("keyId").is_none());
+
+    srv.abort();
+}
