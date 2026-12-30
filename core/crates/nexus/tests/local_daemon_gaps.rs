@@ -1096,9 +1096,40 @@ async fn registered_local_program_reads_roster_and_system_list_only() {
         );
     }
 
-    // An ordinary agent spoofing system:local_program_read on the wire is stripped and refused.
-    let mut spoofed_agent = agent_ipc_caller("a_worker", "worker");
-    spoofed_agent.access = Some("system:local_program_read".into());
+    // A real authenticated agent spoofing system:local_program_read on the wire is stripped and refused.
+    let worker_reg = state
+        .identity
+        .register(nexus_contracts::RegisterRequest {
+            agent_id: None,
+            name: Some("worker-spoof".into()),
+            harness: nexus_contracts::HarnessId::new("claude").expect("valid harness id"),
+            harness_session_id: "harness-worker-spoof".into(),
+            project: "default".into(),
+            client_key: "client-worker-spoof".into(),
+            runtime_credential: None,
+            tier: Tier::Agent,
+            kind: Some(Kind::Agent),
+            locality: Locality::Local,
+            access: None,
+            role: None,
+            cwd: None,
+        })
+        .await
+        .expect("register ordinary agent session");
+    let spoofed_agent = DaemonIpcCaller {
+        name: Some("worker-spoof".into()),
+        project: "default".into(),
+        session_id: Some(worker_reg.session_id.0.clone()),
+        agent_id: worker_reg.agent_id.as_ref().map(|id| id.0.clone()),
+        runtime_id: Some(worker_reg.session_id.0),
+        client_key: Some("client-worker-spoof".into()),
+        kind: Kind::Agent,
+        locality: Locality::Local,
+        access: Some("system:local_program_read".into()),
+        principal_id: None,
+        tier: Tier::Agent,
+        device_authority: None,
+    };
     for (method, params) in [
         ("agents.roster", json!({})),
         ("local.system.list", Value::Null),
