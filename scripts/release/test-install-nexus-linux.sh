@@ -18,8 +18,10 @@ make_fixture() {
   mkdir -p "$base/state/rel-new/runtime" "$base/state/rel-old/runtime" "$base/home" "$base/stage" "$base/bin"
   printf '0.3.9\n' > "$base/stage/NEXUS-VERSION"
   (cd "$base/stage" && sha256sum NEXUS-VERSION > SHA256SUMS)
-  ln -sfnT "$base/state/rel-new" "$base/state/current"
-  printf '#!/usr/bin/env bash\necho "%s" >> "%s/systemctl.log"\nexit 0\n' '$*' "$base" > "$base/bin/systemctl"
+  local selected=rel-old
+  case "$name" in case3|case4) selected=rel-new ;; esac
+  ln -sfnT "$base/state/$selected" "$base/state/current"
+  printf '#!/usr/bin/env bash\necho "%s" >> "%s/systemctl.log"\nif [[ "$2" == show ]]; then echo ActiveState=inactive; echo MainPID=0; fi\nexit 0\n' '$*' "$base" > "$base/bin/systemctl"
   chmod +x "$base/bin/systemctl"
   echo "$base"
 }
@@ -59,20 +61,14 @@ RC1="$(run_harness case1 "$B1" '
   verify_staged_runtime() { :; }
   confirm_warning() { :; }
   backup_pre_switch_state() { :; }
-  snapshot_pre_switch_lens_plugin() { :; }
+  snapshot_pre_switch_plugins() { :; }
   cp_calls=0
   mkdir -p "$RELEASE_DIR/runtime.staging"
   start_and_wait_stack() {
     cp_calls=$((cp_calls + 1))
     if [[ "$cp_calls" -eq 1 ]]; then
+      echo damaged > "$ROLLBACK_DIR/installed/plugins/changed"
       set_last_failure "install_health" "simulated failure"
-      return 1
-    fi
-    return 0
-  }
-  sync_bundled_plugins_offline() {
-    if [[ "${3:-0}" == "1" ]]; then
-      set_last_failure "plugin_restore" "boom"
       return 1
     fi
     return 0
@@ -94,7 +90,7 @@ RC2="$(run_harness case2 "$B2" '
   verify_staged_runtime() { :; }
   confirm_warning() { :; }
   backup_pre_switch_state() { :; }
-  snapshot_pre_switch_lens_plugin() { :; }
+  snapshot_pre_switch_plugins() { :; }
   cp_calls=0
   mkdir -p "$RELEASE_DIR/runtime.staging"
   start_and_wait_stack() {
@@ -186,7 +182,7 @@ RC5="$(run_harness case5 "$B5" '
   verify_staged_runtime() { :; }
   confirm_warning() { :; }
   backup_pre_switch_state() { :; }
-  snapshot_pre_switch_lens_plugin() { :; }
+  snapshot_pre_switch_plugins() { :; }
   mkdir -p "$RELEASE_DIR/runtime.staging"
   start_and_wait_stack() { return 0; }
   upgrade_proxy_plugin_with_retry() { return 0; }
@@ -392,7 +388,7 @@ RC13="$(run_harness case13 "$B13" '
   verify_staged_runtime() { :; }
   confirm_warning() { :; }
   backup_pre_switch_state() { :; }
-  snapshot_pre_switch_lens_plugin() { :; }
+  snapshot_pre_switch_plugins() { :; }
   mkdir -p "$RELEASE_DIR/runtime.staging"
   start_and_wait_stack() { return 0; }
   upgrade_proxy_plugin_with_retry() { return 0; }
@@ -621,7 +617,7 @@ RC21="$(run_harness case21 "$B21" '
 ')"
 [[ "$RC21" -ne 0 ]] || { echo "FAIL case21: expected non-zero rc when service stays active"; cat "$B21/output.log"; exit 1; }
 grep -q 'timed out' "$B21/output.log" || { echo "FAIL case21: missing stop timeout message"; cat "$B21/output.log"; exit 1; }
-[[ ! -f "$B21/state/rel-new/switch-journal.json" ]] || { echo "FAIL case21: wrote switch journal despite unconfirmed stop"; exit 1; }
+grep -q PREPARING "$B21/state/rel-new/switch-journal.json" || { echo "FAIL case21: advanced past preparation despite unconfirmed stop"; exit 1; }
 grep -q '"proxy"' "$B21/home/plugins/registry.json" || { echo "FAIL case21: mutated registry.json"; exit 1; }
 echo "PASS case21: unconfirmed stop aborts with zero offline writes"
 
@@ -670,14 +666,24 @@ printf '1\n' > "$B23/state/rel-new/pre-switch-lens-absent"
 printf '1\n' > "$B23/state/rel-new/pre-switch-pact-absent"
 printf '{"id":"lens","version":"0.2.2"}\n' > "$B23/home/plugins/lens/nexus-plugin.json"
 printf '{"id":"pact","version":"0.1.0"}\n' > "$B23/home/plugins/pact/nexus-plugin.json"
-PACT_SHA="$(sha256sum "$B23/home/plugins/pact/nexus-plugin.json" | cut -d' ' -f1)"
-printf '{"plugin":"pact","version":"0.1.0","manifestSha256":"%s"}\n' "$PACT_SHA" > "$B23/state/rel-new/pre-switch-pact-installer-installed"
 # lens has NO installer marker (installed later by Lens app!) -> MUST be kept.
 # pact has matching installer marker -> MUST be removed on rollback.
 B23_HOME="${B23}/home"
 cat > "$B23/home/plugins/registry.json" <<EOF
 {"plugins":{"lens":{"id":"lens","state":"enabled","installDir":"${B23_HOME}/plugins/lens","manifest":{"id":"lens","version":"0.2.2"}},"pact":{"id":"pact","state":"enabled","installDir":"${B23_HOME}/plugins/pact","manifest":{"id":"pact","version":"0.1.0"}}}}
 EOF
+mkdir -p "$B23/state/rel-new/runtime/plugins"
+cp -a "$B23/home/plugins/pact" "$B23/state/rel-new/runtime/plugins/"
+rc="$(run_harness ownership "$B23" '
+  sync_bundled_plugins_offline "$RELEASE_DIR/runtime" install 0
+')"
+[[ "$rc" == 0 ]]
+echo extra > "$B23/home/plugins/pact/added.txt"
+rc="$(run_harness modified "$B23" '
+  sync_bundled_plugins_offline "$ROLLBACK_DIR/runtime" rollback 1
+')"
+[[ "$rc" == 0 && -f "$B23/home/plugins/pact/added.txt" ]]
+rm "$B23/home/plugins/pact/added.txt"
 RC23="$(run_harness case23 "$B23" '
   sync_bundled_plugins_offline "$ROLLBACK_DIR/runtime" "test_rb" 1
 ')"
@@ -710,7 +716,7 @@ RC24="$(run_harness case24 "$B24" '
   verify_staged_runtime() { :; }
   confirm_warning() { :; }
   backup_pre_switch_state() { :; }
-  snapshot_pre_switch_lens_plugin() { :; }
+  snapshot_pre_switch_plugins() { :; }
   mkdir -p "$RELEASE_DIR/runtime.staging"
   sync_bundled_plugins_offline() {
     echo "new-proxy" > "$NEXUS_HOME_DIR/plugins/proxy/data.txt"
@@ -722,6 +728,7 @@ RC24="$(run_harness case24 "$B24" '
     return 1
   }
   start_and_wait_stack() { echo "RESTARTED:$1"; return 0; }
+  verify_post_switch_with_retry() { :; }
   do_install
 ')"
 [[ "$RC24" -ne 0 ]] || { echo "FAIL case24: expected non-zero rc"; cat "$B24/output.log"; exit 1; }
@@ -741,17 +748,18 @@ printf '{"plugins":{"proxy":{"id":"proxy","state":"enabled","manifest":{"version
 ln -sfnT "$B25/state/rel-old" "$B25/state/current"
 # Take a clean snapshot, then simulate crash with mutated live files and SWAPPING journal.
 RC25S="$(run_harness case25s "$B25" '
-  snapshot_plugins_and_registry "$RELEASE_DIR/switch-snap-old" "snap"
+  bind_plugin_root "$ROLLBACK_DIR"
+  cp -a "$ROLLBACK_DIR/installed" "$RELEASE_DIR/installed"
+  write_switch_journal SWAPPING install "$ROLLBACK_DIR" "$RELEASE_DIR" "$(generation_digest "$ROLLBACK_DIR")"
+  select_generation "$RELEASE_DIR"
   echo "half-written" > "$NEXUS_HOME_DIR/plugins/proxy/data.txt"
-  ln -sfnT "$RELEASE_DIR" "$CURRENT_LINK"
-  write_switch_journal "SWAPPING" "install" "$ROLLBACK_DIR" "$RELEASE_DIR" "$RELEASE_DIR/switch-snap-old" "0"
 ')"
 [[ "$RC25S" -eq 0 ]] || { echo "FAIL case25 setup: rc=$RC25S"; cat "$B25/output.log"; exit 1; }
 RC25="$(run_harness case25 "$B25" '
   verify_staged_runtime() { :; }
   confirm_warning() { :; }
   backup_pre_switch_state() { :; }
-  snapshot_pre_switch_lens_plugin() { :; }
+  snapshot_pre_switch_plugins() { :; }
   sync_bundled_plugins_offline() { return 0; }
   sync_gateway_plugin_registration() { return 0; }
   start_and_wait_stack() { return 0; }
@@ -796,5 +804,214 @@ BDIR="$(find "$B26/state/rel-new" -maxdepth 1 -type d -name 'pre-switch-backup-*
 }
 (cd "$BDIR" && sha256sum --check --strict --quiet SHA256SUMS)
 echo "PASS case26: backup_pre_switch_state copies DBs and .pact files with size, duration, and SHA256SUMS"
+
+# Run the actual installer in separate shells, observing both sides of each
+# publication and recovery boundary. No fault injection in the shipped script.
+health_setup='
+  verify_staged_runtime() { :; }
+  confirm_warning() { :; }
+  backup_pre_switch_state() { :; }
+  start_and_wait_stack() { echo "START $1"; }
+  wait_daemon_ready() { :; }
+  wait_gateway_health() { :; }
+  verify_post_switch_with_retry() { :; }
+'
+trial_setup="$health_setup"'
+  snapshot_pre_switch_plugins() { :; }
+  sync_bundled_plugins_offline() {
+    local version=new
+    if [[ "$3" == 1 ]]; then version=old; fi
+    echo "$version" > "$NEXUS_HOME/plugins/pact/version"
+    echo "$version" > "$NEXUS_HOME/plugins/registry.json"
+  }
+  sync_gateway_plugin_registration() { :; }
+'
+trial_fixture() {
+  local base
+  base="$(make_fixture "$1")"
+  mkdir -p "$base/home/plugins/pact"
+  echo old > "$base/home/plugins/pact/version"
+  echo old > "$base/home/plugins/registry.json"
+  echo old > "$base/state/rel-old/runtime/value"
+  echo new > "$base/stage/value"
+  (cd "$base/stage" && sha256sum value >> SHA256SUMS)
+  echo "$base"
+}
+assert_selected() {
+  local base="$1" value="$2"
+  [[ "$(readlink "$base/state/current")" == "$base/state/rel-$value" &&
+     "$(cat "$base/state/current/runtime/value")" == "$value" &&
+     "$(cat "$base/home/plugins/pact/version")" == "$value" &&
+     "$(cat "$base/home/plugins/registry.json")" == "$value" ]] || {
+    cat "$base/output.log"; echo "FAIL mixed selection: $base ($value)"; exit 1
+  }
+}
+
+b="$(trial_fixture unknown)"
+rc="$(run_harness unknown "$b" '
+  STOP_TIMEOUT_SECS=0
+  systemctl() { [[ "$2" != show ]]; }
+  stop_services_and_confirm_stopped 0 quiet
+')"
+[[ "$rc" != 0 ]]
+assert_selected "$b" old
+echo "PASS failed show after stop blocks offline writes"
+
+b="$(trial_fixture reload)"
+rc="$(run_harness reload "$b" "$trial_setup"'
+  systemctl() {
+    if [[ "$2" == daemon-reload ]]; then return 1; fi
+    echo ActiveState=inactive; echo MainPID=0
+  }
+  do_install
+')"
+[[ "$rc" != 0 ]]
+assert_selected "$b" old
+grep -q RESTARTING "$b/state/rel-new/switch-journal.json"
+rc="$(run_harness interrupted_restart "$b" "$trial_setup"'
+  start_and_wait_stack() {
+    echo changed > "$NEXUS_HOME/plugins/registry.json"
+    kill -KILL "$BASHPID"
+  }
+  do_rollback
+')"
+[[ "$rc" == 137 ]]
+rc="$(run_harness retry "$b" "$trial_setup"'
+  verify_post_switch_with_retry() { echo VERIFIED; }
+  do_rollback
+')"
+[[ "$rc" == 0 ]]
+grep -q "START rel-old" "$b/output.log"
+grep -q VERIFIED "$b/output.log"
+grep -q ROLLED_BACK "$b/state/rel-new/switch-journal.json"
+echo "PASS daemon-reload failure and interrupted recovery retry old startup and verification"
+
+b="$(trial_fixture terminal)"
+rc="$(run_harness terminal "$b" "$trial_setup do_install")"
+[[ "$rc" == 0 ]]
+mv "$b/state/rel-new/installed/plugins" "$b/state/rel-new/installed/saved"
+rc="$(run_harness retry "$b" "$trial_setup do_install")"
+[[ "$rc" != 0 ]]
+echo "PASS missing committed plugin tree blocks success"
+
+b="$(trial_fixture partial)"
+mkdir -p "$b/home/plugins/lens" "$b/state/rel-new/pre-switch-lens-plugin"
+echo '{}' > "$b/home/plugins/lens/nexus-plugin.json"
+echo complete > "$b/home/plugins/lens/proof"
+rc="$(run_harness partial "$b" 'snapshot_pre_switch_plugins')"
+[[ "$rc" == 0 && -e "$b/state/rel-new/pre-switch-lens-plugin/proof" ]]
+echo "PASS incomplete Lens backup replaced from intact source"
+
+b="$(make_fixture retry)"
+rc="$(run_harness interrupted "$b" "$health_setup"'
+  bind_plugin_root() { exit 42; }
+  do_install
+')"
+[[ "$rc" == 42 ]]
+for plugin in lens pact; do
+  mkdir -p "$b/home/plugins/$plugin" "$b/stage/plugins/$plugin"
+  printf '{"id":"%s","version":"old"}\n' "$plugin" > "$b/home/plugins/$plugin/nexus-plugin.json"
+  printf '{"id":"%s","version":"new"}\n' "$plugin" > "$b/stage/plugins/$plugin/nexus-plugin.json"
+done
+cat > "$b/home/plugins/registry.json" <<EOF
+{"plugins":{"lens":{"id":"lens","installDir":"$b/home/plugins/lens"},"pact":{"id":"pact","installDir":"$b/home/plugins/pact"}}}
+EOF
+for action in do_install do_rollback; do
+  rc="$(run_harness retry "$b" "$health_setup $action")"
+  [[ "$rc" == 0 ]] || { cat "$b/output.log"; exit 1; }
+  version=new
+  if [[ "$action" == do_rollback ]]; then version=old; fi
+  for plugin in lens pact; do
+    grep -q "$version" "$b/home/plugins/$plugin/nexus-plugin.json"
+    grep -q "$b/home/plugins/$plugin" "$b/home/plugins/registry.json"
+  done
+done
+echo "PASS rollback preserves operator plugins installed between attempts"
+
+# The previous release can provide its own bundle too. Neither direction
+# may strand the user or discard a file added to a live plugin.
+for plugin in lens pact; do
+  mkdir -p "$b/state/rel-old/runtime/plugins/$plugin"
+  cp "$b/home/plugins/$plugin/nexus-plugin.json" "$b/state/rel-old/runtime/plugins/$plugin/"
+done
+for action in do_install do_rollback; do
+  for plugin in lens pact; do
+    echo "$action" > "$b/home/plugins/$plugin/added.txt"
+  done
+  rc="$(run_harness bundled "$b" "$health_setup $action")"
+  [[ "$rc" == 0 ]] || { cat "$b/output.log"; exit 1; }
+  kept="$(cat "$b/state/current/installed/preserved-path")"
+  [[ "$kept" == "$b/state/rel-new/preserved-plugins-"* ]]
+  grep -Fq "$kept" "$b/output.log"
+  for plugin in lens pact; do
+    grep -qx "$action" "$kept/$plugin/added.txt"
+    [[ ! -e "$b/home/plugins/$plugin/added.txt" ]]
+    cmp "$b/state/current/runtime/plugins/$plugin/nexus-plugin.json" "$b/home/plugins/$plugin/nexus-plugin.json"
+  done
+done
+echo "PASS bundled replacements preserve operator files in both directions"
+
+faults='
+  driver=$BASHPID
+  after() {
+    if [[ "$point" == "$1" ]]; then kill -KILL "$driver"; fi
+  }
+  for fun in write_switch_journal select_generation bind_plugin_root stage_plugins stop_services_and_confirm_stopped; do
+    eval "$(declare -f "$fun" | sed "1s/^$fun/original_$fun/")"
+  done
+  write_switch_journal() { original_write_switch_journal "$@"; after "$1"; }
+  select_generation() { original_select_generation "$@"; after "select-${1##*/}"; }
+  bind_plugin_root() { original_bind_plugin_root "$@"; after bind; }
+  stage_plugins() { original_stage_plugins "$@"; after staged; }
+  stop_services_and_confirm_stopped() { original_stop_services_and_confirm_stopped "$@"; after stopped; }
+  mv() {
+    command mv "$@"
+    case "${!#}" in
+      *.previous) after moved ;;
+      */runtime) after runtime ;;
+    esac
+  }
+  systemctl() { command systemctl "$@"; after "$2"; }
+  start_and_wait_stack() { after start; }
+  verify_post_switch_with_retry() { after verified; }
+'
+for point in moved runtime PREPARING stopped bind SWAPPING staged select-rel-new daemon-reload start verified COMMITTED; do
+  b="$(trial_fixture "interrupt-$point")"
+  rc="$(run_harness crash "$b" "$trial_setup$faults do_install")"
+  [[ "$rc" == 137 ]] || { echo "missed $point ($rc)"; cat "$b/output.log"; exit 1; }
+  case "$point" in
+    select-rel-new|daemon-reload|start|verified|COMMITTED) assert_selected "$b" new ;;
+    *) assert_selected "$b" old ;;
+  esac
+  if [[ "$point" == start ]]; then
+    rc="$(run_harness interrupted_restore "$b" "$trial_setup$faults point=select-rel-old; do_install")"
+    [[ "$rc" == 137 ]]
+    assert_selected "$b" old
+  fi
+  rc="$(run_harness restart "$b" "$trial_setup do_install")"
+  [[ "$rc" == 0 ]] || { cat "$b/output.log"; exit 1; }
+  assert_selected "$b" new
+  grep -q COMMITTED "$b/state/rel-new/switch-journal.json"
+  echo "PASS restart after $point"
+done
+point=select-rel-old
+rc="$(run_harness rollback "$b" "$trial_setup$faults do_rollback")"
+[[ "$rc" == 137 ]]
+assert_selected "$b" old
+rc="$(run_harness retry "$b" "$trial_setup do_rollback")"
+[[ "$rc" == 0 ]]
+assert_selected "$b" old
+echo "PASS interrupted manual rollback"
+
+b="$(trial_fixture missing)"
+point=select-rel-new
+rc="$(run_harness missing "$b" "$trial_setup$faults do_install")"
+[[ "$rc" == 137 ]]
+mv "$b/state/rel-old/runtime" "$b/missing"
+rc="$(run_harness retry "$b" "$trial_setup do_install")"
+[[ "$rc" != 0 ]]
+grep -q SWAPPING "$b/state/rel-new/switch-journal.json"
+! grep -q START "$b/output.log" || exit 1
+echo "PASS missing previous runtime blocks restart"
 
 echo "INSTALLER_FAILURE_PATH_TESTS_PASS"
