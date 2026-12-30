@@ -2835,7 +2835,7 @@ impl AppState {
             state.plugin_manager.arm_boot_migration_barrier();
         }
         if wait_for_proxy_boot {
-            state.proxy_boot_ready.send_replace(ProxyBootPhase::Pending);
+            state.arm_proxy_boot_pending();
         }
         // Post-commit retry lane. Do not keep a stopped daemon or disabled
         // worker alive. A lost ACK remains pending across process restarts.
