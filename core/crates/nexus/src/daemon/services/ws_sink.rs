@@ -1318,7 +1318,8 @@ impl WsSink {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
-            return incoming.or_else(|| map.remove(&key));
+            let remembered = map.remove(&key);
+            return incoming.or(remembered);
         }
         if let Some(ref cid) = incoming {
             if map.len() >= 1_024 && !map.contains_key(&key) {
@@ -1406,12 +1407,18 @@ impl WsSink {
             match state {
                 crate::daemon::chat_history::TurnCompletionState::Completed => {
                     if let Some(ref nt) = native_turn_id {
-                        gateway.prune_proxy_backup_spool(&sid, nt);
+                        gateway.prune_proxy_backup_spool(&sid, &helper_id, nt);
                     }
                 }
                 crate::daemon::chat_history::TurnCompletionState::Open
                 | crate::daemon::chat_history::TurnCompletionState::Missing => {
-                    let write_err = gateway.flush_backup_spool_status(&sid).await;
+                    let write_err = gateway
+                        .flush_backup_spool_status(
+                            &sid,
+                            &helper_id,
+                            native_turn_id.as_deref().unwrap_or(""),
+                        )
+                        .await;
                     let reason = if state == crate::daemon::chat_history::TurnCompletionState::Open
                     {
                         "proxy_turn_left_open"

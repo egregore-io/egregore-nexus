@@ -681,9 +681,24 @@ impl GatewayStreamPublisher {
         created_at_ms: i64,
     ) -> Option<PathBuf> {
         let path = self.proxy_backup_spool_path(session_id)?;
+        let helper_id = data
+            .get("helperId")
+            .or_else(|| data.get("helper_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let turn_id = data
+            .get("turnId")
+            .or_else(|| data.get("turn_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let key = (session_id.0.clone(), helper_id.clone(), turn_id.clone());
         let line = match serde_json::to_string(&serde_json::json!({
             "sessionId": session_id.0,
-            "turnId": data.get("turnId").or_else(|| data.get("turn_id")),
+            "helperId": helper_id,
+            "turnId": if turn_id.is_empty() { Value::Null } else { Value::String(turn_id) },
             "clientMessageId": data.get("clientMessageId").or_else(|| data.get("client_message_id")),
             "kind": format!("{kind:?}"),
             "createdAtMs": created_at_ms,
@@ -699,45 +714,57 @@ impl GatewayStreamPublisher {
                     "failed serializing backup spool piece"
                 );
                 self.ensure_backup_spool_writer()
-                    .record_error(session_id.0.clone(), format!("serialize spool piece: {err}"));
+                    .record_error(key, format!("serialize spool piece: {err}"));
                 return None;
             }
         };
         self.ensure_backup_spool_writer()
-            .append(session_id.0.clone(), path.clone(), line);
+            .append(key, path.clone(), line);
         Some(path)
     }
 
     /// Flush pending FIFO spool operations and return the last write error recorded for
-    /// `session_id` (if any), so warnings never claim `'kept'` after a failed write.
-    pub(crate) async fn flush_backup_spool_status(&self, session_id: &SessionId) -> Option<String> {
+    /// `(session_id, helper_id, turn_id)` (if any), so warnings never claim `'kept'` after a
+    /// failed write or a closed writer.
+    pub(crate) async fn flush_backup_spool_status(
+        &self,
+        session_id: &SessionId,
+        helper_id: &str,
+        turn_id: &str,
+    ) -> Option<String> {
         let writer = self
             .backup_spool_writer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()?;
-        let sid = session_id.0.clone();
-        tokio::task::spawn_blocking(move || writer.flush_session_error(&sid))
+        let key = (
+            session_id.0.clone(),
+            helper_id.to_string(),
+            turn_id.to_string(),
+        );
+        tokio::task::spawn_blocking(move || writer.flush_turn_error(key))
             .await
-            .ok()
-            .flatten()
+            .unwrap_or_else(|e| Some(format!("backup spool flush panicked: {e}")))
     }
 
-    /// Prune backup spool entries ONLY for a turn positively confirmed `Completed` in PACT
-    /// (`finished IS NOT NULL AND incomplete = 0`), strictly ordered behind prior appends.
+    /// Prune backup spool entries ONLY for the exact `(session_id, helper_id, completed_turn_id)`
+    /// positively confirmed `Completed` in PACT (`finished IS NOT NULL AND incomplete = 0`),
+    /// strictly ordered behind prior appends.
     pub(crate) fn prune_proxy_backup_spool(
         &self,
         session_id: &SessionId,
+        helper_id: &str,
         completed_turn_id: &str,
     ) {
         let Some(path) = self.proxy_backup_spool_path(session_id) else {
             return;
         };
-        self.ensure_backup_spool_writer().prune(
+        let key = (
             session_id.0.clone(),
-            path,
+            helper_id.to_string(),
             completed_turn_id.to_string(),
         );
+        self.ensure_backup_spool_writer().prune(key, path);
     }
 
     /// Record a warning when a turn closed at the agent hook while staying open in PACT.
@@ -2095,19 +2122,20 @@ impl SubscriptionSet {
 
 const MAX_BACKUP_SPOOL_BYTES: u64 = 16 * 1024 * 1024;
 
+type BackupSpoolKey = (String, String, String);
+
 enum BackupSpoolCmd {
     Append {
-        session_id: String,
+        key: BackupSpoolKey,
         path: PathBuf,
         line: String,
     },
     Prune {
-        session_id: String,
+        key: BackupSpoolKey,
         path: PathBuf,
-        completed_turn_id: String,
     },
     Flush {
-        session_id: String,
+        key: BackupSpoolKey,
         reply: std::sync::mpsc::Sender<Option<String>>,
     },
 }
@@ -2115,13 +2143,13 @@ enum BackupSpoolCmd {
 #[derive(Clone)]
 struct BackupSpoolWriter {
     tx: std::sync::mpsc::Sender<BackupSpoolCmd>,
-    errors: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    errors: Arc<std::sync::Mutex<HashMap<BackupSpoolKey, String>>>,
 }
 
 impl BackupSpoolWriter {
     fn spawn() -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<BackupSpoolCmd>();
-        let errors: Arc<std::sync::Mutex<HashMap<String, String>>> =
+        let errors: Arc<std::sync::Mutex<HashMap<BackupSpoolKey, String>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let worker_errors = Arc::clone(&errors);
         let _ = std::thread::Builder::new()
@@ -2129,16 +2157,14 @@ impl BackupSpoolWriter {
             .spawn(move || {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
-                        BackupSpoolCmd::Append {
-                            session_id,
-                            path,
-                            line,
-                        } => {
+                        BackupSpoolCmd::Append { key, path, line } => {
                             if let Err(err) = append_backup_spool_line(&path, &line) {
                                 tracing::warn!(
                                     target: "nexus::pact_recorder",
                                     event = "pact.backup_spool_write_failed",
-                                    session_id = %session_id,
+                                    session_id = %key.0,
+                                    helper_id = %key.1,
+                                    turn_id = %key.2,
                                     path = %path.display(),
                                     %err,
                                     "failed writing backup piece to proxy backup spool"
@@ -2146,38 +2172,36 @@ impl BackupSpoolWriter {
                                 worker_errors
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .insert(session_id, err);
+                                    .insert(key, err);
                             }
                         }
-                        BackupSpoolCmd::Prune {
-                            session_id,
-                            path,
-                            completed_turn_id,
-                        } => {
+                        BackupSpoolCmd::Prune { key, path } => {
                             if let Err(err) =
-                                prune_backup_spool_file(&path, Some(&completed_turn_id))
+                                prune_backup_spool_file(&path, Some(&key.1), Some(&key.2))
                             {
                                 tracing::warn!(
                                     target: "nexus::pact_recorder",
                                     event = "pact.backup_spool_prune_failed",
-                                    session_id = %session_id,
-                                    turn_id = %completed_turn_id,
+                                    session_id = %key.0,
+                                    helper_id = %key.1,
+                                    turn_id = %key.2,
                                     path = %path.display(),
                                     %err,
                                     "failed pruning completed turn from proxy backup spool"
                                 );
                             } else {
+                                // Clear only the pruned turn's error — never another turn's failure.
                                 worker_errors
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&session_id);
+                                    .remove(&key);
                             }
                         }
-                        BackupSpoolCmd::Flush { session_id, reply } => {
+                        BackupSpoolCmd::Flush { key, reply } => {
                             let err = worker_errors
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .get(&session_id)
+                                .get(&key)
                                 .cloned();
                             let _ = reply.send(err);
                         }
@@ -2187,40 +2211,55 @@ impl BackupSpoolWriter {
         Self { tx, errors }
     }
 
-    fn append(&self, session_id: String, path: PathBuf, line: String) {
+    fn append(&self, key: BackupSpoolKey, path: PathBuf, line: String) {
         if let Err(err) = self.tx.send(BackupSpoolCmd::Append {
-            session_id: session_id.clone(),
+            key: key.clone(),
             path,
             line,
         }) {
-            self.record_error(session_id, format!("backup spool writer closed: {err}"));
+            self.record_error(key, format!("backup spool writer closed: {err}"));
         }
     }
 
-    fn prune(&self, session_id: String, path: PathBuf, completed_turn_id: String) {
-        let _ = self.tx.send(BackupSpoolCmd::Prune {
-            session_id,
+    fn prune(&self, key: BackupSpoolKey, path: PathBuf) {
+        if let Err(err) = self.tx.send(BackupSpoolCmd::Prune {
+            key: key.clone(),
             path,
-            completed_turn_id,
-        });
+        }) {
+            self.record_error(key, format!("backup spool writer closed: {err}"));
+        }
     }
 
-    fn record_error(&self, session_id: String, err: String) {
+    fn record_error(&self, key: BackupSpoolKey, err: String) {
         self.errors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id, err);
+            .insert(key, err);
     }
 
-    fn flush_session_error(&self, session_id: &str) -> Option<String> {
+    fn flush_turn_error(&self, key: BackupSpoolKey) -> Option<String> {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        self.tx
+        if self
+            .tx
             .send(BackupSpoolCmd::Flush {
-                session_id: session_id.to_string(),
+                key: key.clone(),
                 reply: reply_tx,
             })
-            .ok()?;
-        reply_rx.recv().ok().flatten()
+            .is_err()
+        {
+            return Some(
+                self.errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| "backup spool writer closed".to_string()),
+            );
+        }
+        match reply_rx.recv() {
+            Ok(err) => err,
+            Err(_) => Some("backup spool writer closed".to_string()),
+        }
     }
 }
 
@@ -2266,9 +2305,16 @@ fn append_backup_spool_line(path: &Path, line: &str) -> Result<(), String> {
     writeln!(file, "{line}").map_err(|e| format!("write spool line: {e}"))
 }
 
-fn prune_backup_spool_file(path: &Path, completed_turn_id: Option<&str>) -> Result<(), String> {
+fn prune_backup_spool_file(
+    path: &Path,
+    completed_helper_id: Option<&str>,
+    completed_turn_id: Option<&str>,
+) -> Result<(), String> {
     // Never delete the entire session file when no exact completed turn id is provided.
-    let Some(completed) = completed_turn_id.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(completed_turn) = completed_turn_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let Some(completed_helper) = completed_helper_id else {
         return Ok(());
     };
     let contents = match std::fs::read_to_string(path) {
@@ -2284,9 +2330,17 @@ fn prune_backup_spool_file(path: &Path, completed_turn_id: Option<&str>) -> Resu
                 return false;
             }
             let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                // Preserve unparseable/uncertain rows rather than silently dropping them.
                 return true;
             };
-            val.get("turnId").and_then(serde_json::Value::as_str) != Some(completed)
+            let Some(row_helper) = val.get("helperId").and_then(serde_json::Value::as_str) else {
+                // Preserve rows lacking explicit helperId ownership.
+                return true;
+            };
+            let Some(row_turn) = val.get("turnId").and_then(serde_json::Value::as_str) else {
+                return true;
+            };
+            !(row_helper == completed_helper && row_turn == completed_turn)
         })
         .collect();
     if kept.is_empty() {
@@ -2322,26 +2376,29 @@ mod backup_spool_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s_test.jsonl");
         let lines = [
-            json!({"sessionId": "s_test", "turnId": "t_done", "kind": "Text", "createdAtMs": 1, "data": {"text": "ok"}}),
-            json!({"sessionId": "s_test", "turnId": "t_done", "kind": "TurnEnd", "createdAtMs": 2, "data": {"turnId": "t_done"}}),
-            json!({"sessionId": "s_test", "turnId": "t_open", "kind": "Text", "createdAtMs": 3, "data": {"text": "still open"}}),
+            json!({"sessionId": "s_test", "helperId": "", "turnId": "t_done", "kind": "Text", "createdAtMs": 1, "data": {"text": "ok"}}),
+            json!({"sessionId": "s_test", "helperId": "", "turnId": "t_done", "kind": "TurnEnd", "createdAtMs": 2, "data": {"turnId": "t_done"}}),
+            json!({"sessionId": "s_test", "helperId": "", "turnId": "t_open", "kind": "Text", "createdAtMs": 3, "data": {"text": "still open"}}),
+            json!({"sessionId": "s_test", "helperId": "helper_1", "turnId": "t_done", "kind": "Text", "createdAtMs": 4, "data": {"text": "helper same id"}}),
         ];
         for v in &lines {
             append_backup_spool_line(&path, &serde_json::to_string(v).unwrap()).unwrap();
         }
 
         // Missing turnId MUST never delete the session spool file.
-        prune_backup_spool_file(&path, None).unwrap();
+        prune_backup_spool_file(&path, Some(""), None).unwrap();
         assert!(path.exists());
 
-        // Pruning only `t_done` keeps `t_open` intact.
-        prune_backup_spool_file(&path, Some("t_done")).unwrap();
+        // Pruning main `t_done` keeps main `t_open` AND helper_1's same-ID `t_done` intact.
+        prune_backup_spool_file(&path, Some(""), Some("t_done")).unwrap();
         let remaining = std::fs::read_to_string(&path).unwrap();
-        assert!(!remaining.contains("t_done"));
-        assert!(remaining.contains("t_open"));
+        assert!(remaining.contains("still open"));
+        assert!(remaining.contains("helper same id"));
+        assert!(!remaining.contains("\"ok\""));
 
-        // Pruning the last remaining turn removes the spool file completely.
-        prune_backup_spool_file(&path, Some("t_open")).unwrap();
+        // Pruning remaining exact tuples removes the spool file completely.
+        prune_backup_spool_file(&path, Some(""), Some("t_open")).unwrap();
+        prune_backup_spool_file(&path, Some("helper_1"), Some("t_done")).unwrap();
         assert!(!path.exists());
     }
 
@@ -2372,22 +2429,24 @@ mod backup_spool_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s_fifo.jsonl");
         let writer = super::BackupSpoolWriter::spawn();
+        let key_a = ("s_fifo".to_string(), "".to_string(), "t_a".to_string());
+        let key_b = ("s_fifo".to_string(), "".to_string(), "t_b".to_string());
         for seq in 0..20 {
             writer.append(
-                "s_fifo".into(),
+                key_a.clone(),
                 path.clone(),
-                serde_json::to_string(&json!({"turnId": "t_a", "seq": seq})).unwrap(),
+                serde_json::to_string(&json!({"helperId": "", "turnId": "t_a", "seq": seq})).unwrap(),
             );
         }
-        writer.prune("s_fifo".into(), path.clone(), "t_a".into());
+        writer.prune(key_a.clone(), path.clone());
         for seq in 0..20 {
             writer.append(
-                "s_fifo".into(),
+                key_b.clone(),
                 path.clone(),
-                serde_json::to_string(&json!({"turnId": "t_b", "seq": seq})).unwrap(),
+                serde_json::to_string(&json!({"helperId": "", "turnId": "t_b", "seq": seq})).unwrap(),
             );
         }
-        assert!(writer.flush_session_error("s_fifo").is_none());
+        assert!(writer.flush_turn_error(key_b).is_none());
         let contents = std::fs::read_to_string(&path).unwrap();
         let seqs: Vec<i64> = contents
             .lines()
@@ -2398,5 +2457,40 @@ mod backup_spool_tests {
             })
             .collect();
         assert_eq!(seqs, (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn prune_turn_a_does_not_clear_turn_b_write_error_and_closed_writer_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s_err.jsonl");
+        let writer = super::BackupSpoolWriter::spawn();
+        let key_a = ("s_err".to_string(), "".to_string(), "t_a".to_string());
+        let key_b = ("s_err".to_string(), "".to_string(), "t_b".to_string());
+        writer.append(
+            key_a.clone(),
+            path.clone(),
+            serde_json::to_string(&json!({"helperId": "", "turnId": "t_a", "seq": 1})).unwrap(),
+        );
+        // Oversized append for turn B fails at cap.
+        let oversized = "x".repeat(super::MAX_BACKUP_SPOOL_BYTES as usize + 1);
+        writer.append(key_b.clone(), path.clone(), oversized);
+        // Pruning turn A succeeds and MUST NOT clear turn B's recorded write error.
+        writer.prune(key_a, path);
+        let err = writer
+            .flush_turn_error(key_b.clone())
+            .expect("turn B write error must survive turn A prune");
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+
+        // Closed writer reports explicit failure rather than returning None.
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        drop(closed_rx);
+        let closed = super::BackupSpoolWriter {
+            tx: closed_tx,
+            errors: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        };
+        let closed_err = closed
+            .flush_turn_error(key_b)
+            .expect("closed writer must report failure");
+        assert!(closed_err.contains("closed"), "unexpected error: {closed_err}");
     }
 }
