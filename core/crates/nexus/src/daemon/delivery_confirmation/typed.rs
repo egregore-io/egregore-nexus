@@ -79,6 +79,9 @@ impl DeliveryConfirmationTracker {
     }
 
     fn push_typed(&self, session: &str, text: &str, ids: Vec<String>, begun: bool) -> Option<u64> {
+        if let Some(primary_id) = ids.first() {
+            self.note_delivered_prompt(session, primary_id, text);
+        }
         let digest = fingerprint(text)?;
         let serial = self
             .typed_serial

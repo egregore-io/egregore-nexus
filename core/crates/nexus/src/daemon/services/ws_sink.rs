@@ -942,6 +942,11 @@ pub struct WsSink {
     /// Per-`(sessionId, helperId)` async mutex serializing turn admission, piece numbering,
     /// recorder observation, stream append, and live fanout before presence effects.
     lane_locks: Arc<Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>>,
+    /// Per-turn single-owner decision (`turn_id -> true` when delegated to live proxy `"seen"`
+    /// feed, `false` when owned by native `"reported"` hooks), locked on `pieceSeq == 1` and
+    /// retired on `TurnEnd` so mid-turn feed reconnects/disconnects never split a turn across
+    /// two owners.
+    proxy_turn_decisions: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 impl WsSink {
@@ -966,6 +971,7 @@ impl WsSink {
             settled_listeners: Arc::new(Mutex::new(None)),
             turn_registry: Arc::new(Mutex::new(TurnLaneRegistry::default())),
             lane_locks: Arc::new(Mutex::new(HashMap::new())),
+            proxy_turn_decisions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1043,6 +1049,106 @@ impl WsSink {
         data: &serde_json::Value,
         created: i64,
     ) -> Destination {
+        if let Some(gateway) = &self.gateway_stream {
+            let turn_key = data
+                .get("turnId")
+                .or_else(|| data.get("turn_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|tid| format!("{}\0{}", sid.0, tid));
+            let existing_decision = turn_key.as_ref().and_then(|k| {
+                self.proxy_turn_decisions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(k)
+                    .copied()
+            });
+            let delegated_to_proxy = match existing_decision {
+                Some(decided) => decided,
+                None => {
+                    let mut decided = gateway.is_session_proxy_seen_owned(store, sid).await;
+                    if !decided && store.has_split_authority() {
+                        let helper_id = data
+                            .get("helperId")
+                            .or_else(|| data.get("helper_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let client_id = data
+                            .get("clientMessageId")
+                            .or_else(|| data.get("client_message_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let native_turn_id = data
+                            .get("turnId")
+                            .or_else(|| data.get("turn_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(cid) = client_id {
+                            if let Ok(Some(existing_turn_id)) =
+                                crate::daemon::chat_history::owner_turn_for_client_message(
+                                    store, &sid.0, helper_id, cid,
+                                )
+                                .await
+                            {
+                                if native_turn_id != Some(existing_turn_id.as_str()) {
+                                    decided = true;
+                                }
+                            }
+                        }
+                        if !decided && kind == nexus_contracts::AgentUpdateKind::ToolCall {
+                            let tool_id = data
+                                .get("toolCallId")
+                                .or_else(|| data.get("tool_call_id"))
+                                .or_else(|| data.get("id"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let Some(tid) = tool_id {
+                                if let Ok(Some(existing_turn_id)) =
+                                    crate::daemon::chat_history::owner_turn_for_tool_call(
+                                        store, &sid.0, helper_id, tid,
+                                    )
+                                    .await
+                                {
+                                    if native_turn_id != Some(existing_turn_id.as_str()) {
+                                        decided = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref k) = turn_key {
+                        let mut map = self
+                            .proxy_turn_decisions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if map.len() >= 1_024 && !map.contains_key(k) {
+                            map.clear();
+                        }
+                        map.insert(k.clone(), decided);
+                    }
+                    decided
+                }
+            };
+            if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
+                if let Some(ref k) = turn_key {
+                    self.proxy_turn_decisions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(k);
+                }
+            }
+            if delegated_to_proxy {
+                gateway
+                    .observe_agent_output_tools_only(store, sid, kind, data)
+                    .await;
+                return Destination::Pact;
+            }
+        }
         let mut destination = Destination::Pact;
         if store.has_split_authority()
             && (data.get("pieceSeq").is_some()
@@ -1102,6 +1208,38 @@ impl WsSink {
                     Destination::Incomplete
                 }
             };
+        }
+        if destination == Destination::AlreadyOwnedByPeer {
+            // Atomic cross-path claim lost to peer writer (e.g. proxy vs native race): pin this
+            // native turnId as delegated so remaining pieces of the duplicate turn are skipped too,
+            // and never forward a duplicate copy to PACT or emit a second receipt.
+            if let Some(turn_id) = data
+                .get("turnId")
+                .or_else(|| data.get("turn_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let k = format!("{}\0{}", sid.0, turn_id);
+                let mut map = self
+                    .proxy_turn_decisions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
+                    map.remove(&k);
+                } else {
+                    if map.len() >= 1_024 && !map.contains_key(&k) {
+                        map.clear();
+                    }
+                    map.insert(k, true);
+                }
+            }
+            if let Some(gateway) = &self.gateway_stream {
+                gateway
+                    .observe_agent_output_tools_only(store, sid, kind, data)
+                    .await;
+            }
+            return Destination::Pact;
         }
         if let Some(gateway) = &self.gateway_stream {
             gateway

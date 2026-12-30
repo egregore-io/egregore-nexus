@@ -1354,6 +1354,78 @@ fn load_configured_proxy_rate_limit(
     sanitize_proxy_rate_limit_value(existing_rate_limit)
 }
 
+fn provision_generic_recorder_feed(
+    nexus_home: &Path,
+    runtime_dir: &Path,
+    sup_dir: &Path,
+) -> Result<serde_json::Value, String> {
+    use super::recorder_feed::{RecorderFeedEndpoint, RECORDER_FEED_ENDPOINT_FILENAME};
+
+    ensure_dir_mode(runtime_dir, 0o700)?;
+    ensure_dir_mode(sup_dir, 0o700)?;
+    let token_path = sup_dir.join("recorder-feed.token");
+    let reuse_existing_token = std::fs::symlink_metadata(&token_path)
+        .ok()
+        .is_some_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() >= 32 && m.len() <= 256);
+    if !reuse_existing_token {
+        let mut raw = [0u8; 32];
+        crate::daemon::daemon_ipc::fill_csprng_bytes(&mut raw);
+        let token_hex = hex::encode(raw);
+        raw.fill(0);
+        write_file_atomic_mode(&token_path, token_hex.as_bytes(), 0o600)?;
+    }
+
+    #[cfg(unix)]
+    let (transport, address) = (
+        "unix".to_string(),
+        runtime_dir
+            .join("proxy-recorder-feed.sock")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    #[cfg(windows)]
+    let (transport, address) = {
+        let home_hash = sha256_hex(nexus_home.to_string_lossy().as_bytes());
+        (
+            "pipe".to_string(),
+            format!(r"\\.\pipe\nexus-proxy-recorder-feed-{}", &home_hash[..16]),
+        )
+    };
+    #[cfg(not(windows))]
+    let _ = nexus_home;
+
+    let endpoint = RecorderFeedEndpoint {
+        version: 1,
+        transport: transport.clone(),
+        address: address.clone(),
+        token_path: token_path.to_string_lossy().into_owned(),
+    };
+    let ep_bytes = serde_json::to_vec_pretty(&endpoint)
+        .map_err(|e| format!("serialize recorder feed endpoint: {e}"))?;
+    write_file_atomic_mode(
+        &runtime_dir.join(RECORDER_FEED_ENDPOINT_FILENAME),
+        &ep_bytes,
+        0o600,
+    )?;
+
+    let mut cfg = json!({
+        "transport": transport,
+        "address": address,
+        "tokenPath": token_path.to_string_lossy(),
+    });
+    if let Some(max_spool) = std::env::var("NEXUS_PROXY_RECORDER_SPOOL_MAX_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("maxSpoolBytes".to_string(), json!(max_spool));
+        }
+    }
+    Ok(cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_proxy_config_json(
     proxy_config_path: &Path,
     grant_id: &str,
@@ -1364,6 +1436,7 @@ fn write_proxy_config_json(
     daemon_endpoint_path: &Path,
     package_dir: &Path,
     rate_limit: Option<&serde_json::Value>,
+    recorder_feed: Option<&serde_json::Value>,
 ) -> Result<(), String> {
     let mut payload = json!({
         "pluginInterface": 1,
@@ -1378,6 +1451,11 @@ fn write_proxy_config_json(
     if let Some(rl) = rate_limit {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("rateLimit".to_string(), rl.clone());
+        }
+    }
+    if let Some(feed) = recorder_feed {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("recorderFeed".to_string(), feed.clone());
         }
     }
     let bytes = serde_json::to_vec_pretty(&payload)
@@ -1517,7 +1595,16 @@ pub async fn ensure_managed_proxy_provisioned_for(
         {
             let grant_state_dir = resolve_grant_state_dir(&state_dir, &active.grant_id, true);
             ensure_dir_mode(&grant_state_dir, 0o700)?;
-            // Refresh daemonEndpointPath inside proxy.json in case nexus_home changed layout.
+            let recorder_feed_cfg = if slot == ProxySlot::Generic {
+                Some(provision_generic_recorder_feed(
+                    &nexus_home,
+                    &runtime_dir,
+                    &sup_dir,
+                )?)
+            } else {
+                None
+            };
+            // Refresh daemonEndpointPath and recorderFeed inside proxy.json in case layout changed.
             write_proxy_config_json(
                 &proxy_config_path,
                 &active.grant_id,
@@ -1528,6 +1615,7 @@ pub async fn ensure_managed_proxy_provisioned_for(
                 &daemon_endpoint_path,
                 Path::new(&marker.staged_package_root),
                 configured_rate_limit.as_ref(),
+                recorder_feed_cfg.as_ref(),
             )?;
             let bin_entry =
                 join_proxy_package_rel_path(Path::new(&marker.staged_package_root), &bin_rel)
@@ -1656,6 +1744,15 @@ pub async fn ensure_managed_proxy_provisioned_for(
                         let grant_state_dir =
                             resolve_grant_state_dir(&state_dir, &active.grant_id, true);
                         ensure_dir_mode(&grant_state_dir, 0o700)?;
+                        let recorder_feed_cfg = if slot == ProxySlot::Generic {
+                            Some(provision_generic_recorder_feed(
+                                &nexus_home,
+                                &runtime_dir,
+                                &sup_dir,
+                            )?)
+                        } else {
+                            None
+                        };
                         write_proxy_config_json(
                             &proxy_config_path,
                             &active.grant_id,
@@ -1666,6 +1763,7 @@ pub async fn ensure_managed_proxy_provisioned_for(
                             &daemon_endpoint_path,
                             &stage_dir,
                             configured_rate_limit.as_ref(),
+                            recorder_feed_cfg.as_ref(),
                         )?;
                         let updated_marker = ManagedProxyMarker {
                             schema_version: 1,
@@ -1738,6 +1836,15 @@ pub async fn ensure_managed_proxy_provisioned_for(
 
     let grant_state_dir = resolve_grant_state_dir(&state_dir, &grant_id, false);
     ensure_dir_mode(&grant_state_dir, 0o700)?;
+    let recorder_feed_cfg = if slot == ProxySlot::Generic {
+        Some(provision_generic_recorder_feed(
+            &nexus_home,
+            &runtime_dir,
+            &sup_dir,
+        )?)
+    } else {
+        None
+    };
     write_proxy_config_json(
         &proxy_config_path,
         &grant_id,
@@ -1748,6 +1855,7 @@ pub async fn ensure_managed_proxy_provisioned_for(
         &daemon_endpoint_path,
         &stage_dir,
         configured_rate_limit.as_ref(),
+        recorder_feed_cfg.as_ref(),
     )?;
 
     let replace_id = active_grant.as_ref().map(|g| g.grant_id.as_str());
@@ -2599,6 +2707,46 @@ async fn run_supervisor_loop(
             drop(child_stdin);
             terminate_child_gracefully(&mut child, Duration::from_secs(2)).await;
             clear_managed_proxy_lease_if_pid(state.nexus_home_path(), slot, child_pid);
+            // Compatibility fallback: older generic proxy builds (both JS and pre-feed Rust
+            // binaries that report only a generic startup error such as `UNAVAILABLE`) reject
+            // unknown `"recorderFeed"` config keys on startup. Whenever initial startup with
+            // `"recorderFeed"` in `proxy.json` fails, strip `"recorderFeed"` and remove the stale
+            // feed endpoint descriptor once so the proxy starts cleanly and native `"reported"`
+            // hooks remain the single PACT owner until a feed-capable proxy is installed.
+            if slot == ProxySlot::Generic {
+                if let Ok(raw) = std::fs::read_to_string(&provisioned.proxy_config_path) {
+                    if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(obj) = doc.as_object_mut() {
+                            if obj.remove("recorderFeed").is_some() {
+                                if let Ok(updated) = serde_json::to_vec_pretty(&doc) {
+                                    let _ = std::fs::write(&provisioned.proxy_config_path, updated);
+                                }
+                                let _ = std::fs::remove_file(
+                                    state
+                                        .nexus_home_path()
+                                        .join("runtime")
+                                        .join(super::recorder_feed::RECORDER_FEED_ENDPOINT_FILENAME),
+                                );
+                                tracing::warn!(
+                                    target: "nexus::proxy",
+                                    event = "proxy.supervisor.recorder_feed_unsupported",
+                                    proxy_slot = slot.as_str(),
+                                    startup_error = %detail,
+                                    "installed generic proxy failed startup with recorderFeed config; retrying without recorderFeed so native hooks stay authoritative"
+                                );
+                                state.core_events.publish_recording_fallback_notice(
+                                    "system",
+                                    "proxy_recorder_feed_unsupported",
+                                    "Installed proxy does not support the recorder feed; recording continues from harness hooks (\"reported\").",
+                                    nexus_common::now(),
+                                );
+                                is_restart = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(tx) = initial_ready_tx.take() {
                 // SAFE-IGNORE: caller may have dropped wait_initial_ready receiver after timeout.
                 let _ = tx.send(Err(detail));
@@ -3430,6 +3578,7 @@ mod proxy_supervisor_tests {
             &endpoint_path,
             &pkg_dir,
             Some(&preserved),
+            None,
         )
         .expect("write_proxy_config_json");
         let written: serde_json::Value =

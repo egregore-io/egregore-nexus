@@ -82,11 +82,20 @@ pub(super) async fn resume(
     }))
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Destination {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Destination {
     Pact,
     Plain,
+    /// Turn was durably committed to local plain SQLite (`chat_plain_pieces`) with `incomplete=1`
+    /// (for example truncated upstream response or dropped flag). Terminal for spool ACK, never
+    /// certified as complete.
+    PlainIncomplete,
+    /// Write failed / could not be durably committed (caller must withhold ACK and retry).
     Incomplete,
+    /// Another durable turn (`turn_id`) already owns this `clientMessageId` or model `toolCallId`
+    /// inside the serialized SQLite write transaction (atomic cross-path dedup between native and
+    /// proxy writers). Caller must skip emitting to PACT/plain and skip duplicate receipts.
+    AlreadyOwnedByPeer,
 }
 
 fn tool_id(data: &Value) -> Option<&str> {
@@ -111,8 +120,106 @@ pub(super) async fn sealed_tool(
     row.map(|r| r.get::<String>(0).map_err(error)).transpose()
 }
 
+/// Consult durable turn ownership for `(session_id, helper_id, client_message_id)` across both
+/// native (`"reported"`) and proxy (`"seen"`) paths so disconnect/reconnect replays never
+/// double-record the same prompt under a second `turn_id`.
+pub(crate) async fn owner_turn_for_client_message(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    client_message_id: &str,
+) -> Result<Option<String>, NexusError> {
+    let cid = client_message_id.trim();
+    if cid.is_empty() {
+        return Ok(None);
+    }
+    let row = store
+        .identity_conn()
+        .query(
+            "SELECT t.turn_id FROM chat_turn_owners t
+             WHERE t.session_id = ?1 AND t.helper_id = ?2
+               AND (
+                 t.client = ?3
+                 OR EXISTS (
+                   SELECT 1 FROM chat_prompt_links l
+                   WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?3
+                 )
+               )
+             ORDER BY t.position DESC LIMIT 1",
+            params![session_id, helper_id, cid],
+        )
+        .await
+        .map_err(error)?
+        .next()
+        .await
+        .map_err(error)?;
+    row.map(|r| r.get::<String>(0).map_err(error)).transpose()
+}
+
+/// Consult durable turn ownership for a model-native `tool_call_id` across both native
+/// (`"reported"`) and proxy (`"seen"`) paths so fallback hooks cannot double what the proxy
+/// already wrote (and vice versa).
+pub(crate) async fn owner_turn_for_tool_call(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    tool_call_id: &str,
+) -> Result<Option<String>, NexusError> {
+    let tid = tool_call_id.trim();
+    if tid.is_empty() {
+        return Ok(None);
+    }
+    let row = store
+        .identity_conn()
+        .query(
+            "SELECT t.turn_id FROM chat_tool_owners o
+             JOIN chat_turn_owners t ON t.position = o.turn_position
+             WHERE o.session_id = ?1 AND o.helper_id = ?2 AND o.tool_id = ?3
+             ORDER BY t.position DESC LIMIT 1",
+            params![session_id, helper_id, tid],
+        )
+        .await
+        .map_err(error)?
+        .next()
+        .await
+        .map_err(error)?;
+    row.map(|r| r.get::<String>(0).map_err(error)).transpose()
+}
+
+/// Look up the `clientMessageId` already durably bound to an exact `(session_id, helper_id,
+/// turn_id)` row so replaying the same proxy spool after restarts or thousands of exchanges
+/// reproduces byte-identical payloads for PACT per-record idempotency.
+pub(crate) async fn client_message_for_turn(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    turn_id: &str,
+) -> Result<Option<String>, NexusError> {
+    let tid = turn_id.trim();
+    if tid.is_empty() {
+        return Ok(None);
+    }
+    let row = store
+        .identity_conn()
+        .query(
+            "SELECT client FROM chat_turn_owners
+             WHERE session_id = ?1 AND helper_id = ?2 AND turn_id = ?3
+             LIMIT 1",
+            params![session_id, helper_id, tid],
+        )
+        .await
+        .map_err(error)?
+        .next()
+        .await
+        .map_err(error)?;
+    Ok(row
+        .and_then(|r| r.get::<Option<String>>(0).ok().flatten())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
 /// Called under the lane lock, before offering any piece to the recorder.
-pub(super) async fn record(
+pub async fn record(
     store: &Store,
     session: &SessionId,
     kind: AgentUpdateKind,
@@ -159,13 +266,63 @@ pub(super) async fn record(
         } else {
             0i64
         };
+        let client_id = data["clientMessageId"]
+            .as_str()
+            .or_else(|| data["client_message_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // Atomic cross-path ownership check inside the serialized SQLite write transaction:
+        // if a different `turn_id` already claimed this `clientMessageId` or model `toolCallId`
+        // (e.g., native vs proxy racing on reconnect), refuse to mint a second turn row.
+        if let Some(cid) = client_id {
+            let peer = txn
+                .query(
+                    "SELECT t.turn_id FROM chat_turn_owners t
+                     WHERE t.session_id = ?1 AND t.helper_id = ?2 AND t.turn_id != ?3
+                       AND (
+                         t.client = ?4
+                         OR EXISTS (
+                           SELECT 1 FROM chat_prompt_links l
+                           WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?4
+                         )
+                       )
+                     LIMIT 1",
+                    params![sid, helper, turn, cid],
+                )
+                .await?
+                .next()
+                .await
+                .map_err(error)?;
+            if peer.is_some() {
+                return Ok(AlreadyOwnedByPeer);
+            }
+        }
+        if kind == AgentUpdateKind::ToolCall {
+            if let Some(tid) = tool_id(data) {
+                let peer = txn
+                    .query(
+                        "SELECT t.turn_id FROM chat_tool_owners o
+                         JOIN chat_turn_owners t ON t.position = o.turn_position
+                         WHERE o.session_id = ?1 AND o.helper_id = ?2 AND o.tool_id = ?3 AND t.turn_id != ?4
+                         LIMIT 1",
+                        params![sid, helper, tid, turn],
+                    )
+                    .await?
+                    .next()
+                    .await
+                    .map_err(error)?;
+                if peer.is_some() {
+                    return Ok(AlreadyOwnedByPeer);
+                }
+            }
+        }
         txn.execute("INSERT INTO chat_turn_owners(session_id,helper_id,turn_id,owner,segment,producer,client,started,incomplete)
           VALUES(?1,?2,?3,?4,COALESCE((SELECT CASE WHEN owner=?4 THEN segment END
           FROM chat_turn_owners WHERE session_id=?1 ORDER BY position DESC LIMIT 1),?3),?5,?6,?7,?8)
           ON CONFLICT(session_id,helper_id,turn_id) DO NOTHING",
-          params![sid,helper,turn,owner,data["producerTurnId"].as_str(),data["clientMessageId"].as_str(),created,initial_incomplete]).await?;
+          params![sid,helper,turn,owner,data["producerTurnId"].as_str(),client_id,created,initial_incomplete]).await?;
     }
-    let row = txn
+    let Some(row) = txn
         .query(
             "SELECT position,owner,finished,incomplete FROM chat_turn_owners
         WHERE session_id=? AND helper_id=? AND turn_id=?",
@@ -175,7 +332,38 @@ pub(super) async fn record(
         .next()
         .await
         .map_err(error)?
-        .ok_or_else(|| error("missing turn owner"))?;
+    else {
+        // Subsequent pieces of a turn whose `seq == 1` was atomically rejected as
+        // `AlreadyOwnedByPeer` have no owner row; check whether a peer turn owns this turn's
+        // client/tool identity or treat missing owner on seq > 1 safely.
+        if let Some(cid) = data["clientMessageId"]
+            .as_str()
+            .or_else(|| data["client_message_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if txn
+                .query(
+                    "SELECT 1 FROM chat_turn_owners t
+                     WHERE t.session_id = ?1 AND t.helper_id = ?2 AND t.turn_id != ?3
+                       AND (t.client = ?4 OR EXISTS (
+                         SELECT 1 FROM chat_prompt_links l
+                         WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?4
+                       ))
+                     LIMIT 1",
+                    params![sid, helper, turn, cid],
+                )
+                .await?
+                .next()
+                .await
+                .map_err(error)?
+                .is_some()
+            {
+                return Ok(AlreadyOwnedByPeer);
+            }
+        }
+        return Err(error("missing turn owner"));
+    };
     let pos = row.get::<i64>(0).map_err(error)?;
     let local = row.get::<String>(1).map_err(error)? == "sqlite";
     if !late && kind == AgentUpdateKind::ToolCall {
@@ -221,39 +409,67 @@ pub(super) async fn record(
     if late && local {
         txn.execute("INSERT INTO chat_plain_pieces SELECT ?1,COALESCE(MAX(seq),0)+1,?2,?3,?4 FROM chat_plain_pieces WHERE turn_position=?1",
             params![pos,serde_json::to_value(kind).map_err(error)?.as_str().unwrap_or_default(),data.to_string(),created]).await?;
-    } else if !late && row.get::<Option<i64>>(2).map_err(error)?.is_none() {
+    } else if !late {
+        let already_finished = row.get::<Option<i64>>(2).map_err(error)?.is_some();
         if local {
-            if kind == AgentUpdateKind::TurnEnd {
-                let prior = txn
-                    .query(
-                        "SELECT COUNT(*) FROM chat_plain_pieces WHERE turn_position=?",
-                        params![pos],
+            let name = serde_json::to_value(kind).map_err(error)?;
+            let kind_str = name.as_str().ok_or_else(|| error("invalid kind"))?;
+            let data_str = data.to_string();
+            let existing = txn
+                .query(
+                    "SELECT kind, data FROM chat_plain_pieces WHERE turn_position=?1 AND seq=?2",
+                    params![pos, seq],
+                )
+                .await?
+                .next()
+                .await
+                .map_err(error)?;
+            let is_identical_replay = if let Some(ex_row) = existing {
+                let ex_kind: String = ex_row.get(0).map_err(error)?;
+                let ex_data: String = ex_row.get(1).map_err(error)?;
+                if ex_kind != kind_str || ex_data != data_str {
+                    return Err(error("conflicting replay piece at existing plain seq"));
+                }
+                true
+            } else {
+                false
+            };
+
+            if !already_finished {
+                if kind == AgentUpdateKind::TurnEnd && !incomplete {
+                    let prior = txn
+                        .query(
+                            "SELECT COUNT(*) FROM chat_plain_pieces WHERE turn_position=?",
+                            params![pos],
+                        )
+                        .await?
+                        .next()
+                        .await
+                        .map_err(error)?
+                        .ok_or_else(|| error("missing pieces"))?
+                        .get::<i64>(0)
+                        .map_err(error)?;
+                    let expected_prior = if is_identical_replay { seq } else { seq - 1 };
+                    if prior != expected_prior || data["pieceCount"].as_i64() != Some(seq) {
+                        return Err(error("cannot finalize incomplete plain turn"));
+                    }
+                }
+                if !is_identical_replay {
+                    txn.execute(
+                        "INSERT INTO chat_plain_pieces VALUES(?,?,?,?,?)",
+                        params![pos, seq, kind_str, data_str, created],
                     )
-                    .await?
-                    .next()
-                    .await
-                    .map_err(error)?
-                    .ok_or_else(|| error("missing pieces"))?
-                    .get::<i64>(0)
-                    .map_err(error)?;
-                if prior + 1 != seq || data["pieceCount"].as_i64() != Some(seq) {
-                    return Err(error("cannot finalize incomplete plain turn"));
+                    .await?;
+                }
+                if kind == AgentUpdateKind::TurnEnd {
+                    txn.execute(
+                        "UPDATE chat_turn_owners SET finished=? WHERE position=?",
+                        params![created, pos],
+                    )
+                    .await?;
                 }
             }
-            let name = serde_json::to_value(kind).map_err(error)?;
-            txn.execute(
-                "INSERT INTO chat_plain_pieces VALUES(?,?,?,?,?)",
-                params![
-                    pos,
-                    seq,
-                    name.as_str().ok_or_else(|| error("invalid kind"))?,
-                    data.to_string(),
-                    created
-                ],
-            )
-            .await?;
-        }
-        if kind == AgentUpdateKind::TurnEnd {
+        } else if !already_finished && kind == AgentUpdateKind::TurnEnd {
             txn.execute(
                 "UPDATE chat_turn_owners SET finished=? WHERE position=?",
                 params![created, pos],
@@ -265,7 +481,7 @@ pub(super) async fn record(
     Ok(if !local {
         Pact
     } else if incomplete {
-        Incomplete
+        PlainIncomplete
     } else {
         Plain
     })

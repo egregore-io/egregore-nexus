@@ -1009,6 +1009,13 @@ impl AppState {
             .copied()
     }
 
+    /// Shared handle to the live session-to-proxy-slot table for single-owner recording checks.
+    pub fn session_proxy_slots_handle(
+        &self,
+    ) -> Arc<Mutex<HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>>> {
+        self.session_proxy_slots.clone()
+    }
+
     /// Assemble `AppState` from pre-built port `Arc`s and the shared store + sink. The
     /// [`AppState::wire`] helper builds the concrete services in dependency order; this constructor
     /// is the low-level seam tests use to inject mock ports.

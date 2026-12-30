@@ -412,16 +412,15 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
             caller = caller.with_resolved_model(s.model.as_deref());
         }
 
-        let matched_prompt = req_summary
-            .as_ref()
-            .and_then(|s| s.last_user_sha256.as_deref())
-            .and_then(|hash| {
-                exchange
-                    .prompt_refs
-                    .iter()
-                    .find(|r| r.text_sha256 == hash)
-                    .cloned()
-            });
+        let matched_prompt = nexus_harness_core::wire::match_prompt_origin_ref(
+            &exchange.prompt_refs,
+            req_summary
+                .as_ref()
+                .map_or(&[][..], |s| s.user_message_digests.as_slice()),
+            req_summary.as_ref().and_then(|s| s.last_user_sha256.as_deref()),
+            &caller,
+            state,
+        );
 
         let classification = classify_claude_exchange(
             exchange,
@@ -824,6 +823,14 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
                             obj.insert("pieceSeq".into(), json!(state.next_turn_piece_seq()));
                         }
                     }
+                    if !http_error && !saw_error_event {
+                        if let Some(cid) = state.active_turn_client_message_id.clone() {
+                            state.consume_client_message_id(&cid);
+                        }
+                        if let Some(ref s) = req_summary {
+                            state.record_observed_user_digests(&s.user_message_digests);
+                        }
+                    }
                     state.main_awaiting_tool_result = true;
                 } else if let Some(ref tid) = turn_id {
                     for piece in &mut recorder_pieces {
@@ -836,6 +843,9 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
                     attach_exchange_fields(&mut obj, tid, exchange);
                     obj.insert("pieceSeq".into(), json!(end_seq));
                     obj.insert("pieceCount".into(), json!(end_seq));
+                    if let Some(ref cid) = state.active_turn_client_message_id {
+                        obj.insert("clientMessageId".into(), json!(cid));
+                    }
                     if let Some(ref sr) = parsed.stop_reason {
                         obj.insert("stopReason".into(), json!(sr));
                     }
@@ -846,6 +856,14 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
                         kind: AgentUpdateKind::TurnEnd,
                         data: Value::Object(obj),
                     });
+                    if !http_error && !saw_error_event {
+                        if let Some(cid) = state.active_turn_client_message_id.clone() {
+                            state.consume_client_message_id(&cid);
+                        }
+                        if let Some(ref s) = req_summary {
+                            state.record_observed_user_digests(&s.user_message_digests);
+                        }
+                    }
                     state.finish_active_turn();
                 }
             }
@@ -1919,5 +1937,194 @@ mod tests {
         assert_eq!(linked.classification_reason, "matched_nexus_prompt");
         assert_eq!(linked.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
         assert_eq!(linked.recorder_pieces[0].data["clientMessageId"], "cm_tl_1");
+    }
+
+    #[test]
+    fn equal_text_prompts_certify_a_then_b_and_failed_upstream_send_does_not_consume_ref() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let same_hash = prompt_text_sha256("continue");
+        let ref_a = PromptOriginRef {
+            client_message_id: "cm_equal_a".into(),
+            text_sha256: same_hash.clone(),
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+        let ref_b = PromptOriginRef {
+            client_message_id: "cm_equal_b".into(),
+            text_sha256: same_hash,
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+        let req = make_messages_req(
+            "You are Claude Code.",
+            json!([{ "role": "user", "content": "continue" }]),
+            json!([{ "name": "Bash", "input_schema": {} }]),
+            4096,
+            true,
+        );
+        let ok_resp = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_eq\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        // 1. Failed upstream HTTP 500 for prompt A must NOT consume cm_equal_a.
+        let out_err = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-eq-err".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(500),
+                request_body: req.clone(),
+                response_chunks: vec![b"{\"error\":{\"type\":\"api_error\"}}".to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![ref_a.clone()],
+                occurred_at_ms: 1_798_600_020_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert!(out_err.incomplete);
+        assert!(!state.is_client_message_consumed("cm_equal_a"));
+
+        // 2. Successful retry for prompt A consumes and certifies cm_equal_a.
+        let out_a = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-eq-a".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req.clone(),
+                response_chunks: vec![ok_resp.as_bytes().to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![ref_a.clone()],
+                occurred_at_ms: 1_798_600_021_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(out_a.recorder_pieces[0].data["clientMessageId"], "cm_equal_a");
+        assert_eq!(
+            out_a.recorder_pieces.last().unwrap().data["clientMessageId"],
+            "cm_equal_a"
+        );
+        assert!(state.is_client_message_consumed("cm_equal_a"));
+
+        // 3. Historical replay of the exact same single-user request while B is pending MUST NOT
+        //    match or consume B (only newly introduced user prompt occurrences count).
+        let out_hist = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-eq-hist".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req.clone(),
+                response_chunks: vec![ok_resp.as_bytes().to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![ref_a.clone(), ref_b.clone()],
+                occurred_at_ms: 1_798_600_021_500,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert!(out_hist.matched_prompt.is_none());
+        assert!(!state.is_client_message_consumed("cm_equal_b"));
+
+        // 4. Explicit consumed A or explicit missing ID while B is pending MUST NOT fall through
+        //    to same-text B even on a newly appended user message.
+        let req2 = make_messages_req(
+            "You are Claude Code.",
+            json!([
+                { "role": "user", "content": "continue" },
+                { "role": "assistant", "content": "ok" },
+                { "role": "user", "content": "continue" }
+            ]),
+            json!([{ "name": "Bash", "input_schema": {} }]),
+            4096,
+            true,
+        );
+        let mut caller_explicit_a = claude_caller();
+        caller_explicit_a
+            .labels
+            .insert("clientMessageId".into(), "cm_equal_a".into());
+        let mut probe_state_a = state.clone();
+        let out_exp_a = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-eq-exp-a".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req2.clone(),
+                response_chunks: vec![ok_resp.as_bytes().to_vec()],
+                caller: caller_explicit_a,
+                prompt_refs: vec![ref_a.clone(), ref_b.clone()],
+                occurred_at_ms: 1_798_600_021_700,
+                ..Default::default()
+            },
+            &mut probe_state_a,
+        );
+        assert!(out_exp_a.matched_prompt.is_none());
+        assert!(!probe_state_a.is_client_message_consumed("cm_equal_b"));
+
+        let mut caller_explicit_missing = claude_caller();
+        caller_explicit_missing
+            .labels
+            .insert("clientMessageId".into(), "cm_missing".into());
+        let mut probe_state_missing = state.clone();
+        let out_exp_missing = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-eq-exp-missing".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req2.clone(),
+                response_chunks: vec![ok_resp.as_bytes().to_vec()],
+                caller: caller_explicit_missing,
+                prompt_refs: vec![ref_a.clone(), ref_b.clone()],
+                occurred_at_ms: 1_798_600_021_800,
+                ..Default::default()
+            },
+            &mut probe_state_missing,
+        );
+        assert!(out_exp_missing.matched_prompt.is_none());
+        assert!(!probe_state_missing.is_client_message_consumed("cm_equal_b"));
+
+        // 5. Subsequent newly introduced equal-text prompt B (with oldest-first refs [A, B]) must
+        //    certify cm_equal_b.
+        let out_b = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-eq-b".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req2,
+                response_chunks: vec![ok_resp.as_bytes().to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![ref_a, ref_b],
+                occurred_at_ms: 1_798_600_022_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(out_b.recorder_pieces[0].data["clientMessageId"], "cm_equal_b");
+        assert_eq!(
+            out_b.recorder_pieces.last().unwrap().data["clientMessageId"],
+            "cm_equal_b"
+        );
+        assert!(state.is_client_message_consumed("cm_equal_b"));
     }
 }

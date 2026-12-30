@@ -83,6 +83,7 @@ pub struct OpenAiRequestSummary {
     pub model: Option<String>,
     pub stream: Option<bool>,
     pub tool_count: usize,
+    pub user_message_digests: Vec<String>,
     pub last_user_text: Option<String>,
     pub last_user_sha256: Option<String>,
     pub trailing_tool_results: Vec<OpenAiToolResult>,
@@ -140,7 +141,9 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
         match input {
             Value::String(s) => {
                 if !s.trim().is_empty() {
-                    summary.last_user_sha256 = Some(prompt_text_sha256(s));
+                    let digest = prompt_text_sha256(s);
+                    summary.user_message_digests.push(digest.clone());
+                    summary.last_user_sha256 = Some(digest);
                     summary.last_user_text = Some(s.clone());
                 }
             }
@@ -169,12 +172,13 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
                 }
                 summary.trailing_tool_results.reverse();
 
-                for item in items.iter().rev() {
+                for item in items {
                     if let Some(s) = item.as_str() {
                         if !s.trim().is_empty() {
-                            summary.last_user_sha256 = Some(prompt_text_sha256(s));
+                            let digest = prompt_text_sha256(s);
+                            summary.user_message_digests.push(digest.clone());
+                            summary.last_user_sha256 = Some(digest);
                             summary.last_user_text = Some(s.to_string());
-                            break;
                         }
                     } else if let Some(m) = item.as_object() {
                         let role = m.get("role").and_then(Value::as_str);
@@ -182,9 +186,10 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
                         if role == Some("user") && itype != Some("function_call_output") {
                             let text = m.get("content").map(content_to_text).unwrap_or_default();
                             if !text.trim().is_empty() {
-                                summary.last_user_sha256 = Some(prompt_text_sha256(&text));
+                                let digest = prompt_text_sha256(&text);
+                                summary.user_message_digests.push(digest.clone());
+                                summary.last_user_sha256 = Some(digest);
                                 summary.last_user_text = Some(text);
-                                break;
                             }
                         }
                     }
@@ -221,16 +226,17 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
         }
         summary.trailing_tool_results.reverse();
 
-        for item in messages.iter().rev() {
+        for item in messages {
             let Some(m) = item.as_object() else {
                 continue;
             };
             if m.get("role").and_then(Value::as_str) == Some("user") {
                 let text = m.get("content").map(content_to_text).unwrap_or_default();
                 if !text.trim().is_empty() {
-                    summary.last_user_sha256 = Some(prompt_text_sha256(&text));
+                    let digest = prompt_text_sha256(&text);
+                    summary.user_message_digests.push(digest.clone());
+                    summary.last_user_sha256 = Some(digest);
                     summary.last_user_text = Some(text);
-                    break;
                 }
             }
         }

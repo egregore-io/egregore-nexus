@@ -303,6 +303,16 @@ fn evict_unpinned_watermarks(
 }
 
 #[derive(Clone)]
+struct ProxySeenOwnership {
+    session_proxy_slots: Arc<
+        std::sync::Mutex<HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>>,
+    >,
+    adapted_programs: Arc<std::collections::HashSet<String>>,
+    feed_ready: Arc<std::sync::atomic::AtomicBool>,
+    session_program_cache: Arc<std::sync::Mutex<HashMap<SessionId, String>>>,
+}
+
+#[derive(Clone)]
 pub struct GatewayStreamPublisher {
     tx: broadcast::Sender<GatewayStreamFrame>,
     /// Highest `stream_event_id` published per session, updated atomically with `tx.send` so
@@ -320,6 +330,7 @@ pub struct GatewayStreamPublisher {
     agent_hook: GatewayAgentHook,
     daemon_pact_feeder:
         Arc<std::sync::Mutex<Option<crate::daemon::pact_recorder::PactRecorderFeeder>>>,
+    proxy_seen_ownership: Arc<std::sync::Mutex<Option<ProxySeenOwnership>>>,
     core_events: Arc<std::sync::Mutex<Option<Arc<crate::daemon::core_events::CoreEventHub>>>>,
     /// Wakes the durable state republisher after the Gateway accepts a loss boundary (T-1004).
     state_resync: Arc<tokio::sync::Notify>,
@@ -396,6 +407,7 @@ impl GatewayStreamPublisher {
             hook_bridge: crate::daemon::gateway_hook_bridge::GatewayHookBridge::default(),
             agent_hook: GatewayAgentHook::default(),
             daemon_pact_feeder: Arc::new(std::sync::Mutex::new(None)),
+            proxy_seen_ownership: Arc::new(std::sync::Mutex::new(None)),
             core_events: Arc::new(std::sync::Mutex::new(None)),
             state_resync: Arc::new(tokio::sync::Notify::new()),
         }
@@ -467,6 +479,147 @@ impl GatewayStreamPublisher {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Register the live session proxy-slot table and set of programs that have a built-in
+    /// model-exchange adapter on the proxy recorder feed. Sessions routed through
+    /// `ProxySlot::Generic` for an adapted program use `"seen"` proxy traffic as their single
+    /// PACT owner so native hooks never double-write the same turn.
+    pub fn attach_proxy_seen_ownership(
+        &self,
+        session_proxy_slots: Arc<
+            std::sync::Mutex<
+                HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>,
+            >,
+        >,
+        adapted_programs: impl IntoIterator<Item = String>,
+        feed_ready: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let programs: std::collections::HashSet<String> = adapted_programs
+            .into_iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        *self
+            .proxy_seen_ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ProxySeenOwnership {
+            session_proxy_slots,
+            adapted_programs: Arc::new(programs),
+            feed_ready,
+            session_program_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        });
+    }
+
+    /// True when `session_id` is currently recorded directly from `ProxySlot::Generic` via a
+    /// live, authenticated recorder-feed connection and a registered model-exchange adapter
+    /// (single-owner `"seen"` path). Returns `false` whenever the proxy feed is unavailable,
+    /// disconnected, or incompatible so native `"reported"` hooks take over without loss.
+    pub(crate) async fn is_session_proxy_seen_owned(
+        &self,
+        store: &Store,
+        session_id: &SessionId,
+    ) -> bool {
+        if !self.has_daemon_pact_recorder() {
+            return false;
+        }
+        let Some(ownership) = self
+            .proxy_seen_ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        if !ownership
+            .feed_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        let is_generic_slot = ownership
+            .session_proxy_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .copied()
+            == Some(crate::daemon::proxy_control::lifecycle::ProxySlot::Generic);
+        if !is_generic_slot {
+            ownership
+                .session_program_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(session_id);
+            return false;
+        }
+        let cached = ownership
+            .session_program_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .cloned();
+        let program = if let Some(p) = cached {
+            p
+        } else {
+            let resolved = match nexus_store::repos::sessions::Sessions::new(store)
+                .find_by_session_id(session_id)
+                .await
+            {
+                Ok(Some(sess)) => {
+                    if let Some(p) = sess
+                        .agent
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(p.to_ascii_lowercase())
+                    } else if let Some(aid) = sess.agent_id.as_deref() {
+                        match nexus_store::repos::agents::Agents::new(store)
+                            .find_by_id(aid)
+                            .await
+                        {
+                            Ok(Some(agent)) => agent
+                                .default_harness
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_ascii_lowercase),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some(p) = resolved else {
+                return false;
+            };
+            let mut cache = ownership
+                .session_program_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 512 && !cache.contains_key(session_id) {
+                cache.clear();
+            }
+            cache.insert(session_id.clone(), p.clone());
+            p
+        };
+        ownership.adapted_programs.contains(&program)
+    }
+
+    /// Forward native hook output exclusively to genuine read-only tool observers without feeding
+    /// `PactRecorderFeeder` (used when the proxy `"seen"` feed owns PACT recording for `session_id`).
+    pub(crate) async fn observe_agent_output_tools_only(
+        &self,
+        store: &Store,
+        session_id: &SessionId,
+        kind: AgentUpdateKind,
+        data: &Value,
+    ) {
+        self.agent_hook
+            .observe(store, session_id, kind, data, true)
+            .await;
     }
 
     pub(crate) fn has_agent_hook_owner(&self) -> bool {

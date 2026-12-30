@@ -416,9 +416,114 @@ pub struct AdapterLaneState {
     pub saw_recent_compaction: bool,
     pub next_event_number: u64,
     pub next_turn_ordinal: u64,
+    /// Ordered ring of `clientMessageId`s already consumed by non-error primary turns on this lane.
+    #[serde(default)]
+    pub consumed_client_message_ids: Vec<String>,
+    /// Total user-message count observed in the last committed primary request on this lane.
+    #[serde(default)]
+    pub last_observed_user_count: usize,
+    /// Ordered tail of user-message SHA-256 digests from the last committed primary request so
+    /// historical replays without a newly introduced user prompt never consume pending same-text refs.
+    #[serde(default)]
+    pub last_observed_user_tail: Vec<String>,
 }
 
+const MAX_CONSUMED_CLIENT_MESSAGE_IDS: usize = 512;
+const MAX_OBSERVED_USER_TAIL: usize = 128;
+
 impl AdapterLaneState {
+    /// True when this lane currently holds an open multi-exchange turn (must not be evicted ahead
+    /// of idle lanes).
+    pub fn has_active_turn(&self) -> bool {
+        self.active_turn_id.is_some()
+            || !self.pending_tool_call_ids.is_empty()
+            || self.main_awaiting_tool_result
+    }
+
+    /// True if `client_message_id` has already been consumed by a prior non-error turn on this lane.
+    pub fn is_client_message_consumed(&self, client_message_id: &str) -> bool {
+        let cid = client_message_id.trim();
+        !cid.is_empty()
+            && self
+                .consumed_client_message_ids
+                .iter()
+                .any(|existing| existing == cid)
+    }
+
+    /// Record `client_message_id` as consumed once so equal-text subsequent prompts certify their
+    /// own newly added `clientMessageId` in send order without wall clocks.
+    pub fn consume_client_message_id(&mut self, client_message_id: &str) {
+        let cid = client_message_id.trim();
+        if cid.is_empty() || self.is_client_message_consumed(cid) {
+            return;
+        }
+        self.consumed_client_message_ids.push(cid.to_string());
+        if self.consumed_client_message_ids.len() > MAX_CONSUMED_CLIENT_MESSAGE_IDS {
+            let excess = self
+                .consumed_client_message_ids
+                .len()
+                .saturating_sub(MAX_CONSUMED_CLIENT_MESSAGE_IDS);
+            self.consumed_client_message_ids.drain(..excess);
+        }
+    }
+
+    /// True when `current_user_digests` introduces a new user prompt occurrence rather than
+    /// replaying the exact (or prefix/unproven-rewind) user history already committed on this lane.
+    pub fn has_new_user_prompt_occurrence(&self, current_user_digests: &[String]) -> bool {
+        if current_user_digests.is_empty() {
+            return false;
+        }
+        if self.last_observed_user_count == 0 {
+            return true;
+        }
+        if current_user_digests.len() > self.last_observed_user_count {
+            return true;
+        }
+        if current_user_digests.len() == self.last_observed_user_count {
+            let tail_start = current_user_digests
+                .len()
+                .saturating_sub(MAX_OBSERVED_USER_TAIL);
+            return &current_user_digests[tail_start..] != self.last_observed_user_tail.as_slice();
+        }
+        // Shorter history (`current_user_digests.len() < last_observed_user_count`):
+        // - If we retain the full prior history (`last_observed_user_count <= tail.len()`), reject
+        //   exact prefix rewinds while allowing genuinely compacted/replaced prefixes.
+        // - If `last_observed_user_count > tail.len()` (e.g., 130 prompts seen with a 128-item
+        //   retained tail), compare any overlapping region `[tail_offset..current.len()]` against
+        //   the retained tail prefix, and reject unproven rewinds whose length does not exceed
+        //   `tail_offset` so replaying e.g. 129 of 130 prompts is never treated as new.
+        let tail_offset = self
+            .last_observed_user_count
+            .saturating_sub(self.last_observed_user_tail.len());
+        if current_user_digests.len() <= tail_offset {
+            return false;
+        }
+        let overlap = current_user_digests.len() - tail_offset;
+        if self.last_observed_user_tail[..overlap] == current_user_digests[tail_offset..] {
+            return false;
+        }
+        true
+    }
+
+    /// Record the user-message digest history after a non-error primary turn commit.
+    ///
+    /// Never regresses `last_observed_user_count` downward on an unproven rewind so a shorter
+    /// replay cannot lower the baseline and make the next replay look new.
+    pub fn record_observed_user_digests(&mut self, current_user_digests: &[String]) {
+        if current_user_digests.is_empty() {
+            return;
+        }
+        if current_user_digests.len() < self.last_observed_user_count
+            && !self.has_new_user_prompt_occurrence(current_user_digests)
+        {
+            return;
+        }
+        self.last_observed_user_count = current_user_digests.len();
+        let tail_start = current_user_digests
+            .len()
+            .saturating_sub(MAX_OBSERVED_USER_TAIL);
+        self.last_observed_user_tail = current_user_digests[tail_start..].to_vec();
+    }
     /// Allocate the next monotonic per-lane event number (1-indexed).
     pub fn next_number(&mut self) -> u64 {
         self.next_event_number = self.next_event_number.saturating_add(1);
@@ -529,6 +634,45 @@ pub fn prompt_text_sha256(text: &str) -> String {
     hex
 }
 
+/// Match the originating Nexus prompt ref for an exchange:
+/// 1. Explicit `clientMessageId` label on the caller is authoritative: if consumed or absent from
+///    `prompt_refs`, return `None` without ever falling through to another same-text pending ref.
+/// 2. Otherwise require a newly introduced user prompt occurrence (rejecting historical replays of
+///    previously committed user history), then match `last_user_sha256` in send order skipping
+///    consumed IDs.
+pub fn match_prompt_origin_ref(
+    prompt_refs: &[PromptOriginRef],
+    user_message_digests: &[String],
+    last_user_sha256: Option<&str>,
+    caller: &ExchangeCaller,
+    state: &AdapterLaneState,
+) -> Option<PromptOriginRef> {
+    let explicit_cid = caller
+        .labels
+        .get("clientMessageId")
+        .or_else(|| caller.labels.get("client_message_id"))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(cid) = explicit_cid {
+        if state.is_client_message_consumed(cid) {
+            return None;
+        }
+        return prompt_refs
+            .iter()
+            .find(|r| r.client_message_id == cid)
+            .cloned();
+    }
+    if !state.has_new_user_prompt_occurrence(user_message_digests) {
+        return None;
+    }
+    let hash = last_user_sha256?;
+    prompt_refs
+        .iter()
+        .find(|r| r.text_sha256 == hash && !state.is_client_message_consumed(&r.client_message_id))
+        .cloned()
+}
+
 /// Remove balanced `<system-reminder>...</system-reminder>` blocks injected inside user or system
 /// text. Unclosed tags are preserved verbatim so real text is never dropped.
 pub fn strip_system_reminders(text: &str) -> String {
@@ -620,13 +764,13 @@ impl ModelExchangeAdapter for FallbackExchangeAdapter {
             let req_summary = req_json.as_ref().and_then(summarize_anthropic_request);
             if let Some(ref s) = req_summary {
                 caller = caller.with_resolved_model(s.model.as_deref());
-                if let Some(ref hash) = s.last_user_sha256 {
-                    matched_prompt = exchange
-                        .prompt_refs
-                        .iter()
-                        .find(|r| r.text_sha256 == *hash)
-                        .cloned();
-                }
+                matched_prompt = match_prompt_origin_ref(
+                    &exchange.prompt_refs,
+                    &s.user_message_digests,
+                    s.last_user_sha256.as_deref(),
+                    &caller,
+                    state,
+                );
             }
             for ev in anthropic_limits_from_headers(&exchange.response_headers, exchange.occurred_at_ms)
             {
@@ -1099,5 +1243,42 @@ mod tests {
         assert!(matches!(norm.events[0].event, NormalizedEvent::Unknown { .. }));
         assert_eq!(norm.events[0].blob_ref.as_deref(), Some("blob:sha256:999"));
         assert_eq!(norm.caller.model, "unknown");
+    }
+
+    #[test]
+    fn prompt_history_rejects_unproven_rewinds_beyond_retained_tail_without_regressing_baseline() {
+        let mut state = AdapterLaneState::default();
+        let full_130: Vec<String> = (0..130)
+            .map(|i| prompt_text_sha256(&format!("user prompt number {i}")))
+            .collect();
+        assert!(state.has_new_user_prompt_occurrence(&full_130));
+        state.record_observed_user_digests(&full_130);
+        assert_eq!(state.last_observed_user_count, 130);
+        assert_eq!(state.last_observed_user_tail.len(), MAX_OBSERVED_USER_TAIL);
+
+        // Replaying the first 129 of 130 prompts must NOT look new and must NOT regress baseline.
+        let first_129 = &full_130[..129];
+        assert!(
+            !state.has_new_user_prompt_occurrence(first_129),
+            "prefix rewind of 129 of 130 prompts must be rejected as historical replay"
+        );
+        state.record_observed_user_digests(first_129);
+        assert_eq!(
+            state.last_observed_user_count, 130,
+            "unproven rewind must never lower last_observed_user_count"
+        );
+
+        // Replaying only the first 2 prompts (<= tail_offset) is also an unproven rewind.
+        assert!(!state.has_new_user_prompt_occurrence(&full_130[..2]));
+        state.record_observed_user_digests(&full_130[..2]);
+        assert_eq!(state.last_observed_user_count, 130);
+
+        // Repeated replay of all 130 prompts is still rejected; a 131st prompt is accepted.
+        assert!(!state.has_new_user_prompt_occurrence(&full_130));
+        let mut with_131 = full_130.clone();
+        with_131.push(prompt_text_sha256("brand new prompt 130"));
+        assert!(state.has_new_user_prompt_occurrence(&with_131));
+        state.record_observed_user_digests(&with_131);
+        assert_eq!(state.last_observed_user_count, 131);
     }
 }

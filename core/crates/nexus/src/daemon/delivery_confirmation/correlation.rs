@@ -250,6 +250,9 @@ impl DeliveryConfirmationTracker {
         mode: Correlation,
         fence: u64,
     ) {
+        if let Some(cid) = id.filter(|s| !s.is_empty()) {
+            self.note_delivered_prompt(session, cid, text);
+        }
         let (Some(id), Some((command, attempt))) = (id.filter(|s| !s.is_empty()), claim) else {
             return;
         };

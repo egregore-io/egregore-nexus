@@ -376,10 +376,41 @@ async fn run_daemon(
     let state = AppState::wire_pty_for_daemon_boot(
         store.clone(),
         &config,
-        Some(gateway_stream),
+        Some(gateway_stream.clone()),
         Some(hook_decisions_broker),
         wait_for_proxy_boot,
     );
+    let proxy_recorder_feed_shutdown = tokio_util::sync::CancellationToken::new();
+    let spawn_proxy_feed = |feeder: nexus::daemon::pact_recorder::PactRecorderFeeder| {
+        let adapters = nexus::harness_registry::builtin_model_exchange_adapters();
+        let adapted_programs: Vec<String> = adapters
+            .iter()
+            .map(|a| a.program().to_string())
+            .collect();
+        let feed_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        gateway_stream.attach_proxy_seen_ownership(
+            state.session_proxy_slots_handle(),
+            adapted_programs,
+            Arc::clone(&feed_ready),
+        );
+        let handler = Arc::new(
+            nexus::daemon::proxy_control::recorder_feed::AdapterRegistryExchangeHandler::open(
+                &lifecycle_paths.home,
+                adapters,
+            ),
+        );
+        nexus::daemon::proxy_control::recorder_feed::spawn_proxy_recorder_feed_client(
+            nexus::daemon::proxy_control::recorder_feed::ProxyRecorderFeedClientConfig {
+                nexus_home: lifecycle_paths.home.clone(),
+                store: store.clone(),
+                feeder,
+                handler,
+                core_events: Some(state.core_events.clone()),
+                feed_ready,
+                shutdown: proxy_recorder_feed_shutdown.clone(),
+            },
+        )
+    };
     struct ProxyBootSettleGuard<'a>(&'a AppState);
     impl Drop for ProxyBootSettleGuard<'_> {
         fn drop(&mut self) {
@@ -526,6 +557,7 @@ async fn run_daemon(
     // home (and before Gateway or agents start) so the very first agent turn records into PACT
     // without requiring a daemon restart.
     state.reconcile_daemon_pact_recorder().await;
+    let mut proxy_recorder_feed_task = gateway_stream.daemon_pact_feeder().map(spawn_proxy_feed);
     let pact_recorder_watch_shutdown = tokio_util::sync::CancellationToken::new();
     let pact_recorder_watch_task = {
         let watch_state = state.clone();
@@ -615,6 +647,9 @@ async fn run_daemon(
     };
     let (proxy_supervisor, ()) = tokio::join!(proxy_boot_fut, plugin_reconcile_fut);
     state.reconcile_daemon_pact_recorder().await;
+    if proxy_recorder_feed_task.is_none() {
+        proxy_recorder_feed_task = gateway_stream.daemon_pact_feeder().map(spawn_proxy_feed);
+    }
     let gateway_supervisor = nexus::daemon::gateway_supervisor::spawn_gateway_supervisor(
         lifecycle_paths.home.clone(),
         state.gateway_supervisor_status.clone(),
@@ -743,6 +778,10 @@ async fn run_daemon(
         .saturating_sub(Duration::from_millis(400))
         .min(Duration::from_millis(350));
     let model_result = state.drain_model_reporting_for_shutdown(model_budget).await;
+    proxy_recorder_feed_shutdown.cancel();
+    if let Some(feed_task) = proxy_recorder_feed_task {
+        let _ = tokio::time::timeout(Duration::from_millis(500), feed_task).await;
+    }
     pact_recorder_watch_shutdown.cancel();
     let _ = pact_recorder_watch_task.await;
     state.shutdown_daemon_pact_recorder().await;
