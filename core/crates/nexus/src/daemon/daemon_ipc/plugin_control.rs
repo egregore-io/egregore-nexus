@@ -41,7 +41,7 @@ pub(super) fn is_plugin_control_method(method: &str) -> bool {
     )
 }
 
-fn extract_plugin_token<'a>(
+pub(super) fn extract_plugin_token<'a>(
     params: &'a Value,
     caller: Option<&'a DaemonIpcCaller>,
 ) -> Option<&'a str> {
@@ -53,6 +53,23 @@ fn extract_plugin_token<'a>(
             caller
                 .and_then(|c| c.client_key.as_deref())
                 .filter(|k| k.starts_with(nexus_store::PLUGIN_CREDENTIAL_PREFIX))
+        })
+}
+
+pub(super) fn authenticated_plugin_has_capability(
+    state: &AppState,
+    params: &Value,
+    caller: Option<&DaemonIpcCaller>,
+    capability: &str,
+) -> bool {
+    extract_plugin_token(params, caller)
+        .and_then(|tok| state.plugin_db.as_ref().map(|db| (db, tok)))
+        .is_some_and(|(db, tok)| {
+            db.authenticate(tok).is_ok_and(|p| {
+                state
+                    .plugin_manager
+                    .plugin_has_capability(&p.plugin_id, capability)
+            })
         })
 }
 
@@ -2460,5 +2477,327 @@ mod proxy_access_control_tests {
             row3.account_login_name.as_deref(),
             Some("work@example.test")
         );
+    }
+
+    #[tokio::test]
+    async fn plugin_capability_auth_allows_proxy_ingest_and_account_reads_under_strict_policy() {
+        use crate::cli::plugin_registry::ACCOUNTS_PROVIDER_CAPABILITY;
+        use crate::daemon::process_identity::ProcessIdentityPolicy;
+        use crate::operator_provenance::{
+            PeerProvenance, ProcessProvenanceProbe, ProcessSnapshot, ProcessTtyInfo,
+        };
+        use nexus_contracts::{DaemonIpcCall, DaemonIpcRequest, DAEMON_IPC_PROTOCOL_VERSION};
+
+        struct StaticProbe {
+            euid: u32,
+        }
+
+        impl ProcessProvenanceProbe for StaticProbe {
+            fn current_euid(&self) -> Option<u32> {
+                Some(self.euid)
+            }
+
+            fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
+                Ok(ProcessSnapshot {
+                    pid,
+                    ppid: Some(1),
+                    comm: Some("plugin".into()),
+                    cmdline: vec!["plugin".into()],
+                    cgroup_text: Some("0::/user.slice/user-1000.slice/session-1.scope\n".into()),
+                })
+            }
+
+            fn process_exe(&self, _pid: u32) -> Option<PathBuf> {
+                Some(PathBuf::from("/usr/bin/plugin"))
+            }
+
+            fn process_start_ticks(&self, _pid: u32) -> Option<u64> {
+                Some(123)
+            }
+
+            fn process_tty(&self, _pid: u32) -> Option<ProcessTtyInfo> {
+                Some(ProcessTtyInfo {
+                    tty_nr: 0,
+                    pgrp: 500,
+                    tpgid: -1,
+                })
+            }
+        }
+
+        let (_dir, state, _, _, unrelated_tok) = setup_state_with_plugins().await;
+        let db = state.plugin_db.as_ref().expect("plugin_db");
+        let issue = |plugin_id: &str, prefix: &str| {
+            db.issue_credential(PluginDbPolicy {
+                plugin_id: plugin_id.to_string(),
+                prefix: prefix.to_string(),
+                tier: PluginStorageTier::Standard,
+                derived_read_tables: HashSet::new(),
+                derived_read_view_prefixes: HashMap::new(),
+                in_migration_hook: false,
+                budget_override: None,
+                read_deadline_ms: None,
+            })
+            .expect("issue plugin token")
+        };
+
+        let routing_tok = issue("proxy-provider", "pprov_");
+        let accounts_tok = issue("accounts-provider", "aprov_");
+
+        let mut active = BTreeMap::new();
+        active.insert(
+            "proxy-provider".to_string(),
+            active_plugin(
+                "proxy-provider",
+                &[],
+                &["proxy.routing"],
+                Some(routing_tok.clone()),
+            ),
+        );
+        active.insert(
+            "accounts-provider".to_string(),
+            active_plugin(
+                "accounts-provider",
+                &[],
+                &[ACCOUNTS_PROVIDER_CAPABILITY],
+                Some(accounts_tok.clone()),
+            ),
+        );
+        active.insert(
+            "unrelated-plugin".to_string(),
+            active_plugin("unrelated-plugin", &["identities"], &[], Some(unrelated_tok.clone())),
+        );
+        state.plugin_manager.install_test_active_plugins(active);
+
+        *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy {
+            enforce_process_ancestry: true,
+            enforce_session_key_proof: true,
+            enforce_operator_tty: true,
+            enforce_provenance_kind: true,
+            enforce_script_identity: true,
+            enforce_script_envelope: true,
+            enforce_session_mint: true,
+            enforce_session_succession: true,
+            enforce_fork_isolation: true,
+            enforce_workspace_cwd: true,
+        };
+
+        let probe = StaticProbe { euid: 1000 };
+        let same_uid = PeerProvenance::UnixSocket {
+            pid: Some(500),
+            uid: Some(1000),
+        };
+        let other_uid = PeerProvenance::UnixSocket {
+            pid: Some(500),
+            uid: Some(1001),
+        };
+
+        let send = |req_id: &str,
+                    caller: Option<DaemonIpcCaller>,
+                    method: &str,
+                    params: Value,
+                    prov: PeerProvenance| {
+            let state = &state;
+            let probe = &probe;
+            let req = DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: "test-ipc-token".into(),
+                request_id: req_id.into(),
+                caller,
+                call: DaemonIpcCall::Query {
+                    method: method.into(),
+                    params,
+                },
+            };
+            async move {
+                crate::daemon::daemon_ipc::handle_request_with_key_proof(
+                    state,
+                    "test-ipc-token",
+                    req,
+                    &prov,
+                    probe,
+                    "boot-test",
+                    None,
+                )
+                .await
+            }
+        };
+
+        // 1. Same-UID proxy.routing plugin succeeds on proxy.event and proxy.raw_stream.ingest.
+        let ev_ok = send(
+            "ev-ok",
+            Some(strict_operator()),
+            "proxy.event",
+            json!({
+                "pluginToken": routing_tok,
+                "kind": "provider_healthy",
+                "sessionId": "s_proxy_test",
+            }),
+            same_uid.clone(),
+        )
+        .await;
+        assert!(ev_ok.error.is_none(), "expected proxy.event ok: {ev_ok:?}");
+        assert_eq!(ev_ok.result.expect("result")["accepted"], json!(true));
+
+        let raw_ok = send(
+            "raw-ok",
+            None,
+            "proxy.raw_stream.ingest",
+            json!({
+                "pluginToken": routing_tok,
+                "kind": "gap",
+                "oldestAvailable": 1,
+                "requestedAfter": 0,
+            }),
+            same_uid.clone(),
+        )
+        .await;
+        assert!(
+            raw_ok.error.is_none(),
+            "expected proxy.raw_stream.ingest ok: {raw_ok:?}"
+        );
+
+        // 2. Same-UID accounts.provider plugin succeeds on read-only account_binding.{get,list}
+        //    and their camelCase aliases.
+        for (req_id, method, params) in [
+            (
+                "ab-get-ok",
+                "account_binding.get",
+                json!({ "pluginToken": accounts_tok, "agentId": "a_missing" }),
+            ),
+            (
+                "ab-get-camel-ok",
+                "local.accountBinding.get",
+                json!({ "pluginToken": accounts_tok, "agentId": "a_missing" }),
+            ),
+            (
+                "ab-list-ok",
+                "account_binding.list",
+                json!({ "pluginToken": accounts_tok }),
+            ),
+            (
+                "ab-list-camel-ok",
+                "local.accountBinding.list",
+                json!({ "pluginToken": accounts_tok }),
+            ),
+        ] {
+            let resp = send(req_id, None, method, params, same_uid.clone()).await;
+            assert!(resp.error.is_none(), "expected {method} ok: {resp:?}");
+        }
+
+        // 3. Mutating account_binding RPC stays denied even with accounts.provider pluginToken.
+        let mut_denied = send(
+            "ab-mut-denied",
+            Some(strict_operator()),
+            "account_binding.set_provider_status",
+            json!({
+                "pluginToken": accounts_tok,
+                "providerId": "accounts",
+                "status": "active",
+            }),
+            same_uid.clone(),
+        )
+        .await;
+        assert!(
+            mut_denied.error.is_some(),
+            "mutating account_binding.set_provider_status must stay denied: {mut_denied:?}"
+        );
+
+        // 4. Cross-capability, unrelated, bogus, and missing tokens are all denied with auth errors.
+        for (req_id, method, params) in [
+            (
+                "ev-wrong-cap",
+                "proxy.event",
+                json!({
+                    "pluginToken": accounts_tok,
+                    "kind": "provider_healthy",
+                    "sessionId": "s_proxy_test",
+                }),
+            ),
+            (
+                "ev-unrel",
+                "proxy.event",
+                json!({
+                    "pluginToken": unrelated_tok,
+                    "kind": "provider_healthy",
+                    "sessionId": "s_proxy_test",
+                }),
+            ),
+            (
+                "ev-bogus",
+                "proxy.event",
+                json!({
+                    "pluginToken": "nx_plg_bogus",
+                    "kind": "provider_healthy",
+                    "sessionId": "s_proxy_test",
+                }),
+            ),
+            (
+                "ev-missing",
+                "proxy.event",
+                json!({
+                    "kind": "provider_healthy",
+                    "sessionId": "s_proxy_test",
+                }),
+            ),
+            (
+                "raw-wrong-cap",
+                "proxy.raw_stream.ingest",
+                json!({
+                    "pluginToken": accounts_tok,
+                    "kind": "gap",
+                    "oldestAvailable": 1,
+                    "requestedAfter": 0,
+                }),
+            ),
+            (
+                "ab-get-wrong-cap",
+                "account_binding.get",
+                json!({ "pluginToken": routing_tok, "agentId": "a_missing" }),
+            ),
+            (
+                "ab-list-unrel",
+                "account_binding.list",
+                json!({ "pluginToken": unrelated_tok }),
+            ),
+            (
+                "ab-list-missing",
+                "account_binding.list",
+                json!({}),
+            ),
+        ] {
+            let resp = send(req_id, Some(strict_operator()), method, params, same_uid.clone()).await;
+            assert!(
+                matches!(
+                    resp.error.as_ref().map(|e| e.code),
+                    Some(codes::UNAUTHORIZED | codes::FORBIDDEN)
+                ),
+                "expected {req_id} ({method}) to be denied with auth error under strict policy: {resp:?}"
+            );
+        }
+
+        // 5. Different UID is refused even with valid capability tokens.
+        for (req_id, method, params) in [
+            (
+                "ev-other-uid",
+                "proxy.event",
+                json!({
+                    "pluginToken": routing_tok,
+                    "kind": "provider_healthy",
+                    "sessionId": "s_proxy_test",
+                }),
+            ),
+            (
+                "ab-list-other-uid",
+                "account_binding.list",
+                json!({ "pluginToken": accounts_tok }),
+            ),
+        ] {
+            let resp = send(req_id, None, method, params, other_uid.clone()).await;
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code),
+                Some(codes::UNAUTHORIZED),
+                "expected {req_id} to be UNAUTHORIZED for other UID: {resp:?}"
+            );
+        }
     }
 }

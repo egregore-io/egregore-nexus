@@ -439,14 +439,26 @@ pub(super) async fn handle_query(
             DaemonIpcResponse::success(request_id, json!({ "clearedCount": cleared }))
         }
         "account_binding.get" | "local.accountBinding.get" => {
-            if !is_strict_local_operator(caller.as_ref()) {
+            let is_accounts_plugin = plugin_control::authenticated_plugin_has_capability(
+                state,
+                &params,
+                caller.as_ref(),
+                ACCOUNTS_PROVIDER_CAPABILITY,
+            );
+            if !is_strict_local_operator(caller.as_ref()) && !is_accounts_plugin {
                 return failure(
                     request_id,
                     codes::FORBIDDEN,
                     format!("{method} requires strict human local operator authority"),
                 );
             }
-            let req: GetAccountBindingsRequest = match serde_json::from_value(params) {
+            let mut clean_params = params;
+            if is_accounts_plugin {
+                if let Some(obj) = clean_params.as_object_mut() {
+                    obj.remove("pluginToken");
+                }
+            }
+            let req: GetAccountBindingsRequest = match serde_json::from_value(clean_params) {
                 Ok(req) => req,
                 Err(error) => {
                     return failure(
@@ -466,17 +478,29 @@ pub(super) async fn handle_query(
             DaemonIpcResponse::success(request_id, json!({ "bindings": bindings }))
         }
         "account_binding.list" | "local.accountBinding.list" => {
-            if !is_strict_local_operator(caller.as_ref()) {
+            let is_accounts_plugin = plugin_control::authenticated_plugin_has_capability(
+                state,
+                &params,
+                caller.as_ref(),
+                ACCOUNTS_PROVIDER_CAPABILITY,
+            );
+            if !is_strict_local_operator(caller.as_ref()) && !is_accounts_plugin {
                 return failure(
                     request_id,
                     codes::FORBIDDEN,
                     format!("{method} requires strict human local operator authority"),
                 );
             }
-            let req: ListAccountBindingsRequest = if params.is_null() {
+            let mut clean_params = params;
+            if is_accounts_plugin {
+                if let Some(obj) = clean_params.as_object_mut() {
+                    obj.remove("pluginToken");
+                }
+            }
+            let req: ListAccountBindingsRequest = if clean_params.is_null() {
                 ListAccountBindingsRequest::default()
             } else {
-                match serde_json::from_value(params) {
+                match serde_json::from_value(clean_params) {
                     Ok(req) => req,
                     Err(error) => {
                         return failure(

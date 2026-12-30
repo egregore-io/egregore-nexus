@@ -949,7 +949,16 @@ pub async fn handle_ingest_rpc(
     record: RawStreamRecord,
 ) -> Result<RawStreamRecord, ContractError> {
     crate::daemon::app::mcp_grants::require_local_human_operator(caller)?;
-    Ok(state.proxy_raw_stream.ingest(state, record).await)
+    Ok(handle_ingest_rpc_for_verified_plugin(state, record).await)
+}
+
+/// Ingest a raw stream record after the IPC layer has verified same-UID OS peer provenance and a
+/// boot-scoped `nx_plg_*` credential carrying the `proxy.routing` capability.
+pub async fn handle_ingest_rpc_for_verified_plugin(
+    state: &AppState,
+    record: RawStreamRecord,
+) -> RawStreamRecord {
+    state.proxy_raw_stream.ingest(state, record).await
 }
 
 pub async fn read_raw_stream_for_request(

@@ -1550,6 +1550,39 @@ async fn verify_request_process_identity(
         return Ok(VerifiedIpcIdentityContext::default());
     }
 
+    // Plugin-owned proxy ingestion and read-only account-binding queries also accept a verified
+    // same-UID OS peer carrying a boot-scoped `nx_plg_*` credential with the exact required
+    // manifest capability (no exceptions by plugin name).
+    if matches!(
+        &request.call,
+        DaemonIpcCall::Query { method, params }
+            if (matches!(method.as_str(), "proxy.event" | "proxy.raw_stream.ingest")
+                && plugin_control::authenticated_plugin_has_capability(
+                    state,
+                    params,
+                    request.caller.as_ref(),
+                    "proxy.routing",
+                ))
+            || (matches!(
+                    method.as_str(),
+                    "account_binding.get"
+                        | "local.accountBinding.get"
+                        | "account_binding.list"
+                        | "local.accountBinding.list"
+                )
+                && plugin_control::authenticated_plugin_has_capability(
+                    state,
+                    params,
+                    request.caller.as_ref(),
+                    crate::cli::plugin_registry::ACCOUNTS_PROVIDER_CAPABILITY,
+                ))
+    ) {
+        if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
+            return Err((codes::UNAUTHORIZED, denial.message()));
+        }
+        return Ok(VerifiedIpcIdentityContext::default());
+    }
+
     // `local.system.mint` is OS peer-verified first-contact program minting (no TTY or operator token).
     // `local.operator.session.status` is a read-only pass-through status check for local programs.
     // `local.operator.proof.*` and `live.command*` authenticate via OS peer provenance + per-boot
@@ -3318,6 +3351,68 @@ async fn handle_query(
     }
     if plugin_db::is_plugin_db_method(&method) {
         return plugin_db::handle_query(state, request_id, caller, &method, params).await;
+    }
+    if method == "proxy.event"
+        && plugin_control::authenticated_plugin_has_capability(
+            state,
+            &params,
+            caller.as_ref(),
+            "proxy.routing",
+        )
+    {
+        let mut clean_params = params;
+        if let Some(obj) = clean_params.as_object_mut() {
+            obj.remove("pluginToken");
+        }
+        let event: crate::daemon::proxy_control::events::ProxyDeliveryEvent =
+            match serde_json::from_value(clean_params) {
+                Ok(ev) => ev,
+                Err(error) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid proxy.event params: {error}"),
+                    );
+                }
+            };
+        return match crate::daemon::proxy_control::events::ingest_proxy_event_for_verified_plugin(
+            state, event,
+        )
+        .await
+        {
+            Ok(ack) => DaemonIpcResponse::success(request_id, serde_json::to_value(ack).unwrap()),
+            Err(error) => store_failure(request_id, error),
+        };
+    }
+    if method == "proxy.raw_stream.ingest"
+        && plugin_control::authenticated_plugin_has_capability(
+            state,
+            &params,
+            caller.as_ref(),
+            "proxy.routing",
+        )
+    {
+        let mut clean_params = params;
+        if let Some(obj) = clean_params.as_object_mut() {
+            obj.remove("pluginToken");
+        }
+        let record: crate::daemon::proxy_control::raw_stream::RawStreamRecord =
+            match serde_json::from_value(clean_params) {
+                Ok(rec) => rec,
+                Err(error) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid proxy.raw_stream.ingest params: {error}"),
+                    );
+                }
+            };
+        let published =
+            crate::daemon::proxy_control::raw_stream::handle_ingest_rpc_for_verified_plugin(
+                state, record,
+            )
+            .await;
+        return DaemonIpcResponse::success(request_id, serde_json::to_value(published).unwrap());
     }
     if lens_store::is_lens_store_method(&method) {
         return lens_store::handle_query(state, request_id, caller, &method, params).await;

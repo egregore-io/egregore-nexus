@@ -594,6 +594,15 @@ pub async fn ingest_proxy_event(
     event: ProxyDeliveryEvent,
 ) -> Result<ProxyDeliveryEventAck, ContractError> {
     crate::daemon::app::mcp_grants::require_local_human_operator(caller)?;
+    ingest_proxy_event_for_verified_plugin(state, event).await
+}
+
+/// Ingest a proxy delivery/error event after the IPC layer has verified same-UID OS peer
+/// provenance and a boot-scoped `nx_plg_*` credential carrying the `proxy.routing` capability.
+pub async fn ingest_proxy_event_for_verified_plugin(
+    state: &AppState,
+    event: ProxyDeliveryEvent,
+) -> Result<ProxyDeliveryEventAck, ContractError> {
     let kind = event.kind.trim();
     if kind != "input_seen"
         && kind != "proxy_error"
