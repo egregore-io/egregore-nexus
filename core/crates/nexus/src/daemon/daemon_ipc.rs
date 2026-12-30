@@ -77,6 +77,9 @@ struct VerifiedIpcIdentityContext {
     /// True when a previously-signed resumed session was allowed under `SignaturePending` while
     /// the owner keyring is locked (no new rights granted).
     signature_pending: bool,
+    /// Authoritative session resolved by daemon from OS peer ancestry + fresh Ed25519 proof for
+    /// an anonymous (`caller: null`) `whoami` query (never settable from wire input).
+    daemon_resolved_whoami_session: Option<SessionRow>,
 }
 
 fn strip_reserved_daemon_params(call: &mut DaemonIpcCall) {
@@ -2656,6 +2659,125 @@ async fn verify_request_process_identity(
         return Ok(ctx);
     }
 
+    // Anonymous (`caller: null`) `whoami`: resolve strictly from OS peer provenance + unique live
+    // session ancestry + fresh Ed25519 session key proof (or an interactive foreground TTY outside
+    // any bound session tree). Never trusts env vars or forwarders and never defaults non-TTY
+    // processes to operator.
+    if request.caller.is_none()
+        && matches!(&request.call, DaemonIpcCall::Query { method, .. } if method == "whoami")
+    {
+        if is_trusted_forwarder {
+            return Err((
+                codes::UNAUTHORIZED,
+                "anonymous whoami is not permitted from a forwarder principal".to_string(),
+            ));
+        }
+        if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
+            return Err((codes::UNAUTHORIZED, denial.message()));
+        }
+        if !matches!(
+            provenance,
+            PeerProvenance::UnixSocket { .. } | PeerProvenance::WindowsNamedPipe { .. }
+        ) {
+            return Err((
+                codes::UNAUTHORIZED,
+                "anonymous whoami requires a direct OS socket or named pipe peer".to_string(),
+            ));
+        }
+        let Some(peer_pid) = peer_creds.pid else {
+            return Err((
+                codes::UNAUTHORIZED,
+                "anonymous whoami refused: unable to verify calling process PID".to_string(),
+            ));
+        };
+        match state
+            .session_key_proofs
+            .find_unique_session_by_peer_ancestry(peer_pid, probe)
+        {
+            Err(reason) => {
+                return Err((
+                    codes::UNAUTHORIZED,
+                    format!(
+                        "anonymous whoami refused ({reason}): multiple live sessions match calling process ancestry"
+                    ),
+                ));
+            }
+            Ok(Some(session_id)) => {
+                let sess = Sessions::new(&state.store)
+                    .find_by_session_id(&SessionId(session_id.clone()))
+                    .await
+                    .map_err(|e| (codes::INTERNAL_ERROR, format!("session lookup failed: {e}")))?
+                    .ok_or_else(|| {
+                        (
+                            codes::UNAUTHORIZED,
+                            format!(
+                                "anonymous whoami refused: bound session '{session_id}' is no longer active; restart this agent"
+                            ),
+                        )
+                    })?;
+                if let Some(rt) = nexus_store::repos::AgentRuntimes::new(&state.store)
+                    .find_by_runtime_id(&session_id)
+                    .await
+                    .map_err(|e| (codes::INTERNAL_ERROR, format!("runtime lookup failed: {e}")))?
+                {
+                    if !rt.active || rt.stopped_at.is_some() {
+                        return Err((
+                            codes::UNAUTHORIZED,
+                            format!(
+                                "anonymous whoami refused: bound session '{session_id}' has stopped; restart this agent"
+                            ),
+                        ));
+                    }
+                }
+                if let Err(denied) = state.session_key_proofs.verify_proof_by_session(
+                    &session_id,
+                    &request.request_id,
+                    daemon_boot_id,
+                    key_proof,
+                    now(),
+                ) {
+                    audit.record_gate_event(
+                        true,
+                        "session_key_proof",
+                        denied.reason_code(),
+                        &method_label,
+                        None,
+                        None,
+                        VerifiedSenderKind::Agent,
+                        "anonymous_whoami",
+                        Some(&session_id),
+                        &peer_creds,
+                    );
+                    return Err((codes::UNAUTHORIZED, denied.message()));
+                }
+                let mut ctx = VerifiedIpcIdentityContext::default();
+                ctx.daemon_resolved_whoami_session = Some(sess);
+                return Ok(ctx);
+            }
+            Ok(None) => {
+                if let Some(tty_reason) = check_operator_tty_reason(&peer_creds) {
+                    return Err((
+                        codes::UNAUTHORIZED,
+                        format!(
+                            "caller identity could not be verified ({tty_reason}): not inside a live bound agent session and not an interactive foreground terminal"
+                        ),
+                    ));
+                }
+                request.caller = Some(DaemonIpcCaller {
+                    name: Some(local_operator_display_name()),
+                    project: state.project.clone(),
+                    session_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
+                    runtime_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
+                    kind: Kind::Human,
+                    locality: Locality::Local,
+                    tier: Tier::Admin,
+                    ..anonymous_caller()
+                });
+                return Ok(VerifiedIpcIdentityContext::default());
+            }
+        }
+    }
+
     // Non-operator, non-client-key caller over a direct OS socket/pipe: still audit sender-kind
     // provenance so no caller can spoof kind/tier on the wire undetected.
     let mut ctx = VerifiedIpcIdentityContext::default();
@@ -2899,6 +3021,7 @@ async fn handle_request_inner(
                 request_id,
                 request.caller,
                 verified_ctx.daemon_stamped_system_caller,
+                verified_ctx.daemon_resolved_whoami_session,
                 provenance,
                 probe,
                 method,
@@ -3045,6 +3168,7 @@ async fn handle_query(
     request_id: String,
     caller: Option<DaemonIpcCaller>,
     daemon_stamped_system_caller: bool,
+    daemon_resolved_whoami_session: Option<SessionRow>,
     provenance: &PeerProvenance,
     probe: &dyn ProcessProvenanceProbe,
     method: String,
@@ -3861,6 +3985,35 @@ async fn handle_query(
         "local.terminal.describe" | "local.terminal.revivePlan" | "local.terminal.switchSession"
     ) {
         return handle_local_terminal_query(state, request_id, caller, &method, &params).await;
+    }
+    if method == "whoami" {
+        if let Some(row) = daemon_resolved_whoami_session {
+            let locality = match row.entity_kind() {
+                Ok((locality, _)) => locality,
+                Err(error) => return store_failure(request_id, error.to_contract_error()),
+            };
+            let access = match row.access() {
+                Ok(access) => access,
+                Err(error) => return store_failure(request_id, error.to_contract_error()),
+            };
+            let resolved_caller = Caller {
+                agent_id: row.agent_id.clone().map(AgentId),
+                session: row.session_id.clone(),
+                name: row.name.clone().unwrap_or_else(|| row.session_id.0.clone()),
+                project: row.project.clone(),
+                tier: Tier::from_stored(row.tier.as_str()),
+                locality,
+                access,
+                principal_id: None,
+            };
+            return match state.identity.whoami(&resolved_caller).await {
+                Ok(who) => DaemonIpcResponse::success(
+                    request_id,
+                    serde_json::to_value(who).unwrap_or(Value::Null),
+                ),
+                Err(error) => store_failure(request_id, error),
+            };
+        }
     }
     if method == "whoami" && daemon_stamped_system_caller {
         if let Some(caller) = caller {

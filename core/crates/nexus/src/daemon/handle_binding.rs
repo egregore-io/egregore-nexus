@@ -514,7 +514,7 @@ pub fn verify_handle_binding_for_requirement(
     }
 }
 
-fn verify_single_live_root(
+pub(crate) fn verify_single_live_root(
     peer_pid: u32,
     root_pid: u32,
     expected_start_ticks: Option<u64>,
