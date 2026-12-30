@@ -503,6 +503,154 @@ plugin_present_in_home() {
   return 1
 }
 
+# Keep an already-enabled managed `gateway` plugin record aligned with the target release's
+# scripts/nexus-gateway.mjs and dist-gateway/headless.mjs path and SHA-256 digests so
+# handle_binding::is_verified_standalone_gateway_candidate accepts plugin.db.capability_token
+# on both upgrade and rollback (prevents Gateway staying stuck on "migrating" with -32015).
+# Never modifies a disabled/removed gateway plugin or an unrelated install outside STATE_ROOT
+# and NEXUS_HOME_DIR/plugins/gateway.
+sync_gateway_plugin_registration() {
+  local target_runtime="$1"
+  local step_name="$2"
+  local reg_path="${NEXUS_HOME_DIR}/plugins/registry.json"
+  local gw_pkg="${target_runtime}/gateway"
+  [[ -f "${reg_path}" && -d "${gw_pkg}" ]] || return 0
+
+  local out=""
+  if ! out="$(python3 - "${reg_path}" "${gw_pkg}" "${STATE_ROOT}" "${NEXUS_HOME_DIR}" <<'PY'
+import hashlib, json, os, shutil, sys, tempfile, time
+from pathlib import Path
+
+reg_path = Path(sys.argv[1])
+gw_pkg = Path(sys.argv[2]).resolve()
+state_root = Path(sys.argv[3]).resolve()
+nexus_home = Path(sys.argv[4]).resolve()
+plugins_gw_dir = (nexus_home / "plugins" / "gateway").resolve()
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+reg = json.loads(reg_path.read_text(encoding="utf-8"))
+plugins = reg.get("plugins") or {}
+rec = None
+rec_key = None
+for k, v in plugins.items():
+    manifest = v.get("manifest") or {}
+    caps = manifest.get("capabilities") or []
+    if (
+        v.get("state") == "enabled"
+        and manifest.get("tier") == "privileged"
+        and "gateway.remote" in caps
+    ):
+        rec_key = k
+        rec = v
+        break
+
+if rec is None:
+    print("SKIP:no enabled privileged gateway.remote plugin")
+    sys.exit(0)
+
+existing_dir_raw = str(rec.get("installDir") or "")
+if not existing_dir_raw:
+    print("SKIP:gateway record missing installDir")
+    sys.exit(0)
+existing_dir = Path(existing_dir_raw).resolve()
+is_in_state_root = existing_dir == state_root or state_root in existing_dir.parents
+is_plugins_copy = existing_dir == plugins_gw_dir
+if not (is_in_state_root or is_plugins_copy):
+    print(f"SKIP:unmanaged gateway installDir {existing_dir}")
+    sys.exit(0)
+
+tpl_path = gw_pkg / "nexus-plugin.json"
+if not tpl_path.is_file():
+    tpl_path = gw_pkg / "nexus-plugin.json.template"
+if not tpl_path.is_file():
+    raise SystemExit(f"ERROR: missing gateway manifest template in {gw_pkg}")
+
+manifest = json.loads(tpl_path.read_text(encoding="utf-8"))
+bin_rel = str(manifest.get("binary") or "scripts/nexus-gateway.mjs").replace("\\", "/")
+headless_rel = "dist-gateway/headless.mjs"
+bin_src = gw_pkg / bin_rel
+headless_src = gw_pkg / headless_rel
+for p in (bin_src, headless_src):
+    if not p.is_file() or p.is_symlink():
+        raise SystemExit(f"ERROR: missing or symlinked gateway file {p}")
+
+if is_plugins_copy:
+    if plugins_gw_dir.is_symlink():
+        raise SystemExit(f"ERROR: refusing symlinked {plugins_gw_dir}")
+    plugins_gw_dir.mkdir(parents=True, exist_ok=True)
+    for item in ("LICENSE", "package.json", "config", "dist-gateway", "scripts", "webconsole", "nexus-plugin.json.template"):
+        src = gw_pkg / item
+        dst = plugins_gw_dir / item
+        if not src.exists():
+            continue
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst)
+        elif dst.exists() or dst.is_symlink():
+            dst.unlink()
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+    target_dir = plugins_gw_dir
+    files = {
+        bin_rel: sha256_file(target_dir / bin_rel),
+        headless_rel: sha256_file(target_dir / headless_rel),
+    }
+    manifest["files"] = files
+    m_tmp_fd, m_tmp_path = tempfile.mkstemp(dir=str(target_dir), prefix=".nexus-plugin.json.")
+    try:
+        with os.fdopen(m_tmp_fd, "w", encoding="utf-8") as mf:
+            json.dump(manifest, mf, indent=2)
+            mf.write("\n")
+        os.chmod(m_tmp_path, 0o600)
+        os.replace(m_tmp_path, target_dir / "nexus-plugin.json")
+    except Exception:
+        if os.path.exists(m_tmp_path):
+            os.unlink(m_tmp_path)
+        raise
+else:
+    target_dir = gw_pkg
+    files = {
+        bin_rel: sha256_file(bin_src),
+        headless_rel: sha256_file(headless_src),
+    }
+    manifest["files"] = files
+
+rec["installDir"] = str(target_dir)
+rec["manifest"] = manifest
+rec["updatedAt"] = int(time.time() * 1000)
+rec["lastFailure"] = None
+plugins[rec_key] = rec
+reg["plugins"] = plugins
+
+fd, tmp_path = tempfile.mkstemp(dir=str(reg_path.parent), prefix=".registry.json.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(reg, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, reg_path)
+except Exception:
+    if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+    raise
+print(f"UPDATED:{rec_key}:dir={target_dir}:sha={files[bin_rel][:16]}")
+PY
+)"; then
+    set_last_failure "${step_name}" "${out}"
+    log_step "${step_name}" 1 "${out}"
+    return 1
+  fi
+  log_step "${step_name}" 0 "${out}"
+  return 0
+}
+
 upgrade_bundled_plugin_with_retry() {
   local plugin_id="$1"
   local plugin_src="$2"
@@ -2021,6 +2169,7 @@ do_install() {
   chmod 600 "${RELEASE_DIR}/rollback-baseline"
   ln -sfnT "${RELEASE_DIR}" "${CURRENT_LINK}"
   log_step "current_swap:from=${prev_target:-none}:to=${RELEASE_ID}" 0
+  sync_gateway_plugin_registration "${RELEASE_DIR}/runtime" "sync_gateway_plugin_install"
 
   systemctl --user daemon-reload
 
@@ -2065,6 +2214,8 @@ do_install() {
     echo "WARNING: failed to save pre-auto-rollback backup before rolling back to ${ROLLBACK_ID}" >&2
   fi
   ln -sfnT "${ROLLBACK_DIR}" "${CURRENT_LINK}"
+  local -a rb_issues=()
+  sync_gateway_plugin_registration "${ROLLBACK_DIR}/runtime" "sync_gateway_plugin_auto_rollback" || rb_issues+=("gateway-reg")
   systemctl --user daemon-reload
 
   local rb_start=${SECONDS}
@@ -2072,7 +2223,6 @@ do_install() {
   LAST_FAIL_CHECK=""
   LAST_FAIL_DETAIL=""
   if start_and_wait_stack "${ROLLBACK_ID}" "${rb_deadline}" "${rb_start}"; then
-    local -a rb_issues=()
     upgrade_proxy_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/proxy" "${rb_deadline}" "${rb_start}" "auto_rollback_proxy_plugin" || rb_issues+=("proxy")
     upgrade_accounts_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/accounts" "${rb_deadline}" "${rb_start}" "auto_rollback_accounts_plugin" || rb_issues+=("accounts")
     upgrade_mcp_hub_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/mcp-hub" "${rb_deadline}" "${rb_start}" "auto_rollback_mcp_hub_plugin" || rb_issues+=("mcp-hub")
@@ -2131,6 +2281,7 @@ do_rollback() {
   fi
   backup_pre_switch_state "pre-rollback-backup" || exit $?
   ln -sfnT "${ROLLBACK_DIR}" "${CURRENT_LINK}"
+  sync_gateway_plugin_registration "${ROLLBACK_DIR}/runtime" "sync_gateway_plugin_rollback" || exit $?
   systemctl --user daemon-reload
 
   CRITICAL_ACTIVE=0
