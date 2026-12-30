@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
 use nexus::daemon::{daemon_ipc, AppState};
-use nexus::operator_provenance::{ProcessProvenanceProbe, ProcessSnapshot, ProcessTtyInfo};
+use nexus::operator_provenance::{OsProcessProvenanceProbe, ProcessProvenanceProbe, ProcessSnapshot, ProcessTtyInfo};
 use nexus_common::{now, Config};
 use nexus_contracts::{
     codes, AgentId, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, Kind,
@@ -142,6 +142,10 @@ impl ProcessProvenanceProbe for CleanOperatorProbe {
         Some(self.euid)
     }
 
+    fn process_start_ticks(&self, pid: u32) -> Option<u64> {
+        OsProcessProvenanceProbe.process_start_ticks(pid)
+    }
+
     fn process_tty(&self, pid: u32) -> Option<ProcessTtyInfo> {
         (pid == self.peer_pid).then_some(ProcessTtyInfo {
             tty_nr: 34817,
@@ -151,7 +155,7 @@ impl ProcessProvenanceProbe for CleanOperatorProbe {
     }
 
     fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
-        let shell_pid = self.peer_pid.saturating_add(1);
+        let shell_pid = u32::MAX;
         if pid == shell_pid {
             return Ok(ProcessSnapshot {
                 pid,
@@ -172,6 +176,7 @@ impl ProcessProvenanceProbe for CleanOperatorProbe {
                 ),
             });
         }
+        if pid != 1 { return OsProcessProvenanceProbe.inspect_process(pid); }
         Ok(ProcessSnapshot {
             pid,
             ppid: None,
@@ -266,6 +271,7 @@ async fn seam2_ipc_auth_strictly_blocks_privileged_agents_and_handles_delivery_l
     seed_agent_session(&state, sender_id, "sender", "s_sender", "ck_sender", "agent").await;
 
     // 1. Privileged (Tier::Admin) agent MUST NOT call any mutating session_binding.* verb
+    let (mut peer, _) = start_session_peer(&state, temp.path(), agent_id, "s_a1", "ck_alpha").await;
     let priv_caller = agent_ipc_caller(agent_id, "s_a1", "ck_alpha", Tier::Admin, None);
     for (method, params) in [
         ("session_binding.set", json!({ "agentId": agent_id, "sessionId": "s_hijack" })),
@@ -282,7 +288,7 @@ async fn seam2_ipc_auth_strictly_blocks_privileged_agents_and_handles_delivery_l
             }),
         ),
     ] {
-        let resp = ipc_query(temp.path(), priv_caller.clone(), method, params).await;
+        let resp = peer.query(priv_caller.clone(), method, params).await;
         assert_eq!(
             resp.error.as_ref().map(|e| e.code),
             Some(codes::FORBIDDEN),
@@ -291,8 +297,7 @@ async fn seam2_ipc_auth_strictly_blocks_privileged_agents_and_handles_delivery_l
     }
 
     // Cross-agent session_binding.get is also refused
-    let cross_get = ipc_query(
-        temp.path(),
+    let cross_get = peer.query(
         priv_caller.clone(),
         "session_binding.get",
         json!({ "agentId": sender_id }),
@@ -551,9 +556,9 @@ async fn seam3_live_tier_downgrade_key_revocation_and_seam4_lifecycle_cursor() {
     );
 
     // 3. Presenting revoked key_1 fails closed immediately
+    let (mut peer, _) = start_session_peer(&state, temp.path(), agent_id, "s_b1", "ck_beta").await;
     let revoked_caller = agent_ipc_caller(agent_id, "s_b1", "ck_beta", Tier::Agent, Some("key_1"));
-    let denied = ipc_query(
-        temp.path(),
+    let denied = peer.query(
         revoked_caller,
         "session_binding.get",
         json!({ "agentId": agent_id }),
@@ -620,8 +625,100 @@ async fn seam3_live_tier_downgrade_key_revocation_and_seam4_lifecycle_cursor() {
     assert_eq!(ended["sessionId"], "s_b1");
 }
 
+// Run the managed caller in a separate process so its key and PID are never
+// shared by the operator, and the daemon verifies real IPC peer credentials.
+struct SessionPeer {
+    child: tokio::process::Child,
+    output: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+
+async fn start_session_peer(
+    state: &AppState, home: &std::path::Path, core: &str, sid: &str, client: &str,
+) -> (SessionPeer, std::path::PathBuf) {
+    let key_path = state
+        .session_key_proofs
+        .mint_session_key(home, sid, client)
+        .expect("mint ephemeral key");
+    let peer = SessionPeer::start(home, &key_path);
+    let pid = peer.child.id().unwrap();
+    let ticks = OsProcessProvenanceProbe.process_start_ticks(pid);
+    let runtimes = nexus_store::repos::AgentRuntimes::new(&state.store);
+    runtimes.create(nexus_store::repos::NewAgentRuntime {
+        runtime_id: sid.into(),
+        agent_id: core.into(),
+        harness: "claude".into(),
+        cwd: None,
+        transport: Some("acp".into()),
+        presence: Some("online".into()),
+        active: true,
+    }).await.unwrap();
+    runtimes.set_process_ids(sid, nexus_common::RuntimeProcessIds {
+        os_pid: pid, os_pgid: pid,
+    }).await.unwrap();
+    state.session_key_proofs.record_root_process(sid, pid, ticks);
+    state.session_mints.mint_session(&state.store, nexus::daemon::session_mint::MintSessionInput {
+        session_id: sid.into(),
+        agent_id: core.into(),
+        harness: "claude".into(),
+        reason: nexus_store::repos::MintReason::Launch,
+        continuity_kind: nexus_store::repos::MintContinuityKind::NativeThread,
+        continuity_point: Some("thread_live".into()),
+        prev_mint_hash: None,
+        forked_from_agent_id: None,
+        forked_from_session_id: None,
+        forked_at_point: None,
+        client_key: Some(client.into()),
+        minted_at_ms: None,
+    }, true).await.unwrap();
+
+    (peer, key_path)
+}
+
+impl SessionPeer {
+    fn start(home: &std::path::Path, key: &std::path::Path) -> Self {
+        use std::process::Stdio;
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd.args(["--exact", "live_session_enforces_archive_unarchive_rank_and_key_rotation", "--nocapture"])
+            .env("SESSION_FIXTURE_HOME", home)
+            .env(nexus::daemon::session_key_proof::NEXUS_SESSION_KEY_FILE_ENV, key)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true)
+            .spawn().unwrap();
+        use tokio::io::AsyncBufReadExt;
+        let output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        Self { child, output }
+    }
+
+    async fn query(&mut self, caller: DaemonIpcCaller, method: &str, params: Value) -> DaemonIpcResponse {
+        use tokio::io::AsyncWriteExt;
+        let mut line = serde_json::to_vec(&(caller, method, params)).unwrap();
+        line.push(b'\n');
+        self.child.stdin.as_mut().unwrap().write_all(&line).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(line) = self.output.next_line().await.unwrap() {
+                if let Some((_, response)) = line.split_once("fixture-response=") {
+                    return serde_json::from_str(response).unwrap();
+                }
+            }
+            panic!("session process exited before the IPC response");
+        }).await.unwrap()
+    }
+}
+
 #[tokio::test]
 async fn live_session_enforces_archive_unarchive_rank_and_key_rotation() {
+    if let Some(home) = std::env::var_os("SESSION_FIXTURE_HOME") {
+        use std::io::{BufRead, Write};
+        for line in std::io::stdin().lock().lines() {
+            let (caller, method, params): (DaemonIpcCaller, String, Value) =
+                serde_json::from_str(&line.unwrap()).unwrap();
+            let response = ipc_query(std::path::Path::new(&home), caller, &method, params).await;
+            println!("fixture-response={}", serde_json::to_string(&response).unwrap());
+            std::io::stdout().flush().unwrap();
+        }
+        return;
+    }
     let (temp, _ds, state, _ipc) = setup_isolated_daemon().await;
     let op_sk = SigningKey::from_bytes(&[77u8; 32]);
     let pk1 = URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[11u8; 32]).verifying_key().to_bytes());
@@ -643,14 +740,10 @@ async fn live_session_enforces_archive_unarchive_rank_and_key_rotation() {
     )
     .await;
     assert!(set_res.error.is_none(), "{:?}", set_res.error);
-    let key_path = state
-        .session_key_proofs
-        .mint_session_key(temp.path(), "s_live_1", "ck_live_1")
-        .expect("mint ephemeral key");
-    let old_seed_bytes = std::fs::read(&key_path).expect("read initial key seed");
-    state
-        .session_key_proofs
-        .record_root_process("s_live_1", 4242, Some(999));
+    let (mut peer, key_path) = start_session_peer(&state, temp.path(), core, "s_live_1", "ck_live_1").await;
+    let old_seed_bytes = std::fs::read(&key_path).unwrap();
+    let pid = peer.child.id().unwrap();
+    let ticks = OsProcessProvenanceProbe.process_start_ticks(pid);
 
     // Set initial privileged rank with key_1.
     let up1 = ipc_query(
@@ -676,7 +769,7 @@ async fn live_session_enforces_archive_unarchive_rank_and_key_rotation() {
 
     // 1. Live agent with active key_1 can send while privileged.
     let live_k1 = agent_ipc_caller(core, "s_live_1", "ck_live_1", Tier::Admin, Some("key_1"));
-    let ok_send = ipc_query(temp.path(), live_k1.clone(), "send", send_params.clone()).await;
+    let ok_send = peer.query(live_k1.clone(), "send", send_params.clone()).await;
     assert!(ok_send.error.is_none(), "expected send ok while privileged: {:?}", ok_send.error);
 
     // 2. Downgrade live session to `restricted` -> reads allowed, sends/writes refused immediately.
@@ -695,14 +788,13 @@ async fn live_session_enforces_archive_unarchive_rank_and_key_rotation() {
     .await;
     assert!(up2.error.is_none(), "{:?}", up2.error);
 
-    let restricted_whoami = ipc_query(temp.path(), live_k1.clone(), "whoami", json!({})).await;
+    let restricted_whoami = peer.query(live_k1.clone(), "whoami", json!({})).await;
     assert!(restricted_whoami.error.is_none(), "restricted must keep agent:read: {:?}", restricted_whoami.error);
-    let restricted_members = ipc_query(temp.path(), live_k1.clone(), "members", json!({})).await;
+    let restricted_members = peer.query(live_k1.clone(), "members", json!({})).await;
     assert!(restricted_members.error.is_none(), "restricted must keep members read: {:?}", restricted_members.error);
 
     for denied_method in ["send", "thread.new", "rename", "status"] {
-        let denied = ipc_query(
-            temp.path(),
+        let denied = peer.query(
             live_k1.clone(),
             denied_method,
             if denied_method == "send" { send_params.clone() } else { json!({ "name": "x", "state": "idle" }) },
@@ -749,11 +841,11 @@ async fn live_session_enforces_archive_unarchive_rank_and_key_rotation() {
     assert_ne!(old_seed_bytes, new_seed_bytes, "ephemeral session key must rotate immediately");
     assert_eq!(
         state.session_key_proofs.root_process("s_live_1"),
-        Some((4242, Some(999))),
+        Some((pid, ticks)),
         "root process ancestry must remain intact across in-place key rotation"
     );
 
-    let revoked_send = ipc_query(temp.path(), live_k1.clone(), "send", send_params.clone()).await;
+    let revoked_send = peer.query(live_k1.clone(), "send", send_params.clone()).await;
     assert_eq!(
         revoked_send.error.as_ref().map(|e| e.code),
         Some(codes::UNAUTHORIZED),
@@ -761,7 +853,7 @@ async fn live_session_enforces_archive_unarchive_rank_and_key_rotation() {
     );
 
     let live_k2 = agent_ipc_caller(core, "s_live_1", "ck_live_1", Tier::Agent, Some("key_2"));
-    let restored_send = ipc_query(temp.path(), live_k2.clone(), "send", send_params.clone()).await;
+    let restored_send = peer.query(live_k2.clone(), "send", send_params.clone()).await;
     assert!(restored_send.error.is_none(), "upgraded agent with key_2 must send: {:?}", restored_send.error);
 
     // 4. Archive live session -> ephemeral proof revoked immediately; ALL calls refused (even whoami);
