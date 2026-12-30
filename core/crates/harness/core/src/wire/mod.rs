@@ -7,6 +7,7 @@
 
 pub mod anthropic;
 pub mod decompress;
+pub mod openai;
 pub mod sse;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +25,11 @@ pub use anthropic::{
 };
 pub use decompress::{
     content_encoding_from_headers, decompress_body, DecompressError, DEFAULT_MAX_DECOMPRESSED_BYTES,
+};
+pub use openai::{
+    limits_from_headers as openai_limits_from_headers, openai_refusal_body,
+    openai_status_error_event, parse_openai_response_chunks, summarize_openai_request,
+    OpenAiRequestSummary, OpenAiResponseParse, OpenAiStreamReader, OpenAiToolResult,
 };
 pub use sse::{safe_json, FramedItem, StreamFramer};
 
