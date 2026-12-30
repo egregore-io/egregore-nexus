@@ -955,10 +955,14 @@ impl<'a> SessionBindings<'a> {
 
     /// Delete a brand-new unattached binding row if initial creation failed Hub auth sync before
     /// any session ever attached, so a failed `create` leaves no stale row in `session_bindings`.
+    /// Guards on exact `status`, `tier_version`, and `updated_at` so a concurrently updated or
+    /// attached row is never deleted.
     pub async fn delete_unattached_at_version(
         &self,
         agent_id: &str,
+        status: &str,
         tier_version: i64,
+        updated_at: i64,
     ) -> Result<bool, NexusError> {
         let agent_id = validate_binding_agent_id(agent_id)?;
         let changed = self
@@ -967,8 +971,8 @@ impl<'a> SessionBindings<'a> {
                 "session_binding_delete_unattached_at_version",
                 "DELETE FROM session_bindings \
                  WHERE agent_id = ?1 AND active_session_id IS NULL \
-                   AND status = 'active' AND tier_version = ?2",
-                params![agent_id, tier_version],
+                   AND status = ?2 AND tier_version = ?3 AND updated_at = ?4",
+                params![agent_id, status, tier_version, updated_at],
             )
             .await?;
         Ok(changed > 0)
@@ -1368,5 +1372,74 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{db_str}-wal"));
         let _ = std::fs::remove_file(format!("{db_str}-shm"));
+    }
+
+    #[tokio::test]
+    async fn delete_unattached_at_version_matches_exact_offline_row_only() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        let repo = SessionBindings::new(&store);
+        let (op_sk, op_pk) = test_operator_key(41);
+        let (_, agent_pk) = test_operator_key(42);
+        let agent_id = "agt_offline_rollback";
+
+        let initial = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "agent", 1, "2026-12-14T10:00:00Z"),
+        };
+        let out = repo.update_auth(&initial, &op_pk, 2001).await.unwrap();
+        assert_eq!(out.binding.status, SessionBindingStatus::Offline);
+        assert_eq!(out.binding.active_session_id, None);
+        assert_eq!(out.binding.updated_at, 2001);
+
+        // Wrong status, version, or updated_at must NOT delete the newly inserted row.
+        assert!(!repo
+            .delete_unattached_at_version(agent_id, "active", 1, 2001)
+            .await
+            .unwrap());
+        assert!(!repo
+            .delete_unattached_at_version(agent_id, "offline", 2, 2001)
+            .await
+            .unwrap());
+        assert!(!repo
+            .delete_unattached_at_version(agent_id, "offline", 1, 2002)
+            .await
+            .unwrap());
+        assert!(repo.get(agent_id).await.unwrap().is_some());
+
+        // Attached row must NOT be deleted even with matching metadata.
+        repo.set(agent_id, "s_attached", 2001).await.unwrap();
+        assert!(!repo
+            .delete_unattached_at_version(agent_id, "active", 1, 2001)
+            .await
+            .unwrap());
+        assert!(!repo
+            .delete_unattached_at_version(agent_id, "offline", 1, 2001)
+            .await
+            .unwrap());
+
+        // Fresh unattached offline row deletes cleanly on exact match.
+        let agent_id_2 = "agt_offline_rollback_2";
+        let initial_2 = UpdateSessionBindingAuth {
+            agent_id: agent_id_2.into(),
+            key_id: Some("key_2".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id_2, "agent", 1, "2026-12-14T10:00:00Z"),
+        };
+        let out_2 = repo.update_auth(&initial_2, &op_pk, 3001).await.unwrap();
+        assert!(repo
+            .delete_unattached_at_version(
+                &out_2.binding.agent_id,
+                out_2.binding.status.as_str(),
+                out_2.binding.tier_version,
+                out_2.binding.updated_at,
+            )
+            .await
+            .unwrap());
+        assert!(repo.get(agent_id_2).await.unwrap().is_none());
     }
 }

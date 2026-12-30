@@ -15,7 +15,8 @@ use std::path::Path;
 use super::*;
 use nexus_store::repos::{
     load_pinned_operator_public_key_in_dir, DeliveryObligations, DeveloperEvents, SessionBindingRow,
-    SessionBindings, SignedTierPayload, UpdateSessionBindingAuth, AGENT_LIFECYCLE_TOPIC,
+    SessionBindingStatus, SessionBindings, SignedTierPayload, UpdateSessionBindingAuth,
+    AGENT_LIFECYCLE_TOPIC,
 };
 
 use crate::cli::plugin_registry::operator_public_key_dir;
@@ -293,21 +294,38 @@ pub(super) async fn handle_query(
             {
                 Ok(confirmed) => confirmed,
                 Err(err) => {
-                    if outcome.previous_tier.is_none()
+                    let cleanup_note = if outcome.previous_tier.is_none()
                         && outcome.binding.active_session_id.is_none()
+                        && outcome.binding.status == SessionBindingStatus::Offline
                     {
-                        let _ = SessionBindings::new(&state.store)
+                        match SessionBindings::new(&state.store)
                             .delete_unattached_at_version(
                                 &outcome.binding.agent_id,
+                                outcome.binding.status.as_str(),
                                 outcome.binding.tier_version,
+                                outcome.binding.updated_at,
                             )
-                            .await;
-                    }
+                            .await
+                        {
+                            Ok(true) => " (unattached binding rolled back)".to_string(),
+                            Ok(false) => {
+                                " (warning: unattached binding was not rolled back because it changed concurrently)"
+                                    .to_string()
+                            }
+                            Err(cleanup_err) => {
+                                format!(
+                                    " (warning: failed to roll back unattached binding: {cleanup_err})"
+                                )
+                            }
+                        }
+                    } else {
+                        String::new()
+                    };
                     return failure(
                         request_id,
                         codes::INTERNAL_ERROR,
                         format!(
-                            "session binding updated, but live MCP Hub auth sync failed: {err}"
+                            "session binding updated, but live MCP Hub auth sync failed: {err}{cleanup_note}"
                         ),
                     );
                 }
