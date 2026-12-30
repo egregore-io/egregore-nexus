@@ -806,3 +806,201 @@ async fn claude_bus_submitted_with_bound_hook_retains_until_late_transcript() {
         .expect("late transcript row must resolve retained settlement")
         .expect("retained settlement must succeed when transcript row arrives");
 }
+
+#[tokio::test]
+async fn claude_operator_and_bus_share_mid_turn_admission_without_short_idle_timeout() {
+    use crate::daemon::interrupted_prompt::{try_retain_operator_queued, OperatorQueueRetain};
+    use nexus_harness_claude::native::transcript::{
+        TranscriptQueueOperation, TranscriptQueueOperationKind,
+    };
+
+    // 1. Mid-turn active turn: operator prompt with a bound `UserPromptSubmit` hook (reusing the
+    //    active turn's `prompt_id`, before `.jsonl` `attachment: queued_command` exists) must
+    //    resolve immediately as `NativeQueued` through the SAME `resolve_claude_admission` rule
+    //    as bus input — never waiting 30s — and settle cleanly when absorbed later.
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let open_turn = parse_hook_record(
+        &serde_json::json!({
+            "event": "UserPromptSubmit",
+            "session_id": "native",
+            "prompt_id": "active-turn-pid",
+            "prompt": "running tool task"
+        }),
+        10,
+    );
+    completion.observe_hooks(&[open_turn], Some(10), true);
+
+    let accepted_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct CountingObserver(Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait]
+    impl TurnAcceptanceObserver for CountingObserver {
+        async fn accepted(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let observer: Arc<dyn TurnAcceptanceObserver> = Arc::new(CountingObserver(accepted_count.clone()));
+    let op_prompt = "follow-up while tool is running";
+    let reg = completion.register_accepted_input(op_prompt.to_string(), observer.clone());
+    let mid_turn_hook = parse_hook_record(
+        &serde_json::json!({
+            "event": "UserPromptSubmit",
+            "session_id": "native",
+            "prompt_id": "active-turn-pid",
+            "prompt": op_prompt
+        }),
+        20,
+    );
+    completion.observe_hooks(&[mid_turn_hook], Some(20), true);
+    assert!(reg.is_queued_in_active_turn());
+    assert!(!reg.was_accepted());
+
+    let started = std::time::Instant::now();
+    let resolution = tokio::time::timeout(
+        Duration::from_millis(500),
+        resolve_claude_admission(
+            nexus_contracts::OperatorPromptAdmission::Submitted,
+            reg,
+            ClaudeAdmissionWait::Operator {
+                wait: Duration::from_secs(30),
+                interrupt_grace: STOP_INTERRUPT_ACCEPTANCE_GRACE,
+                retain_on_timeout: true,
+            },
+        ),
+    )
+    .await
+    .expect("mid-turn operator admission must not block for 30s")
+    .expect("mid-turn operator admission must succeed");
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "mid-turn operator admission must settle immediately without a fallback timer, took {:?}",
+        started.elapsed()
+    );
+    let ClaudeAdmissionResolution::NativeQueued(reg) = resolution else {
+        panic!("expected NativeQueued for mid-turn bound hook before transcript write");
+    };
+    assert!(matches!(
+        try_retain_operator_queued(reg, observer),
+        Ok(OperatorQueueRetain::Retained)
+    ));
+    assert_eq!(accepted_count.load(Ordering::SeqCst), 0);
+
+    // Later Claude absorbs the queued command into `.jsonl` with a same-ms timestamp.
+    let now_ns = nexus_common::time::now_ns();
+    let same_ms = u64::try_from(now_ns.div_euclid(1_000_000)).unwrap();
+    completion
+        .accept_transcript_inputs(&[
+            nexus_harness_claude::native::transcript::TranscriptUserInput {
+                session_id: Some("native".into()),
+                text: op_prompt.to_string(),
+                at_ms: Some(same_ms),
+                end_offset: 1024,
+            },
+        ])
+        .await;
+    assert_eq!(
+        accepted_count.load(Ordering::SeqCst),
+        1,
+        "retained mid-turn operator prompt must credit observer on late transcript row"
+    );
+
+    // 2. Idle turn (no active turn open): neither operator nor bus uses a shorter timer in place
+    //    of the 30s wait. Both stay waiting until either `.jsonl` confirms or a fresh
+    //    `queue-operation: enqueue` proves native queueing.
+    let idle_completion = Arc::new(ClaudeTurnCompletion::new(Some("native-idle".into()), None));
+    let idle_prompt = "idle foreground prompt";
+    let idle_reg = idle_completion.register_accepted_input(
+        idle_prompt.to_string(),
+        Arc::new(NoopBusAcceptance),
+    );
+    let idle_hook = parse_hook_record(
+        &serde_json::json!({
+            "event": "UserPromptSubmit",
+            "session_id": "native-idle",
+            "prompt_id": "fresh-turn-pid",
+            "prompt": idle_prompt
+        }),
+        30,
+    );
+    idle_completion.observe_hooks(&[idle_hook], Some(30), true);
+    assert!(!idle_reg.is_queued_in_active_turn());
+
+    let wait_task = tokio::spawn(resolve_claude_admission(
+        nexus_contracts::OperatorPromptAdmission::Submitted,
+        idle_reg,
+        ClaudeAdmissionWait::Operator {
+            wait: Duration::from_secs(30),
+            interrupt_grace: STOP_INTERRUPT_ACCEPTANCE_GRACE,
+            retain_on_timeout: true,
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !wait_task.is_finished(),
+        "idle foreground submit must NOT resolve on a short timer before transcript arrives"
+    );
+    // Delivering a fresh `queue-operation: enqueue` wakes the waiter immediately as NativeQueued.
+    let enq_ms = u64::try_from(nexus_common::time::now_ns().div_euclid(1_000_000)).unwrap();
+    idle_completion.observe_queue_operations(&[TranscriptQueueOperation {
+        kind: TranscriptQueueOperationKind::Enqueue,
+        content: Some(idle_prompt.to_string()),
+        session_id: Some("native-idle".into()),
+        at_ms: Some(enq_ms),
+        end_offset: 512,
+    }]);
+    let late_queued = tokio::time::timeout(Duration::from_millis(500), wait_task)
+        .await
+        .expect("fresh queue-operation enqueue must wake waiter promptly")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        late_queued,
+        ClaudeAdmissionResolution::NativeQueued(_)
+    ));
+
+    // 3. Bus idle turn also keeps waiting past 250ms (no 250ms shortcut) until `.jsonl` lands.
+    let bus_idle = Arc::new(ClaudeTurnCompletion::new(Some("native-bus-idle".into()), None));
+    let bus_text = "<nexus-batch>  <nexus id=\"m_77777777777777777777777777777777\" from=\"sender\" kind=\"agent\" scope=\"dm\" target=\"dm:s_peer\" receiver=\"s_peer\">idle check</nexus>\n</nexus-batch>\n";
+    let bus_reg = bus_idle.register_bus_accepted_input(
+        bus_text.to_string(),
+        Arc::new(NoopBusAcceptance),
+    );
+    let bus_hook = parse_hook_record(
+        &serde_json::json!({
+            "event": "UserPromptSubmit",
+            "session_id": "native-bus-idle",
+            "prompt_id": "bus-idle-pid",
+            "prompt": bus_text
+        }),
+        40,
+    );
+    bus_idle.observe_hooks(&[bus_hook], Some(40), true);
+    assert!(!bus_reg.is_queued_in_active_turn());
+    let bus_wait = tokio::spawn(settle_claude_bus_admission(
+        nexus_contracts::OperatorPromptAdmission::Submitted,
+        bus_reg,
+    ));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !bus_wait.is_finished(),
+        "idle bus submit must NOT short-circuit at 250ms without active turn or queue op"
+    );
+    bus_idle
+        .accept_transcript_inputs(&[
+            nexus_harness_claude::native::transcript::TranscriptUserInput {
+                session_id: Some("native-bus-idle".into()),
+                text: bus_text.to_string(),
+                at_ms: None,
+                end_offset: 1024,
+            },
+        ])
+        .await;
+    let bus_res = tokio::time::timeout(Duration::from_millis(500), bus_wait)
+        .await
+        .expect("idle bus submit must complete promptly once transcript row lands")
+        .unwrap()
+        .unwrap();
+    assert!(
+        bus_res.is_none(),
+        "idle bus submit confirmed by transcript must return Submitted (None), not NativeQueued"
+    );
+}

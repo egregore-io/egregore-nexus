@@ -424,6 +424,10 @@ pub(super) struct PendingAcceptedInput {
     pub(super) observer: Arc<dyn TurnAcceptanceObserver>,
     pub(super) accepted: Arc<AtomicBool>,
     pub(super) receipt_bound: Arc<AtomicBool>,
+    /// True once native evidence proves this prompt was queued into an already-running Claude
+    /// turn (either `UserPromptSubmit` bound while an active foreground turn was already open, or
+    /// a fresh transcript `queue-operation: enqueue` matched this registration).
+    pub(super) queued_in_active_turn: Arc<AtomicBool>,
     pub(super) owner: uuid::Uuid,
     pub(super) native_session: Option<String>,
     pub(super) after_offset: u64,
@@ -520,9 +524,16 @@ pub struct ClaudeAcceptedInputRegistration {
     pub(crate) id: u64,
     pub(super) accepted: Arc<AtomicBool>,
     receipt_bound: Arc<AtomicBool>,
+    pub(super) queued_in_active_turn: Arc<AtomicBool>,
     terminal: Arc<AtomicBool>,
     settlement_override: Arc<Mutex<Option<Result<(), String>>>>,
     pub(super) remove_on_drop: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeReceiptWaitOutcome {
+    Accepted,
+    Queued,
 }
 
 impl ClaudeAcceptedInputRegistration {
@@ -542,6 +553,10 @@ impl ClaudeAcceptedInputRegistration {
 
     pub(crate) fn has_bound_receipt(&self) -> bool {
         self.receipt_bound.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_queued_in_active_turn(&self) -> bool {
+        self.queued_in_active_turn.load(Ordering::SeqCst)
     }
 
     /// Mark the prompt tracked by this registration as having been written/submitted to the
@@ -679,13 +694,47 @@ impl ClaudeAcceptedInputRegistration {
         .map_err(|_| "native input receipt timed out; submission outcome is unknown".to_string())?
     }
 
+    /// Wait up to `timeout` for native `.jsonl` acceptance, returning early with
+    /// [`ClaudeReceiptWaitOutcome::Queued`] if fresh native evidence proves the prompt entered
+    /// Claude's mid-turn queue while waiting.
+    pub(crate) async fn wait_accepted_or_queued(
+        &self,
+        timeout: Duration,
+    ) -> Result<ClaudeReceiptWaitOutcome, String> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let changed = self.completion.notify.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if !self.completion.is_current() {
+                    return Err("native binding was replaced".into());
+                }
+                if self.was_accepted() {
+                    return Ok(ClaudeReceiptWaitOutcome::Accepted);
+                }
+                if self.is_queued_in_active_turn() {
+                    return Ok(ClaudeReceiptWaitOutcome::Queued);
+                }
+                changed.await;
+            }
+        })
+        .await
+        .map_err(|_| "native input receipt timed out; submission outcome is unknown".to_string())?
+    }
+
     pub(crate) async fn wait_operator_accepted(
         &self,
         timeout: Duration,
         interrupt_grace: Duration,
     ) -> Result<OperatorAcceptance, String> {
         self.completion
-            .wait_pending_operator_accepted(self.id, &self.accepted, timeout, interrupt_grace)
+            .wait_pending_operator_accepted(
+                self.id,
+                &self.accepted,
+                &self.queued_in_active_turn,
+                timeout,
+                interrupt_grace,
+            )
             .await
     }
 
@@ -2425,6 +2474,7 @@ impl ClaudeTurnCompletion {
         let raw_text = text.trim_end_matches(['\r', '\n']).to_owned();
         let accepted = Arc::new(AtomicBool::new(false));
         let receipt_bound = Arc::new(AtomicBool::new(false));
+        let queued_in_active_turn = Arc::new(AtomicBool::new(false));
         let terminal = Arc::new(AtomicBool::new(false));
         let settlement_override = Arc::new(Mutex::new(None));
         let registered_at_ns = nexus_common::time::now_ns();
@@ -2441,6 +2491,7 @@ impl ClaudeTurnCompletion {
             observer: observer.clone(),
             accepted: accepted.clone(),
             receipt_bound: receipt_bound.clone(),
+            queued_in_active_turn: queued_in_active_turn.clone(),
             owner: self.owner,
             native_session: state.native_session.clone(),
             after_offset,
@@ -2484,6 +2535,7 @@ impl ClaudeTurnCompletion {
             id,
             accepted,
             receipt_bound,
+            queued_in_active_turn,
             terminal,
             settlement_override,
             remove_on_drop: true,
@@ -2814,6 +2866,98 @@ impl ClaudeTurnCompletion {
                 self.notify.notify_waiters();
             }
         }
+    }
+
+    /// Mark pending registrations as mid-turn natively queued when Claude appends a fresh
+    /// transcript `queue-operation: enqueue` record matching them.
+    pub(crate) fn bind_enqueued_queue_operations(&self, ops: &[TranscriptQueueOperation]) -> bool {
+        let current_file_id = self
+            .transcript_source
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, fid, _)| fid.clone());
+        let mut bound_any = false;
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return false;
+        }
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        for op in ops {
+            if op.kind != TranscriptQueueOperationKind::Enqueue {
+                continue;
+            }
+            let Some(content) = op.content.as_deref() else {
+                continue;
+            };
+            let ids = record_ids(content);
+            let op_timestamp = op.at_ms.map(RowTimestamp::from_millis);
+            'match_enqueue: for pass in RECEIPT_PASSES {
+                for pending in inputs.iter_mut() {
+                    if pending.owner != self.owner
+                        || pending.superseded_by_redelivery
+                        || pending.transcript_credited
+                        || pending.accepting
+                        || pending.awaits_our_enter()
+                        || pending.queued_in_active_turn.load(Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                    if !row_is_fresh_for_pending(
+                        pending.transcript_file_id.as_deref(),
+                        pending.transcript_after_offset,
+                        pending.registered_at_ns,
+                        current_file_id.as_deref(),
+                        op.end_offset,
+                        op_timestamp,
+                    ) {
+                        continue;
+                    }
+                    if pending.native_session.is_some()
+                        && op.session_id.is_some()
+                        && pending.native_session != op.session_id
+                    {
+                        continue;
+                    }
+                    let (entry_is_bus, matched) = match &pending.receipt_kind {
+                        InputReceiptKind::BusEnvelope { expected_ids }
+                            if !expected_ids.is_empty() =>
+                        {
+                            (
+                                true,
+                                pass == PromptReceipt::Exact
+                                    && carries_expected_ids(expected_ids, &ids),
+                            )
+                        }
+                        InputReceiptKind::BusEnvelope { .. } | InputReceiptKind::ExactPrompt => (
+                            false,
+                            classify_submitted_prompt(&pending.text, content) == pass
+                                || matches_local_command(&pending.text, content),
+                        ),
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    pending.queued_in_active_turn.store(true, Ordering::SeqCst);
+                    if let Some(tracked) = state
+                        .interrupted
+                        .prompts
+                        .iter_mut()
+                        .rev()
+                        .find(|tracked| tracked.pending_id == pending.id)
+                    {
+                        if !tracked.replied && !tracked.settled {
+                            tracked.was_native_queued = true;
+                        }
+                    }
+                    bound_any = true;
+                    if !entry_is_bus {
+                        break 'match_enqueue;
+                    }
+                }
+            }
+        }
+        bound_any
     }
 }
 
@@ -3404,6 +3548,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             .as_ref()
                             .and_then(|open| open.prompt_id.as_deref())
                             == record.prompt_id.as_deref();
+                    let active_turn_before_hook = state.open.is_some() && !replacing_self_started;
                     if is_mid_turn_steer {
                         let existing_key = state
                             .open_turn_id
@@ -3497,6 +3642,11 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                                     pending.log_receipt("hook", pass);
                                     pending.receipt = Some(record.clone());
                                     pending.receipt_bound.store(true, Ordering::SeqCst);
+                                    if active_turn_before_hook {
+                                        pending
+                                            .queued_in_active_turn
+                                            .store(true, Ordering::SeqCst);
+                                    }
                                     if let Some(tracked) = state
                                         .interrupted
                                         .prompts
@@ -3506,7 +3656,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                                     {
                                         tracked.prompt_id = record.prompt_id.clone();
                                         tracked.delivered_to_tui = true;
-                                        tracked.was_native_queued = false;
+                                        tracked.was_native_queued = active_turn_before_hook;
                                         if tracked.native_session.is_none() {
                                             tracked.native_session = record.session_id.clone();
                                         }
@@ -4078,7 +4228,8 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 }
             }
         }
-        if enqueued {
+        let bound_queued = self.bind_enqueued_queue_operations(ops);
+        if enqueued || bound_queued {
             self.submission_notify.notify_waiters();
             self.notify.notify_waiters();
         }

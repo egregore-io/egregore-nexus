@@ -79,6 +79,7 @@ struct Fakeclaude {
     held_paste_ack: Mutex<Option<HeldEscapeAckGate>>,
     held_clear_ack: Mutex<Option<HeldEscapeAckGate>>,
     immediate_hook_on_enter_log: Mutex<Option<std::path::PathBuf>>,
+    on_enter_callback: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
 }
 
 impl Fakeclaude {
@@ -278,6 +279,13 @@ impl TerminalWriter for Fakeclaude {
                     }
                 }
                 self.paint();
+                if let (Some(text), Some(cb)) = (
+                    submitted_entry.clone(),
+                    self.on_enter_callback.lock().unwrap().clone(),
+                ) {
+                    cb(text);
+                    return Ok(());
+                }
                 let immediate_log = self.immediate_hook_on_enter_log.lock().unwrap().clone();
                 if let (Some(text), Some(completion)) = (submitted_entry, self.completion.get()) {
                     if let Some(hook_log_path) = immediate_log {
@@ -545,6 +553,7 @@ async fn make_rig(on_enter: Onenter, auto_accept: bool) -> Rig {
         held_paste_ack: Mutex::new(None),
         held_clear_ack: Mutex::new(None),
         immediate_hook_on_enter_log: Mutex::new(None),
+        on_enter_callback: Mutex::new(None),
     });
     let _ = fake.completion.set(completion.clone());
     let screen = ScreenModelBackend::wrap(Arc::new(Terminal(fake.clone())));
@@ -5436,4 +5445,439 @@ async fn stop_with_pre_write_idle_repaint_during_delayed_escape_does_not_close_t
         rig.completion.has_open_turn(),
         "open turn must remain open when only a pre-write idle repaint occurred"
     );
+}
+
+fn format_rfc3339_millis_utc(unix_ms: i64) -> String {
+    let full = nexus_common::time::format_rfc3339_ns(i128::from(unix_ms) * 1_000_000);
+    // `format_rfc3339_ns` produces `YYYY-MM-DDTHH:MM:SS.fffffffffZ`; trim to 3 fractional digits
+    // matching Node.js `Date.prototype.toISOString()`.
+    let dot = full.find('.').expect("fractional seconds");
+    format!("{}.{}Z", &full[..dot], &full[dot + 1..dot + 4])
+}
+
+/// End-to-end replay of a real headed Claude running-turn recording with three operator prompts
+/// sent in a row while a tool call is running:
+/// - Each prompt triggers `UserPromptSubmit` reusing the active turn's `prompt_id` + a
+///   `queue-operation: enqueue` row while deferring `attachment: queued_command` until absorption.
+/// - All three prompts must admit promptly without 30s Dispatching stalls or Escape interrupts.
+/// - When Claude later absorbs all three mid-turn (`queue-operation: remove` `absorbed_mid_turn`,
+///   `user` `tool_result`, and `attachment: queued_command` with 3-digit millisecond timestamps,
+///   including a same-millisecond stamp matching Enter), all three upgrade to `delivered: true`
+///   and record ordered `conversation_steps` rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_claude_running_turn_admits_three_mid_turn_prompts_and_credits_all_steps() {
+    use nexus_harness_claude::native::bridge::ClaudeNativeBridgePaths;
+    use nexus_harness_claude::native::forwarder::forward_once_with_observations;
+    use nexus_harness_claude::storage::{ClaudeRuntimeLaunch, ClaudeRuntimeStateRepo};
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bridge_dir = tmp.path().join("bridge");
+    std::fs::create_dir_all(&bridge_dir).unwrap();
+    let hooks_path = bridge_dir.join("hooks.jsonl");
+    let transcript_path = tmp.path().join("recorded-session.jsonl");
+    let native_sid = "native-recorded-session";
+    let active_pid = "active-turn-prompt-id";
+
+    // Create empty files and attach `hooks.jsonl` first so the seeded running-turn hooks are
+    // strictly after `hook_source_floor`, just like a live Claude session.
+    std::fs::write(&hooks_path, "").unwrap();
+    let rig = make_rig(Onenter::Accept, false).await;
+    *rig.fake.native_session.lock().unwrap() = native_sid.to_string();
+    rig.fake.show(|s| {
+        s.composer.clear();
+        s.footer_busy = true;
+    });
+    rig.completion.attach_hook_source(hooks_path.clone());
+
+    // Seed an active running Claude turn with an in-flight tool call (real Claude recording shape).
+    let base_ms = nexus_common::now();
+    let initial_transcript = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u-initial-turn",
+            "sessionId": native_sid,
+            "isSidechain": false,
+            "timestamp": format_rfc3339_millis_utc(base_ms - 2_000),
+            "message": { "role": "user", "content": "run the long workspace check" }
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a-initial-tool-use",
+            "sessionId": native_sid,
+            "isSidechain": false,
+            "timestamp": format_rfc3339_millis_utc(base_ms - 1_500),
+            "message": {
+                "id": "msg_initial_tool",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_running_bash_01",
+                    "name": "Bash",
+                    "input": { "command": "long-check" }
+                }]
+            }
+        }),
+    );
+    std::fs::write(&transcript_path, initial_transcript).unwrap();
+    let initial_hooks = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({
+            "event": "SessionStart",
+            "at": base_ms - 3_000,
+            "payload": {
+                "session_id": native_sid,
+                "source": "startup",
+                "transcript_path": transcript_path
+            }
+        }),
+        serde_json::json!({
+            "event": "UserPromptSubmit",
+            "at": base_ms - 2_000,
+            "payload": {
+                "session_id": native_sid,
+                "prompt_id": active_pid,
+                "prompt": "run the long workspace check"
+            }
+        }),
+        serde_json::json!({
+            "event": "PreToolUse",
+            "at": base_ms - 1_400,
+            "payload": {
+                "session_id": native_sid,
+                "prompt_id": active_pid,
+                "tool_name": "Bash"
+            }
+        }),
+    );
+    std::fs::write(&hooks_path, initial_hooks).unwrap();
+
+    let session_id = "s_recorded_mid_turn";
+    let (state, operator, worker) = setup_worker_state(&rig, session_id).await;
+    let paths = ClaudeNativeBridgePaths::from_bridge_dir(bridge_dir.clone());
+    ClaudeRuntimeStateRepo::new(&state.store)
+        .upsert_launch(ClaudeRuntimeLaunch {
+            runtime_id: SessionId(session_id.into()),
+            bridge_dir: bridge_dir.clone(),
+            claude_session_id: Some(native_sid.into()),
+            launch_cwd: tmp.path().to_path_buf(),
+            transcript_path: Some(transcript_path.clone()),
+            bridge_pid: None,
+            hook_pids_json: None,
+        })
+        .await
+        .unwrap();
+
+    // Forward the seeded running turn so `ClaudeTurnCompletion` observes `state.open` and
+    // `transcript_source` (matching a real running Claude session).
+    let sink: Arc<dyn EventSink> = Arc::new(state.ws.clone());
+    let forward_lock = Arc::new(tokio::sync::Mutex::new(()));
+    {
+        let _guard = forward_lock.lock().await;
+        forward_once_with_observations(
+            state.store.clone(),
+            SessionId(session_id.into()),
+            paths.clone(),
+            sink.clone(),
+            None,
+            Some(rig.completion.clone()),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        rig.completion.has_open_turn(),
+        "seeded running turn must be open before mid-turn prompts arrive"
+    );
+
+    // Record exact Enter-time millisecond stamps for each of the 3 prompts so we can replay
+    // Claude's deferred `attachment: queued_command` rows with genuine 3-digit ms stamps
+    // (including a same-millisecond stamp on prompt 1).
+    let recorded_enters: Arc<Mutex<Vec<(String, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let hooks_for_cb = hooks_path.clone();
+    let transcript_for_cb = transcript_path.clone();
+    let enters_for_cb = recorded_enters.clone();
+    let store_for_cb = state.store.clone();
+    let paths_for_cb = paths.clone();
+    let sink_for_cb = sink.clone();
+    let completion_for_cb = rig.completion.clone();
+    let forward_lock_for_cb = forward_lock.clone();
+    *rig.fake.on_enter_callback.lock().unwrap() = Some(Arc::new(move |text: String| {
+        // Capture the exact current millisecond right after Enter (reproducing same-ms
+        // truncation against `with_write_locked`'s nanosecond `now_ns()`).
+        let enter_ms = (nexus_common::time::now_ns().div_euclid(1_000_000)) as i64;
+        enters_for_cb.lock().unwrap().push((text.clone(), enter_ms));
+        // Real Claude Code fires `UserPromptSubmit` reusing the active turn's `prompt_id`
+        // immediately on mid-turn enqueue, followed 2ms later by `queue-operation: enqueue`,
+        // WITHOUT writing `attachment: queued_command` yet.
+        {
+            let mut hf = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&hooks_for_cb)
+                .unwrap();
+            writeln!(
+                hf,
+                "{}",
+                serde_json::json!({
+                    "event": "UserPromptSubmit",
+                    "at": enter_ms + 20,
+                    "payload": {
+                        "session_id": native_sid,
+                        "prompt_id": active_pid,
+                        "prompt": text
+                    }
+                })
+            )
+            .unwrap();
+            hf.flush().unwrap();
+        }
+        {
+            let mut tf = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_for_cb)
+                .unwrap();
+            writeln!(
+                tf,
+                "{}",
+                serde_json::json!({
+                    "type": "queue-operation",
+                    "operation": "enqueue",
+                    "timestamp": format_rfc3339_millis_utc(enter_ms + 22),
+                    "sessionId": native_sid,
+                    "content": text
+                })
+            )
+            .unwrap();
+            tf.flush().unwrap();
+        }
+        let store = store_for_cb.clone();
+        let paths = paths_for_cb.clone();
+        let sink = sink_for_cb.clone();
+        let completion = completion_for_cb.clone();
+        let forward_lock = forward_lock_for_cb.clone();
+        tokio::spawn(async move {
+            let _guard = forward_lock.lock().await;
+            forward_once_with_observations(
+                store,
+                SessionId(session_id.into()),
+                paths,
+                sink,
+                None,
+                Some(completion),
+            )
+            .await
+            .unwrap();
+        });
+    }));
+
+    let prompts = [
+        (
+            "cmd_mid_1",
+            "lens:nexus:agent:mid1:aaaa1111",
+            "first mid-turn instruction while tool runs",
+        ),
+        (
+            "cmd_mid_2",
+            "lens:nexus:agent:mid2:bbbb2222",
+            "second mid-turn instruction\n\nAttachments:\n- shot.png: /tmp/shot.png",
+        ),
+        (
+            "cmd_mid_3",
+            "lens:nexus:agent:mid3:cccc3333",
+            "third mid-turn instruction in sequence",
+        ),
+    ];
+
+    let repo = CommandIntents::new(&state.store);
+    let batch_started = tokio::time::Instant::now();
+    for (cmd_id, cmsg_id, text) in &prompts {
+        repo.insert_pending(prompt_intent(cmd_id, cmsg_id, &operator, session_id, text))
+            .await
+            .unwrap();
+    }
+
+    // All 3 prompts must admit promptly (`status == "done"`, `receipt == "native_queued"`)
+    // well under 3s total (no 30s Dispatching hang, no pile-up).
+    let admit_deadline = batch_started + Duration::from_secs(3);
+    loop {
+        let mut all_done = true;
+        for (cmd_id, _, _) in &prompts {
+            let row = repo.get(cmd_id).await.unwrap().expect("intent exists");
+            if row.status != "done" {
+                all_done = false;
+                break;
+            }
+        }
+        if all_done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < admit_deadline,
+            "all three mid-turn prompts must admit promptly without 30s Dispatching hang"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        rig.fake.snapshot(|s| s.escapes),
+        0,
+        "mid-turn prompts must never interrupt the running turn"
+    );
+    for (cmd_id, _, _) in &prompts {
+        let row = repo.get(cmd_id).await.unwrap().unwrap();
+        let res: serde_json::Value = serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(res["accepted"], true, "{cmd_id} must be accepted");
+        assert_eq!(
+            res["receipt"], "native_queued",
+            "{cmd_id} must admit immediately as native_queued before absorption"
+        );
+    }
+
+    // Now replay Claude absorbing all 3 mid-turn prompts alongside the tool_result, stamping
+    // each `attachment: queued_command` with its exact recorded 3-digit millisecond timestamp
+    // (including same-ms truncation relative to `with_write_locked`'s `now_ns()`).
+    let absorbed_at = nexus_common::now();
+    let captured = recorded_enters.lock().unwrap().clone();
+    assert_eq!(captured.len(), 3, "all three prompts must have been entered");
+    {
+        let mut tf = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        for (idx, (text, _)) in captured.iter().enumerate() {
+            writeln!(
+                tf,
+                "{}",
+                serde_json::json!({
+                    "type": "queue-operation",
+                    "operation": "remove",
+                    "timestamp": format_rfc3339_millis_utc(absorbed_at),
+                    "sessionId": native_sid,
+                    "content": text,
+                    "reason": "absorbed_mid_turn",
+                    "commandUuid": format!("cmd-uuid-{idx}"),
+                    "deliveryId": format!("deliv-uuid-{idx}")
+                })
+            )
+            .unwrap();
+        }
+        writeln!(
+            tf,
+            "{}",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u-tool-result-01",
+                "sessionId": native_sid,
+                "isSidechain": false,
+                "timestamp": format_rfc3339_millis_utc(absorbed_at),
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_running_bash_01",
+                        "content": "ok"
+                    }]
+                }
+            })
+        )
+        .unwrap();
+        for (idx, (text, enter_ms)) in captured.iter().enumerate() {
+            let stamp = format_rfc3339_millis_utc(*enter_ms);
+            writeln!(
+                tf,
+                "{}",
+                serde_json::json!({
+                    "parentUuid": "u-tool-result-01",
+                    "isSidechain": false,
+                    "type": "attachment",
+                    "uuid": format!("att-queued-{idx}"),
+                    "timestamp": stamp,
+                    "sessionId": native_sid,
+                    "attachment": {
+                        "type": "queued_command",
+                        "prompt": text,
+                        "source_uuid": format!("cmd-uuid-{idx}"),
+                        "delivery_id": format!("deliv-uuid-{idx}"),
+                        "commandMode": "prompt",
+                        "origin": { "kind": "human" },
+                        "timestamp": stamp,
+                        "humanTurn": true
+                    }
+                })
+            )
+            .unwrap();
+        }
+        tf.flush().unwrap();
+    }
+
+    // Forward the absorbed transcript rows and verify all 3 upgrade to `delivered: true` and
+    // create ordered `conversation_steps` rows.
+    {
+        let _guard = forward_lock.lock().await;
+        forward_once_with_observations(
+            state.store.clone(),
+            SessionId(session_id.into()),
+            paths.clone(),
+            sink.clone(),
+            None,
+            Some(rig.completion.clone()),
+        )
+        .await
+        .unwrap();
+    }
+
+    let deliver_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut all_delivered = true;
+        for (cmd_id, _, _) in &prompts {
+            let row = repo.get(cmd_id).await.unwrap().unwrap();
+            let res: serde_json::Value =
+                serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+            if res["delivered"] != true {
+                all_delivered = false;
+                break;
+            }
+        }
+        if all_delivered {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deliver_deadline,
+            "all three absorbed mid-turn prompts must upgrade to delivered: true"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Verify all three have ordered `conversation_steps` rows with their exact clientMessageIds.
+    let mut step_numbers = Vec::new();
+    for (_, cmsg_id, _) in &prompts {
+        let key = format!("provider:message:{cmsg_id}");
+        let mut rows = state
+            .store
+            .identity_conn()
+            .query(
+                "SELECT step_number FROM conversation_steps WHERE session_id = ?1 AND dedup_key = ?2",
+                (session_id, key.as_str()),
+            )
+            .await
+            .unwrap();
+        let row = rows
+            .next()
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing conversation_steps row for {cmsg_id}"));
+        let step_num: i64 = row.get(0).unwrap();
+        step_numbers.push(step_num);
+    }
+    assert!(
+        step_numbers[0] < step_numbers[1] && step_numbers[1] < step_numbers[2],
+        "conversation_steps for all three prompts must be strictly ordered: {step_numbers:?}"
+    );
+    assert_eq!(
+        rig.fake.snapshot(|s| s.escapes),
+        0,
+        "running turn must remain uninterrupted throughout"
+    );
+    assert!(rig.completion.has_open_turn());
+    worker.abort();
 }

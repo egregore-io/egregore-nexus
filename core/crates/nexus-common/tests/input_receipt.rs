@@ -331,3 +331,85 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
     fence.record(&bus, "row-1".into());
     assert!(fence.is_consumed(&bus, "row-1"));
 }
+
+#[test]
+fn millisecond_rfc3339_timestamp_truncation_admits_same_ms_same_file_append() {
+    // Baseline captured at nanosecond resolution while a harness writes a 3-digit millisecond
+    // RFC 3339 timestamp (`Date.prototype.toISOString()`) in the same millisecond.
+    let base_ns = parse_rfc3339_timestamp("2026-11-29T12:00:00.717450000Z")
+        .unwrap()
+        .unix_ns;
+
+    let same_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.717Z").unwrap();
+    assert!(same_ms.has_subsecond);
+    assert_eq!(same_ms.precision_ns, 1_000_000);
+    // Same-file monotonic append past EOF admits the same truncated millisecond bucket.
+    assert!(same_ms.is_not_before_for_same_file_append(base_ns));
+    assert!(row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        200,
+        Some(same_ms),
+    ));
+    // Across file rotation or without a byte-offset fence, same-ms stays strictly rejected.
+    assert!(!same_ms.is_strictly_after(base_ns));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-2"),
+        200,
+        Some(same_ms),
+    ));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        0,
+        Some(same_ms),
+    ));
+    // `RowTimestamp::from_millis` carries the same 1ms quantum.
+    let same_ms_from_millis = RowTimestamp::from_millis((base_ns / 1_000_000) as u64);
+    assert_eq!(same_ms_from_millis.precision_ns, 1_000_000);
+    assert!(same_ms_from_millis.is_not_before_for_same_file_append(base_ns));
+    assert!(!same_ms_from_millis.is_strictly_after(base_ns));
+
+    // Strictly earlier millisecond is still rejected even on a same-file append.
+    let earlier_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.716Z").unwrap();
+    assert!(!earlier_ms.is_not_before_for_same_file_append(base_ns));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        200,
+        Some(earlier_ms),
+    ));
+
+    // Next millisecond is fresh everywhere (including rotation).
+    let next_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.718Z").unwrap();
+    assert!(next_ms.is_not_before_for_same_file_append(base_ns));
+    assert!(next_ms.is_strictly_after(base_ns));
+    assert!(row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-2"),
+        200,
+        Some(next_ms),
+    ));
+
+    // Microsecond (6 digits) and nanosecond (9 digits) quanta behave symmetrically.
+    let same_us = parse_rfc3339_timestamp("2026-11-29T12:00:00.717450Z").unwrap();
+    assert_eq!(same_us.precision_ns, 1_000);
+    assert!(same_us.is_not_before_for_same_file_append(base_ns + 500));
+    assert!(!same_us.is_strictly_after(base_ns + 500));
+
+    let same_ns = parse_rfc3339_timestamp("2026-11-29T12:00:00.717450000Z").unwrap();
+    assert_eq!(same_ns.precision_ns, 1);
+    assert!(!same_ns.is_not_before_for_same_file_append(base_ns));
+    assert!(same_ns.is_not_before_for_same_file_append(base_ns - 1));
+}
