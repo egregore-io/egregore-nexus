@@ -750,6 +750,9 @@ pub struct AppState {
     /// Daemon state root containing the boot-scoped IPC manifest. Daemon-launched harnesses inherit
     /// this value so their CLI/MCP children discover the owner without receiving store credentials.
     nexus_home: String,
+    /// Optional test-only override for the persistent PACT read server binding (root + off-disk
+    /// HMAC grant issuer) when tests run an in-process read server without a full feeder child.
+    test_pact_read_binding: Arc<std::sync::Mutex<Option<(Option<std::path::PathBuf>, crate::daemon::pact_recorder::ReadGrantIssuer)>>>,
     /// Heartbeat freshness window used by daemon presence reconciliation.
     heartbeat_ttl_ms: i64,
     /// Retention window for terminal command-intent queue rows.
@@ -1139,6 +1142,7 @@ impl AppState {
             presence,
             project,
             nexus_home: default_nexus_home.to_string_lossy().into_owned(),
+            test_pact_read_binding: Arc::new(std::sync::Mutex::new(None)),
             heartbeat_ttl_ms: Config::default().heartbeat_ttl_ms,
             command_intent_retention_ms: Config::default().command_intent_retention_ms,
             reap_size_threshold_mb: Config::default().reap_size_threshold_mb,

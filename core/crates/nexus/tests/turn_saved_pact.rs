@@ -4,9 +4,14 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use nexus::daemon::app::AppState;
 use nexus::daemon::daemon_ipc;
 use nexus_common::config::Config;
@@ -21,18 +26,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixStream;
 
-const FAKE_HOOK_SERVICE_PY: &str = r#"#!/usr/bin/env python3
-import base64, json, os, sys
-
-def b64url_encode(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-def b64url_decode(text: str) -> bytes:
-    pad = "=" * ((4 - len(text) % 4) % 4)
-    return base64.urlsafe_b64decode(text + pad)
-
-def encode_cursor(row, source, identity, snapshot):
-    payload = {
+fn encode_cursor(row: &Value, source: &str, identity: &str, snapshot: u64) -> String {
+    let payload = json!({
         "cursor": {
             "ordinal": row["ordinal"],
             "record_id": row["record"]["record_id"],
@@ -42,120 +37,123 @@ def encode_cursor(row, source, identity, snapshot):
         "snapshot": snapshot,
         "source": source,
         "version": 1,
-    }
-    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    return b64url_encode(raw)
+    });
+    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
+}
 
-def main():
-    args = sys.argv[1:]
-    if not args or args[0] != "hook-service":
-        sys.exit(2)
-    root = None
-    read_only = False
-    i = 1
-    while i < len(args):
-        if args[i] == "--root" and i + 1 < len(args):
-            root = args[i + 1]
-            i += 2
-        elif args[i] == "--read-only":
-            read_only = True
-            i += 1
-        else:
-            i += 1
-    if not root or not read_only:
-        sys.exit(2)
+fn handle_turn_saved_read_request(hooks_root: &Path, req: &Value) -> Value {
+    let req_id = req["request_id"].as_str().unwrap_or("req");
+    let binding = &req["binding"];
+    let query = &req["query"];
+    let agent_id = binding["agentId"].as_str().unwrap_or("");
+    let session_id = binding["sessionId"].as_str().unwrap_or("");
+    let direction = query["direction"].as_str().unwrap_or("before");
+    let limit = query["limit"].as_u64().unwrap_or(60) as usize;
+    let cursor_str = query["cursor"].as_str();
 
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(1)
-    req = json.loads(line)
-    binding = req["binding"]
-    query = req["query"]
-    agent_id = binding["agentId"]
-    session_id = binding["sessionId"]
-    direction = query["direction"]
-    limit = int(query["limit"])
-    cursor_str = query.get("cursor")
-
-    fixture_path = os.path.join(root, f"{agent_id}__{session_id}.json")
-    if not os.path.exists(fixture_path):
-        print(json.dumps({
+    let fixture_path = hooks_root.join(format!("{agent_id}__{session_id}.json"));
+    let Ok(raw) = fs::read(&fixture_path) else {
+        return json!({
             "version": 1,
-            "request_id": req["request_id"],
-            "ok": True,
+            "request_id": req_id,
+            "ok": true,
             "result": {
                 "version": 1,
                 "binding": binding,
-                "recordingId": f"rec_{agent_id}_{session_id}",
+                "recordingId": format!("rec_{agent_id}_{session_id}"),
                 "nativeVersion": {"fileIdentity": "empty", "branchId": "main", "revision": 0},
                 "records": [],
-                "before": None,
-                "after": None,
-                "has_before": False,
-                "has_after": False,
-            },
-        }), flush=True)
-        return
+                "before": Value::Null,
+                "after": Value::Null,
+                "has_before": false,
+                "has_after": false,
+            }
+        });
+    };
+    let mut rows: Vec<Value> = serde_json::from_slice(&raw).unwrap_or_default();
+    let row_key = |r: &Value| -> (u64, u64) {
+        (
+            r["revision"].as_u64().unwrap_or(0),
+            r["ordinal"].as_u64().unwrap_or(0),
+        )
+    };
+    rows.sort_by_key(row_key);
+    let source = format!("src_{agent_id}");
+    let identity = format!("id_{agent_id}");
+    let snapshot = rows.last().and_then(|r| r["revision"].as_u64()).unwrap_or(0);
 
-    with open(fixture_path, "r", encoding="utf-8") as f:
-        rows = json.load(f)
+    let (selected, has_before, has_after): (Vec<Value>, bool, bool) = if let Some(cs) = cursor_str {
+        let dec_bytes = URL_SAFE_NO_PAD.decode(cs.as_bytes()).unwrap_or_default();
+        let dec: Value = serde_json::from_slice(&dec_bytes).unwrap_or(Value::Null);
+        let c = &dec["cursor"];
+        let ckey = (
+            c["revision"].as_u64().unwrap_or(0),
+            c["ordinal"].as_u64().unwrap_or(0),
+        );
+        if direction == "before" {
+            let older: Vec<Value> = rows.iter().filter(|r| row_key(r) < ckey).cloned().collect();
+            let start = older.len().saturating_sub(limit);
+            let sel = older[start..].to_vec();
+            let hb = start > 0;
+            let ha = rows.iter().any(|r| row_key(r) >= ckey);
+            (sel, hb, ha)
+        } else {
+            let newer: Vec<Value> = rows.iter().filter(|r| row_key(r) > ckey).cloned().collect();
+            let sel: Vec<Value> = newer.iter().take(limit).cloned().collect();
+            let hb = rows.iter().any(|r| row_key(r) <= ckey);
+            let ha = newer.len() > sel.len();
+            (sel, hb, ha)
+        }
+    } else if direction == "before" {
+        let start = rows.len().saturating_sub(limit);
+        (rows[start..].to_vec(), start > 0, false)
+    } else {
+        let sel: Vec<Value> = rows.iter().take(limit).cloned().collect();
+        let ha = rows.len() > sel.len();
+        (sel, false, ha)
+    };
 
-    def row_key(r):
-        return (int(r["revision"]), int(r["ordinal"]))
-
-    rows.sort(key=row_key)
-    source = f"src_{agent_id}"
-    identity = f"id_{agent_id}"
-    snapshot = rows[-1]["revision"] if rows else 0
-
-    if cursor_str is None:
-        if direction == "before":
-            start = max(0, len(rows) - limit)
-            selected = rows[start:]
-            has_before = start > 0
-            has_after = False
-        else:
-            selected = rows[:limit]
-            has_before = False
-            has_after = len(rows) > len(selected)
-    else:
-        dec = json.loads(b64url_decode(cursor_str).decode("utf-8"))
-        c = dec["cursor"]
-        ckey = (int(c["revision"]), int(c["ordinal"]))
-        if direction == "before":
-            older = [r for r in rows if row_key(r) < ckey]
-            start = max(0, len(older) - limit)
-            selected = older[start:]
-            has_before = start > 0
-            has_after = any(row_key(r) >= ckey for r in rows)
-        else:
-            newer = [r for r in rows if row_key(r) > ckey]
-            selected = newer[:limit]
-            has_before = any(row_key(r) <= ckey for r in rows)
-            has_after = len(newer) > len(selected)
-
-    before_cur = encode_cursor(selected[0], source, identity, snapshot) if selected else None
-    after_cur = encode_cursor(selected[-1], source, identity, snapshot) if selected else None
-    print(json.dumps({
+    let before_cur = selected
+        .first()
+        .map(|r| encode_cursor(r, &source, &identity, snapshot));
+    let after_cur = selected
+        .last()
+        .map(|r| encode_cursor(r, &source, &identity, snapshot));
+    json!({
         "version": 1,
-        "request_id": req["request_id"],
-        "ok": True,
+        "request_id": req_id,
+        "ok": true,
         "result": {
             "version": 1,
             "binding": binding,
-            "recordingId": f"rec_{agent_id}_{session_id}",
+            "recordingId": format!("rec_{agent_id}_{session_id}"),
             "nativeVersion": {"fileIdentity": identity, "branchId": "main", "revision": snapshot},
             "records": selected,
             "before": before_cur,
             "after": after_cur,
             "has_before": has_before,
             "has_after": has_after,
-        },
-    }), flush=True)
+        }
+    })
+}
 
-if __name__ == "__main__":
-    main()
-"#;
+struct ReadServerGuard {
+    shutdown: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    sock_path: PathBuf,
+    endpoint_path: PathBuf,
+}
+
+impl Drop for ReadServerGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_file(&self.sock_path);
+        let _ = fs::remove_file(&self.endpoint_path);
+    }
+}
 
 fn hex_sha256(path: &Path) -> String {
     let bytes = fs::read(path).expect("read bin for sha256");
@@ -240,21 +238,29 @@ async fn send_query(
     daemon_ipc::read_response_frame(&mut stream).await.unwrap()
 }
 
-fn install_fake_recorder(nexus_home: &Path) -> PathBuf {
+fn install_fake_recorder(
+    nexus_home: &Path,
+) -> (
+    PathBuf,
+    ReadServerGuard,
+    nexus::daemon::pact_recorder::ReadGrantIssuer,
+) {
     let root = nexus_home.join("existing chat archive");
     fs::write(
         nexus_home.join("nexus.toml"),
         format!("[recording]\nroot = {}\n", json!(root)),
-    ).unwrap();
+    )
+    .unwrap();
     let hooks_root = root.join("hooks");
     let plugin_dir = nexus_home.join("plugins").join("example-recorder");
     let bin_dir = plugin_dir.join("bin");
     fs::create_dir_all(&hooks_root).unwrap();
     fs::create_dir_all(&bin_dir).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&hooks_root, fs::Permissions::from_mode(0o700)).unwrap();
 
     let bin_path = bin_dir.join("recorder");
-    fs::write(&bin_path, FAKE_HOOK_SERVICE_PY).unwrap();
-    use std::os::unix::fs::PermissionsExt;
+    fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
     let bin_sha = hex_sha256(&bin_path);
 
@@ -283,18 +289,128 @@ fn install_fake_recorder(nexus_home: &Path) -> PathBuf {
     });
     fs::write(&reg_path, serde_json::to_vec_pretty(&registry_json).unwrap()).unwrap();
     fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600)).unwrap();
-    hooks_root
+
+    let candidate_sock = hooks_root.join("recorder-read.sock");
+    let sock_path = if candidate_sock.as_os_str().len() > 96 {
+        std::env::temp_dir().join(format!(
+            "nexus-fake-ts-{}.sock",
+            uuid::Uuid::new_v4().simple()
+        ))
+    } else {
+        candidate_sock
+    };
+    let _ = fs::remove_file(&sock_path);
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let grant_issuer = nexus::daemon::pact_recorder::ReadGrantIssuer::new(
+        "gen-turn-saved".to_string(),
+        [0x33u8; 32],
+    );
+    let endpoint_path = hooks_root.join(nexus::daemon::pact_history::RECORDER_READ_ENDPOINT_FILENAME);
+    fs::write(
+        &endpoint_path,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "transport": "unix",
+            "address": sock_path.to_string_lossy(),
+            "generation": "gen-turn-saved",
+            "pid": std::process::id(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&endpoint_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shut_bg = Arc::clone(&shutdown);
+    let root_bg = hooks_root.clone();
+    let verifier_bg = grant_issuer.clone();
+    let seen_nonces = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
+    let handle = std::thread::spawn(move || {
+        while !shut_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let root_w = root_bg.clone();
+                    let ver_w = verifier_bg.clone();
+                    let nonces_w = Arc::clone(&seen_nonces);
+                    let shut_w = Arc::clone(&shut_bg);
+                    std::thread::spawn(move || {
+                        let mut writer = stream.try_clone().unwrap();
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        loop {
+                            if shut_w.load(Ordering::Acquire) {
+                                break;
+                            }
+                            line.clear();
+                            let Ok(n) = reader.read_line(&mut line) else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                                break;
+                            };
+                            let gw = req["binding"]["gateway"].as_str().unwrap_or("");
+                            let aid = req["binding"]["agentId"].as_str().unwrap_or("");
+                            let sid = req["binding"]["sessionId"].as_str().unwrap_or("");
+                            let op = req["op"].as_str().unwrap_or("");
+                            let rid = req["request_id"].as_str().unwrap_or("");
+                            let auth_ok = match ver_w.verify_grant_for_request(
+                                &req["grant"],
+                                gw,
+                                aid,
+                                sid,
+                                op,
+                                rid,
+                            ) {
+                                Ok(nonce) => nonces_w.lock().unwrap().insert(nonce),
+                                Err(_) => false,
+                            };
+                            let resp = if !auth_ok {
+                                json!({ "version": 1, "request_id": req["request_id"], "ok": false, "error": { "code": "unauthorized" } })
+                            } else {
+                                handle_turn_saved_read_request(&root_w, &req)
+                            };
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            if writer.write_all(&out).is_err() || writer.flush().is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let guard = ReadServerGuard {
+        shutdown,
+        handle: Some(handle),
+        sock_path,
+        endpoint_path,
+    };
+    (hooks_root, guard, grant_issuer)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_turn_saved_verifies_finalized_turns_and_fails_closed() {
     let home = tempfile::tempdir().unwrap();
-    let hooks_root = install_fake_recorder(home.path());
+    let (hooks_root, _read_server, grant_issuer) = install_fake_recorder(home.path());
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
 
     let state = AppState::wire(store.clone(), &Config::default())
-        .with_nexus_home(home.path().to_string_lossy().into_owned());
+        .with_nexus_home(home.path().to_string_lossy().into_owned())
+        .with_pact_read_grant_issuer(None, grant_issuer);
     state
         .wait_for_runtime_identity_ready()
         .await

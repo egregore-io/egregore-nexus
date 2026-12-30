@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::daemon::pact_history::{
-    fetch_pact_history_block, fetch_pact_turns_page, merge_k_way_page, resolve_pact_reader_config,
-    trim_seam_vecs_to_budget, trim_vec_back_quarter, MergeStreamEntry, PactPageCursor, SeamContext,
+    fetch_pact_history_block, fetch_pact_turns_page, is_recorder_unavailable_error,
+    merge_k_way_page, resolve_pact_reader_config_with_active, trim_seam_vecs_to_budget,
+    trim_vec_back_quarter, MergeStreamEntry, PactPageCursor, SeamContext,
 };
 use crate::daemon::AppState;
 
@@ -500,12 +501,16 @@ pub async fn handle_session_history(
         .unwrap_or(DEFAULT_HISTORY_LIMIT_TURNS)
         .clamp(1, MAX_HISTORY_LIMIT_TURNS);
 
+    let active_read_binding = state.active_pact_read_binding();
+    let active_hooks_root = state.active_pact_hooks_root();
     let ((boot_id, live_seq), open_turn, open_steps) = state
         .core_events
         .open_turn_snapshot_for_session(&session_id);
     if let Some(page) = super::chat_history::page(
         &state.store,
         Path::new(state.nexus_home()),
+        active_read_binding.clone(),
+        active_hooks_root.clone(),
         &session_id,
         agent_id.as_deref(),
         req.before.as_deref(),
@@ -541,6 +546,7 @@ pub async fn handle_session_history(
             "livePosition":{"bootId":boot_id,"liveSeq":live_seq},
             "contiguousFinishedStep":compute_contiguous_finished_step(&finished,&unfinished),
             "recordingState":recording,"recordingSourceVersion":1,"recordingSource":page.source,
+            "historySource":page.history_source,"historySourceReason":page.history_source_reason,
             "recordingSegmentId":page.segment,"turns":page.turns,
             "openTurn":if req.before.is_none(){open_turn}else{None},
             "hasMore":page.next.is_some(),"nextBefore":page.next,"nextCursor":page.next,
@@ -567,12 +573,33 @@ pub async fn handle_session_history(
     let mut has_more = false;
     let mut next_before: Option<String> = None;
 
-    let pact_cfg = resolve_pact_reader_config(Path::new(state.nexus_home()))?;
+    let mut history_source: &'static str = "plain";
+    let mut history_source_reason: Option<String> = None;
+
+    let pact_cfg = match resolve_pact_reader_config_with_active(
+        Path::new(state.nexus_home()),
+        active_read_binding,
+        active_hooks_root,
+    ) {
+        Ok(Some(cfg)) => Some(cfg),
+        Ok(None) => {
+            history_source_reason = Some("recorder_not_installed".to_string());
+            None
+        }
+        Err(err) => {
+            if let Some(reason) = is_recorder_unavailable_error(&err) {
+                history_source_reason = Some(reason.to_string());
+                None
+            } else {
+                return Err(err);
+            }
+        }
+    };
 
     if let Some(cfg) = pact_cfg.as_ref() {
         let aid = agent_id.as_deref().ok_or_else(|| RpcError {
             code: nexus_contracts::codes::NOT_FOUND,
-            message: "PACT history unavailable: session has no agent identity".into(),
+            message: "history unavailable: session has no agent identity".into(),
             data: None,
         })?;
         let (
@@ -655,25 +682,41 @@ pub async fn handle_session_history(
             },
         };
 
-        // 1. Read PACT first (canonical durable recording). Propagate reader errors instead of
-        // swallowing them and serving stale legacy SQL turns out of order.
+        // 1. Query the running history recorder plugin first. If it is not running or gets killed
+        // mid-read, fall back immediately to plain SQLite history with an explicit neutral reason.
         let pact_page_opt = if pact_exhausted_in {
             None
         } else {
-            Some(
-                fetch_pact_turns_page(
-                    cfg,
-                    aid,
-                    &session_id,
-                    limit_turns,
-                    pact_cursor_in.as_ref(),
-                    &pact_seam,
-                )
-                .await?,
+            match fetch_pact_turns_page(
+                cfg,
+                aid,
+                &session_id,
+                limit_turns,
+                pact_cursor_in.as_ref(),
+                &pact_seam,
             )
+            .await
+            {
+                Ok(page) => {
+                    history_source = "recorder";
+                    history_source_reason = None;
+                    Some(page)
+                }
+                Err(err) => {
+                    if let Some(reason) = is_recorder_unavailable_error(&err) {
+                        history_source = "plain";
+                        history_source_reason = Some(reason.to_string());
+                        None
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
         };
 
         // 2. Read legacy SQL rows (read-only; empty on split stores unless pre-existing rows).
+        // Never restart an already-exhausted SQL stream from `None` when the recorder goes down
+        // mid-pagination; doing so would repeat newest SQL turns after page 1.
         let (sql_items, sql_has_more) = if sql_exhausted_in {
             (Vec::new(), false)
         } else {
@@ -707,6 +750,7 @@ pub async fn handle_session_history(
                     item_idx: idx,
                     turn_id: item.canonical_turn_id.as_deref(),
                     complete: item.complete,
+                    continues_before: item.continues_before,
                     started_at: item.started_at,
                     last_step: item.last_step,
                     cids: &item.client_message_ids,
@@ -738,7 +782,13 @@ pub async fn handle_session_history(
                     stream_idx: 1,
                     item_idx: idx,
                     turn_id: None,
-                    complete: false,
+                    // A finalized SQL twin covers the entire unstamped fragment. Let it
+                    // win the tie so its full identity survives into subsequent pages.
+                    // Stamped slices must continue by piece sequence as usual.
+                    complete: item.finalized && matching_pact.is_some_and(|p| {
+                        p.canonical_turn_id.is_none() && p.continues_before
+                    }),
+                    continues_before: false,
                     started_at: sort_started_at,
                     last_step: sort_last_step,
                     cids: &item.client_message_ids,
@@ -763,7 +813,7 @@ pub async fn handle_session_history(
                 &mut seen_step_nums_order,
                 MAX_MERGED_SEAM_ITEMS,
             );
-            for (stream_idx, item_idx) in emitted {
+            for &(stream_idx, item_idx) in &emitted {
                 if stream_idx == 0 {
                     let t = &pact_items[item_idx];
                     finished_main_steps.extend_from_slice(&t.finished_main_steps);
@@ -828,6 +878,17 @@ pub async fn handle_session_history(
                 // `MergedHistoryCursor` already owns the single authoritative seam sets and
                 // passes them to `fetch_pact_turns_page` via `SeamContext`.
                 pact_cur.strip_seams();
+                // A skipped legacy fragment must not lend its synthetic ID to the
+                // next unrelated turn after all of its older chunks are filtered.
+                if pact_prefix > 0 {
+                    let tail = &pact_items[pact_prefix - 1];
+                    if tail.continues_before
+                        && tail.canonical_turn_id.is_none()
+                        && !emitted.contains(&(0, pact_prefix - 1))
+                    {
+                        pact_cur.continued_legacy_turn_id = None;
+                    }
+                }
             }
 
             has_more = !next_pact_exhausted || !next_sql_exhausted;
@@ -846,30 +907,39 @@ pub async fn handle_session_history(
         }
     } else {
         // No configured or installed PACT recorder: SQLite-only read path.
-        let sql_before_ref = match &before_cursor {
-            Some(HistoryCursor::Sql {
-                started_at,
-                first_ev,
-                turn_id,
-            }) => Some((*started_at, *first_ev, turn_id.as_str())),
-            Some(HistoryCursor::Merged(mc)) => mc
-                .sql
-                .as_ref()
-                .map(|c| (c.started_at, c.first_ev, c.turn_id.as_str())),
-            _ => None,
+        // Never restart an already-exhausted SQL stream from `None` if the recorder was disabled
+        // or went offline between page 1 and page 2.
+        let sql_already_exhausted = match &before_cursor {
+            Some(HistoryCursor::Pact(_)) => true,
+            Some(HistoryCursor::Merged(mc)) => mc.sql_exhausted,
+            _ => false,
         };
-        let (sql_items, sql_has_more) =
-            load_sql_turns_page(&state.store, &session_id, sql_before_ref, limit_turns).await?;
-        for item in &sql_items {
-            finished_main_steps.extend_from_slice(&item.finished_main_steps);
-            unfinished_main_steps.extend_from_slice(&item.unfinished_main_steps);
-            turn_values.push(item.turn_json.clone());
-        }
-        if sql_has_more {
-            has_more = true;
-            next_before = sql_items
-                .last()
-                .map(|t| encode_turn_cursor(t.started_at, t.first_ev, &t.turn_id));
+        if !sql_already_exhausted {
+            let sql_before_ref = match &before_cursor {
+                Some(HistoryCursor::Sql {
+                    started_at,
+                    first_ev,
+                    turn_id,
+                }) => Some((*started_at, *first_ev, turn_id.as_str())),
+                Some(HistoryCursor::Merged(mc)) => mc
+                    .sql
+                    .as_ref()
+                    .map(|c| (c.started_at, c.first_ev, c.turn_id.as_str())),
+                _ => None,
+            };
+            let (sql_items, sql_has_more) =
+                load_sql_turns_page(&state.store, &session_id, sql_before_ref, limit_turns).await?;
+            for item in &sql_items {
+                finished_main_steps.extend_from_slice(&item.finished_main_steps);
+                unfinished_main_steps.extend_from_slice(&item.unfinished_main_steps);
+                turn_values.push(item.turn_json.clone());
+            }
+            if sql_has_more {
+                has_more = true;
+                next_before = sql_items
+                    .last()
+                    .map(|t| encode_turn_cursor(t.started_at, t.first_ev, &t.turn_id));
+            }
         }
     }
 
@@ -895,7 +965,9 @@ pub async fn handle_session_history(
         },
         "contiguousFinishedStep": contiguous_finished_step,
         "recordingState": recording_state,
-        "recordingSource": if pact_cfg.is_some() { "pact" } else { "sqlite" },
+        "recordingSource": if history_source == "recorder" { "pact" } else { "sqlite" },
+        "historySource": history_source,
+        "historySourceReason": history_source_reason,
         "turns": turn_values,
         "openTurn": open_turn_out,
         "hasMore": has_more,
@@ -946,12 +1018,17 @@ pub async fn handle_session_history_block(
         return Ok(json!({"sessionId":sid,"blockId":req.block_id,"block":block}));
     }
     if req.block_id.starts_with("pact:") {
-        let cfg = resolve_pact_reader_config(Path::new(state.nexus_home()))?.ok_or_else(|| {
-            RpcError {
-                code: nexus_contracts::codes::NOT_FOUND,
-                message: "PACT history reader is unavailable".to_string(),
-                data: None,
-            }
+        let active_read_binding = state.active_pact_read_binding();
+        let active_hooks_root = state.active_pact_hooks_root();
+        let cfg = resolve_pact_reader_config_with_active(
+            Path::new(state.nexus_home()),
+            active_read_binding,
+            active_hooks_root,
+        )?
+        .ok_or_else(|| RpcError {
+            code: nexus_contracts::codes::NOT_FOUND,
+            message: "PACT history reader is unavailable".to_string(),
+            data: None,
         })?;
         let full_block = fetch_pact_history_block(
             &cfg,
@@ -1507,6 +1584,7 @@ fn extract_model_and_effort(
 
 #[derive(Debug, Clone)]
 struct SqlTurnItem {
+    finalized: bool,
     turn_json: Value,
     started_at: i64,
     first_ev: i64,
@@ -1649,6 +1727,7 @@ async fn load_sql_turns_page(
             "messages": msg_values,
         });
         items.push(SqlTurnItem {
+            finalized: turn_is_finalized,
             turn_json,
             started_at: turn.started_at,
             first_ev: turn.first_stream_event_id,
