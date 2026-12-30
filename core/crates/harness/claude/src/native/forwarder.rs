@@ -1369,6 +1369,82 @@ pub async fn forward_once_with_observations(
     .await
 }
 
+/// Result of draining unread native bridge records after headed process teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeardownDrainReport {
+    pub passes: usize,
+    pub verified_eof: bool,
+}
+
+/// Hard upper bound on post-teardown drain passes so a broken/growing file cannot spin forever.
+const MAX_TEARDOWN_DRAIN_PASSES: usize = 1024;
+
+/// Drain any unread native hook and transcript records after a headed process has exited
+/// and its live forwarder task has been stopped, preserving completed replies written right
+/// before teardown while advancing persisted cursors to a verified EOF cutoff so the fresh
+/// incarnation never replays killed-turn bytes.
+pub async fn drain_after_teardown(
+    store: Arc<Store>,
+    session: SessionId,
+    state_dir: &Path,
+    events: Arc<dyn EventSink>,
+) -> Result<TeardownDrainReport, NexusError> {
+    let repo = crate::storage::ClaudeRuntimeStateRepo::new(&store);
+    let Some(row) = repo.find_by_runtime_id(&session).await? else {
+        return Ok(TeardownDrainReport {
+            passes: 0,
+            verified_eof: true,
+        });
+    };
+    let paths = match row.bridge_dir {
+        Some(dir) => ClaudeNativeBridgePaths::from_bridge_dir(dir),
+        None => ClaudeNativeBridgePaths::new(state_dir, &session),
+    };
+    for pass in 1..=MAX_TEARDOWN_DRAIN_PASSES {
+        let before = repo.find_by_runtime_id(&session).await?.map(|s| {
+            (
+                s.hook_cursor,
+                s.transcript_cursor,
+                s.message_delta_cursor,
+                s.transcript_path,
+            )
+        });
+        let (_stats, all_files_at_eof) = forward_pass_inner(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            events.clone(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await?;
+        if all_files_at_eof {
+            return Ok(TeardownDrainReport {
+                passes: pass,
+                verified_eof: true,
+            });
+        }
+        let after = repo.find_by_runtime_id(&session).await?.map(|s| {
+            (
+                s.hook_cursor,
+                s.transcript_cursor,
+                s.message_delta_cursor,
+                s.transcript_path,
+            )
+        });
+        if after == before {
+            return Err(NexusError::Internal(format!(
+                "post-teardown native bridge drain stalled before EOF for session {session} after {pass} pass(es)"
+            )));
+        }
+    }
+    Err(NexusError::Internal(format!(
+        "post-teardown native bridge drain exceeded {MAX_TEARDOWN_DRAIN_PASSES} passes without reaching verified EOF for session {session}"
+    )))
+}
+
 /// Synchronization points for integration tests of a single real pass.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1411,6 +1487,31 @@ async fn forward_pass(
     hooks: Option<Arc<dyn ClaudeHookObservationSink>>,
     probe: Option<ForwarderPassProbe>,
 ) -> Result<ClaudeForwarderStats, NexusError> {
+    let (stats, _) = forward_pass_inner(
+        store,
+        session,
+        paths,
+        events,
+        tool_observations,
+        hooks,
+        probe,
+        false,
+    )
+    .await?;
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_pass_inner(
+    store: Arc<Store>,
+    session: SessionId,
+    paths: ClaudeNativeBridgePaths,
+    events: Arc<dyn EventSink>,
+    tool_observations: Option<Arc<dyn ClaudeToolObservationSink>>,
+    hooks: Option<Arc<dyn ClaudeHookObservationSink>>,
+    probe: Option<ForwarderPassProbe>,
+    settle_teardown_eof: bool,
+) -> Result<(ClaudeForwarderStats, bool), NexusError> {
     let repo = ClaudeRuntimeStateRepo::new(&store);
     let mut state = repo.find_by_runtime_id(&session).await?;
     let mut stats = ClaudeForwarderStats::default();
@@ -1498,6 +1599,7 @@ async fn forward_pass(
     let hook_cursor = hook_read.cursor;
     let hook_reset = hook_read.reset;
     let hook_file_id = hook_read.file_id;
+    let has_hook_backlog = hook_file_id.is_some() && !hook_read.complete;
     let hook_horizon_ms = hook_read.complete.then_some(horizon_candidate);
     let hook_records: Vec<_> = hook_read
         .values
@@ -2016,6 +2118,31 @@ async fn forward_pass(
             &mut stats,
         )
         .await;
+        if settle_teardown_eof
+            && prior_complete
+            && !has_hook_backlog
+            && !has_delta_backlog
+            && !has_transcript_backlog
+        {
+            drain_pending_turn_ends(
+                &session,
+                &paths.message_delta_log_path,
+                events.as_ref(),
+                &producer_ids,
+                false,
+                true,
+                &mut stats,
+            )
+            .await?;
+            flush_remaining_reorder_messages(
+                &session,
+                &paths.message_delta_log_path,
+                events.as_ref(),
+                &producer_ids,
+                &mut stats,
+            )
+            .await?;
+        }
         if !prior_complete {
             let end = if hook_cursor_u64 > hook_start_u64 {
                 hook_cursor_u64
@@ -2029,6 +2156,7 @@ async fn forward_pass(
     };
     // Persist or clear `deferred_hooks.json` BEFORE compaction settlement and cursor commit so any
     // write/rename failure propagates and leaves `hook_cursor` at a retryable offset.
+    let has_deferred_hooks = next_deferred_span.is_some();
     if let Some((start_offset, end_offset)) = next_deferred_span {
         let Some(current_hook_file_id) = hook_file_id.clone() else {
             return Err(NexusError::Internal(
@@ -2119,7 +2247,14 @@ async fn forward_pass(
         );
     }
 
-    Ok(stats)
+    let has_pending_reorder =
+        has_pending_reorder_or_turn_ends(&session, &paths.message_delta_log_path);
+    let all_files_at_eof = !has_hook_backlog
+        && !has_delta_backlog
+        && !has_transcript_backlog
+        && !has_deferred_hooks
+        && !has_pending_reorder;
+    Ok((stats, all_files_at_eof))
 }
 
 /// Result of forwarding one pass of `MessageDisplay` deltas: the concatenated streamed text (if
@@ -3076,6 +3211,77 @@ fn has_pending_turn_ends(session: &SessionId, message_delta_log_path: &Path) -> 
         .sessions
         .get(&key)
         .is_some_and(|buf| !buf.pending_turn_ends.is_empty())
+}
+
+fn has_pending_reorder_or_turn_ends(session: &SessionId, message_delta_log_path: &Path) -> bool {
+    let key = SessionBufferKey {
+        session_id: session.0.clone(),
+        log_path: message_delta_log_path.to_path_buf(),
+    };
+    let registry = message_reorder_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry
+        .sessions
+        .get(&key)
+        .is_some_and(|buf| !buf.messages.is_empty() || !buf.pending_turn_ends.is_empty())
+}
+
+async fn flush_remaining_reorder_messages(
+    session: &SessionId,
+    message_delta_log_path: &Path,
+    events: &dyn EventSink,
+    producer_ids: &ProducerIdentities<'_>,
+    stats: &mut ClaudeForwarderStats,
+) -> Result<(), NexusError> {
+    let key = SessionBufferKey {
+        session_id: session.0.clone(),
+        log_path: message_delta_log_path.to_path_buf(),
+    };
+    let (flushed_chunks, completed_ids) = {
+        let mut registry = message_reorder_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(mut session_buf) = registry.sessions.remove(&key) else {
+            return Ok(());
+        };
+        let mut items: Vec<(u64, String, PendingMessage)> = session_buf
+            .messages
+            .drain()
+            .map(|(id, msg)| (msg.first_seen_seq, id, msg))
+            .collect();
+        items.sort_by_key(|(seq, _, _)| *seq);
+        let mut flushed = Vec::new();
+        let mut completed = Vec::new();
+        for (_, id, msg) in items {
+            let mut text = String::new();
+            for (_, piece) in msg.chunks {
+                text.push_str(&piece);
+            }
+            if !text.is_empty() {
+                let item_id = Some(id.clone()).filter(|s| !s.trim().is_empty());
+                flushed.push((item_id, text, msg.created_at_ms));
+            }
+            if msg.final_seen {
+                completed.push(id);
+            }
+        }
+        (flushed, completed)
+    };
+    for (item_id, chunk_text, created_at_ms) in flushed_chunks {
+        note_user_branch_response(session);
+        emit_claude_event(
+            session,
+            events,
+            text_event_with_item_id(chunk_text, item_id.as_deref()).with_created_at(created_at_ms),
+        )
+        .await;
+        stats.text_events += 1;
+    }
+    for id in completed_ids {
+        producer_ids.admit_streamed(&session.0, &id).await?;
+    }
+    Ok(())
 }
 
 struct ReadyTurnEnd {

@@ -507,6 +507,32 @@ function runPromptRequest(id, params) {
   const selfStartMatch = promptText.match(/\[bridge-self-start:([A-Za-z0-9_-]+)\]/);
   const permMatch = promptText.match(/\[bridge-perm:([A-Za-z0-9_-]+)(?::([A-Za-z0-9_-]+))?\]/);
   const postMatch = promptText.match(/\[bridge-post:([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)\]/);
+  const selfRestartMatch = promptText.match(/\[self-restart:([A-Za-z0-9_-]+)(?::(now))?\]/);
+
+  if (selfRestartMatch) {
+    const target = selfRestartMatch[1];
+    const isNow = selfRestartMatch[2] === 'now';
+    const cli = process.env.NEXUS_CLI || 'nexus';
+    const args = ['restart', target];
+    if (isNow) args.push('--now');
+    args.push('--json');
+    const res = spawnSync(cli, args, {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: process.env,
+    });
+    record('self_restart_called', {
+      target,
+      now: isNow,
+      status: res.status ?? 1,
+      stdout: (res.stdout || '').trim().slice(0, 400),
+      stderr: (res.stderr || '').trim().slice(0, 300),
+      pid: process.pid,
+    });
+    emitChunk(`self-restart-ack:${target}:${res.status ?? 1}`);
+    finishWithEndTurn();
+    return;
+  }
 
   if (selfStartMatch) {
     const tok = selfStartMatch[1];

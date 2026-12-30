@@ -883,7 +883,19 @@ impl AppState {
             }
         }
         if let Some(w) = &self.loop_wiring {
-            w.teardown_session_transports(&row.session_id);
+            if let Err(reason) = w
+                .teardown_session_transports_graceful(
+                    &row.session_id,
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+            {
+                tracing::warn!(
+                    session = %row.session_id,
+                    reason = %reason,
+                    "native forwarder did not stop cleanly at pass boundary"
+                );
+            }
         }
         self.presence
             .mark_transport_offline(&row.session_id)

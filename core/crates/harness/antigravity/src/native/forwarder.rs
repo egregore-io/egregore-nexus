@@ -201,6 +201,95 @@ pub async fn forward_once_with_observations(
     .await
 }
 
+/// Result of draining unread native bridge records after headed process teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeardownDrainReport {
+    pub passes: usize,
+    pub verified_eof: bool,
+}
+
+/// Hard upper bound on post-teardown drain passes so a broken/growing file cannot spin forever.
+const MAX_TEARDOWN_DRAIN_PASSES: usize = 1024;
+
+/// Drain any unread native hook and transcript records after a headed process has exited
+/// and its live forwarder task has been stopped, preserving completed replies written right
+/// before teardown while advancing persisted cursors to a verified EOF cutoff so the fresh
+/// incarnation never replays killed-turn bytes.
+pub async fn drain_after_teardown(
+    store: Arc<Store>,
+    session: SessionId,
+    state_dir: &Path,
+    events: Arc<dyn EventSink>,
+) -> Result<TeardownDrainReport, NexusError> {
+    let default_root = crate::native::bridge::default_brain_root();
+    drain_after_teardown_in_brain_root(store, session, state_dir, events, default_root.as_deref())
+        .await
+}
+
+/// Same as [`drain_after_teardown`] with an explicit brain root for tests.
+pub async fn drain_after_teardown_in_brain_root(
+    store: Arc<Store>,
+    session: SessionId,
+    state_dir: &Path,
+    events: Arc<dyn EventSink>,
+    brain_root: Option<&Path>,
+) -> Result<TeardownDrainReport, NexusError> {
+    let repo = AntigravityRuntimeStateRepo::new(&store);
+    let Some(row) = repo.find_by_runtime_id(&session).await? else {
+        return Ok(TeardownDrainReport {
+            passes: 0,
+            verified_eof: true,
+        });
+    };
+    let paths = match row.bridge_dir {
+        Some(dir) => AntigravityNativeBridgePaths::from_bridge_dir(dir),
+        None => AntigravityNativeBridgePaths::new(state_dir, &session),
+    };
+    for pass in 1..=MAX_TEARDOWN_DRAIN_PASSES {
+        let before = repo.find_by_runtime_id(&session).await?.map(|s| {
+            (
+                s.hook_cursor,
+                s.transcript_cursor,
+                s.antigravity_session_id,
+                s.transcript_path,
+            )
+        });
+        let (_stats, all_files_at_eof) = forward_once_with_observations_in_brain_root_inner(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            events.clone(),
+            None,
+            None,
+            brain_root,
+            true,
+        )
+        .await?;
+        if all_files_at_eof {
+            return Ok(TeardownDrainReport {
+                passes: pass,
+                verified_eof: true,
+            });
+        }
+        let after = repo.find_by_runtime_id(&session).await?.map(|s| {
+            (
+                s.hook_cursor,
+                s.transcript_cursor,
+                s.antigravity_session_id,
+                s.transcript_path,
+            )
+        });
+        if after == before {
+            return Err(NexusError::Internal(format!(
+                "post-teardown native bridge drain stalled before EOF for session {session} after {pass} pass(es)"
+            )));
+        }
+    }
+    Err(NexusError::Internal(format!(
+        "post-teardown native bridge drain exceeded {MAX_TEARDOWN_DRAIN_PASSES} passes without reaching verified EOF for session {session}"
+    )))
+}
+
 /// Forward newly appended Antigravity native bridge records once, pinning transcript files
 /// strictly beneath `brain_root/<conversation_id>/...`.
 pub async fn forward_once_with_observations_in_brain_root(
@@ -212,6 +301,31 @@ pub async fn forward_once_with_observations_in_brain_root(
     hooks: Option<Arc<dyn AntigravityHookObservationSink>>,
     brain_root: Option<&Path>,
 ) -> Result<AntigravityForwarderStats, NexusError> {
+    let (stats, _) = forward_once_with_observations_in_brain_root_inner(
+        store,
+        session,
+        paths,
+        events,
+        tool_observations,
+        hooks,
+        brain_root,
+        false,
+    )
+    .await?;
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_once_with_observations_in_brain_root_inner(
+    store: Arc<Store>,
+    session: SessionId,
+    paths: AntigravityNativeBridgePaths,
+    events: Arc<dyn EventSink>,
+    tool_observations: Option<Arc<dyn AntigravityToolObservationSink>>,
+    hooks: Option<Arc<dyn AntigravityHookObservationSink>>,
+    brain_root: Option<&Path>,
+    strict_drain: bool,
+) -> Result<(AntigravityForwarderStats, bool), NexusError> {
     let repo = AntigravityRuntimeStateRepo::new(&store);
     let state = repo.find_by_runtime_id(&session).await?;
     let state_ref = state.as_ref();
@@ -242,6 +356,7 @@ pub async fn forward_once_with_observations_in_brain_root(
     };
     let hook_cursor = hook_read.cursor;
     let hook_reset = hook_read.reset;
+    let hook_complete = hook_read.complete;
     let hook_file_id = hook_read.file_id.clone();
     let hook_records: Vec<_> = hook_read
         .values
@@ -260,6 +375,7 @@ pub async fn forward_once_with_observations_in_brain_root(
     let initial_root_busy = hooks.as_ref().is_some_and(|h| !h.can_rotate_root());
     let mut final_old_drain: Option<(&str, Vec<&AntigravityHookRecord>, Vec<AntigravityTranscriptRecord>)> =
         None;
+    let mut old_root_complete = true;
     if let Some(old_conv) = state_ref
         .and_then(|s| s.antigravity_session_id.as_deref())
         .filter(|id| crate::native::bridge::validate_conversation_id(id))
@@ -275,28 +391,22 @@ pub async fn forward_once_with_observations_in_brain_root(
                 .filter(|r| r.valid && r.conversation_id.as_deref() == Some(old_conv))
                 .collect();
             let placeholder_path = paths.bridge_dir.join("transcript.jsonl");
+            let old_candidate: Option<PathBuf> = old_root_hooks
+                .iter()
+                .rev()
+                .find_map(|r| r.transcript_path.as_deref().map(PathBuf::from))
+                .or_else(|| {
+                    state_ref
+                        .and_then(|s| s.transcript_path.as_deref())
+                        .filter(|p| *p != placeholder_path.as_path())
+                        .map(Path::to_path_buf)
+                });
             let old_tpath = brain_root.and_then(|root| {
-                old_root_hooks
-                    .iter()
-                    .rev()
-                    .find_map(|r| {
-                        let raw = r.transcript_path.as_deref()?;
-                        crate::native::bridge::validate_transcript_path_under_brain_root(
-                            root,
-                            old_conv,
-                            Path::new(raw),
-                        )
-                    })
-                    .or_else(|| {
-                        state_ref
-                            .and_then(|s| s.transcript_path.as_deref())
-                            .filter(|p| *p != placeholder_path.as_path())
-                            .and_then(|p| {
-                                crate::native::bridge::validate_transcript_path_under_brain_root(
-                                    root, old_conv, p,
-                                )
-                            })
-                    })
+                old_candidate.as_deref().and_then(|p| {
+                    crate::native::bridge::validate_transcript_path_under_brain_root(
+                        root, old_conv, p,
+                    )
+                })
             });
             if let Some(tpath_for_drain) = old_tpath {
                 let old_cursor = state_ref.map_or(0, |s| s.transcript_cursor.max(0));
@@ -370,7 +480,15 @@ pub async fn forward_once_with_observations_in_brain_root(
                                 Some(next_prompt_sha256.as_deref()),
                             )
                             .await?;
-                            return Ok(stats);
+                            return Ok((stats, false));
+                        }
+                        if !read.complete {
+                            if strict_drain {
+                                return Err(NexusError::Internal(format!(
+                                    "outgoing root {old_conv} transcript tail stalled before EOF during rotation"
+                                )));
+                            }
+                            old_root_complete = false;
                         }
                         if !old_root_hooks.is_empty() || !old_transcript_records.is_empty() {
                             final_old_drain =
@@ -378,6 +496,10 @@ pub async fn forward_once_with_observations_in_brain_root(
                         }
                     }
                     Err(error) => {
+                        if strict_drain {
+                            return Err(error);
+                        }
+                        old_root_complete = false;
                         tracing::debug!(
                             target: "nexus::antigravity_native_forwarder",
                             session = %session,
@@ -390,8 +512,18 @@ pub async fn forward_once_with_observations_in_brain_root(
                         }
                     }
                 }
-            } else if !old_root_hooks.is_empty() {
-                final_old_drain = Some((old_conv, old_root_hooks, Vec::new()));
+            } else {
+                if old_candidate.is_some() && brain_root.is_some() {
+                    if strict_drain {
+                        return Err(NexusError::Internal(format!(
+                            "outgoing root {old_conv} transcript path is invalid or unreadable during rotation"
+                        )));
+                    }
+                    old_root_complete = false;
+                }
+                if !old_root_hooks.is_empty() {
+                    final_old_drain = Some((old_conv, old_root_hooks, Vec::new()));
+                }
             }
         }
     }
@@ -433,6 +565,7 @@ pub async fn forward_once_with_observations_in_brain_root(
         &hook_records,
         brain_root,
         initial_root_busy,
+        strict_drain,
     )
     .await?;
 
@@ -496,7 +629,7 @@ pub async fn forward_once_with_observations_in_brain_root(
         )
     };
 
-    match transcript_result {
+    let transcript_complete = match transcript_result {
         Some((tpath, Err(error))) => {
             // Transcript read failed: publish the valid hook events from this pass and checkpoint
             // `hook_cursor` independently so retrying after transcript recovery never republishes.
@@ -632,6 +765,7 @@ pub async fn forward_once_with_observations_in_brain_root(
                 Some(next_prompt_sha256.as_deref()),
             )
             .await?;
+            transcript_read.complete
         }
         None => {
             let (next_active, next_prompt, next_prompt_sha256) = emit_correlated_pass(
@@ -669,8 +803,9 @@ pub async fn forward_once_with_observations_in_brain_root(
                 Some(next_prompt_sha256.as_deref()),
             )
             .await?;
+            true
         }
-    }
+    };
 
     if let Some(hooks) = hooks.as_deref() {
         let statusline_path = paths.statusline_path.clone();
@@ -683,7 +818,7 @@ pub async fn forward_once_with_observations_in_brain_root(
         }
     }
 
-    Ok(stats)
+    Ok((stats, hook_complete && transcript_complete && old_root_complete))
 }
 
 struct HookTurnSegment<'a> {
@@ -1455,6 +1590,7 @@ fn first_legitimate_root_rotation<'a>(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_transcript_tail(
     repo: &AntigravityRuntimeStateRepo<'_>,
     session: &SessionId,
@@ -1463,6 +1599,7 @@ async fn resolve_transcript_tail(
     hook_records: &[AntigravityHookRecord],
     brain_root: Option<&Path>,
     initial_root_busy: bool,
+    strict_drain: bool,
 ) -> Result<ResolvedTail, NexusError> {
     let placeholder_path = paths.bridge_dir.join("transcript.jsonl");
     let stored_session = state
@@ -1536,6 +1673,11 @@ async fn resolve_transcript_tail(
 
     // Only accept a transcriptPath from a valid hook record belonging to THIS pinned conversation
     // AND validated as a regular, non-symlink file beneath `<brain_root>/<conv_id>/...`.
+    let hook_transcript_candidate: Option<&str> = hook_records
+        .iter()
+        .rev()
+        .filter(|r| r.valid && r.conversation_id.as_deref() == Some(conv_id))
+        .find_map(|r| r.transcript_path.as_deref());
     let discovered_path = brain_root.and_then(|root| {
         hook_records
             .iter()
@@ -1552,14 +1694,30 @@ async fn resolve_transcript_tail(
     });
 
     // Re-validate any previously stored path against the pinned conversation & brain root.
-    let validated_stored_path = stored_path
+    let stored_transcript_candidate = stored_path
         .as_deref()
-        .filter(|p| *p != placeholder_path.as_path())
-        .and_then(|p| {
-            brain_root.and_then(|root| {
-                crate::native::bridge::validate_transcript_path_under_brain_root(root, conv_id, p)
-            })
-        });
+        .filter(|p| *p != placeholder_path.as_path());
+    let validated_stored_path = stored_transcript_candidate.and_then(|p| {
+        brain_root.and_then(|root| {
+            crate::native::bridge::validate_transcript_path_under_brain_root(root, conv_id, p)
+        })
+    });
+
+    if strict_drain && brain_root.is_some() && discovered_path.is_none() {
+        if hook_transcript_candidate.is_some() {
+            return Err(NexusError::Internal(format!(
+                "transcript path for conversation {conv_id} is invalid or unreadable during drain"
+            )));
+        }
+        if stored_session.as_deref() == Some(conv_id)
+            && stored_transcript_candidate.is_some()
+            && validated_stored_path.is_none()
+        {
+            return Err(NexusError::Internal(format!(
+                "pinned transcript path for conversation {conv_id} is invalid or unreadable during drain"
+            )));
+        }
+    }
 
     let Some(discovered_path) = discovered_path else {
         if stored_session.as_deref() != Some(conv_id) {

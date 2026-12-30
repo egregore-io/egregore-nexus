@@ -22,7 +22,10 @@ use nexus_store::Store;
 use nexus_transcript::ToolCallObservation;
 
 use super::gateway_stream_socket::GatewayStreamPublisher;
-use super::native_forwarder::{spawn_native_forwarder, NativeForwarderLoopConfig};
+use super::native_forwarder::{
+    spawn_native_forwarder_with_shutdown as spawn_shared_native_forwarder,
+    NativeForwarderLoopConfig,
+};
 
 /// Default polling cadence for launch-local OpenCode `opencode.db` rows.
 pub const DEFAULT_OPENCODE_NATIVE_FORWARDER_POLL_MS: u64 = 250;
@@ -193,8 +196,28 @@ pub fn spawn_opencode_native_forwarder_with_tool_events(
     poll_ms: u64,
     tool_events: Option<Arc<dyn OpenCodeToolObservationSink>>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_native_forwarder_with_shutdown(
+        store,
+        session,
+        events,
+        bell,
+        poll_ms,
+        tool_events,
+        tokio_util::sync::CancellationToken::new(),
+    )
+}
+
+pub(crate) fn spawn_native_forwarder_with_shutdown(
+    store: Arc<Store>,
+    session: SessionId,
+    events: Arc<dyn EventSink>,
+    bell: Bell,
+    poll_ms: u64,
+    tool_events: Option<Arc<dyn OpenCodeToolObservationSink>>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     let pass_session = session.clone();
-    spawn_native_forwarder(
+    spawn_shared_native_forwarder(
         NativeForwarderLoopConfig { session, poll_ms },
         move || {
             forward_once_with_tool_observations(
@@ -229,6 +252,7 @@ pub fn spawn_opencode_native_forwarder_with_tool_events(
                 "OpenCode native forward pass failed"
             );
         },
+        shutdown,
     )
 }
 
