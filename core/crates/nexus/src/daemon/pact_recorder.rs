@@ -2668,10 +2668,6 @@ async fn run_feeder_loop(
     spool: PactWaystationSpool,
     wake: Arc<Notify>,
     draining: Arc<AtomicBool>,
-    /// True during a live hot-replacement handoff (`shutdown_for_handoff`) so in-flight PACT
-    /// turns continue writing pieces durably into `pact-spool.db` for the successor feeder to
-    /// drain without dropping any piece during replacement.
-    handing_off: Arc<AtomicBool>,
     reacquire_terminal_failed: Arc<AtomicBool>,
     supervisor_slot: Arc<Mutex<Option<Arc<PactRecorderSupervisor>>>>,
     compact_tx: broadcast::Sender<CompactFinishedEvent>,
