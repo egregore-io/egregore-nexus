@@ -3356,7 +3356,7 @@ async fn installed_recorder_owns_only_turns_started_while_attached() {
             .into_iter()
             .enumerate()
         {
-            if index == 1 {
+            if index == 1 || index == 3 {
                 let (stream, task) = recorder.take().unwrap();
                 drop(stream);
                 task.await.unwrap().unwrap();
@@ -3364,9 +3364,18 @@ async fn installed_recorder_owns_only_turns_started_while_attached() {
             if index == 4 {
                 drop(state);
                 state = open().await;
-                let page = call_rpc(&state, "session.history", read(Value::Null)).await;
-                assert_eq!(page["recordingSource"], "sqlite");
-                assert_eq!(page["turns"][0]["turnId"], ids[3]);
+                let mut before = Value::Null;
+                for i in (0..4).rev() {
+                    let page = call_rpc(&state, "session.history", read(before)).await;
+                    assert_eq!(
+                        page["recordingSource"],
+                        if i == 0 { "pact" } else { "sqlite" }
+                    );
+                    assert_eq!(page["turns"][0]["turnId"], ids[i]);
+                    assert_eq!(page["turns"][0]["complete"], true);
+                    before = page["nextBefore"].clone();
+                    assert_eq!(before.is_string(), i > 0);
+                }
                 recorder = Some(attach_recorder(&mut state).await);
             }
             for (ord, kind) in [
@@ -3378,6 +3387,14 @@ async fn installed_recorder_owns_only_turns_started_while_attached() {
             .enumerate()
             {
                 state.ws.emit(emit(kind, text)).await;
+                if index == 2 && ord == 0 {
+                    // A recorder arriving after the prompt must not take the answer.
+                    let (stream, task) = attach_recorder(&mut state).await;
+                    recorder = Some((stream, task));
+                }
+                if index == 2 {
+                    continue;
+                }
                 if let Some((stream, _)) = &mut recorder {
                     let frame = recorder_frame(stream).await;
                     let doc = &frame["event"]["document"];
@@ -3408,7 +3425,11 @@ async fn installed_recorder_owns_only_turns_started_while_attached() {
                 .unwrap();
             assert_eq!(
                 row.get::<String>(1).unwrap(),
-                if recorder.is_some() { "pact" } else { "sqlite" }
+                if (1..=3).contains(&index) {
+                    "sqlite"
+                } else {
+                    "pact"
+                }
             );
             ids.push(row.get::<String>(0).unwrap());
             fx.write_pact_rows(aid, sid, &rows);

@@ -190,7 +190,11 @@ impl GatewayAgentHook {
     pub(crate) fn has_recorder(&self) -> bool {
         self.lane
             .lock()
-            .map(|lane| lane.owner.as_ref().is_some_and(|o| !o.observer_only && !o.sender.is_closed()))
+            .map(|lane| {
+                lane.owner
+                    .as_ref()
+                    .is_some_and(|o| !o.observer_only && !o.sender.is_closed())
+            })
             .unwrap_or(false)
     }
 

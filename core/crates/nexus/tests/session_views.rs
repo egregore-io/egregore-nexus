@@ -1129,6 +1129,7 @@ async fn plain_restart(program: &str) {
     assert_eq!(result["recordingSourceVersion"], 1);
     assert_eq!(result["recordingSource"], "sqlite");
     assert_eq!(result["turns"][0]["turnId"], turn);
+    assert_eq!(result["turns"][0]["complete"], true);
     assert_eq!(
         result["turns"][0]["messages"][0]["blocks"][0]["text"],
         "question"
@@ -1143,7 +1144,10 @@ async fn plain_restart(program: &str) {
         .await;
     state
         .ws
-        .emit(update(AgentUpdateKind::TurnEnd, json!({})))
+        .emit(update(
+            AgentUpdateKind::TurnEnd,
+            json!({"incomplete": true}),
+        ))
         .await;
     let latest = call_rpc(
         &state,
@@ -1155,6 +1159,7 @@ async fn plain_restart(program: &str) {
         latest["turns"][0]["messages"][0]["blocks"][0]["text"],
         "disabled"
     );
+    assert_eq!(latest["turns"][0]["complete"], false);
     let older = call_rpc(
         &state,
         "session.history",

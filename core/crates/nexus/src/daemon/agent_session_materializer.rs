@@ -1160,7 +1160,8 @@ pub(super) fn plain_turn(
     }
     Ok(
         json!({"turnId":id,"helperId":if helper.is_empty(){None}else{Some(helper)},
-        "incomplete":incomplete,"status":if incomplete {"incomplete"}else if aborted {"aborted"}else{"final"},"startedAt":started,"finalizedAt":finished,
+        "complete":!incomplete,"incomplete":incomplete,
+        "status":if incomplete {"incomplete"}else if aborted {"aborted"}else{"final"},"startedAt":started,"finalizedAt":finished,
         "firstStep":steps.iter().min(),"lastStep":steps.iter().max(),"messages":messages}),
     )
 }
