@@ -8,6 +8,7 @@
 
 mod account;
 pub use account::{check_account, probe_account_login};
+pub mod exchange_adapter;
 pub mod harness;
 pub mod headed;
 pub mod native;
