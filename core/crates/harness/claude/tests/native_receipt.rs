@@ -631,3 +631,36 @@ fn matches_submitted_prompt_preserves_authored_leading_and_trailing_whitespace_a
         &envelope("w1", "  keep\n  line2 ")
     ));
 }
+
+#[test]
+fn classify_post_driver_admission_promotes_active_turn_native_queue() {
+    use nexus_contracts::OperatorPromptAdmission as Admission;
+    use nexus_harness_claude::native::receipt::{
+        classify_post_driver_admission, PostDriverAdmissionDecision as Decision,
+    };
+
+    assert_eq!(
+        classify_post_driver_admission(Admission::Written, false, false),
+        Decision::Written
+    );
+    assert_eq!(
+        classify_post_driver_admission(Admission::NativeQueued, false, false),
+        Decision::NativeQueued
+    );
+    assert_eq!(
+        classify_post_driver_admission(Admission::NativeQueued, true, false),
+        Decision::Accepted
+    );
+    assert_eq!(
+        classify_post_driver_admission(Admission::Submitted, true, true),
+        Decision::Accepted
+    );
+    assert_eq!(
+        classify_post_driver_admission(Admission::Submitted, false, true),
+        Decision::NativeQueued
+    );
+    assert_eq!(
+        classify_post_driver_admission(Admission::Submitted, false, false),
+        Decision::WaitForReceipt
+    );
+}

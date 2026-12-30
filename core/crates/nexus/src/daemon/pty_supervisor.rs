@@ -5213,7 +5213,7 @@ async fn finish_held_claude_operator_prompt(
     }
 }
 
-/// Wait policy for the single shared Claude post-driver admission rule.
+/// Wait policy for the single shared post-driver native admission rule.
 enum ClaudeAdmissionWait {
     /// Operator prompt: bounded by `report_by` / 30s with Stop-interrupt grace.
     Operator {
@@ -5233,17 +5233,8 @@ enum ClaudeAdmissionResolution {
     Interrupted(crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration),
 }
 
-/// Single shared Claude post-driver admission rule for both operator (inline + held) and bus
-/// prompts.
-///
-/// Modern headed Claude fires `UserPromptSubmit` immediately on mid-turn native enqueue while
-/// deferring the `.jsonl` `attachment: queued_command` row until Claude absorbs the prompt
-/// between tool calls or at turn end (often >30s). When native evidence proves the prompt entered
-/// Claude's queue during an active turn (`Admission::NativeQueued` or
-/// `accepted.is_queued_in_active_turn()`), both operator and bus retain immediately on the
-/// unbounded native-queue settlement path with no shorter timer. Idle/foreground submits keep the
-/// full 30s wait for `.jsonl` confirmation (and promote immediately if a fresh
-/// `queue-operation: enqueue` arrives while waiting).
+/// Single shared post-driver admission rule for both operator (inline + held) and bus prompts,
+/// delegating immediate classification to [`nexus_harness_claude::native::receipt::classify_post_driver_admission`].
 async fn resolve_claude_admission(
     admission: nexus_contracts::OperatorPromptAdmission,
     accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
@@ -5251,57 +5242,50 @@ async fn resolve_claude_admission(
 ) -> Result<ClaudeAdmissionResolution, String> {
     use crate::daemon::claude_native_forwarder::ClaudeReceiptWaitOutcome;
     use crate::daemon::interrupted_prompt::OperatorAcceptance;
-    use nexus_contracts::OperatorPromptAdmission as Admission;
-    match admission {
-        Admission::Written => Ok(ClaudeAdmissionResolution::Written),
-        Admission::NativeQueued => {
-            if accepted.was_accepted() {
-                Ok(ClaudeAdmissionResolution::Accepted)
-            } else {
-                Ok(ClaudeAdmissionResolution::NativeQueued(accepted))
-            }
-        }
-        Admission::Submitted => {
-            if accepted.was_accepted() {
-                return Ok(ClaudeAdmissionResolution::Accepted);
-            }
-            if accepted.is_queued_in_active_turn() {
-                return Ok(ClaudeAdmissionResolution::NativeQueued(accepted));
-            }
-            match wait_mode {
-                ClaudeAdmissionWait::Operator {
-                    wait,
-                    interrupt_grace,
-                    retain_on_timeout,
-                } => match accepted.wait_operator_accepted(wait, interrupt_grace).await {
-                    Ok(OperatorAcceptance::Accepted) => Ok(ClaudeAdmissionResolution::Accepted),
-                    Ok(OperatorAcceptance::Queued) => {
+    use nexus_harness_claude::native::receipt::{
+        classify_post_driver_admission, PostDriverAdmissionDecision as Decision,
+    };
+    match classify_post_driver_admission(
+        admission,
+        accepted.was_accepted(),
+        accepted.is_queued_in_active_turn(),
+    ) {
+        Decision::Written => Ok(ClaudeAdmissionResolution::Written),
+        Decision::Accepted => Ok(ClaudeAdmissionResolution::Accepted),
+        Decision::NativeQueued => Ok(ClaudeAdmissionResolution::NativeQueued(accepted)),
+        Decision::WaitForReceipt => match wait_mode {
+            ClaudeAdmissionWait::Operator {
+                wait,
+                interrupt_grace,
+                retain_on_timeout,
+            } => match accepted.wait_operator_accepted(wait, interrupt_grace).await {
+                Ok(OperatorAcceptance::Accepted) => Ok(ClaudeAdmissionResolution::Accepted),
+                Ok(OperatorAcceptance::Queued) => {
+                    Ok(ClaudeAdmissionResolution::NativeQueued(accepted))
+                }
+                Ok(OperatorAcceptance::Interrupted) => {
+                    Ok(ClaudeAdmissionResolution::Interrupted(accepted))
+                }
+                Err(error) => {
+                    if retain_on_timeout {
                         Ok(ClaudeAdmissionResolution::NativeQueued(accepted))
-                    }
-                    Ok(OperatorAcceptance::Interrupted) => {
-                        Ok(ClaudeAdmissionResolution::Interrupted(accepted))
-                    }
-                    Err(error) => {
-                        if retain_on_timeout {
-                            Ok(ClaudeAdmissionResolution::NativeQueued(accepted))
-                        } else {
-                            Err(nexus_pty::headed_delivery_uncertain_error(error))
-                        }
-                    }
-                },
-                ClaudeAdmissionWait::Bounded(timeout) => {
-                    match accepted.wait_accepted_or_queued(timeout).await {
-                        Ok(ClaudeReceiptWaitOutcome::Accepted) => {
-                            Ok(ClaudeAdmissionResolution::Accepted)
-                        }
-                        Ok(ClaudeReceiptWaitOutcome::Queued) => {
-                            Ok(ClaudeAdmissionResolution::NativeQueued(accepted))
-                        }
-                        Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(error)),
+                    } else {
+                        Err(nexus_pty::headed_delivery_uncertain_error(error))
                     }
                 }
+            },
+            ClaudeAdmissionWait::Bounded(timeout) => {
+                match accepted.wait_accepted_or_queued(timeout).await {
+                    Ok(ClaudeReceiptWaitOutcome::Accepted) => {
+                        Ok(ClaudeAdmissionResolution::Accepted)
+                    }
+                    Ok(ClaudeReceiptWaitOutcome::Queued) => {
+                        Ok(ClaudeAdmissionResolution::NativeQueued(accepted))
+                    }
+                    Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(error)),
+                }
             }
-        }
+        },
     }
 }
 
