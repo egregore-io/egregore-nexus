@@ -24,9 +24,8 @@ pub const ENDPOINT_MANIFEST: &str = "daemon-ipc-endpoint.json";
 /// Local endpoint protocol version understood by this transport.
 pub const SUPPORTED_ENDPOINT_VERSION: u32 = 1;
 
-const WINDOWS_ERROR_PIPE_BUSY: i32 = 231;
-#[cfg_attr(not(windows), allow(dead_code))]
-const WINDOWS_PIPE_BUSY_RETRY_BUDGET: Duration = Duration::from_secs(2);
+pub const WINDOWS_ERROR_PIPE_BUSY: i32 = 231;
+pub const WINDOWS_PIPE_BUSY_RETRY_BUDGET: Duration = Duration::from_secs(2);
 #[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_PIPE_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 

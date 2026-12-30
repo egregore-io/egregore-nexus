@@ -7539,19 +7539,19 @@ mod ipc_log_summary_tests {
 
     #[test]
     fn windows_pipe_busy_retry_predicate_respects_error_code_and_budget() {
-        let budget = WINDOWS_PIPE_BUSY_RETRY_BUDGET;
+        let budget = nexus_transport::WINDOWS_PIPE_BUSY_RETRY_BUDGET;
         assert!(should_retry_windows_pipe_busy(
-            Some(WINDOWS_ERROR_PIPE_BUSY),
+            Some(nexus_transport::WINDOWS_ERROR_PIPE_BUSY),
             std::time::Duration::from_millis(0),
             budget,
         ));
         assert!(should_retry_windows_pipe_busy(
-            Some(WINDOWS_ERROR_PIPE_BUSY),
+            Some(nexus_transport::WINDOWS_ERROR_PIPE_BUSY),
             budget - std::time::Duration::from_millis(1),
             budget,
         ));
         assert!(!should_retry_windows_pipe_busy(
-            Some(WINDOWS_ERROR_PIPE_BUSY),
+            Some(nexus_transport::WINDOWS_ERROR_PIPE_BUSY),
             budget,
             budget,
         ));
