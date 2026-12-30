@@ -232,4 +232,59 @@ async fn main() {
         conc_us[(conc_count * 95) / 100] as f64 / 1000.0,
         conc_us[conc_count - 1] as f64 / 1000.0
     );
+
+    // 6. Stage-by-stage breakdown (connect vs manifest vs write vs read) on 100 calls.
+    #[cfg(unix)]
+    {
+        let (mut c_us, mut m_us, mut wr_us, mut rd_us) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for i in 0..100 {
+            let call_id = format!("bench_bd_{i}_{}", Uuid::new_v4());
+            let proof = signer
+                .sign_proof(
+                    tx.daemon_boot_id(),
+                    "live.command.status",
+                    live_command_status_target_digest(&call_id),
+                    att.clone(),
+                )
+                .unwrap();
+            let frame = json!({
+                "version": 1,
+                "token": tx.endpoint().token,
+                "requestId": Uuid::new_v4().to_string(),
+                "call": {
+                    "mode": "query",
+                    "method": "live.command.status",
+                    "params": { "callId": call_id, "operatorProof": proof }
+                }
+            });
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            let t0 = Instant::now();
+            let mut s = tokio::net::UnixStream::connect(&tx.endpoint().path).await.unwrap();
+            let tc = t0.elapsed();
+            let t1 = Instant::now();
+            let _ = nexus_transport::read_daemon_ipc_endpoint(tx.nexus_home());
+            let tm = t1.elapsed();
+            let t2 = Instant::now();
+            nexus_transport::write_raw_frame(&mut s, &bytes).await.unwrap();
+            let tw = t2.elapsed();
+            let t3 = Instant::now();
+            let _ = nexus_transport::read_raw_frame(&mut s).await.unwrap();
+            let tr = t3.elapsed();
+            c_us.push(tc.as_micros());
+            m_us.push(tm.as_micros());
+            wr_us.push(tw.as_micros());
+            rd_us.push(tr.as_micros());
+        }
+        c_us.sort_unstable();
+        m_us.sort_unstable();
+        wr_us.sort_unstable();
+        rd_us.sort_unstable();
+        println!(
+            "BREAKDOWN_100 p50: connect={:.3}ms manifest={:.3}ms write={:.3}ms read={:.3}ms",
+            c_us[50] as f64 / 1000.0,
+            m_us[50] as f64 / 1000.0,
+            wr_us[50] as f64 / 1000.0,
+            rd_us[50] as f64 / 1000.0,
+        );
+    }
 }

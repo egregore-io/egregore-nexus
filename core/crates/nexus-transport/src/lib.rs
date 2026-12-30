@@ -482,7 +482,7 @@ async fn connect_endpoint(
     }
 }
 
-/// Write a single `u32` big-endian length-prefixed raw frame.
+/// Write a single `u32` big-endian length-prefixed raw frame in one syscall when small.
 pub async fn write_raw_frame<W>(writer: &mut W, payload: &[u8]) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -493,8 +493,16 @@ where
             format!("daemon IPC frame too large: {}", payload.len()),
         ));
     }
-    writer.write_u32(payload.len() as u32).await?;
-    writer.write_all(payload).await?;
+    let header = (payload.len() as u32).to_be_bytes();
+    if payload.len() <= 64 * 1024 {
+        let mut packet = Vec::with_capacity(4 + payload.len());
+        packet.extend_from_slice(&header);
+        packet.extend_from_slice(payload);
+        writer.write_all(&packet).await?;
+    } else {
+        writer.write_all(&header).await?;
+        writer.write_all(payload).await?;
+    }
     writer.flush().await
 }
 
