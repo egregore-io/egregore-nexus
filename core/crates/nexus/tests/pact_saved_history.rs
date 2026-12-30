@@ -3765,7 +3765,33 @@ async fn plain_interval_keeps_both_archive_boundaries_after_reopen() {
     let mut anchor = Value::Null;
     {
         let mut state = open().await;
-        use nexus_store::repos::{NewSession, Sessions};
+        use nexus_store::repos::{
+            AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
+        };
+        Agents::new(&state.store)
+            .create(NewAgent {
+                agent_id: aid.into(),
+                project: "default".into(),
+                name: Some("saved-fixture".into()),
+                default_harness: Some("claude".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        AgentRuntimes::new(&state.store)
+            .create(NewAgentRuntime {
+                runtime_id: sid.into(),
+                agent_id: aid.into(),
+                harness: "claude".into(),
+                cwd: None,
+                transport: None,
+                presence: Some("busy".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
         Sessions::new(&state.store)
             .create(NewSession {
                 session_id: SessionId(sid.into()),
@@ -3968,7 +3994,33 @@ async fn plain_rewinds_filter_legacy_pact_prompts_only_in_their_own_lane() {
     .unwrap();
     {
         let state = open().await;
-        use nexus_store::repos::{NewSession, Sessions};
+        use nexus_store::repos::{
+            AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
+        };
+        Agents::new(&state.store)
+            .create(NewAgent {
+                agent_id: aid.into(),
+                project: "default".into(),
+                name: Some("saved-rewind-fixture".into()),
+                default_harness: Some("claude".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        AgentRuntimes::new(&state.store)
+            .create(NewAgentRuntime {
+                runtime_id: sid.into(),
+                agent_id: aid.into(),
+                harness: "claude".into(),
+                cwd: None,
+                transport: None,
+                presence: Some("busy".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
         Sessions::new(&state.store)
             .create(NewSession {
                 session_id: SessionId(sid.into()),
