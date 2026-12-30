@@ -1,5 +1,23 @@
 import { NexusObject, type Answer, type ObjectBinding } from '../src/object.mjs';
+import { Account, permitsAccount } from './account.mjs';
+import { Program, permitsProgram } from './harness.mjs';
 export { NexusObject, type Answer, type Completion, type ObjectBinding } from '../src/object.mjs';
+export {
+  Account,
+  permitsAccount,
+  type AccountListResult,
+  type AccountLoginStartInput,
+  type AccountRecord,
+  type AgentProxyState,
+} from './account.mjs';
+export {
+  Program,
+  permitsProgram,
+  type ProgramAvailabilityEntry,
+  type ProgramAvailabilityResult,
+  type ProgramModelOption,
+  type ProgramModelsResult,
+} from './harness.mjs';
 
 type Data = Record<string, unknown>;
 const record = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -60,6 +78,7 @@ export class Agent extends NexusObject {
 
 type Scope = { capabilities: readonly string[]; lookup(kind: string, id: string): Data | undefined };
 export function permits(call: unknown, scope: Scope): boolean {
+  if (permitsAccount(call) || permitsProgram(call)) return true;
   if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
   const target = call.params;
   if (call.method === Agent.roster) return exact(target);
