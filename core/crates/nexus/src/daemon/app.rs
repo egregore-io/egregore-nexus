@@ -1310,6 +1310,7 @@ impl AppState {
                 ),
                 root: None,
                 acquired: false,
+                open_proxy_turns: Vec::new(),
             };
             let _ = self.update_pact_recorder_status(status.clone());
             return status;
@@ -1344,6 +1345,7 @@ impl AppState {
                     message: None,
                     root: Some(active_root.clone()),
                     acquired,
+                    open_proxy_turns: Vec::new(),
                 }
             } else {
                 DaemonPactRecorderStatus {
@@ -1355,6 +1357,7 @@ impl AppState {
                     ),
                     root: Some(active_root.clone()),
                     acquired,
+                    open_proxy_turns: Vec::new(),
                 }
             };
             if self.update_pact_recorder_status(status.clone()) && !still_matches {
@@ -1376,6 +1379,7 @@ impl AppState {
                 message: Some(reason.message().to_string()),
                 root: None,
                 acquired: false,
+                open_proxy_turns: Vec::new(),
             };
             if self.update_pact_recorder_status(status.clone()) {
                 tracing::info!(
@@ -1407,6 +1411,7 @@ impl AppState {
                             message: None,
                             root: Some(root_str.clone()),
                             acquired,
+                            open_proxy_turns: Vec::new(),
                         };
                         let _ = self.update_pact_recorder_status(status.clone());
                         tracing::info!(
@@ -1430,6 +1435,7 @@ impl AppState {
                             message: Some(err_msg.clone()),
                             root: Some(writer_cfg.root.display().to_string()),
                             acquired: false,
+                            open_proxy_turns: Vec::new(),
                         };
                         let _ = self.update_pact_recorder_status(status.clone());
                         tracing::error!(
@@ -1450,6 +1456,7 @@ impl AppState {
                     message: Some(reason.message().to_string()),
                     root: None,
                     acquired: false,
+                    open_proxy_turns: Vec::new(),
                 };
                 if self.update_pact_recorder_status(status.clone()) {
                     match reason {
@@ -1483,6 +1490,7 @@ impl AppState {
                     message: Some(err_msg.clone()),
                     root: None,
                     acquired: false,
+                    open_proxy_turns: Vec::new(),
                 };
                 if self.update_pact_recorder_status(status.clone()) {
                     tracing::error!(

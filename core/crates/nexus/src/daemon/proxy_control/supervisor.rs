@@ -886,7 +886,7 @@ fn validate_source_package_dir_with_impl(
     if slot == ProxySlot::Generic && pkg_name == PACKAGE_NAME {
         select_proxy_bin_entry_for_slot(dir, bin_rel, slot, impl_override).map(|_| ())
     } else {
-        let bin_path = join_proxy_package_rel_path(dir, bin_rel)?;
+        let bin_path = join_proxy_package_rel_path(dir, bin_rel).map_err(|e| e.to_string())?;
         if bin_path.is_file() {
             Ok(())
         } else {

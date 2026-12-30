@@ -120,30 +120,48 @@ pub(super) async fn sealed_tool(
     row.map(|r| r.get::<String>(0).map_err(error)).transpose()
 }
 
-/// List proxy-owned PACT turns (`owner = 'pact'`, `turn_id LIKE 'seen-turn-%'`) that are
-/// still open (`finished IS NULL`) for `session_id`.
-pub(crate) async fn open_seen_turns_for_session(
+/// Completion state of one exact proxy-owned PACT turn (`owner = 'pact'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnCompletionState {
+    Completed,
+    Open,
+    Missing,
+}
+
+/// Inspect the completion state of one exact proxy-owned PACT turn by `(session_id, turn_id)`.
+pub(crate) async fn seen_turn_completion_state(
     store: &Store,
     session_id: &str,
-) -> Result<Vec<(String, i64)>, NexusError> {
-    let mut rows = store
+    turn_id: &str,
+) -> Result<TurnCompletionState, NexusError> {
+    let tid = turn_id.trim();
+    if tid.is_empty() {
+        return Ok(TurnCompletionState::Missing);
+    }
+    let row = store
         .identity_conn()
         .query(
-            "SELECT turn_id, started FROM chat_turn_owners
-             WHERE session_id = ?1 AND owner = 'pact'
-               AND finished IS NULL AND turn_id LIKE 'seen-turn-%'
-             ORDER BY position DESC LIMIT 16",
-            params![session_id],
+            "SELECT finished FROM chat_turn_owners
+             WHERE session_id = ?1 AND owner = 'pact' AND turn_id = ?2
+             ORDER BY position DESC LIMIT 1",
+            params![session_id, tid],
         )
         .await
+        .map_err(error)?
+        .next()
+        .await
         .map_err(error)?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().await.map_err(error)? {
-        let turn_id: String = row.get(0).map_err(error)?;
-        let started: i64 = row.get(1).map_err(error)?;
-        out.push((turn_id, started));
+    match row {
+        None => Ok(TurnCompletionState::Missing),
+        Some(r) => {
+            let finished: Option<i64> = r.get(0).map_err(error)?;
+            if finished.is_some() {
+                Ok(TurnCompletionState::Completed)
+            } else {
+                Ok(TurnCompletionState::Open)
+            }
+        }
     }
-    Ok(out)
 }
 
 /// Consult durable turn ownership for `(session_id, helper_id, client_message_id)` across both
@@ -959,4 +977,45 @@ pub(super) async fn receipt(
         "expectedPieces":at.map(|_|n),"recordedPieces":n,"missingPieces":[],
         "contiguousFinishedStep":null,"finalizedAt":at}),
     ))
+}
+
+#[cfg(test)]
+mod completion_state_tests {
+    use super::{seen_turn_completion_state, TurnCompletionState};
+    use nexus_store::{params, Store};
+
+    #[tokio::test]
+    async fn rapid_turn_a_closed_does_not_flag_turn_b_open() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO chat_turn_owners(session_id,helper_id,turn_id,owner,segment,producer,client,started,finished,incomplete)
+                 VALUES ('s_ab','', 'seen-turn-a', 'pact', 0, 'seen', 'cm_a', 1000, 1005, 0),
+                        ('s_ab','', 'seen-turn-b', 'pact', 1, 'seen', 'cm_b', 1006, NULL, 0)",
+                params![],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "seen-turn-a")
+                .await
+                .unwrap(),
+            TurnCompletionState::Completed
+        );
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "seen-turn-b")
+                .await
+                .unwrap(),
+            TurnCompletionState::Open
+        );
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "seen-turn-missing")
+                .await
+                .unwrap(),
+            TurnCompletionState::Missing
+        );
+    }
 }

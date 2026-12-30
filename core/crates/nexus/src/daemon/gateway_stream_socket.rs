@@ -334,6 +334,8 @@ pub struct GatewayStreamPublisher {
     /// Bounded recent warnings for turns that closed at the agent hook while remaining open in PACT.
     open_proxy_turns:
         Arc<std::sync::Mutex<Vec<crate::daemon::pact_recorder::OpenProxyTurnWarning>>>,
+    /// Serializes backup spool appends and prunes so no line written during prune is lost.
+    backup_spool_lock: Arc<std::sync::Mutex<()>>,
     core_events: Arc<std::sync::Mutex<Option<Arc<crate::daemon::core_events::CoreEventHub>>>>,
     /// Wakes the durable state republisher after the Gateway accepts a loss boundary (T-1004).
     state_resync: Arc<tokio::sync::Notify>,
@@ -412,6 +414,7 @@ impl GatewayStreamPublisher {
             daemon_pact_feeder: Arc::new(std::sync::Mutex::new(None)),
             proxy_seen_ownership: Arc::new(std::sync::Mutex::new(None)),
             open_proxy_turns: Arc::new(std::sync::Mutex::new(Vec::new())),
+            backup_spool_lock: Arc::new(std::sync::Mutex::new(())),
             core_events: Arc::new(std::sync::Mutex::new(None)),
             state_resync: Arc::new(tokio::sync::Notify::new()),
         }
@@ -636,8 +639,27 @@ impl GatewayStreamPublisher {
             .clone()
     }
 
+    /// Compute the private backup spool path for `session_id` without performing disk I/O.
+    pub(crate) fn proxy_backup_spool_path(&self, session_id: &SessionId) -> Option<PathBuf> {
+        let nexus_home = self
+            .daemon_pact_feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|f| f.config().nexus_home.clone())?;
+        Some(
+            nexus_home
+                .join("runtime")
+                .join("proxy-backup-spool")
+                .join(format!(
+                    "{}.jsonl",
+                    sanitize_backup_spool_session_id(&session_id.0)
+                )),
+        )
+    }
+
     /// Append a backup-reported piece (suppressed while proxy `"seen"` owns the session) to a
-    /// private `0600` JSONL spool file so nothing is lost if the proxy leaves a turn open.
+    /// private `0600` JSONL spool file off the async output path, serialized with pruning.
     pub(crate) fn spool_proxy_backup_piece(
         &self,
         session_id: &SessionId,
@@ -645,29 +667,7 @@ impl GatewayStreamPublisher {
         data: &Value,
         created_at_ms: i64,
     ) -> Option<PathBuf> {
-        let nexus_home = self
-            .daemon_pact_feeder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|f| f.config().nexus_home.clone())?;
-        let dir = nexus_home.join("runtime").join("proxy-backup-spool");
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            tracing::warn!(
-                target: "nexus::pact_recorder",
-                dir = %dir.display(),
-                %err,
-                "failed creating proxy backup spool directory"
-            );
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let safe_session: String = sanitize_backup_spool_session_id(&session_id.0);
-        let path = dir.join(format!("{safe_session}.jsonl"));
+        let path = self.proxy_backup_spool_path(session_id)?;
         let line = match serde_json::to_string(&serde_json::json!({
             "sessionId": session_id.0,
             "turnId": data.get("turnId").or_else(|| data.get("turn_id")),
@@ -677,56 +677,63 @@ impl GatewayStreamPublisher {
             "data": data,
         })) {
             Ok(s) => s,
-            Err(_) => return None,
+            Err(err) => {
+                tracing::warn!(
+                    target: "nexus::pact_recorder",
+                    event = "pact.backup_spool_write_failed",
+                    session_id = %session_id.0,
+                    %err,
+                    "failed serializing backup spool piece"
+                );
+                return None;
+            }
         };
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let Ok(mut file) = opts.open(&path) else {
-            return None;
-        };
-        use std::io::Write;
-        if writeln!(file, "{line}").is_err() {
-            return None;
-        }
+        let lock = Arc::clone(&self.backup_spool_lock);
+        let write_path = path.clone();
+        let sid_str = session_id.0.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = append_backup_spool_line(&write_path, &line) {
+                tracing::warn!(
+                    target: "nexus::pact_recorder",
+                    event = "pact.backup_spool_write_failed",
+                    session_id = %sid_str,
+                    path = %write_path.display(),
+                    %err,
+                    "failed writing backup piece to proxy backup spool"
+                );
+            }
+        });
         Some(path)
     }
 
-    /// Prune backup spool entries for a turn that is confirmed complete in PACT.
-    /// Never removes any entry while `has_open_seen_turns` is `true` so open-turn pieces
-    /// stay on disk until recorded in PACT. Removes the file entirely when no entries remain.
+    /// Prune backup spool entries ONLY for a turn positively confirmed `Completed` in PACT.
+    /// Serialized with appends so no line written concurrently is lost.
     pub(crate) fn prune_proxy_backup_spool(
         &self,
         session_id: &SessionId,
-        completed_turn_id: Option<&str>,
-        has_open_seen_turns: bool,
+        completed_turn_id: &str,
     ) {
-        if has_open_seen_turns {
-            return;
-        }
-        let Some(nexus_home) = self
-            .daemon_pact_feeder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|f| f.config().nexus_home.clone())
-        else {
+        let Some(path) = self.proxy_backup_spool_path(session_id) else {
             return;
         };
-        prune_backup_spool_file(
-            &nexus_home
-                .join("runtime")
-                .join("proxy-backup-spool")
-                .join(format!(
-                    "{}.jsonl",
-                    sanitize_backup_spool_session_id(&session_id.0)
-                )),
-            completed_turn_id,
-        );
+        let lock = Arc::clone(&self.backup_spool_lock);
+        let tid = completed_turn_id.to_string();
+        let sid_str = session_id.0.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = prune_backup_spool_file(&path, Some(&tid)) {
+                tracing::warn!(
+                    target: "nexus::pact_recorder",
+                    event = "pact.backup_spool_prune_failed",
+                    session_id = %sid_str,
+                    turn_id = %tid,
+                    path = %path.display(),
+                    %err,
+                    "failed pruning completed turn from proxy backup spool"
+                );
+            }
+        });
     }
 
     /// Record a warning when a turn closed at the agent hook while staying open in PACT.
@@ -2082,6 +2089,8 @@ impl SubscriptionSet {
     }
 }
 
+const MAX_BACKUP_SPOOL_BYTES: u64 = 16 * 1024 * 1024;
+
 fn sanitize_backup_spool_session_id(session_id: &str) -> String {
     session_id
         .chars()
@@ -2095,13 +2104,45 @@ fn sanitize_backup_spool_session_id(session_id: &str) -> String {
         .collect()
 }
 
-fn prune_backup_spool_file(path: &Path, completed_turn_id: Option<&str>) {
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return;
-    };
+fn append_backup_spool_line(path: &Path, line: &str) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| "backup spool path missing parent directory".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create spool dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod spool dir: {e}"))?;
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len().saturating_add(line.len() as u64 + 1) > MAX_BACKUP_SPOOL_BYTES {
+            return Err(format!(
+                "backup spool reached {MAX_BACKUP_SPOOL_BYTES} byte limit"
+            ));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| format!("open spool file: {e}"))?;
+    use std::io::Write;
+    writeln!(file, "{line}").map_err(|e| format!("write spool line: {e}"))
+}
+
+fn prune_backup_spool_file(path: &Path, completed_turn_id: Option<&str>) -> Result<(), String> {
+    // Never delete the entire session file when no exact completed turn id is provided.
     let Some(completed) = completed_turn_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        let _ = std::fs::remove_file(path);
-        return;
+        return Ok(());
+    };
+    let contents = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("read spool file: {err}")),
     };
     let kept: Vec<&str> = contents
         .lines()
@@ -2117,8 +2158,11 @@ fn prune_backup_spool_file(path: &Path, completed_turn_id: Option<&str>) {
         })
         .collect();
     if kept.is_empty() {
-        let _ = std::fs::remove_file(path);
-        return;
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(format!("remove empty spool file: {err}")),
+        }
     }
     let tmp = path.with_extension("jsonl.tmp");
     let body = format!("{}\n", kept.join("\n"));
@@ -2129,17 +2173,16 @@ fn prune_backup_spool_file(path: &Path, completed_turn_id: Option<&str>) {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    if let Ok(mut f) = opts.open(&tmp) {
-        use std::io::Write;
-        if f.write_all(body.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-    }
+    let mut f = opts.open(&tmp).map_err(|e| format!("open spool tmp: {e}"))?;
+    use std::io::Write;
+    f.write_all(body.as_bytes())
+        .map_err(|e| format!("write spool tmp: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename spool tmp: {e}"))
 }
 
 #[cfg(test)]
 mod backup_spool_tests {
-    use super::prune_backup_spool_file;
+    use super::{append_backup_spool_line, prune_backup_spool_file};
     use serde_json::json;
 
     #[test]
@@ -2151,25 +2194,33 @@ mod backup_spool_tests {
             json!({"sessionId": "s_test", "turnId": "t_done", "kind": "TurnEnd", "createdAtMs": 2, "data": {"turnId": "t_done"}}),
             json!({"sessionId": "s_test", "turnId": "t_open", "kind": "Text", "createdAtMs": 3, "data": {"text": "still open"}}),
         ];
-        std::fs::write(
-            &path,
-            lines
-                .iter()
-                .map(|v| serde_json::to_string(v).unwrap())
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n",
-        )
-        .unwrap();
+        for v in &lines {
+            append_backup_spool_line(&path, &serde_json::to_string(v).unwrap()).unwrap();
+        }
+
+        // Missing turnId MUST never delete the session spool file.
+        prune_backup_spool_file(&path, None).unwrap();
+        assert!(path.exists());
 
         // Pruning only `t_done` keeps `t_open` intact.
-        prune_backup_spool_file(&path, Some("t_done"));
+        prune_backup_spool_file(&path, Some("t_done")).unwrap();
         let remaining = std::fs::read_to_string(&path).unwrap();
         assert!(!remaining.contains("t_done"));
         assert!(remaining.contains("t_open"));
 
         // Pruning the last remaining turn removes the spool file completely.
-        prune_backup_spool_file(&path, Some("t_open"));
+        prune_backup_spool_file(&path, Some("t_open")).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn backup_spool_reports_write_failure_explicitly() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not_a_dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let impossible_path = blocker.join("s_test.jsonl");
+        let err = append_backup_spool_line(&impossible_path, r#"{"turnId":"t_1"}"#)
+            .expect_err("write failure must surface Err");
+        assert!(err.contains("create spool dir"), "unexpected error: {err}");
     }
 }
