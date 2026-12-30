@@ -251,7 +251,7 @@ async fn prepare_revive_mcp_hub_emits_unreachable_warning_once() {
         .await
         .unwrap();
     sessions.set_agent_id(&sid, aid).await.unwrap();
-    let row = sessions.find_by_id(&sid).await.unwrap().expect("session row");
+    let row = sessions.find_by_session_id(&sid).await.unwrap().expect("session row");
 
     let mut rx = state.ws.subscribe();
     let mut plan = RevivePlan::HeadedPty(
