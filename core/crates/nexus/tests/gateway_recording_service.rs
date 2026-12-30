@@ -5149,9 +5149,10 @@ else:
         use base64::engine::general_purpose::STANDARD as BASE64;
         use base64::Engine as _;
         use nexus::daemon::core_events::{CoreEventFilter, CoreEventHub, SubscriberDelivery, EVENT_LIVE_UNREAD};
+        use nexus::daemon::gateway_agent_hook::AgentHookBinding;
         use nexus::daemon::pact_recorder::{
-            deterministic_piece_invocation_id, AgentHookBinding, PactRecorderFeeder,
-            PactRecorderSupervisor, RecorderBatchEvent, RecorderWriteError,
+            deterministic_piece_invocation_id, PactRecorderFeeder, PactRecorderSupervisor,
+            PactWriterConfig, RecorderBatchEvent, RecorderWriteError,
         };
         use nexus::daemon::pact_spool::RecorderPieceSource;
         use nexus::daemon::proxy_control::recorder_feed::{
@@ -5351,7 +5352,7 @@ else:
         async fn run_one_spool_pass(
             sock_path: &Path,
             nexus_home: &Path,
-            cfg: &nexus::daemon::pact_recorder::PactRecorderConfig,
+            cfg: &PactWriterConfig,
             store: &Arc<nexus_store::Store>,
             frames: &[serde_json::Value],
             handler: Arc<AdapterRegistryExchangeHandler>,
@@ -5459,7 +5460,8 @@ else:
         save_recorder_feed_cursor(
             &nexus_home,
             &RecorderFeedCursor {
-                proxy_instance_id: None,
+                version: 1,
+                instance_id: None,
                 acked_seq: 0,
             },
         )
@@ -5529,7 +5531,8 @@ else:
         save_recorder_feed_cursor(
             &nexus_home,
             &RecorderFeedCursor {
-                proxy_instance_id: None,
+                version: 1,
+                instance_id: None,
                 acked_seq: 0,
             },
         )
@@ -5555,7 +5558,7 @@ else:
                     runtime_id: "different-boot-runtime".to_string(),
                     session_id: ev["binding"]["sessionId"].as_str().unwrap().to_string(),
                 },
-                kind: ev["document"]["kind"].as_str().unwrap().to_string(),
+                kind: serde_json::from_value(ev["document"]["kind"].clone()).unwrap(),
                 data: ev["document"]["data"].clone(),
             })
             .collect();
