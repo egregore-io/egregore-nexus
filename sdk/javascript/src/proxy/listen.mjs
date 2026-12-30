@@ -376,6 +376,7 @@ export {
   connectNexusRawStreamSocket,
   connectProxyRawStream,
   createNexusIpcRpc,
+  queryNexusProxyStatus,
 } from './raw-stream.mjs';
 export {
   SUPPORTED_ENCODINGS,

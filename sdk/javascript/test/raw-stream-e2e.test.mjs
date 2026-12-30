@@ -10,6 +10,7 @@ import { zstdCompressSync } from 'node:zlib';
 
 import {
   Nexus,
+  ProxyNotAvailable,
   connectNexusRawStream,
   connectProxyRawStream,
 } from '../src/proxy/listen.mjs';
@@ -91,6 +92,24 @@ function createTestNexusRawStreamServer(socketPath, bindings) {
         buf = buf.slice(nl + 1);
         if (!line) continue;
         const req = JSON.parse(line);
+        if (req.method === 'plugin.list') {
+          sock.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: {
+              plugins: [{ pluginId: 'nexus-proxy', enabled: true, running: true, capabilities: ['proxy.routing', 'model.proxy'] }],
+            },
+          }) + '\n');
+          continue;
+        }
+        if (req.method === 'proxy.mode.get') {
+          sock.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: { globalEnabled: true, proxyOn: true },
+          }) + '\n');
+          continue;
+        }
         if (req.method === 'proxy.raw_stream.read') {
           const after = Number(req.params?.after ?? 0);
           const limit = Number(req.params?.limit ?? 256);
@@ -340,6 +359,69 @@ test('SDK consumes Claude, zstd-compressed Codex, and Google over Nexus raw stre
     await conn.done;
     nexusServer.server.close();
     provider.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('default connection with zero proxy options rejects ProxyNotAvailable(not_installed) against a real Nexus IPC server without the proxy plugin', async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'nx-no-proxy-'));
+  const ipcSock = path.join(tmpDir, 'daemon-ipc.sock');
+  const seenMethods = [];
+
+  const server = net.createServer((sock) => {
+    const prefix = Buffer.alloc(4);
+    let used = 0;
+    let payload = null;
+    sock.on('data', (chunk) => {
+      let buf = chunk;
+      if (!payload) {
+        const n = buf.copy(prefix, used);
+        used += n;
+        if (used < 4) return;
+        payload = Buffer.allocUnsafe(prefix.readUInt32BE(0));
+        used = 0;
+        buf = buf.subarray(n);
+      }
+      used += buf.copy(payload, used);
+      if (used !== payload.length) return;
+      const req = JSON.parse(payload.toString('utf8'));
+      seenMethods.push(req.call?.method);
+      const reply = Buffer.from(JSON.stringify({
+        version: 1,
+        requestId: req.requestId,
+        result: { plugins: [] },
+      }), 'utf8');
+      const hdr = Buffer.alloc(4);
+      hdr.writeUInt32BE(reply.length, 0);
+      sock.write(Buffer.concat([hdr, reply]));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(ipcSock, resolve));
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(path.join(tmpDir, 'daemon-ipc-endpoint.json'), JSON.stringify({
+    version: 1,
+    path: ipcSock,
+    token: 'tok-test',
+    daemonBootId: 'boot-1',
+    createdAt: Date.now(),
+  }));
+
+  try {
+    const nexus = new Nexus();
+    const errorEvents = [];
+    nexus.on('error', (e) => errorEvents.push(e));
+    // Default connection: NO proxyStatus and NO checkProxy option!
+    const handle = connectNexusRawStream(nexus, { nexusHome: tmpDir });
+    await assert.rejects(
+      () => handle.done,
+      (err) => err instanceof ProxyNotAvailable && err.reason === 'not_installed',
+    );
+    assert.deepEqual(seenMethods, ['plugin.list']);
+    assert.equal(errorEvents.length, 1);
+    assert.equal(errorEvents[0].errorKind, 'not_installed');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

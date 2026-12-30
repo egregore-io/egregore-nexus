@@ -1,4 +1,9 @@
-import type { PartialCaller } from '../shape/events.mjs';
+import type {
+  Caller,
+  PartialCaller,
+  ProxyAvailabilityStatus,
+  ProxyUnavailableReason,
+} from '../shape/events.mjs';
 import type { HeaderSource } from '../formats/format.mjs';
 import type { Nexus, Refusal } from './listen.mjs';
 
@@ -122,6 +127,10 @@ export interface ProxyRawStreamHandle {
 }
 
 export function createNexusIpcRpc(options?: { nexusHome?: string; socketPath?: string }): NexusRpcFn;
+export function queryNexusProxyStatus(
+  rpc: NexusRpcFn,
+  options?: { signal?: AbortSignal; agentId?: string },
+): Promise<ProxyAvailabilityStatus>;
 export function connectNexusRawStreamSocket(nexus: Nexus, options?: NexusRawStreamOptions): ProxyRawStreamHandle;
 export function connectNexusRawStream(nexus: Nexus, options?: NexusRawStreamOptions): NexusRawStreamHandle | ProxyRawStreamHandle;
 export function connectProxyRawStream(nexus: Nexus, options: ProxyRawStreamOptions): ProxyRawStreamHandle;

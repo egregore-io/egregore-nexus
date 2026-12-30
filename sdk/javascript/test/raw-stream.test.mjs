@@ -155,7 +155,13 @@ test('connectNexusRawStream and connectProxyRawStream surface UnsupportedStopErr
   nexusRpc.on('subagentStart', (call) => call.stop('nope'));
   const rpcHandle = connectNexusRawStream(nexusRpc, {
     retryDelayMs: 5,
-    rpc: async () => {
+    rpc: async (method) => {
+      if (method === 'plugin.list') {
+        return { plugins: [{ pluginId: 'nexus-proxy', enabled: true, running: true, capabilities: ['proxy.routing'] }] };
+      }
+      if (method === 'proxy.mode.get') {
+        return { globalEnabled: true, proxyOn: true };
+      }
       rpcCalls += 1;
       return { records: recs, lastNumber: 4 };
     },

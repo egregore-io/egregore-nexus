@@ -582,6 +582,71 @@ export function connectNexusRawStreamSocket(nexus, options = {}) {
 }
 
 /**
+ * Query real Nexus 0.3.9 proxy availability over IPC (`plugin.list` + `proxy.mode.get`).
+ * Note: Nexus 0.3.9 does not yet expose `capabilities.rawStream` / `capabilities.bodyHooks`
+ * or a combined `proxy.status` RPC; if capabilities are returned they are passed through verbatim.
+ */
+export async function queryNexusProxyStatus(rpc, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const signal = opts.signal;
+  const agentId = typeof opts.agentId === 'string' && opts.agentId.trim() ? opts.agentId.trim() : undefined;
+
+  const listRes = await rpc('plugin.list', {}, signal);
+  const plugins = Array.isArray(listRes?.plugins) ? listRes.plugins : [];
+  const proxyPlugin = plugins.find((p) => {
+    if (!p || typeof p !== 'object') return false;
+    const id = String(p.pluginId ?? p.id ?? '').toLowerCase();
+    if (id === 'nexus-proxy') return true;
+    const caps = Array.isArray(p.capabilities)
+      ? p.capabilities
+      : (Array.isArray(p.manifest?.capabilities) ? p.manifest.capabilities : []);
+    return caps.includes('proxy.routing') || caps.includes('model.proxy');
+  });
+
+  if (!proxyPlugin) {
+    return { installed: false, enabled: false, running: false };
+  }
+
+  let enabled = proxyPlugin.enabled !== false
+    && proxyPlugin.state !== 'disabled'
+    && proxyPlugin.status !== 'disabled';
+  let running = proxyPlugin.running === true
+    || proxyPlugin.runtimeState === 'running'
+    || proxyPlugin.state === 'running'
+    || proxyPlugin.status === 'running';
+  let capabilities = proxyPlugin.capabilities && !Array.isArray(proxyPlugin.capabilities) && typeof proxyPlugin.capabilities === 'object'
+    ? { ...proxyPlugin.capabilities }
+    : (proxyPlugin.runtimeCapabilities && typeof proxyPlugin.runtimeCapabilities === 'object'
+      ? { ...proxyPlugin.runtimeCapabilities }
+      : undefined);
+  const version = typeof proxyPlugin.version === 'string' ? proxyPlugin.version : undefined;
+
+  let agentsWithoutProxy;
+  if (enabled) {
+    const modeRes = await rpc('proxy.mode.get', agentId ? { agentId } : {}, signal);
+    if (modeRes && typeof modeRes === 'object') {
+      if (modeRes.globalEnabled === false) enabled = false;
+      if (modeRes.proxyOn === false) running = false;
+      if (modeRes.capabilities && typeof modeRes.capabilities === 'object') {
+        capabilities = { ...(capabilities ?? {}), ...modeRes.capabilities };
+      }
+      if (agentId && modeRes.agentProxyEnabled === false) {
+        agentsWithoutProxy = [agentId];
+      }
+    }
+  }
+
+  return {
+    installed: true,
+    enabled,
+    running,
+    ...(version ? { version } : {}),
+    ...(capabilities ? { capabilities } : {}),
+    ...(agentsWithoutProxy ? { agentsWithoutProxy } : {}),
+  };
+}
+
+/**
  * Connect a `Nexus` listener to a running Nexus daemon's numbered raw proxy stream.
  * Automatically uses `<nexusHome>/runtime/proxy-raw-stream.sock` when present (pure
  * push NDJSON stream), or falls back to `proxy.raw_stream.read` over IPC RPC.
@@ -645,16 +710,24 @@ export function connectNexusRawStream(nexus, options = {}) {
   }
 
   const loop = (async () => {
-    if (typeof opts.checkProxy === 'function' || opts.proxyStatus !== undefined) {
-      const status = typeof opts.checkProxy === 'function'
-        ? await opts.checkProxy()
-        : (typeof opts.proxyStatus === 'function' ? opts.proxyStatus() : opts.proxyStatus);
-      const unavailable = classifyProxyAvailability(status, { rawStream: true });
-      if (unavailable) {
-        if (onError) {
-          try { onError(unavailable); } catch {}
+    const status = typeof opts.checkProxy === 'function'
+      ? await opts.checkProxy()
+      : (opts.proxyStatus !== undefined
+        ? (typeof opts.proxyStatus === 'function' ? opts.proxyStatus() : opts.proxyStatus)
+        : await queryNexusProxyStatus(rpc, { signal: controller.signal, agentId: opts.agentId }));
+    const unavailable = classifyProxyAvailability(status, { rawStream: true, agent: opts.agentId });
+    if (unavailable) {
+      nexus.reportProxyUnavailable?.(unavailable);
+      if (onError) {
+        try { onError(unavailable); } catch {}
+      }
+      throw unavailable;
+    }
+    if (Array.isArray(status?.agentsWithoutProxy)) {
+      for (const agent of status.agentsWithoutProxy) {
+        if (typeof agent === 'string' && agent.trim()) {
+          nexus.reportProxyUnavailable?.('switched_off', { agent });
         }
-        throw unavailable;
       }
     }
     while (!controller.signal.aborted) {
