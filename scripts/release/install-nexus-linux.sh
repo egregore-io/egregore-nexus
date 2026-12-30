@@ -1277,6 +1277,581 @@ CRITICAL_RESTORE_TARGET=""
 CRITICAL_ACTIVE=0
 CRITICAL_RECOVERED=0
 
+migrate_recording_root_config() {
+  local nexus_home="${NEXUS_HOME_DIR}"
+  local systemd_user_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+  local live_env=""
+  if command -v systemctl >/dev/null 2>&1; then
+    live_env="$(systemctl --user show --property=Environment --value nexus-gateway.service 2>/dev/null || true)"
+  fi
+
+  local migrate_out=""
+  if ! migrate_out="$(_NEXUS_GW_LIVE_ENV="${live_env}" python3 - "${nexus_home}" "${systemd_user_dir}" "${HOME}" <<'PY'
+import json
+import os
+import re
+import shlex
+import stat
+import sys
+import tempfile
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None
+
+nexus_home, systemd_user_dir, home_dir = sys.argv[1:4]
+live_env = os.environ.get("_NEXUS_GW_LIVE_ENV", "")
+target = os.path.join(nexus_home, "nexus.toml")
+
+# Refuse symlinks or non-regular files at the target path before touching services.
+if os.path.islink(target):
+    print(f"ERROR: refusing to follow symlink {target}", file=sys.stderr)
+    sys.exit(1)
+existing_text = ""
+if os.path.exists(target):
+    st = os.lstat(target)
+    if not stat.S_ISREG(st.st_mode):
+        print(f"ERROR: {target} is not a regular file", file=sys.stderr)
+        sys.exit(1)
+    with open(target, "r", encoding="utf-8") as fh:
+        existing_text = fh.read()
+
+if existing_text:
+    if tomllib is None:
+        print(
+            f"ERROR: Python tomllib (3.11+) or tomli is required to parse existing {target}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    try:
+        existing_doc = tomllib.loads(existing_text)
+    except Exception as exc:
+        print(f"ERROR: existing {target} is invalid TOML: {exc}", file=sys.stderr)
+        sys.exit(1)
+    existing_recording = existing_doc.get("recording")
+    if existing_recording is not None:
+        if not isinstance(existing_recording, dict):
+            print(f"ERROR: existing [recording] in {target} is not a TOML table", file=sys.stderr)
+            sys.exit(1)
+        if "root" in existing_recording:
+            print("preserved")
+            sys.exit(0)
+elif tomllib is None:
+    print(
+        f"ERROR: Python tomllib (3.11+) or tomli is required to validate {target}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+def scan_toml_top_level(text: str):
+    """Yield (line_idx, kind, data) while tracking TOML single/multiline strings & comments.
+
+    kind is one of:
+      - ('table', list_of_keys)        for [a.b] / ["a"] / ['a']
+      - ('array_table', list_of_keys)  for [[a.b]]
+      - ('keyval', (list_of_keys, rhs_stripped))
+    """
+    n = len(text)
+    i = 0
+    line_idx = 0
+    state = None  # None | 'basic' | 'ml_basic' | 'lit' | 'ml_lit'
+    brace_depth = 0
+    bracket_depth = 0
+    stmt_buf = []
+    stmt_line = 0
+
+    def parse_key_segment(s: str):
+        keys = []
+        p = 0
+        L = len(s)
+        while p < L:
+            while p < L and s[p] in " \t":
+                p += 1
+            if p >= L:
+                break
+            if s[p] == '"':
+                p += 1
+                out = []
+                while p < L and s[p] != '"':
+                    if s[p] == '\\' and p + 1 < L:
+                        esc = s[p + 1]
+                        if esc == 'u' and p + 6 <= L:
+                            out.append(chr(int(s[p + 2:p + 6], 16)))
+                            p += 6
+                        elif esc == 'U' and p + 10 <= L:
+                            out.append(chr(int(s[p + 2:p + 10], 16)))
+                            p += 10
+                        else:
+                            out.append({'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', '"': '"', '\\': '\\'}.get(esc, esc))
+                            p += 2
+                    else:
+                        out.append(s[p])
+                        p += 1
+                if p >= L:
+                    raise ValueError("unterminated quoted key")
+                p += 1
+                keys.append("".join(out))
+            elif s[p] == "'":
+                p += 1
+                end = s.find("'", p)
+                if end == -1:
+                    raise ValueError("unterminated literal key")
+                keys.append(s[p:end])
+                p = end + 1
+            else:
+                start = p
+                while p < L and (s[p].isalnum() or s[p] in "_-"):
+                    p += 1
+                if p == start:
+                    raise ValueError(f"invalid key at {s[p:]!r}")
+                keys.append(s[start:p])
+            while p < L and s[p] in " \t":
+                p += 1
+            if p < L and s[p] == '.':
+                p += 1
+                continue
+            break
+        if p < L:
+            raise ValueError(f"unexpected trailing characters in key: {s[p:]!r}")
+        return keys
+
+    def emit_statement():
+        nonlocal stmt_buf
+        raw = "".join(stmt_buf).strip()
+        stmt_buf = []
+        if not raw:
+            return None
+        if raw.startswith("[[") and raw.endswith("]]"):
+            return (stmt_line, "array_table", parse_key_segment(raw[2:-2].strip()))
+        if raw.startswith("[") and raw.endswith("]"):
+            return (stmt_line, "table", parse_key_segment(raw[1:-1].strip()))
+        eq = raw.find("=")
+        # Find '=' outside quotes
+        q = None
+        eq = -1
+        j = 0
+        while j < len(raw):
+            ch = raw[j]
+            if q == '"':
+                if ch == '\\':
+                    j += 2
+                    continue
+                if ch == '"':
+                    q = None
+            elif q == "'":
+                if ch == "'":
+                    q = None
+            else:
+                if ch in ('"', "'"):
+                    q = ch
+                elif ch == '=':
+                    eq = j
+                    break
+            j += 1
+        if eq > 0:
+            lhs = raw[:eq].strip()
+            rhs = raw[eq + 1:].strip()
+            return (stmt_line, "keyval", (parse_key_segment(lhs), rhs))
+        return None
+
+    while i < n:
+        ch = text[i]
+        if state == "ml_basic":
+            if ch == '\\':
+                if stmt_buf is not None:
+                    stmt_buf.append(text[i:i + 2])
+                if i + 1 < n and text[i + 1] == '\n':
+                    line_idx += 1
+                i += 2
+                continue
+            if text.startswith('"""', i):
+                stmt_buf.append('"""')
+                i += 3
+                # Handle up to 2 extra quotes at end of multiline basic string
+                while i < n and text[i] == '"':
+                    stmt_buf.append('"')
+                    i += 1
+                state = None
+                continue
+            stmt_buf.append(ch)
+            if ch == '\n':
+                line_idx += 1
+            i += 1
+            continue
+        if state == "ml_lit":
+            if text.startswith("'''", i):
+                stmt_buf.append("'''")
+                i += 3
+                while i < n and text[i] == "'":
+                    stmt_buf.append("'")
+                    i += 1
+                state = None
+                continue
+            stmt_buf.append(ch)
+            if ch == '\n':
+                line_idx += 1
+            i += 1
+            continue
+        if state == "basic":
+            if ch == '\\':
+                stmt_buf.append(text[i:i + 2])
+                i += 2
+                continue
+            stmt_buf.append(ch)
+            if ch == '"':
+                state = None
+            if ch == '\n':
+                raise ValueError("unterminated basic string")
+            i += 1
+            continue
+        if state == "lit":
+            stmt_buf.append(ch)
+            if ch == "'":
+                state = None
+            if ch == '\n':
+                raise ValueError("unterminated literal string")
+            i += 1
+            continue
+
+        # Normal state
+        if ch == '#':
+            while i < n and text[i] != '\n':
+                i += 1
+            continue
+        if ch == '\n':
+            if brace_depth == 0 and bracket_depth == 0:
+                item = emit_statement()
+                if item is not None:
+                    yield item
+            else:
+                stmt_buf.append(ch)
+            line_idx += 1
+            i += 1
+            continue
+        if ch == '\r':
+            i += 1
+            continue
+        if not stmt_buf and ch in " \t":
+            i += 1
+            continue
+        if not stmt_buf:
+            stmt_line = line_idx
+        if text.startswith('"""', i):
+            state = "ml_basic"
+            stmt_buf.append('"""')
+            i += 3
+            continue
+        if text.startswith("'''", i):
+            state = "ml_lit"
+            stmt_buf.append("'''")
+            i += 3
+            continue
+        if ch == '"':
+            state = "basic"
+            stmt_buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            state = "lit"
+            stmt_buf.append(ch)
+            i += 1
+            continue
+        if ch == '{':
+            brace_depth += 1
+        elif ch == '}' and brace_depth > 0:
+            brace_depth -= 1
+        elif ch == '[':
+            bracket_depth += 1
+        elif ch == ']' and bracket_depth > 0:
+            bracket_depth -= 1
+        stmt_buf.append(ch)
+        i += 1
+
+    if state is not None:
+        raise ValueError("unterminated TOML string")
+    if brace_depth != 0 or bracket_depth != 0:
+        raise ValueError("unclosed TOML delimiter")
+    item = emit_statement()
+    if item is not None:
+        yield item
+
+def expand_specifiers(val: str) -> str:
+    return val.replace("%%", "\x00").replace("%h", home_dir).replace("\x00", "%")
+
+def parse_assignments(raw: str) -> list[tuple[str, str]]:
+    out = []
+    for tok in shlex.split(raw, comments=False, posix=True):
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out.append((k, expand_specifiers(v)))
+    return out
+
+def parse_unset_tokens(raw: str) -> list[tuple[str, str | None]]:
+    out = []
+    for tok in shlex.split(raw, comments=False, posix=True):
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out.append((k, expand_specifiers(v)))
+        else:
+            out.append((tok, None))
+    return out
+
+def parse_env_file(path: str, optional: bool, env_map: dict[str, str]) -> None:
+    path = expand_specifiers(path.strip())
+    if not path:
+        return
+    if not os.path.exists(path):
+        if optional:
+            return
+        raise ValueError(f"required EnvironmentFile not found: {path}")
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s or s.startswith("#") or s.startswith(";"):
+                continue
+            if "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            env_map[k] = v
+
+def iter_unit_lines(path: str):
+    with open(path, "r", encoding="utf-8") as fh:
+        buf = ""
+        for raw_line in fh:
+            line = raw_line.rstrip("\r\n")
+            stripped = line.lstrip()
+            if not buf and (not stripped or stripped.startswith("#") or stripped.startswith(";")):
+                continue
+            if line.endswith("\\"):
+                buf += line[:-1] + " "
+                continue
+            yield buf + line
+            buf = ""
+        if buf:
+            yield buf
+
+def resolve_systemd_service_env(unit_dir: str) -> tuple[dict[str, str], bool, bool]:
+    files = []
+    main_unit = os.path.join(unit_dir, "nexus-gateway.service")
+    if os.path.isfile(main_unit):
+        files.append(main_unit)
+    dropin_dir = os.path.join(unit_dir, "nexus-gateway.service.d")
+    if os.path.isdir(dropin_dir):
+        for name in sorted(os.listdir(dropin_dir)):
+            if name.endswith(".conf"):
+                full = os.path.join(dropin_dir, name)
+                if os.path.isfile(full):
+                    files.append(full)
+
+    env_inline: dict[str, str] = {}
+    env_file_specs: list[tuple[str, bool]] = []
+    unset_specs: list[tuple[str, str | None]] = []
+    saw_root_in_unit = False
+
+    # Pass 1: collect directives and apply empty resets before opening any EnvironmentFile.
+    for path in files:
+        in_service = False
+        for line in iter_unit_lines(path):
+            s = line.strip()
+            if not s:
+                continue
+            m = re.match(r"^\[([^\]]+)\]$", s)
+            if m:
+                in_service = (m.group(1).strip() == "Service")
+                continue
+            if not in_service or "=" not in s:
+                continue
+            key, val = s.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if key == "Environment":
+                if not val:
+                    env_inline.clear()
+                else:
+                    for k, v in parse_assignments(val):
+                        if k == "NEXUS_RECORDING_ROOT":
+                            saw_root_in_unit = True
+                        env_inline[k] = v
+            elif key == "EnvironmentFile":
+                if not val:
+                    env_file_specs.clear()
+                else:
+                    optional = val.startswith("-")
+                    fpath = val[1:] if optional else val
+                    if len(fpath) >= 2 and fpath[0] == fpath[-1] and fpath[0] in ("'", '"'):
+                        fpath = fpath[1:-1]
+                    env_file_specs.append((fpath, optional))
+            elif key == "UnsetEnvironment":
+                if not val:
+                    unset_specs.clear()
+                else:
+                    unset_specs.extend(parse_unset_tokens(val))
+
+    # Pass 2: per systemd.exec(5), Environment= is applied first, then EnvironmentFile= overrides it.
+    merged = dict(env_inline)
+    for fpath, optional in env_file_specs:
+        before = merged.get("NEXUS_RECORDING_ROOT")
+        parse_env_file(fpath, optional, merged)
+        if merged.get("NEXUS_RECORDING_ROOT") != before:
+            saw_root_in_unit = True
+
+    # Pass 3: apply final UnsetEnvironment= directives.
+    unset_root = False
+    for k, expected in unset_specs:
+        if expected is None:
+            if k == "NEXUS_RECORDING_ROOT":
+                unset_root = True
+            merged.pop(k, None)
+        elif merged.get(k) == expected:
+            if k == "NEXUS_RECORDING_ROOT":
+                unset_root = True
+            merged.pop(k, None)
+
+    return merged, saw_root_in_unit, unset_root
+
+unit_env, saw_root_in_unit, unset_root = resolve_systemd_service_env(systemd_user_dir)
+source = "default"
+root = None
+if not unset_root and "NEXUS_RECORDING_ROOT" in unit_env:
+    candidate = unit_env["NEXUS_RECORDING_ROOT"].strip()
+    if candidate:
+        root = candidate
+        source = "gateway_unit"
+
+if root is None and not unset_root and not saw_root_in_unit and live_env.strip():
+    try:
+        live_map = dict(parse_assignments(live_env))
+        candidate = live_map.get("NEXUS_RECORDING_ROOT", "").strip()
+        if candidate:
+            root = candidate
+            source = "gateway_live_env"
+    except ValueError:
+        pass
+
+if root is None:
+    root = os.path.join(nexus_home, "recordings")
+    source = "default"
+
+if "\x00" in root or "\n" in root or "\r" in root or not root.startswith("/"):
+    print(f"ERROR: invalid NEXUS_RECORDING_ROOT (must be absolute path): {root!r}", file=sys.stderr)
+    sys.exit(1)
+
+# Never write a missing directory as the configured setting or create an empty one.
+# For a missing non-default custom Gateway archive, fail closed before stopping services so
+# the upgraded daemon/Gateway cannot silently switch to default $NEXUS_HOME/recordings and split history.
+default_root = os.path.join(nexus_home, "recordings")
+if not os.path.isdir(root):
+    if source != "default" and os.path.normpath(root) != os.path.normpath(default_root):
+        print(
+            f"ERROR: configured Gateway NEXUS_RECORDING_ROOT does not exist: {root}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print(f"skipped_missing:{source}:{root}")
+    sys.exit(0)
+
+escaped_root = json.dumps(root, ensure_ascii=False)
+entry = f"root = {escaped_root}\n"
+
+def insert_recording_root(text: str) -> str:
+    if not text:
+        return f"[recording]\n{entry}"
+    tokens = list(scan_toml_top_level(text))
+    lines = text.splitlines(keepends=True)
+
+    # 1. If an actual [recording] / ["recording"] / ['recording'] table header exists
+    #    (never inside a multiline string or comment), insert root directly below it.
+    for ln, kind, data in tokens:
+        if kind == "table" and data == ["recording"]:
+            newline = "" if lines[ln].endswith("\n") else "\n"
+            lines[ln] = lines[ln] + newline + entry
+            return "".join(lines)
+
+    # 2. If recording is defined via dotted keys or inline table at top level, keep valid TOML.
+    cur_table = []
+    for ln, kind, data in tokens:
+        if kind in ("table", "array_table"):
+            cur_table = data
+        elif kind == "keyval" and not cur_table:
+            keys, rhs = data
+            if keys == ["recording"] and rhs.startswith("{") and rhs.endswith("}"):
+                inner = rhs[1:-1].strip()
+                new_rhs = f"{{ root = {escaped_root}, {inner} }}" if inner else f"{{ root = {escaped_root} }}"
+                raw_line = lines[ln]
+                eq_pos = raw_line.find("=")
+                prefix = raw_line[:eq_pos + 1]
+                eol = "\n" if raw_line.endswith("\n") else ""
+                lines[ln] = f"{prefix} {new_rhs}{eol}"
+                return "".join(lines)
+            if len(keys) >= 2 and keys[0] == "recording":
+                lines[ln] = f"recording.root = {escaped_root}\n" + lines[ln]
+                return "".join(lines)
+
+    # 3. Otherwise [recording] does not exist yet — safely append a new standard table.
+    suffix = ""
+    if not text.endswith("\n"):
+        suffix = "\n\n"
+    elif not text.endswith("\n\n"):
+        suffix = "\n"
+    return f"{text}{suffix}[recording]\n{entry}"
+
+updated_text = insert_recording_root(existing_text)
+
+# Always validate the updated TOML document with a real parser before replacing nexus.toml.
+try:
+    updated_doc = tomllib.loads(updated_text)
+except Exception as exc:
+    print(f"ERROR: updated {target} failed TOML validation: {exc}", file=sys.stderr)
+    sys.exit(1)
+if updated_doc.get("recording", {}).get("root") != root:
+    print(f"ERROR: updated {target} did not preserve expected [recording].root", file=sys.stderr)
+    sys.exit(1)
+
+os.makedirs(nexus_home, mode=0o700, exist_ok=True)
+
+fd, tmp_path = tempfile.mkstemp(prefix=".nexus.toml.", dir=nexus_home)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(updated_text.encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, target)
+except BaseException:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+
+print(f"wrote:{source}:{root}")
+PY
+)"; then
+    set_last_failure "recording_root_migration" "failed to migrate [recording].root in ${nexus_home}/nexus.toml"
+    echo "ERROR: failed to migrate [recording].root in ${nexus_home}/nexus.toml" >&2
+    return 1
+  fi
+
+  case "${migrate_out}" in
+    preserved)
+      log_step "recording_root_preserved" 0
+      ;;
+    skipped_missing:*)
+      log_step "recording_root_skipped_missing:${migrate_out#skipped_missing:}" 0
+      ;;
+    wrote:*)
+      log_step "recording_root_migrated:${migrate_out#wrote:}" 0
+      ;;
+  esac
+}
+
 recover_from_critical_abort() {
   local reason="${1:-error}"
   local exit_code="${2:-1}"
@@ -1345,6 +1920,9 @@ do_install() {
   chmod -R u+rwX,go-rwx "${RELEASE_DIR}/runtime.staging"
   (cd "${RELEASE_DIR}/runtime.staging" && sha256sum --check --strict --quiet SHA256SUMS)
   log_step "stage_runtime" 0
+
+  # Migrate [recording].root in nexus.toml BEFORE stopping or modifying any services.
+  migrate_recording_root_config
 
   # Guard the entire stopped-service window (stop -> backup -> swap -> daemon-reload):
   # any failure or Ctrl-C restores prev_target and restarts daemon + gateway.

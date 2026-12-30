@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Run egregore-nexus Rust tests with --no-fail-fast against .github/ci-known-failures.json.
+
+Runs the full surface previously covered by `cargo test -p egregore-nexus`:
+  - `--lib` (must pass)
+  - `--bins` (must pass, e.g. nexus_tray unit tests)
+  - `--doc` (must pass)
+  - every `--test` integration binary
+
+Every entry in .github/ci-known-failures.json is keyed by exact `<binary>::<test_name>`:
+  - Known `fail` entries must still fail in their completed binary run.
+  - Known `timeout` entries are skipped via `--skip <test_name>` during the main binary
+    run so sibling tests finish cleanly and are checked strictly, and each skipped test
+    is then run alone with `--exact <test_name>` under `--known-timeout` to ratchet hangs.
+  - Known `unsteady` entries (capped at 3) may pass or fail in their completed binary run,
+    but must still fail the gate on timeout or if their binary did not run.
+  - On any unexpected timeout, partial stdout/stderr is still parsed so pre-timeout
+    failures are surfaced instead of dropped.
+
+Fails if:
+  - any build error occurs,
+  - `--lib`, `--bins`, or `--doc` fails,
+  - any unlisted test fails or hangs,
+  - any listed known failure/timeout stops failing/hanging (or changes status),
+  - any listed `unsteady` entry times out (or more than 3 `unsteady` entries exist), or
+  - any listed binary did not run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+BASELINE_REL = ".github/ci-known-failures.json"
+FAILED_TEST_RE = re.compile(r"^test (\S+) \.\.\. FAILED$")
+LIBTEST_SUMMARY_RE = re.compile(
+    r"^test result: (ok|FAILED)\. \d+ passed; (\d+) failed; \d+ ignored; \d+ measured; \d+ filtered out;"
+)
+MAX_UNSTEADY_ENTRIES = 3
+
+
+def parse_failed_tests(output: str) -> list[str]:
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for line in output.splitlines():
+        m = FAILED_TEST_RE.match(line.strip())
+        if m:
+            name = m.group(1)
+            if name not in seen_set:
+                seen_set.add(name)
+                seen.append(name)
+    return seen
+
+
+def find_libtest_summary(output: str) -> tuple[str, re.Match[str] | None]:
+    for raw in reversed(output.splitlines()):
+        line = raw.strip()
+        m = LIBTEST_SUMMARY_RE.match(line)
+        if m:
+            return line, m
+    return "", None
+
+
+def classify_binary_run(returncode: int, output: str) -> tuple[str, list[str], str]:
+    summ, summ_match = find_libtest_summary(output)
+    if returncode == 0:
+        if summ_match and summ_match.group(1) == "ok" and int(summ_match.group(2)) == 0:
+            return "pass", [], summ
+        return "fail", [f"<incomplete-run:rc={returncode}>"], summ
+
+    parsed = parse_failed_tests(output)
+    if (
+        returncode == 101
+        and summ_match
+        and summ_match.group(1) == "FAILED"
+        and len(parsed) > 0
+        and int(summ_match.group(2)) == len(parsed)
+    ):
+        return "fail", parsed, summ
+
+    incomplete = list(parsed)
+    incomplete.append(f"<incomplete-run:rc={returncode}>")
+    return "fail", incomplete, summ
+
+
+def _decode_partial(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def known_timeouts_by_binary(known: dict[str, dict[str, str]]) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {}
+    for key, entry in sorted(known.items()):
+        if entry["status"] == "timeout":
+            bin_name, test_name = key.split("::", 1)
+            grouped.setdefault(bin_name, []).append(test_name)
+    return grouped
+
+
+def build_binary_cmd(exe: str, skip_tests: list[str]) -> list[str]:
+    cmd = [exe]
+    if skip_tests:
+        cmd.append("--exact")
+        for t in skip_tests:
+            cmd.extend(["--skip", t])
+    return cmd
+
+
+def evaluate_results(
+    binary_statuses: dict[str, str],
+    failed_tests: dict[str, list[str]],
+    timeout_test_statuses: dict[str, str],
+    known: dict[str, dict[str, str]],
+) -> list[str]:
+    errors: list[str] = []
+
+    # 1. Check every failing test reported (including partial output from unexpected timeouts).
+    for bin_name, tests in sorted(failed_tests.items()):
+        for test_name in sorted(set(tests)):
+            key = f"{bin_name}::{test_name}"
+            entry = known.get(key)
+            if entry is None:
+                errors.append(f"NEW FAIL: unlisted test `{key}`")
+            elif entry["status"] not in ("fail", "unsteady"):
+                errors.append(
+                    f"STATUS CHANGED: `{key}` expected `{entry['status']}`, got `fail`"
+                )
+
+    # 2. Check every unexpected binary-level timeout (after skipping known hanging tests).
+    for bin_name, status in sorted(binary_statuses.items()):
+        if status == "timeout":
+            errors.append(f"NEW TIMEOUT: unlisted hang in test binary `{bin_name}`")
+
+    # 3. Strict ratchet: every listed entry must still fail/timeout in the same way.
+    for key, entry in sorted(known.items()):
+        if "::" not in key:
+            errors.append(
+                f"INVALID BASELINE: `{key}` must be keyed by `<binary>::<test_name>`"
+            )
+            continue
+        bin_name, test_name = key.split("::", 1)
+        expected = entry["status"]
+        if expected == "timeout":
+            if bin_name not in binary_statuses:
+                errors.append(f"MISSING: binary `{bin_name}` for listed timeout `{key}` did not run")
+                continue
+            actual = timeout_test_statuses.get(key)
+            if actual is None:
+                errors.append(f"MISSING: listed timeout test `{key}` did not run")
+            elif actual != "timeout":
+                errors.append(
+                    f"FIXED: listed known timeout `{key}` got `{actual}`; remove it from {BASELINE_REL}"
+                )
+        elif expected == "unsteady":
+            actual = binary_statuses.get(bin_name)
+            if actual is None:
+                errors.append(f"MISSING: binary `{bin_name}` for listed unsteady test `{key}` did not run")
+            elif actual == "timeout":
+                errors.append(
+                    f"STATUS CHANGED: `{key}` binary `{bin_name}` timed out before completing"
+                )
+        else:
+            actual = binary_statuses.get(bin_name)
+            if actual is None:
+                errors.append(f"MISSING: binary `{bin_name}` for listed test `{key}` did not run")
+            elif actual == "timeout":
+                errors.append(
+                    f"STATUS CHANGED: `{key}` binary `{bin_name}` timed out before completing"
+                )
+            elif test_name not in failed_tests.get(bin_name, ()):
+                errors.append(
+                    f"FIXED: listed known fail `{key}` no longer fails; remove it from {BASELINE_REL}"
+                )
+
+    return errors
+
+
+def load_known(path: pathlib.Path) -> dict[str, dict[str, str]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    entries = data.get("knownFailures", {})
+    if not isinstance(entries, dict):
+        raise ValueError(f"{path}: knownFailures must be an object")
+    unsteady_n = 0
+    for name, entry in entries.items():
+        if not isinstance(entry, dict) or entry.get("status") not in ("fail", "timeout", "unsteady"):
+            raise ValueError(f"{path}: invalid entry for {name}: {entry!r}")
+        if entry["status"] == "unsteady":
+            unsteady_n += 1
+        if "::" not in name:
+            raise ValueError(
+                f"{path}: entry {name!r} must be keyed by `<binary>::<test_name>`"
+            )
+        if not str(entry.get("reason", "")).strip():
+            raise ValueError(f"{path}: missing reason for {name}")
+    if unsteady_n > MAX_UNSTEADY_ENTRIES:
+        raise ValueError(
+            f"{path}: too many unsteady entries ({unsteady_n} > {MAX_UNSTEADY_ENTRIES})"
+        )
+    return entries
+
+
+def run_suite(
+    repo_root: pathlib.Path,
+    known: dict[str, dict[str, str]],
+    timeout_secs: int,
+    timeout_known_secs: int,
+) -> int:
+    core_dir = repo_root / "core"
+    manifest = core_dir / "Cargo.toml"
+    orig_home = os.environ.get("HOME", "")
+    cargo_home = os.environ.get("CARGO_HOME") or (
+        os.path.join(orig_home, ".cargo") if orig_home else ""
+    )
+    rustup_home = os.environ.get("RUSTUP_HOME") or (
+        os.path.join(orig_home, ".rustup") if orig_home else ""
+    )
+
+    with tempfile.TemporaryDirectory(prefix="nx-rt-", dir="/tmp") as td:
+        fake_home = pathlib.Path(td) / "home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env["TMPDIR"] = td
+        env["HOME"] = str(fake_home)
+        env["USERPROFILE"] = str(fake_home)
+        if cargo_home:
+            env["CARGO_HOME"] = cargo_home
+        if rustup_home:
+            env["RUSTUP_HOME"] = rustup_home
+        env.setdefault("RUST_MIN_STACK", "33554432")
+
+        for label, extra in (
+            ("--lib", ["--lib"]),
+            ("--bins", ["--bins"]),
+            ("--doc", ["--doc"]),
+        ):
+            print(f"── rust-baseline: {label:<7s} ───────────────", flush=True)
+            res = subprocess.run(
+                [
+                    "cargo",
+                    "test",
+                    "--manifest-path",
+                    str(manifest),
+                    "-p",
+                    "egregore-nexus",
+                    *extra,
+                    "--no-fail-fast",
+                ],
+                env=env,
+                check=False,
+            )
+            if res.returncode != 0:
+                print(f"rust-baseline-gate: FAIL ({label} failed)", file=sys.stderr)
+                return 1
+
+        print("── rust-baseline: build integration tests ─", flush=True)
+        build_res = subprocess.run(
+            [
+                "cargo",
+                "test",
+                "--manifest-path",
+                str(manifest),
+                "-p",
+                "egregore-nexus",
+                "--tests",
+                "--no-run",
+                "--message-format=json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            text=True,
+            env=env,
+            check=False,
+        )
+        if build_res.returncode != 0:
+            print("rust-baseline-gate: FAIL (integration test build failed)", file=sys.stderr)
+            return 1
+
+        binaries: dict[str, str] = {}
+        for line in build_res.stdout.splitlines():
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if (
+                obj.get("reason") == "compiler-artifact"
+                and obj.get("executable")
+                and obj.get("target", {}).get("kind") == ["test"]
+            ):
+                binaries[obj["target"]["name"]] = obj["executable"]
+
+        if not binaries:
+            print("rust-baseline-gate: FAIL (no integration test binaries built)", file=sys.stderr)
+            return 1
+
+        to_by_bin = known_timeouts_by_binary(known)
+        binary_statuses: dict[str, str] = {}
+        failed_tests: dict[str, list[str]] = {}
+        timeout_test_statuses: dict[str, str] = {}
+        total = len(binaries)
+
+        for idx, name in enumerate(sorted(binaries), 1):
+            exe = binaries[name]
+            skip_tests = to_by_bin.get(name, [])
+            cmd = build_binary_cmd(exe, skip_tests)
+
+            t0 = time.monotonic()
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_secs,
+                    env=env,
+                    check=False,
+                )
+                dt = time.monotonic() - t0
+                combined = proc.stdout + "\n" + proc.stderr
+                bin_status, parsed, summ = classify_binary_run(proc.returncode, combined)
+                binary_statuses[name] = bin_status
+                failed_tests[name] = parsed
+                if bin_status == "pass":
+                    marker = "PASS"
+                else:
+                    unlisted = [t for t in parsed if f"{name}::{t}" not in known]
+                    if unlisted:
+                        marker = "FAIL"
+                    elif all(known[f"{name}::{t}"]["status"] == "unsteady" for t in parsed):
+                        marker = "UNSTEADY"
+                    else:
+                        marker = "KNOWN-FAIL"
+                print(f"[{idx}/{total}] {marker:10s} {name} ({dt:.1f}s) {summ}", flush=True)
+                if marker == "FAIL":
+                    tail = "\n".join(combined.splitlines()[-40:])
+                    print(tail, file=sys.stderr, flush=True)
+            except subprocess.TimeoutExpired as exc:
+                dt = time.monotonic() - t0
+                binary_statuses[name] = "timeout"
+                partial = _decode_partial(exc.stdout) + "\n" + _decode_partial(exc.stderr)
+                parsed = parse_failed_tests(partial)
+                failed_tests[name] = parsed
+                print(
+                    f"[{idx}/{total}] {'TIMEOUT':10s} {name} ({dt:.1f}s) pre_timeout_fails={len(parsed)}",
+                    flush=True,
+                )
+                if partial.strip():
+                    print("\n".join(partial.splitlines()[-40:]), file=sys.stderr, flush=True)
+
+            # Probe each known hanging test in isolation to ratchet timeouts.
+            for t in skip_tests:
+                key = f"{name}::{t}"
+                t1 = time.monotonic()
+                try:
+                    sub = subprocess.run(
+                        [exe, "--exact", t, "--nocapture"],
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_known_secs,
+                        env=env,
+                        check=False,
+                    )
+                    dt1 = time.monotonic() - t1
+                    status = "pass" if sub.returncode == 0 else "fail"
+                    timeout_test_statuses[key] = status
+                    print(f"    [known-to] {status.upper():10s} {key} ({dt1:.1f}s)", flush=True)
+                except subprocess.TimeoutExpired:
+                    dt1 = time.monotonic() - t1
+                    timeout_test_statuses[key] = "timeout"
+                    print(f"    [known-to] {'KNOWN-TO':10s} {key} ({dt1:.1f}s)", flush=True)
+
+        errors = evaluate_results(binary_statuses, failed_tests, timeout_test_statuses, known)
+        if errors:
+            for err in errors:
+                print(f"rust-baseline-gate: {err}", file=sys.stderr)
+            return 1
+        passed_bins = sum(v == "pass" for v in binary_statuses.values())
+        known_fail_count = sum(
+            1
+            for b, ts in failed_tests.items()
+            for t in set(ts)
+            if known.get(f"{b}::{t}", {}).get("status") == "fail"
+        )
+        unsteady_fail_count = sum(
+            1
+            for b, ts in failed_tests.items()
+            for t in set(ts)
+            if known.get(f"{b}::{t}", {}).get("status") == "unsteady"
+        )
+        known_to_count = sum(v == "timeout" for v in timeout_test_statuses.values())
+        print(
+            f"rust-baseline-gate: PASS ({passed_bins}/{total} binaries passed, "
+            f"{known_fail_count} known failing tests, {unsteady_fail_count} unsteady failing, "
+            f"{known_to_count} known hanging tests)",
+            flush=True,
+        )
+        return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--repo",
+        type=pathlib.Path,
+        default=pathlib.Path(__file__).resolve().parent.parent,
+    )
+    parser.add_argument("--baseline", type=pathlib.Path, default=None)
+    parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--known-timeout", type=int, default=75)
+    parser.add_argument("--validate-only", action="store_true")
+    args = parser.parse_args()
+
+    repo_root = args.repo.resolve()
+    baseline_path = args.baseline.resolve() if args.baseline else (repo_root / BASELINE_REL)
+    known = load_known(baseline_path)
+    if args.validate_only:
+        fail_n = sum(v["status"] == "fail" for v in known.values())
+        to_n = sum(v["status"] == "timeout" for v in known.values())
+        unsteady_n = sum(v["status"] == "unsteady" for v in known.values())
+        print(
+            f"rust-baseline-gate: baseline valid ({len(known)} entries: "
+            f"{fail_n} failing tests, {to_n} hanging tests, {unsteady_n} unsteady tests)"
+        )
+        return 0
+    return run_suite(repo_root, known, args.timeout, args.known_timeout)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

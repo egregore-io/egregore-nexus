@@ -1308,7 +1308,7 @@ export function attachGatewayHookRecording(server: Server,
       if (stopped) return;
       if (!config) {
         const reason = recordingDisabledReason(env);
-        process.stderr.write(`[gateway:recording] recording disabled (${reason}): set NEXUS_RECORDING_PYTHON and NEXUS_RECORDING_ROOT or install the bundled recording-worker runtime\n`);
+        process.stderr.write(`[gateway:recording] recording disabled (${reason}): check [recording] root in nexus.toml and the installed recorder\n`);
         emitGatewayLog({
           level: "warn",
           component: "gateway.recording",

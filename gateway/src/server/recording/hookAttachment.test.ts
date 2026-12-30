@@ -150,7 +150,7 @@ describe.skipIf(!python)("installed common hook attachment", () => {
     // must create a separate hook namespace, not adopt or repair this root.
     await writeFile(join(f.root, "old-source.pact"), "unchanged legacy sentinel");
     try {
-      const attachment = f.attach({ NEXUS_RECORDING_PYTHON: python!, NEXUS_RECORDING_ROOT: f.root });
+      const attachment = f.attach({ NEXUS_RECORDING_PYTHON: python!, NEXUS_HOME: f.directory });
       await f.listen();
       const binding = { gateway: f.gateway, agentId: "a_attachment", sessionId: "s_attachment" };
       await vi.waitFor(async () => expect(await gatewayRecordingReader()?.status(binding)).toMatchObject({
@@ -209,7 +209,7 @@ describe.skipIf(!python)("installed common hook attachment", () => {
       await expect(reader.history(binding, query)).rejects.toThrow("recording_reader_closed");
       const successor = await acquireRecordingRoot(join(f.root, "hooks"), f.gateway, python!);
       successor.assertHeld(); await successor();
-      const reopenedAttachment = f.attach({ NEXUS_RECORDING_PYTHON: python!, NEXUS_RECORDING_ROOT: f.root });
+      const reopenedAttachment = f.attach({ NEXUS_RECORDING_PYTHON: python!, NEXUS_HOME: f.directory });
       await vi.waitFor(async () => {
         expect(gatewayRecordingReader()).toBeDefined();
         expect(gatewayRecordingReader()).not.toBe(reader);
@@ -242,7 +242,7 @@ fi
 exec "${python}" "$@"
 `, { mode: 0o700 });
     try {
-      const attachment = f.attach({ NEXUS_RECORDING_PYTHON: wrapper, NEXUS_RECORDING_ROOT: f.root });
+      const attachment = f.attach({ NEXUS_RECORDING_PYTHON: wrapper, NEXUS_HOME: f.directory });
       await f.listen();
       const binding = { gateway: f.gateway, agentId: "a_eof", sessionId: "s_eof" };
       await vi.waitFor(async () => expect(await gatewayRecordingReader()?.status(binding)).toMatchObject({ state: "waiting" }));
@@ -286,7 +286,7 @@ exec "${python}" "$@"
       }
     });
     const f = await fixture();
-    const env = { NEXUS_RECORDING_PYTHON: python!, NEXUS_RECORDING_ROOT: f.root };
+    const env = { NEXUS_RECORDING_PYTHON: python!, NEXUS_HOME: f.directory };
     try {
       const attachment = f.attach(env); await f.listen();
       const binding = { gateway: f.gateway, agentId: "a_uncertain_attachment", sessionId: "s_uncertain_attachment" };
@@ -405,7 +405,7 @@ exec "${python}" "$@"
       return actualClose.call(this);
     });
     const f = await fixture();
-    const env = { NEXUS_RECORDING_PYTHON: python!, NEXUS_RECORDING_ROOT: f.root };
+    const env = { NEXUS_RECORDING_PYTHON: python!, NEXUS_HOME: f.directory };
     try {
       const attachment = f.attach(env); await f.listen();
       const binding = { gateway: f.gateway, agentId: "a_failed_attachment", sessionId: "s_failed_attachment" };
@@ -474,7 +474,7 @@ exec "${python}" "$@"
       const detach = connection.registerAgentHook!(async () => {}, () => {}, () => { ready++; });
       await vi.waitFor(() => expect(ready).toBe(1));
       const helloCount = f.frames.length;
-      const attachment = f.attach({ NEXUS_RECORDING_PYTHON: python!, NEXUS_RECORDING_ROOT: f.root,
+      const attachment = f.attach({ NEXUS_RECORDING_PYTHON: python!, NEXUS_HOME: f.directory,
         NEXUS_AGENT_OUTPUT_HOOK: JSON.stringify({ python, script: join(f.directory, "not-launched.py") }) });
       await f.listen();
       await vi.waitFor(() => expect(recordingRegistry().error).toBe("recording_hook_configuration_conflict"));
@@ -495,7 +495,7 @@ exec "${python}" "$@"
     resetSharedDaemonPushConnectorForTests();
     try {
       const attachment = attachGatewayHookRecording(f.server, {
-        env: { NEXUS_RECORDING_PYTHON: python!, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
+        env: { NEXUS_RECORDING_PYTHON: python!, NEXUS_HOME: f.directory },
         transportRetryMs: 25,
       });
       await f.listen();
@@ -523,7 +523,7 @@ it("cancels endpoint retry cleanly when stopped before gateway-stream-endpoint.j
   resetSharedDaemonPushConnectorForTests();
   try {
     const attachment = attachGatewayHookRecording(f.server, {
-      env: { NEXUS_RECORDING_PYTHON: fakePython, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
+      env: { NEXUS_RECORDING_PYTHON: fakePython, NEXUS_HOME: f.directory },
       transportRetryMs: 25,
     });
     await f.listen();
@@ -545,7 +545,7 @@ it("retries past recording_hook_transport_unavailable once gateway-stream-endpoi
   const dbSpy = vi.fn().mockRejectedValue(new Error("reached_db_after_manifest_appeared"));
   try {
     const attachment = attachGatewayHookRecording(f.server, {
-      env: { NEXUS_RECORDING_PYTHON: fakePython, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
+      env: { NEXUS_RECORDING_PYTHON: fakePython, NEXUS_HOME: f.directory },
       db: dbSpy,
       transportRetryMs: 25,
     });

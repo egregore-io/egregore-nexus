@@ -467,7 +467,6 @@ export function buildSandboxEnv(cfg, extra = {}) {
   }
   if (cfg.runtime.recordingPython) {
     env.NEXUS_RECORDING_PYTHON = cfg.runtime.recordingPython;
-    env.NEXUS_RECORDING_ROOT = cfg.recordingRoot;
     env.NEXUS_RECORDING_GATEWAY_URL = cfg.gatewayUrl;
   } else {
     env.NEXUS_RECORDING_ENABLED = "0";
@@ -496,6 +495,10 @@ export function ensureSandboxDirs(cfg) {
   ]) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.chmodSync(dir, 0o700);
+  }
+  const settings = path.join(cfg.nexusHome, "nexus.toml");
+  if (cfg.runtime.recordingPython && !fs.existsSync(settings)) {
+    fs.writeFileSync(settings, `[recording]\nroot = ${JSON.stringify(cfg.recordingRoot)}\n`, { mode: 0o600, flag: "wx" });
   }
   fs.mkdirSync(cfg.workspaceDir, { recursive: true, mode: 0o755 });
   // Initialize a lightweight git repo in the sandbox workspace so Claude/Codex/agy behave normally.

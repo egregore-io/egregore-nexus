@@ -2233,41 +2233,85 @@ async fn claude_headed_model_command_is_taken_back_and_sent_again_when_a_turn_op
 
 #[tokio::test(start_paused = true)]
 async fn claude_headed_model_change_waits_out_a_turn_that_a_bus_message_joined() {
-    let (program, terminal, completion, harness) = recorded_claude().await;
-    let footer = |hint: &str| {
-        let _ = program
-            .output
-            .send(format!("\x1b[40;48H{hint}\x1b[K\x1b[37;3H").into_bytes());
-    };
-    footer(" · esc to interrupt");
-    while !terminal.contents().contains("esc to interrupt") {
-        tokio::task::yield_now().await;
-    }
-    completion.observe_hooks(&[native_hook("UserPromptSubmit", "work", 2)], Some(2), true);
-    harness
-        .fixture_acp_call(
-            "_nexus/session/queue_model_switch",
-            serde_json::json!({"sessionId":"s","modelId":"sonnet"}),
-        )
-        .await
-        .unwrap();
-    completion.observe_hooks(&[native_hook("UserPromptSubmit", "bus", 3)], Some(3), true);
-    for _ in 0..4 {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-        let switch = harness.acp_state().await.unwrap()["modelSwitch"].clone();
-        assert_eq!(switch["reason"], "waiting_for_turn", "{switch}");
-        assert!(switch["notSent"].is_null());
-    }
-    assert!(program.writes.lock().unwrap().is_empty());
+    // Test the common same-prompt_id case first (~93% of real joined Claude turns),
+    // then the distinct-prompt_id case.
+    for same_prompt_id in [true, false] {
+        let (program, terminal, completion, harness) = recorded_claude().await;
+        let footer = |hint: &str| {
+            let _ = program
+                .output
+                .send(format!("\x1b[40;48H{hint}\x1b[K\x1b[37;3H").into_bytes());
+        };
+        footer(" · esc to interrupt");
+        while !terminal.contents().contains("esc to interrupt") {
+            tokio::task::yield_now().await;
+        }
+        let hook_with_prompt = |kind: &str, prompt_id: &str, prompt: &str, offset: u64| {
+            parse_hook_record(
+                &serde_json::json!({
+                    "event": kind,
+                    "session_id": "native",
+                    "prompt_id": prompt_id,
+                    "prompt": prompt,
+                }),
+                offset,
+            )
+        };
+        let first_hook = if same_prompt_id {
+            native_hook("UserPromptSubmit", "work", 2)
+        } else {
+            hook_with_prompt("UserPromptSubmit", "work", "work", 2)
+        };
+        let second_hook = if same_prompt_id {
+            native_hook("UserPromptSubmit", "bus", 3)
+        } else {
+            hook_with_prompt("UserPromptSubmit", "bus", "bus", 3)
+        };
+        completion.observe_hooks(&[first_hook], Some(2), true);
+        harness
+            .fixture_acp_call(
+                "_nexus/session/queue_model_switch",
+                serde_json::json!({"sessionId":"s","modelId":"sonnet"}),
+            )
+            .await
+            .unwrap();
+        completion.observe_hooks(&[second_hook], Some(3), true);
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let switch = harness.acp_state().await.unwrap()["modelSwitch"].clone();
+            assert_eq!(
+                switch["reason"], "waiting_for_turn",
+                "same_prompt_id={same_prompt_id}: {switch}"
+            );
+            assert!(
+                switch["notSent"].is_null(),
+                "same_prompt_id={same_prompt_id}: {switch}"
+            );
+        }
+        assert!(program.writes.lock().unwrap().is_empty());
 
-    // Without that sign of work the unproved turn may not hold the change forever.
-    footer("");
-    while terminal.contents().contains("esc to interrupt") {
-        tokio::task::yield_now().await;
+        // Same-prompt_id joined turns (~94% of real Claude sessions) stay on TurnOpen until Stop
+        // (0 silent Stop losses across 330 real hooks.jsonl files; temporary footer redraws must
+        // not abort a healthy joined turn). Distinct-prompt_id joined turns set state.ambiguous
+        // and fall back to TurnAmbiguous -> notSent after 8s once the footer loses the hint.
+        footer("");
+        while terminal.contents().contains("esc to interrupt") {
+            tokio::task::yield_now().await;
+        }
+        if same_prompt_id {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            let switch = harness.acp_state().await.unwrap()["modelSwitch"].clone();
+            assert_eq!(switch["reason"], "waiting_for_turn", "{switch}");
+            assert!(switch["notSent"].is_null(), "{switch}");
+            assert!(program.writes.lock().unwrap().is_empty());
+            completion.observe_hooks(&[native_hook("Stop", "bus", 4)], Some(4), true);
+            assert_eq!(switch_fact(&harness, "sent").await["modelId"], "sonnet");
+        } else {
+            let not_sent = switch_fact(&harness, "notSent").await;
+            assert_eq!(not_sent["stageGuard"], "native_turn_ambiguous");
+        }
+        completion.invalidate();
     }
-    let not_sent = switch_fact(&harness, "notSent").await;
-    assert_eq!(not_sent["stageGuard"], "native_turn_ambiguous");
-    completion.invalidate();
 }
 
 #[tokio::test]

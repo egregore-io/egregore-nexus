@@ -310,13 +310,6 @@ pub fn build_revive_tail(
     effort: Option<&str>,
 ) -> Vec<String> {
     let mut tail = vec!["--resume".to_string(), native_id.to_string()];
-    tail.extend(model_args(model, effort));
-    tail
-}
-
-/// Model selection is shared by exact resumes and launches without a first turn.
-pub fn model_args(model: Option<&str>, effort: Option<&str>) -> Vec<String> {
-    let mut tail = Vec::new();
     if let Some(model) = model.filter(|v| valid_cli_token(v)) {
         tail.push("--model".to_string());
         tail.push(model.to_string());

@@ -616,3 +616,239 @@ fn real_nexus_binary_cli_identity_audit_and_policy_lens_gate() {
     assert!(parsed.get("trackedRootProcesses").is_some());
     assert!(parsed.get("counts").is_some());
 }
+
+#[tokio::test]
+async fn system_identity_unit_path_unregistered_and_timer_resolution_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let state = wired_state_in(home).await;
+
+    let path_only_script = home.join("path_only.py");
+    let path_only_body = b"#!/usr/bin/env python3\nprint('path-only service')\n";
+    fs::write(&path_only_script, path_only_body).unwrap();
+    let path_only_sha = sha256_hex(path_only_body);
+
+    let shared_script = home.join("shared_worker.py");
+    let shared_body = b"#!/usr/bin/env python3\nprint('shared unit worker')\n";
+    fs::write(&shared_script, shared_body).unwrap();
+    let shared_sha = sha256_hex(shared_body);
+
+    let unreg_script = home.join("fresh_job.py");
+    fs::write(&unreg_script, b"#!/usr/bin/env python3\nprint('unregistered')\n").unwrap();
+
+    let timer_script = home.join("timer_job.py");
+    fs::write(&timer_script, b"#!/usr/bin/env python3\nprint('timer job')\n").unwrap();
+
+    let spoof_script = home.join("spoof_unit.py");
+    fs::write(&spoof_script, b"#!/usr/bin/env python3\nprint('spoof')\n").unwrap();
+
+    // Register path-only identity (no systemdUnit) and unit-bound identity (unit-a.service).
+    let ensure_path = daemon_ipc::handle_request(
+        &state,
+        "tok",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "tok".into(),
+            request_id: "ensure-path-only".into(),
+            caller: Some(local_operator_caller()),
+            call: DaemonIpcCall::Query {
+                method: "local.system.ensure".into(),
+                params: json!({
+                    "name": "path-only-svc",
+                    "fingerprint": { "path": path_only_script.to_str().unwrap(), "sha256": path_only_sha }
+                }),
+            },
+        },
+    )
+    .await;
+    assert!(ensure_path.error.is_none(), "{:?}", ensure_path.error);
+    let path_agent_id = ensure_path.result.unwrap()["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ensure_unit_a = daemon_ipc::handle_request(
+        &state,
+        "tok",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "tok".into(),
+            request_id: "ensure-unit-a".into(),
+            caller: Some(local_operator_caller()),
+            call: DaemonIpcCall::Query {
+                method: "local.system.register".into(),
+                params: json!({
+                    "name": "unit-a-svc",
+                    "systemdUnit": "unit-a.service",
+                    "fingerprint": { "path": shared_script.to_str().unwrap(), "sha256": shared_sha }
+                }),
+            },
+        },
+    )
+    .await;
+    assert!(ensure_unit_a.error.is_none(), "{:?}", ensure_unit_a.error);
+    let unit_a_agent_id = ensure_unit_a.result.unwrap()["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ts = nexus_common::now();
+    for (sid, aid, name, ck) in [
+        ("s_path_only", path_agent_id.as_str(), "path-only-svc", "ck_path_only"),
+        ("s_unit_a", unit_a_agent_id.as_str(), "unit-a-svc", "ck_unit_a"),
+        ("s_unit_b", "", "unit-b-svc", "ck_unit_b"),
+        ("s_unreg", "", "fresh-job", "ck_unreg"),
+        ("s_timer", "", "backup-timer", "ck_timer"),
+    ] {
+        let stored_key = nexus_store::client_key::to_stored(ck);
+        let aid_opt: Option<&str> = if aid.is_empty() { None } else { Some(aid) };
+        state
+            .store
+            .conn
+            .execute(
+                "INSERT INTO sessions (session_id,agent_id,name,agent,kind,tier,project,client_key,created_at) \
+                 VALUES (?1,?2,?3,'other','app','system','default',?4,?5)",
+                libsql::params![sid, aid_opt, name, stored_key.as_str(), ts],
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut probe = FakeProbe::default();
+    let add_proc = |probe: &mut FakeProbe, pid: u32, script: &PathBuf, unit: &str| {
+        probe.add(
+            pid,
+            Some(1),
+            "python3",
+            vec!["/usr/bin/python3".into(), script.to_string_lossy().into_owned()],
+            Some(PathBuf::from("/usr/bin/python3")),
+            Some(format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}")),
+            Some(ProcessTtyInfo { tty_nr: 0, pgrp: pid as i32, tpgid: -1 }),
+        );
+    };
+    add_proc(&mut probe, 6001, &path_only_script, "path-only-svc.service");
+    add_proc(&mut probe, 6002, &spoof_script, "path-only-svc.service");
+    add_proc(&mut probe, 6003, &shared_script, "unit-a.service");
+    add_proc(&mut probe, 6004, &shared_script, "unit-b.service");
+    add_proc(&mut probe, 6005, &unreg_script, "fresh-job.service");
+    add_proc(&mut probe, 6006, &timer_script, "backup.timer");
+
+    let mk_caller = |sid: &str, aid: Option<String>, name: &str, ck: &str| DaemonIpcCaller {
+        name: Some(name.into()),
+        project: "default".into(),
+        session_id: Some(sid.into()),
+        agent_id: aid,
+        runtime_id: Some(sid.into()),
+        client_key: Some(ck.into()),
+        kind: Kind::App,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::System,
+        device_authority: None,
+    };
+
+    let state_ref = &state;
+    let probe_ref = &probe;
+    let call_whoami = |pid: u32, caller: DaemonIpcCaller, req_id: &str| {
+        let req_id = req_id.to_string();
+        async move {
+            let peer = PeerProvenance::UnixSocket { pid: Some(pid), uid: Some(1000) };
+            daemon_ipc::handle_request_with_key_proof(
+                state_ref,
+                "tok",
+                DaemonIpcRequest {
+                    version: DAEMON_IPC_PROTOCOL_VERSION,
+                    token: "tok".into(),
+                    request_id: req_id,
+                    caller: Some(caller),
+                    call: DaemonIpcCall::Query { method: "whoami".into(), params: json!({}) },
+                },
+                &peer,
+                probe_ref,
+                "boot-matrix",
+                None,
+            )
+            .await
+        }
+    };
+
+    // 1. Enforcement OFF: path-only service in unit, spoofed binary, unit-a, unit-b, unregistered,
+    //    and timer job all pass without any "revoked or retired" failure.
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    let r_path_off = call_whoami(6001, mk_caller("s_path_only", Some(path_agent_id.clone()), "path-only-svc", "ck_path_only"), "m-path-off").await;
+    assert!(r_path_off.error.is_none(), "path-only off failed: {:?}", r_path_off.error);
+    let r_spoof_off = call_whoami(6002, mk_caller("s_path_only", Some(path_agent_id.clone()), "path-only-svc", "ck_path_only"), "m-spoof-off").await;
+    assert!(r_spoof_off.error.is_none(), "spoof under off policy must not block: {:?}", r_spoof_off.error);
+    let r_unit_a = call_whoami(6003, mk_caller("s_unit_a", Some(unit_a_agent_id.clone()), "unit-a-svc", "ck_unit_a"), "m-unit-a").await;
+    assert!(r_unit_a.error.is_none(), "unit-a failed: {:?}", r_unit_a.error);
+    let r_unit_b = call_whoami(6004, mk_caller("s_unit_b", None, "unit-b-svc", "ck_unit_b"), "m-unit-b").await;
+    assert!(r_unit_b.error.is_none(), "unit-b failed: {:?}", r_unit_b.error);
+    let r_unreg = call_whoami(6005, mk_caller("s_unreg", None, "fresh-job", "ck_unreg"), "m-unreg").await;
+    assert!(r_unreg.error.is_none(), "unregistered service failed: {:?}", r_unreg.error);
+    let r_timer = call_whoami(6006, mk_caller("s_timer", None, "backup-timer", "ck_timer"), "m-timer").await;
+    assert!(r_timer.error.is_none(), "timer job failed: {:?}", r_timer.error);
+
+    // Distinct units sharing one script must NOT collapse into unit-a's agent id.
+    let unit_b_mint = nexus_store::repos::SessionMints::new(&state.store)
+        .find_by_session_id("s_unit_b")
+        .await
+        .unwrap()
+        .expect("unit-b auto-registered session mint");
+    assert_ne!(
+        unit_b_mint.agent_id, unit_a_agent_id,
+        "unit-b.service must not collapse into unit-a.service"
+    );
+
+    // Path-only identity running inside a unit must NOT spawn a duplicate agent row.
+    let path_only_agents = nexus_store::repos::Agents::new(&state.store)
+        .list(None, true)
+        .await
+        .unwrap();
+    let matching_path_agents: Vec<_> = path_only_agents
+        .iter()
+        .filter(|a| {
+            a.metadata_json
+                .as_deref()
+                .is_some_and(|m| m.contains("path_only.py"))
+        })
+        .collect();
+    assert_eq!(
+        matching_path_agents.len(),
+        1,
+        "path-only service inside a unit must not auto-register a duplicate: {matching_path_agents:?}"
+    );
+    assert_eq!(matching_path_agents[0].agent_id, path_agent_id);
+    assert!(
+        nexus_store::repos::SessionMints::new(&state.store)
+            .find_by_session_id("s_unreg")
+            .await
+            .unwrap()
+            .is_some(),
+        "unregistered service inside a unit should auto-register"
+    );
+    assert!(
+        nexus_store::repos::SessionMints::new(&state.store)
+            .find_by_session_id("s_timer")
+            .await
+            .unwrap()
+            .is_some(),
+        "timer-launched job should auto-register"
+    );
+
+    // 2. Enforcement ON: legit path-only and unit-a succeed; spoofed binary is refused.
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy {
+        enforce_process_ancestry: true,
+        enforce_session_key_proof: true,
+        enforce_operator_tty: false,
+        enforce_provenance_kind: false,
+        ..ProcessIdentityPolicy::default()
+    };
+    let r_path_on = call_whoami(6001, mk_caller("s_path_only", Some(path_agent_id.clone()), "path-only-svc", "ck_path_only"), "m-path-on").await;
+    assert!(r_path_on.error.is_none(), "path-only on failed: {:?}", r_path_on.error);
+    let r_unit_a_on = call_whoami(6003, mk_caller("s_unit_a", Some(unit_a_agent_id.clone()), "unit-a-svc", "ck_unit_a"), "m-unit-a-on").await;
+    assert!(r_unit_a_on.error.is_none(), "unit-a on failed: {:?}", r_unit_a_on.error);
+    let r_spoof_on = call_whoami(6002, mk_caller("s_path_only", Some(path_agent_id), "path-only-svc", "ck_path_only"), "m-spoof-on").await;
+    let err = r_spoof_on.error.expect("spoofed binary must fail under enforcement");
+    assert!(err.message.contains("fingerprint mismatch"), "unexpected error: {err:?}");
+}

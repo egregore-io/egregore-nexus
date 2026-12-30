@@ -1476,10 +1476,7 @@ where
             }
             for row in rows {
                 let kind = parse_agent_update_kind(&row.kind)?;
-                let mut data =
-                    serde_json::from_str::<Value>(&row.data).unwrap_or_else(|_| json!({}));
-                stamp_stream_event_id(&mut data, row.id);
-                stamp_created_at(&mut data, row.created_at);
+                let data = decode_agent_catchup_data(&row);
                 last_id = row.id;
                 write_gateway_stream_frame(
                     writer,
@@ -1574,6 +1571,16 @@ where
         }
     }
     Ok(last_id)
+}
+
+pub(crate) fn decode_agent_catchup_data(row: &nexus_store::repos::StreamEventRow) -> Value {
+    let mut data = serde_json::from_str::<Value>(&row.data).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = data.as_object_mut() {
+        obj.remove("standaloneSettlement");
+    }
+    stamp_stream_event_id(&mut data, row.id);
+    stamp_created_at(&mut data, row.created_at);
+    data
 }
 
 fn stamp_stream_event_id(data: &mut Value, stream_event_id: i64) {

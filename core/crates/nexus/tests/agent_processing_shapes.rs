@@ -37,7 +37,14 @@ fn codex_public_command_delta_preserves_missing_tool_and_empty_id_fallback() {
         let event = translate_codex(method::COMMAND_OUTPUT_DELTA, &params).unwrap();
         assert_eq!(
             event.data,
-            json!({"id":params["itemId"].as_str().unwrap_or(""),"status":"in_progress","output":""})
+            json!({
+                "id": params["itemId"].as_str().unwrap_or(""),
+                "tool": "shell",
+                "title": "commandExecution",
+                "kind": "commandExecution",
+                "status": "in_progress",
+                "output": ""
+            })
         );
         preserves(event.kind, event.data);
     }

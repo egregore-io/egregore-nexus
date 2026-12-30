@@ -219,7 +219,7 @@ describe("Gateway-owned recording manager", () => {
   });
   it("does no configuration or credential work before listener readiness", async () => {
     const credential = vi.fn(); const server = createServer();
-    const owner = attachGatewayRecording(server, { env: { NEXUS_RECORDING_ROOT: "/definitely/missing" }, credential });
+    const owner = attachGatewayRecording(server, { env: { NEXUS_RECORDING_BINARY: "/definitely/missing" }, credential });
     await owner.stop(); expect(credential).not.toHaveBeenCalled();
   });
   it("starts no worker or credential admission when recording is unconfigured", async () => {
@@ -312,7 +312,7 @@ describe("Gateway-owned recording manager", () => {
     const request = vi.fn(async (_op: string, fields?: Record<string, unknown>) => ({ version: 1, binding: fields?.binding, recordingId: "nexus_fake", state: "recording", error: null, receipt: null }));
     const server = createServer(); vi.spyOn(server, "address").mockReturnValue({ address: "127.0.0.1", family: "IPv4", port: 4100 });
     const owner = attachGatewayRecording(server, {
-      env: { NEXUS_RECORDING_PYTHON: python, NEXUS_RECORDING_ROOT: root, NEXUS_RECORDING_GATEWAY_URL: gateway }, db: () => db,
+      env: { NEXUS_RECORDING_PYTHON: python, NEXUS_HOME: dir, NEXUS_RECORDING_GATEWAY_URL: gateway }, db: () => db,
       credential: async () => ({ token: "private", expiresAt: Date.now() + 900_000, revoke: async () => {} }),
       createWorker: () => ({ exited: false, closed: Promise.resolve(), close: async () => {}, request }),
     });

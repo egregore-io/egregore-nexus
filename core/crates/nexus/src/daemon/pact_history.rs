@@ -400,23 +400,31 @@ fn check_executable_binary(path: &Path) -> bool {
     true
 }
 
-fn resolve_hooks_root(nexus_home: &Path) -> Option<PathBuf> {
-    let root = match std::env::var("NEXUS_RECORDING_ROOT") {
-        Ok(raw) if !raw.trim().is_empty() => {
-            let p = PathBuf::from(raw.trim());
-            if p.file_name().and_then(|s| s.to_str()) == Some("hooks") {
-                p
-            } else {
-                p.join("hooks")
-            }
-        }
-        _ => nexus_home.join("recordings").join("hooks"),
-    };
-    let meta = std::fs::symlink_metadata(&root).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
+fn recording_error(reason: &str) -> RpcError {
+    RpcError {
+        code: codes::INTERNAL_ERROR,
+        message: format!("PACT history unavailable: {reason}"),
+        data: None,
     }
-    Some(root)
+}
+
+fn configured_root(home: &Path) -> Result<Option<PathBuf>, RpcError> {
+    let file = home.join("nexus.toml");
+    let invalid = || recording_error("check [recording] root in nexus.toml");
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(recording_error("cannot read nexus.toml")),
+    };
+    let config: toml::Value = toml::from_str(&text).map_err(|_| invalid())?;
+    let Some(section) = config.get("recording") else { return Ok(None) };
+    let root = section.as_table().ok_or_else(invalid)?.get("root");
+    let Some(value) = root else { return Ok(None) };
+    let path = PathBuf::from(value.as_str().ok_or_else(invalid)?);
+    if !path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir) {
+        return Err(invalid());
+    }
+    Ok(Some(path))
 }
 
 fn resolve_gateway_origin(hooks_root: &Path) -> String {
@@ -449,8 +457,10 @@ fn resolve_gateway_origin(hooks_root: &Path) -> String {
     DEFAULT_GATEWAY_ORIGIN.to_string()
 }
 
-fn discover_plugin_recorder_binary(nexus_home: &Path) -> Option<PathBuf> {
-    let registry = load_registry(nexus_home).ok()?;
+fn discover_plugin_recorder_binary(
+    nexus_home: &Path,
+    registry: &crate::cli::plugin_registry::PluginRegistryFile,
+) -> Option<PathBuf> {
     let canon_plugins_root = std::fs::canonicalize(plugins_root(nexus_home)).ok()?;
     for record in registry.plugins.values() {
         if record.state != PluginState::Enabled {
@@ -501,24 +511,31 @@ fn discover_plugin_recorder_binary(nexus_home: &Path) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn resolve_pact_reader_config(nexus_home: &Path) -> Option<PactReaderConfig> {
-    let hooks_root = resolve_hooks_root(nexus_home)?;
-    let binary = if let Ok(raw) = std::env::var("NEXUS_RECORDING_BINARY") {
-        let p = PathBuf::from(raw.trim());
-        if check_executable_binary(&p) {
-            Some(p)
-        } else {
-            None
+pub(crate) fn resolve_pact_reader_config(nexus_home: &Path) -> Result<Option<PactReaderConfig>, RpcError> {
+    let configured = configured_root(nexus_home)?;
+    let registry = load_registry(nexus_home)
+        .map_err(|_| recording_error("cannot read the recorder registry"))?;
+    let installed = registry.plugins.values().any(|p|
+        p.manifest.capabilities.iter().any(|c| c == "recording.pact"));
+    let explicit = std::env::var_os("NEXUS_RECORDING_BINARY").map(PathBuf::from);
+    if !installed && configured.is_none() && explicit.is_none() {
+        return Ok(None);
+    }
+    let root = configured.unwrap_or_else(|| nexus_home.join("recordings"));
+    let hooks_root = root.join("hooks");
+    for dir in [&root, &hooks_root] {
+        if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+            || std::fs::read_dir(dir).is_err()
+        {
+            return Err(recording_error("the recordings folder or its hooks directory is missing or unreadable"));
         }
-    } else {
-        discover_plugin_recorder_binary(nexus_home)
-    }?;
+    }
+    let binary = match explicit {
+        Some(path) => check_executable_binary(&path).then_some(path),
+        None => discover_plugin_recorder_binary(nexus_home, &registry),
+    }.ok_or_else(|| recording_error("the recorder is disabled, missing or failed verification"))?;
     let gateway_origin = resolve_gateway_origin(&hooks_root);
-    Some(PactReaderConfig {
-        binary,
-        hooks_root,
-        gateway_origin,
-    })
+    Ok(Some(PactReaderConfig { binary, hooks_root, gateway_origin }))
 }
 
 fn decode_cursor_meta(cursor_b64: &str) -> Option<CursorMeta> {
@@ -569,16 +586,15 @@ fn discover_agent_gateway_origins(
     hooks_root: &Path,
     agent_id: &str,
     default_origin: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>, RpcError> {
     let mut origins = Vec::new();
     let default_trimmed = default_origin.trim().trim_end_matches('/');
     if !default_trimmed.is_empty() {
         origins.push(default_trimmed.to_string());
     }
-    let Ok(entries) = std::fs::read_dir(hooks_root) else {
-        return origins;
-    };
-    for entry in entries.flatten() {
+    let unreadable = |_| recording_error("cannot read recording directories or manifests");
+    for entry in std::fs::read_dir(hooks_root).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
@@ -587,25 +603,22 @@ fn discover_agent_gateway_origins(
             continue;
         }
         let dir_path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&dir_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        let meta = std::fs::symlink_metadata(&dir_path).map_err(unreadable)?;
+        if !meta.is_dir() {
             continue;
         }
         let manifest_path = dir_path.join("manifest.json");
-        let Ok(m_meta) = std::fs::symlink_metadata(&manifest_path) else {
-            continue;
+        let meta = match std::fs::symlink_metadata(&manifest_path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unreadable(e)),
         };
-        if m_meta.file_type().is_symlink() || !m_meta.is_file() || m_meta.len() > 32 * 1024 {
-            continue;
+        if !meta.is_file() || meta.len() > 32 * 1024 {
+            return Err(recording_error("unsafe or oversized recording manifest"));
         }
-        let Ok(bytes) = std::fs::read(&manifest_path) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-            continue;
-        };
+        let bytes = std::fs::read(&manifest_path).map_err(unreadable)?;
+        let val: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| recording_error("invalid recording manifest"))?;
         let manifest_agent = val
             .get("agent_id")
             .or_else(|| val.get("agentId"))
@@ -629,7 +642,7 @@ fn discover_agent_gateway_origins(
     if origins.len() > 2 {
         origins[1..].sort();
     }
-    origins
+    Ok(origins)
 }
 
 async fn query_hook_service_page(
@@ -2339,7 +2352,7 @@ pub(crate) async fn fetch_pact_turns_page(
     }
 
     let candidate_gateways =
-        discover_agent_gateway_origins(&cfg.hooks_root, agent_id, &cfg.gateway_origin);
+        discover_agent_gateway_origins(&cfg.hooks_root, agent_id, &cfg.gateway_origin)?;
     if candidate_gateways.len() > 1 {
         let initial_origins: Vec<OriginCursorEntry> = candidate_gateways
             .into_iter()
@@ -3837,11 +3850,11 @@ pub(crate) async fn check_pact_turn_saved(
     agent_id: &str,
     session_id: &str,
     query: &TurnSavedQuery,
-) -> TurnSavedResult {
-    let Some(cfg) = resolve_pact_reader_config(nexus_home) else {
+) -> Result<TurnSavedResult, RpcError> {
+    let Some(cfg) = resolve_pact_reader_config(nexus_home)? else {
         let target_turn_id = clean_opt_token(query.turn_id.as_deref());
         let missing_id = target_turn_id.is_none();
-        return TurnSavedResult {
+        return Ok(TurnSavedResult {
             status: if missing_id { "unknown" } else { "not_found" },
             saved: false,
             source: "none",
@@ -3857,9 +3870,9 @@ pub(crate) async fn check_pact_turn_saved(
             step: query.step,
             contiguous_finished_step: None,
             finalized_at: None,
-        };
+        });
     };
-    check_pact_turn_saved_with_cfg(&cfg, agent_id, session_id, query).await
+    Ok(check_pact_turn_saved_with_cfg(&cfg, agent_id, session_id, query).await)
 }
 
 async fn check_pact_turn_saved_with_cfg(
@@ -3912,7 +3925,8 @@ async fn check_pact_turn_saved_with_cfg(
     let origins = discover_agent_gateway_origins(&cfg.hooks_root, agent_id, &cfg.gateway_origin);
     let mut saw_any_rows = false;
     let mut saw_legacy_without_turn_id = false;
-    let mut saw_reader_error = false;
+    let mut saw_reader_error = origins.is_err();
+    let origins = origins.unwrap_or_default();
     let mut hit_scan_bound = false;
     let mut first_incomplete: Option<TurnSavedResult> = None;
 

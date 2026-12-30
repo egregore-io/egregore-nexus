@@ -241,7 +241,12 @@ async fn send_query(
 }
 
 fn install_fake_recorder(nexus_home: &Path) -> PathBuf {
-    let hooks_root = nexus_home.join("recordings").join("hooks");
+    let root = nexus_home.join("existing chat archive");
+    fs::write(
+        nexus_home.join("nexus.toml"),
+        format!("[recording]\nroot = {}\n", json!(root)),
+    ).unwrap();
+    let hooks_root = root.join("hooks");
     let plugin_dir = nexus_home.join("plugins").join("example-recorder");
     let bin_dir = plugin_dir.join("bin");
     fs::create_dir_all(&hooks_root).unwrap();

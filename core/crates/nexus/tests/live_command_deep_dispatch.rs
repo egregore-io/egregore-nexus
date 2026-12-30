@@ -1010,6 +1010,18 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
         &att,
         boot_id,
         &mut covered,
+        "jobs.set_muted",
+        json!({ "source": "ext-deep", "agentId": worker_aid, "enabled": false }),
+    )
+    .await;
+
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
         "jobs.delete",
         json!({ "id": job_id }),
     )

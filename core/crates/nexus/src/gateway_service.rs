@@ -876,7 +876,7 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
 /// Auto-discover a sibling bundled `recording-worker/bin/python` next to the installed Gateway
 /// runtime (or under `<NEXUS_HOME>/runtime/recording-worker/bin/python`) so fresh-install
 /// Gateway services enable PACT recording out of the box without manual env configuration (`T-1701`).
-pub fn discover_bundled_recording_env(spec: &GatewayServiceSpec) -> Option<(PathBuf, PathBuf)> {
+pub fn discover_bundled_recording_python(spec: &GatewayServiceSpec) -> Option<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut push_unique = |p: PathBuf| {
         if !roots.contains(&p) {
@@ -916,14 +916,14 @@ pub fn discover_bundled_recording_env(spec: &GatewayServiceSpec) -> Option<(Path
             {
                 if let Ok(meta) = fs::metadata(&candidate) {
                     if meta.is_file() && (meta.mode() & 0o111) != 0 {
-                        return Some((candidate, spec.home.join("recordings")));
+                        return Some(candidate);
                     }
                 }
             }
             #[cfg(not(unix))]
             {
                 if candidate.is_file() {
-                    return Some((candidate, spec.home.join("recordings")));
+                    return Some(candidate);
                 }
             }
         }
@@ -947,11 +947,10 @@ pub fn systemd_unit(spec: &GatewayServiceSpec) -> String {
     } else {
         ""
     };
-    let recording_env = if let Some((python, root)) = discover_bundled_recording_env(spec) {
+    let recording_env = if let Some(python) = discover_bundled_recording_python(spec) {
         format!(
-            "Environment={}\nEnvironment={}\n",
+            "Environment={}\n",
             systemd_quote_value(&format!("NEXUS_RECORDING_PYTHON={}", python.display())),
-            systemd_quote_value(&format!("NEXUS_RECORDING_ROOT={}", root.display())),
         )
     } else {
         String::new()
@@ -990,11 +989,10 @@ pub fn launchd_plist(spec: &GatewayServiceSpec) -> String {
     } else {
         ""
     };
-    let recording_env = if let Some((python, root)) = discover_bundled_recording_env(spec) {
+    let recording_env = if let Some(python) = discover_bundled_recording_python(spec) {
         format!(
-            "<key>NEXUS_RECORDING_PYTHON</key><string>{}</string><key>NEXUS_RECORDING_ROOT</key><string>{}</string>",
+            "<key>NEXUS_RECORDING_PYTHON</key><string>{}</string>",
             xml_escape(&python.to_string_lossy()),
-            xml_escape(&root.to_string_lossy()),
         )
     } else {
         String::new()

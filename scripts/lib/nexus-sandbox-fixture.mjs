@@ -30,6 +30,7 @@ for (const dir of [
   "/work/bin",
 ])
   fs.mkdirSync(dir);
+fs.writeFileSync(home + "/nexus.toml", `[recording]\nroot = ${JSON.stringify(root + "/recordings")}\n`);
 const db = createClient({ url: "file:" + home + "/gateway.db" });
 await initSchema(db);
 await migrateGatewayStore(db);
@@ -47,7 +48,6 @@ const env = {
   NEXUS_GATEWAY_BIND: "127.0.0.1",
   NEXUS_GATEWAY_PORT: "4610",
   NEXUS_RECORDING_PYTHON: "/runtime/recording-worker/bin/python",
-  NEXUS_RECORDING_ROOT: root + "/recordings",
   NEXUS_RECORDING_GATEWAY_URL: origin,
   NEXUS_E2E_BIN: "/tools/nexus",
   NEXUS_NATIVE_PID_LOG: root + "/pids",

@@ -418,6 +418,10 @@ impl TurnLaneRegistry {
             .and_then(|obj| obj.remove("_provenPreWriteSettlement"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // Reserved strictly for internal TurnAdmission::StandaloneSettlement stream_events rows.
+        if let Some(obj) = data.as_object_mut() {
+            obj.remove("standaloneSettlement");
+        }
         let scoped_after_end = data
             .get("scopedAfterEnd")
             .and_then(serde_json::Value::as_bool)
@@ -660,6 +664,35 @@ impl TurnLaneRegistry {
                         && active_ref.client_message_id.is_some()
                         && active_ref.client_message_id != incoming_cmsg_id);
                 if !explicitly_matches_active && explicitly_mismatches_active {
+                    // A proven interrupted prompt settlement for another admitted prompt on this
+                    // lane (e.g. multiple interrupted prompts settling out of order while an
+                    // earlier prompt still owns the active slot) must still publish without
+                    // sealing the unrelated active foreground turn.
+                    let is_admitted_cmsg = incoming_cmsg_id.as_deref().is_some_and(|cid| {
+                        active_ref
+                            .accepted_client_message_ids
+                            .iter()
+                            .any(|c| c == cid)
+                    });
+                    if proven_boundary && interrupted && is_admitted_cmsg {
+                        let tid = format!("turn_{}", Uuid::new_v4());
+                        slot.push_sealed(SealedLaneTurn {
+                            turn_id: tid.clone(),
+                            producer_turn_id: incoming_prod_tid.clone(),
+                            client_message_id: incoming_cmsg_id.clone(),
+                            closed_by_stop: true,
+                            piece_count: 1,
+                        });
+                        stamp_turn_fields(
+                            data,
+                            &tid,
+                            1,
+                            Some(1),
+                            incoming_incomplete,
+                            incoming_prod_tid.as_deref(),
+                        );
+                        return TurnAdmission::StandaloneSettlement;
+                    }
                     return TurnAdmission::Drop;
                 }
                 let is_untagged = incoming_tid.is_none()
@@ -2255,16 +2288,6 @@ impl EventSink for WsSink {
             //    re-enters under the lane mutex. Ordinary accepted prompts with no producer key
             //    and mid-turn steers sharing the active producerTurnId stay inside the same turn.
             if *kind == nexus_contracts::AgentUpdateKind::UserInput {
-                let state = nexus_store::repos::DaemonState::new(store);
-                if state
-                    .awaiting_first_input(&session_id.0)
-                    .await
-                    .unwrap_or(false)
-                {
-                    if let Err(error) = state.set_awaiting_first_input(&session_id.0, false).await {
-                        tracing::warn!(%error, "could not retire empty launch marker");
-                    }
-                }
                 let incoming_cmsg_id =
                     first_non_empty_str(data, &["clientMessageId", "client_message_id"]);
                 let direct_prod_tid =
@@ -2364,7 +2387,6 @@ impl EventSink for WsSink {
             if matches!(admission, TurnAdmission::Drop) {
                 return;
             }
-            let is_late_after_end = matches!(admission, TurnAdmission::LateAfterEnd);
             let is_non_turn_compaction = matches!(admission, TurnAdmission::NonTurn)
                 && *kind == nexus_contracts::AgentUpdateKind::Compaction;
             let preserve_active_foreground = matches!(
@@ -2372,8 +2394,9 @@ impl EventSink for WsSink {
                 TurnAdmission::LateAfterEnd | TurnAdmission::StandaloneSettlement
             );
 
-            // 2. Step stamping (never overwrites Core's authoritative `turnId`).
-            if !is_late_after_end && !is_non_turn_compaction {
+            // 2. Step stamping (never overwrites Core's authoritative `turnId`, and never clears
+            //    an unrelated active foreground turn's open step cache on a standalone settlement).
+            if !preserve_active_foreground && !is_non_turn_compaction {
                 stamp_agent_update_step(
                     store,
                     &self.step_cache,
@@ -2397,13 +2420,22 @@ impl EventSink for WsSink {
             }
 
             // 4. Volatile stream append + CoreEventHub live fanout + Gateway live stream.
+            //    Mark standalone settlements in stream_events only so a deferred foreground fold
+            //    ignores another prompt's terminal row without leaking an internal field on wire.
+            let stream_event_json = if matches!(admission, TurnAdmission::StandaloneSettlement) {
+                let mut row_data = stamped_data.clone();
+                if let Some(obj) = row_data.as_object_mut() {
+                    obj.insert(
+                        "standaloneSettlement".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
+                row_data.to_string()
+            } else {
+                stamped_data.to_string()
+            };
             match nexus_store::repos::StreamEvents::new(store)
-                .append_at(
-                    session_id,
-                    &kind_str,
-                    &stamped_data.to_string(),
-                    event_created_at,
-                )
+                .append_at(session_id, &kind_str, &stream_event_json, event_created_at)
                 .await
             {
                 Ok(stream_event_id) => {
@@ -2459,7 +2491,7 @@ impl EventSink for WsSink {
                             stamped_data,
                         );
                     }
-                    if !store.has_split_authority() && !is_late_after_end {
+                    if !store.has_split_authority() && !preserve_active_foreground {
                         match crate::daemon::agent_session_materializer::materialize_agent_update_with_receipt(
                             store,
                             session_id,
@@ -3318,5 +3350,216 @@ mod step_stamping_tests {
         })
         .await;
         assert_eq!(sink.is_foreground_turn_active(&sid.0), Some(false));
+    }
+
+    #[tokio::test]
+    async fn standalone_settlement_preserves_open_step_cache_and_skips_materializer_fold() {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let sid = SessionId("s_standalone_settle".to_string());
+        Sessions::new(&store)
+            .create(nexus_store::repos::NewSession {
+                session_id: sid.clone(),
+                name: Some("standalone-settle".into()),
+                agent: Some("demo".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some("ck_standalone_settle".into()),
+                cwd: None,
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        let sink = WsSink::new(32, Some(store.clone()));
+        let mut rx = sink.subscribe();
+
+        // A input, B admitted on same lane, A ID-less text.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({ "text": "prompt A", "clientMessageId": "cm_a" }),
+        })
+        .await;
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({ "text": "prompt B", "clientMessageId": "cm_b" }),
+        })
+        .await;
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::Text,
+            data: serde_json::json!({ "text": "A first chunk" }),
+        })
+        .await;
+
+        // B settles as a proven interrupted TurnEnd while A still owns the active turn.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: serde_json::json!({
+                "status": "interrupted",
+                "reason": "interrupted",
+                "clientMessageId": "cm_b",
+                "_provenBoundary": true,
+            }),
+        })
+        .await;
+
+        // A continues streaming ID-less text on the same turn and open step.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::Text,
+            data: serde_json::json!({ "text": "A second chunk" }),
+        })
+        .await;
+
+        let mut a_chunks = Vec::new();
+        let mut b_ends = 0usize;
+        while let Ok(notif) = rx.try_recv() {
+            if let Some(Ok(WsEvent::AgentUpdate { kind, data, .. })) =
+                notif.params.map(serde_json::from_value::<WsEvent>)
+            {
+                if kind == AgentUpdateKind::Text {
+                    a_chunks.push((
+                        data["turnId"].as_str().unwrap().to_string(),
+                        data["stepNumber"].as_u64().unwrap(),
+                    ));
+                } else if kind == AgentUpdateKind::TurnEnd && data["clientMessageId"] == "cm_b" {
+                    assert!(
+                        data.get("standaloneSettlement").is_none(),
+                        "internal standaloneSettlement marker must not leak on wire: {data}"
+                    );
+                    b_ends += 1;
+                }
+            }
+        }
+        assert_eq!(b_ends, 1, "B's proven interrupted TurnEnd must publish");
+        assert_eq!(a_chunks.len(), 2);
+        assert_eq!(
+            a_chunks[0].0, a_chunks[1].0,
+            "A's active turnId must not be sealed by B's standalone settlement"
+        );
+        assert_eq!(
+            a_chunks[0].1, a_chunks[1].1,
+            "A's open step cache must not be cleared by B's standalone settlement"
+        );
+        assert_eq!(sink.is_foreground_turn_active(&sid.0), Some(true));
+
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM agent_session_messages WHERE session_id = ?1",
+                [sid.0.clone()],
+            )
+            .await
+            .unwrap();
+        let count: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(
+            count, 0,
+            "B's standalone settlement must not fold A's buffered events as interrupted"
+        );
+
+        // Check B's stored row and catch-up replay BEFORE A commits (unified store evicts
+        // stream_events on each foreground turn_end commit).
+        let (rows_before_a_end, _) = nexus_store::repos::StreamEvents::new(&store)
+            .since_with_eviction(&sid, 0)
+            .await
+            .unwrap();
+        let mut saw_b_stored = false;
+        for row in &rows_before_a_end {
+            let raw: serde_json::Value = serde_json::from_str(&row.data).unwrap();
+            let replay = crate::daemon::gateway_stream_socket::decode_agent_catchup_data(row);
+            assert!(
+                replay.get("standaloneSettlement").is_none(),
+                "standaloneSettlement must not leak on catch-up replay: {replay}"
+            );
+            if raw["clientMessageId"] == "cm_b" && row.kind == "turn_end" {
+                assert_eq!(raw["standaloneSettlement"], serde_json::json!(true));
+                saw_b_stored = true;
+            }
+        }
+        assert!(saw_b_stored, "B's standalone settlement row must be stored before A commits");
+
+        // Now A finishes normally: deferred fold must record A's turn as `final`, NOT `interrupted`.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: serde_json::json!({
+                "status": "done",
+                "clientMessageId": "cm_a",
+            }),
+        })
+        .await;
+        let mut turn_rows = store
+            .conn
+            .query(
+                "SELECT status FROM agent_session_turns WHERE session_id = ?1",
+                [sid.0.clone()],
+            )
+            .await
+            .unwrap();
+        let mut statuses = Vec::new();
+        while let Some(row) = turn_rows.next().await.unwrap() {
+            statuses.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(
+            statuses,
+            vec!["final".to_string()],
+            "A's successful TurnEnd must materialize as final despite B's earlier standalone interrupted TurnEnd"
+        );
+
+        // Verify an ordinary incoming TurnEnd cannot smuggle standaloneSettlement to suppress fold.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({ "text": "prompt C", "clientMessageId": "cm_c" }),
+        })
+        .await;
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: serde_json::json!({
+                "status": "interrupted",
+                "clientMessageId": "cm_c",
+                "standaloneSettlement": true,
+            }),
+        })
+        .await;
+        let mut saw_c_live = false;
+        while let Ok(notif) = rx.try_recv() {
+            if let Some(Ok(WsEvent::AgentUpdate { kind, data, .. })) =
+                notif.params.map(serde_json::from_value::<WsEvent>)
+            {
+                if kind == AgentUpdateKind::TurnEnd && data["clientMessageId"] == "cm_c" {
+                    assert!(
+                        data.get("standaloneSettlement").is_none(),
+                        "ordinary TurnEnd must strip standaloneSettlement on live wire: {data}"
+                    );
+                    saw_c_live = true;
+                }
+            }
+        }
+        assert!(saw_c_live, "C's interrupted TurnEnd must publish on live wire");
+        let mut turn_rows = store
+            .conn
+            .query(
+                "SELECT status FROM agent_session_turns WHERE session_id = ?1 ORDER BY last_stream_event_id ASC, id ASC",
+                [sid.0.clone()],
+            )
+            .await
+            .unwrap();
+        let mut statuses = Vec::new();
+        while let Some(row) = turn_rows.next().await.unwrap() {
+            statuses.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(
+            statuses,
+            vec!["final".to_string(), "interrupted".to_string()],
+            "ordinary TurnEnd must never inherit reserved standaloneSettlement marker"
+        );
     }
 }
