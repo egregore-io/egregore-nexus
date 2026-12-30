@@ -3,6 +3,16 @@
 ## Unreleased
 
 ### Added
+- Nexus preserves [silent boot recovery and fenced native lifecycle](docs/runtime-supervision.md).
+  The optional [harness-readiness operator tool](integrations/harness-readiness/README.md) owns
+  opted-in steady-state recovery and durable retry windows; operator-stopped agents stay down.
+- For busy-input authority, adapter mechanisms and separate live qualification, see
+  [Busy input delivery](docs/contracts/busy-input-delivery.md).
+- Linked-node DMs recover lost receipts using their original durable delivery ID; unresolved outcomes
+  are [reported as uncertain](docs/nexus-link.md#lost-dm-receipts), not as non-delivery.
+- Linked nodes can message and reply to each other's agents without peer grants. A link created
+  from your invite needs no separate approval. See [peer pairing](docs/nexus-link.md) for setup
+  and compatibility; Talk/Owner session controls and MCP Hub ACLs remain separate.
 - Plugins can name hooks in their manifest: `message.accepted` after a message and `data.saved` after another plugin has saved. Nexus calls them itself, also while the Gateway is off. See [Hooks for plugins](docs/hooks.md#hooks-for-plugins).
 - Hooks after a message say which message a reply answers.
 - Plugins with a store of their own can say up to where they have saved (`savedPosition`), and local programs can subscribe to `data.saved` on the socket of Nexus. See [Hooks for plugins](docs/hooks.md#listening-from-another-program).

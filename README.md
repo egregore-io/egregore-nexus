@@ -116,7 +116,9 @@ Running more than one coding agent today means:
 
 [PACT recording](docs/distribution.md#optional-pact-recorder) is optional.
 
-This installs the native CLI and daemon, REST Gateway, browser console, managed proxy (`@egregore/nexus-proxy`), accounts plugin, MCP Hub and PACT semantic memory support.
+This installs the native CLI and daemon, REST Gateway, browser console, accounts plugin, MCP Hub and PACT semantic memory support. (`@egregore/nexus-proxy` is a separate development repository and is not published on npm or bundled in `0.2.2`.)
+
+On npm, `@egregore/nexus`, `@egregore/nexus-cli`, and `@egregore/nexus-gateway` are currently `0.2.2` (platform binary packages `@egregore/nexus-cli-*` are `0.2.4`). GitHub's latest non-prerelease release is `v0.2.2` (with pre-release tags up to `v0.2.4`). Source on `main`/`nightly` is `0.3.9` and is still in active development (not yet published to npm or GitHub Releases).
 
 ```bash
 npm install --global @egregore/nexus
@@ -125,7 +127,7 @@ nexus daemon install
 
 `nexus daemon install` registers and starts `nexus-daemon`, `nexus-mcp-hub`, `nexus-pact-memory-mcp` (when bundled/installed), and `nexus-gateway` under your native user service manager (systemd on Linux/WSL, launchd on macOS, Task Scheduler on Windows). On first run, `pact-memory-mcp` automatically caches the local `BAAI/bge-small-en-v1.5` ONNX embedding model in `~/.cache/pact-vector-search/models` and runs strictly offline once cached.
 
-Desktop **Egregore Lens** (Electron) connects automatically to the local Gateway with zero manual password setup via daemon-issued local operator tokens ([`docs/local-operator-auth.md`](docs/local-operator-auth.md)). See [Getting started](docs/getting-started.md) for the complete 0.2.x Nexus + Electron Lens setup.
+Desktop **Egregore Lens** (Electron) connects automatically to the local Gateway with zero manual password setup via daemon-issued local operator tokens ([`docs/local-operator-auth.md`](docs/local-operator-auth.md)). See [Getting started](docs/getting-started.md) for setup details.
 
 Or install only what you need:
 
@@ -134,7 +136,7 @@ npm install --global @egregore/nexus-cli       # native CLI + transport daemon
 npm install --global @egregore/nexus-gateway   # CLI + daemon + Gateway + Webconsole
 ```
 
-Prebuilt 0.2.x npm packages cover Linux x64/arm64 (glibc 2.35 or newer), macOS Apple Silicon (`darwin-arm64`) and Intel (`darwin-x64`), Windows x64, and WSL. Installation does not compile Rust.
+Prebuilt npm packages declare `os: ["linux", "win32", "darwin"]` and publish Linux x64/arm64 (glibc 2.35 or newer), macOS Apple Silicon (`darwin-arm64`) and Intel (`darwin-x64`), Windows x64, and WSL binaries (`@egregore/nexus-cli-*` at `0.2.4`). Installation does not compile Rust.
 
 Install and authenticate your chosen agent harness separately.
 
@@ -256,7 +258,7 @@ Headed Claude can recover the ID of a single pending prompt with matching text.
 Lens can show Queued when Claude or Antigravity displays a preview that
 uniquely identifies the pending input. Unconfirmed writes stay at their last known
 status in Lens and are recorded for daemon review.
-See [composer delivery](docs/composer-delivery.md#headed-composer-delivery-t-539).
+See [composer delivery](docs/composer-delivery.md#headed-composer-delivery).
 Ordinary mail to an adopted Codex turn with stale launch configuration waits in
 Nexus until the [turn ends and any pending archive restoration clears](docs/contracts/busy-input-delivery.md).
 
@@ -304,7 +306,7 @@ Retained agent streams are bounded and boot-scoped, not a durable recording of e
 
 ## Platforms
 
-Prebuilt 0.2.x npm packages support Linux x64/arm64 (glibc 2.35 or newer), macOS Apple Silicon (`darwin-arm64`) and Intel (`darwin-x64`), Windows x64, and WSL. Harness and mode support varies; see the [platform matrix](docs/distribution.md).
+Published npm packages declare `os: ["linux", "win32", "darwin"]` and `engines.node >=20` (CI verifies Node 22 and 24). Prebuilt `@egregore/nexus-cli-*` packages on npm cover Linux x64/arm64 (glibc 2.35 or newer), macOS Apple Silicon (`darwin-arm64`) and Intel (`darwin-x64`), and Windows x64 (`0.2.4`; meta packages `@egregore/nexus`, `@egregore/nexus-cli`, and `@egregore/nexus-gateway` are `0.2.2`). Harness and mode support varies; see the [platform matrix](docs/distribution.md).
 
 ## FAQ
 
@@ -327,7 +329,7 @@ Lens clients can commit [multiple rows in one guarded batch](docs/rest-api.md#le
 
 **Does it orchestrate my agents?** No. Nexus routes and wakes. What an agent does with a message stays with the agent and the harness.
 
-**macOS?** Not in the current npm packages. The platform declaration rejects macOS installation. Linux x64/arm64, Windows x64, and WSL are supported today, with the harness and mode limits noted above.
+**macOS?** `@egregore/nexus` and `@egregore/nexus-cli` declare `os: ["linux", "win32", "darwin"]` on npm, and prebuilt `@egregore/nexus-cli-darwin-arm64` and `@egregore/nexus-cli-darwin-x64` packages are published (`0.2.4`). Harness and mode limits still apply; see the [platform matrix](docs/distribution.md).
 
 **How stable is it?** Pre-1.0 and labeled that way. The license is Apache-2.0.
 
@@ -338,17 +340,3 @@ Lens clients can commit [multiple rows in one guarded batch](docs/rest-api.md#le
 ## License
 
 Apache-2.0. See [LICENSE](./LICENSE).
-
-Nexus preserves [silent boot recovery and fenced native lifecycle](docs/runtime-supervision.md).
-The optional [harness-readiness operator tool](integrations/harness-readiness/README.md) owns
-opted-in steady-state recovery and durable retry windows; operator-stopped agents stay down.
-
-For busy-input authority, adapter mechanisms and separate live qualification, see
-[Busy input delivery](docs/contracts/busy-input-delivery.md).
-
-Linked-node DMs recover lost receipts using their original durable delivery ID; unresolved outcomes
-are [reported as uncertain](docs/nexus-link.md#lost-dm-receipts), not as non-delivery.
-
-Linked nodes can message and reply to each other's agents without peer grants. A link created
-from your invite needs no separate approval. See [peer pairing](docs/nexus-link.md) for setup
-and compatibility; Talk/Owner session controls and MCP Hub ACLs remain separate.

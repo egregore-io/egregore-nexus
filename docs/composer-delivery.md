@@ -364,7 +364,7 @@ waiting on a question” through the existing delivery notice. An answer, declin
 cancellation or native resolution wakes that session’s delivery loop. The loop
 checks for remaining requests and resumes normal delivery once they have settled.
 
-## Headed composer delivery (T-539)
+## Headed composer delivery
 
 Bus turns and operator prompts on headed raw-PTY and tmux terminals (Claude and Antigravity)
 share one composer driver. It pastes and presses Enter as soon as the composer shows the paste,
