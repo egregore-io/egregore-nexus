@@ -284,7 +284,15 @@ fn install_fake_recorder(nexus_home: &Path) -> (PathBuf, ReadServerGuard) {
     fs::write(&reg_path, serde_json::to_vec_pretty(&registry_json).unwrap()).unwrap();
     fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let sock_path = hooks_root.join("recorder-read.sock");
+    let candidate_sock = hooks_root.join("recorder-read.sock");
+    let sock_path = if candidate_sock.as_os_str().len() > 96 {
+        std::env::temp_dir().join(format!(
+            "nexus-fake-ts-{}.sock",
+            uuid::Uuid::new_v4().simple()
+        ))
+    } else {
+        candidate_sock
+    };
     let _ = fs::remove_file(&sock_path);
     let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
