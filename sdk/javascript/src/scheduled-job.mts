@@ -149,6 +149,44 @@ export interface JobRecentMessagesResult {
   readonly messages: readonly JobRecentMessage[];
 }
 
+export interface JobNotificationEntry {
+  readonly id: string;
+  readonly kind: 'notification';
+  readonly source: string | null;
+  readonly summary: string | null;
+  readonly body: string;
+  readonly when: number;
+  readonly deliveryState: string;
+  readonly messageId: string | null;
+  readonly agentId: string | null;
+  readonly agentName: string | null;
+  readonly threadId: string | null;
+  readonly seen: boolean;
+}
+
+export interface JobNotificationPage {
+  readonly items: readonly JobNotificationEntry[];
+  readonly nextBefore: number | null;
+  readonly nextBeforeId: string | null;
+  readonly hasMore: boolean;
+  readonly incomplete: boolean;
+}
+
+export interface JobNotificationFeedOptions {
+  readonly limit?: number;
+  readonly before?: number;
+  readonly beforeId?: string;
+  readonly source?: string;
+}
+
+export interface JobRecentNotificationsOptions {
+  readonly sinceMs?: number;
+  readonly nowMs?: number;
+  readonly maxPages?: number;
+  readonly pageSize?: number;
+  readonly source?: string;
+}
+
 export interface JobMuteResult {
   readonly source: string;
   readonly agentId: string;
@@ -538,6 +576,7 @@ export class ScheduledJob extends NexusObject {
   static readonly runsMethod = 'jobs.runs';
   static readonly forAgentMethod = 'jobs.for_agent';
   static readonly recentMessagesMethod = 'jobs.recent_messages';
+  static readonly notificationFeedMethod = 'notification.feed';
   static readonly createMethod = 'jobs.create';
   static readonly updateMethod = 'jobs.update';
   static readonly pauseMethod = 'jobs.pause';
@@ -688,6 +727,188 @@ export class ScheduledJob extends NexusObject {
       },
       { query: true },
     );
+  }
+
+  static decodeNotificationPage(value: unknown): JobNotificationPage {
+    if (!record(value) || !Array.isArray(value.items) || typeof value.hasMore !== 'boolean') {
+      throw new TypeError('Invalid notification.feed payload');
+    }
+    if (value.incomplete !== undefined && typeof value.incomplete !== 'boolean') {
+      throw new TypeError('Invalid incomplete flag in notification.feed payload');
+    }
+    let nextBefore: number | null = null;
+    if (value.nextBefore !== undefined && value.nextBefore !== null) {
+      if (
+        typeof value.nextBefore !== 'number' ||
+        !Number.isInteger(value.nextBefore) ||
+        !Number.isSafeInteger(value.nextBefore)
+      ) {
+        throw new TypeError('Invalid nextBefore cursor in notification.feed payload');
+      }
+      nextBefore = value.nextBefore;
+    }
+    const nextBeforeId = nullableText(value.nextBeforeId, 512);
+    const items = value.items.map(raw => {
+      if (
+        !record(raw) ||
+        !text(raw.id, 512) ||
+        raw.kind !== 'notification' ||
+        typeof raw.body !== 'string' ||
+        typeof raw.when !== 'number' ||
+        !Number.isInteger(raw.when) ||
+        !Number.isSafeInteger(raw.when) ||
+        !text(raw.deliveryState, 64) ||
+        typeof raw.seen !== 'boolean'
+      ) {
+        throw new TypeError('Invalid notification.feed item');
+      }
+      return Object.freeze({
+        id: raw.id.trim(),
+        kind: 'notification' as const,
+        source: nullableText(raw.source, 256),
+        summary: nullableText(raw.summary, 4096),
+        body: raw.body,
+        when: raw.when,
+        deliveryState: raw.deliveryState.trim(),
+        messageId: nullableText(raw.messageId, 512),
+        agentId: nullableText(raw.agentId, 256),
+        agentName: nullableText(raw.agentName, 256),
+        threadId: nullableText(raw.threadId, 256),
+        seen: raw.seen,
+      });
+    });
+    return Object.freeze({
+      items: Object.freeze(items),
+      nextBefore,
+      nextBeforeId,
+      hasMore: value.hasMore,
+      incomplete: value.incomplete === true,
+    });
+  }
+
+  /**
+   * Read one page of job notifications from the 0.3.10+ daemon `notification.feed`
+   * operation (`kind: "notification"`, tie-safe `(before, beforeId)` paging).
+   */
+  static notificationFeed(
+    binding: ObjectBinding,
+    options?: JobNotificationFeedOptions,
+  ): Promise<Answer<JobNotificationPage>> {
+    const params: Record<string, unknown> = { kind: 'notification' };
+    if (options?.limit !== undefined) {
+      if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 200) {
+        throw new TypeError('Notification feed limit must be an integer between 1 and 200');
+      }
+      params.limit = options.limit;
+    }
+    if (options?.before !== undefined) {
+      if (
+        typeof options.before !== 'number' ||
+        !Number.isInteger(options.before) ||
+        !Number.isSafeInteger(options.before)
+      ) {
+        throw new TypeError('Notification feed before cursor must be a safe integer');
+      }
+      params.before = options.before;
+    }
+    if (options?.beforeId !== undefined) {
+      if (options.before === undefined) {
+        throw new TypeError('Notification feed beforeId requires before');
+      }
+      if (!text(options.beforeId, 512)) {
+        throw new TypeError('Invalid notification feed beforeId');
+      }
+      params.beforeId = options.beforeId.trim();
+    }
+    if (options?.source !== undefined) {
+      if (!text(options.source, 256)) {
+        throw new TypeError('Invalid notification feed source filter');
+      }
+      params.source = options.source.trim();
+    }
+    const root = new ScheduledJob(binding, { id: binding.daemonBootId });
+    return root.call(
+      ScheduledJob.notificationFeedMethod,
+      params,
+      ScheduledJob.decodeNotificationPage,
+      { query: true },
+    );
+  }
+
+  /**
+   * Page `notification.feed` (`kind: "notification"`) across the recent window
+   * (default last 24h), deduplicating by notification ID and failing closed
+   * (`unknown`) if the window is incomplete or paging stalls.
+   */
+  static async recentNotifications(
+    binding: ObjectBinding,
+    options?: JobRecentNotificationsOptions,
+  ): Promise<Answer<readonly JobNotificationEntry[]>> {
+    const nowMs = options?.nowMs ?? Date.now();
+    if (typeof nowMs !== 'number' || !Number.isInteger(nowMs) || !Number.isSafeInteger(nowMs)) {
+      throw new TypeError('Invalid nowMs');
+    }
+    const sinceMs = options?.sinceMs ?? nowMs - 86_400_000;
+    if (typeof sinceMs !== 'number' || !Number.isInteger(sinceMs) || !Number.isSafeInteger(sinceMs)) {
+      throw new TypeError('Invalid sinceMs');
+    }
+    const maxPages = options?.maxPages ?? 5;
+    if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 20) {
+      throw new TypeError('Invalid maxPages');
+    }
+    const pageSize = options?.pageSize ?? 200;
+    if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) {
+      throw new TypeError('Invalid pageSize');
+    }
+    const seen = new Map<string, JobNotificationEntry>();
+    let before: number | undefined;
+    let beforeId: string | undefined;
+    let lastCallId = 'notification-feed';
+    for (let pageIdx = 0; pageIdx < maxPages; pageIdx += 1) {
+      const answer = await ScheduledJob.notificationFeed(binding, {
+        limit: pageSize,
+        ...(before !== undefined ? { before } : {}),
+        ...(beforeId !== undefined ? { beforeId } : {}),
+        ...(options?.source !== undefined ? { source: options.source } : {}),
+      });
+      lastCallId = answer.callId;
+      if (answer.state === 'refused' || answer.state === 'not_reached') {
+        return answer;
+      }
+      if (answer.state !== 'done') {
+        return { state: 'unknown', callId: answer.callId };
+      }
+      const page = answer.value;
+      if (page.incomplete) {
+        return { state: 'unknown', callId: answer.callId };
+      }
+      const known = seen.size;
+      let oldest: number | null = null;
+      for (const item of page.items) {
+        if (!seen.has(item.id)) seen.set(item.id, item);
+        if (oldest === null || item.when < oldest) oldest = item.when;
+      }
+      if (!page.hasMore || page.items.length === 0 || (oldest !== null && oldest < sinceMs)) {
+        const filtered = [...seen.values()].filter(item => item.when >= sinceMs);
+        return { state: 'done', callId: answer.callId, value: Object.freeze(filtered) };
+      }
+      if (seen.size === known || page.nextBefore === null) {
+        return { state: 'unknown', callId: answer.callId };
+      }
+      const nextBefore = page.nextBefore;
+      const nextBeforeId = page.nextBeforeId ?? undefined;
+      if (
+        before !== undefined &&
+        (nextBefore > before ||
+          (nextBefore === before &&
+            (nextBeforeId === undefined || (beforeId !== undefined && nextBeforeId >= beforeId))))
+      ) {
+        return { state: 'unknown', callId: answer.callId };
+      }
+      before = nextBefore;
+      beforeId = nextBeforeId;
+    }
+    return { state: 'unknown', callId: lastCallId };
   }
 
   static create(
@@ -880,6 +1101,42 @@ export function permitsJob(call: unknown, scope?: JobPermitScope): boolean {
         call.params.limit >= 1 &&
         call.params.limit <= 20)
     );
+  }
+  if (call.method === ScheduledJob.notificationFeedMethod) {
+    if (
+      !record(call.params) ||
+      !hasOnlyKeys(call.params, ['kind', 'limit', 'before', 'beforeId', 'source']) ||
+      call.params.kind !== 'notification'
+    ) {
+      return false;
+    }
+    if (
+      call.params.limit !== undefined &&
+      (typeof call.params.limit !== 'number' ||
+        !Number.isInteger(call.params.limit) ||
+        call.params.limit < 1 ||
+        call.params.limit > 200)
+    ) {
+      return false;
+    }
+    if (
+      call.params.before !== undefined &&
+      (typeof call.params.before !== 'number' ||
+        !Number.isInteger(call.params.before) ||
+        !Number.isSafeInteger(call.params.before))
+    ) {
+      return false;
+    }
+    if (
+      call.params.beforeId !== undefined &&
+      (call.params.before === undefined || !text(call.params.beforeId, 512))
+    ) {
+      return false;
+    }
+    if (call.params.source !== undefined && !text(call.params.source, 256)) {
+      return false;
+    }
+    return true;
   }
   if (
     call.method !== 'live.command' ||
