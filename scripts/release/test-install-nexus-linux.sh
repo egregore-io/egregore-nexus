@@ -596,4 +596,205 @@ else
   echo "PASS case20: fails closed without tomllib/tomli before stopping services"
 fi
 
+# Case 21: Unconfirmed stop / failing stop refuses offline writes and never touches current or registry.json.
+B21="$(make_fixture case21)"
+mkdir -p "$B21/home/plugins"
+printf '{"plugins":{"proxy":{"id":"proxy","state":"enabled"}}}\n' > "$B21/home/plugins/registry.json"
+cat > "$B21/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "--user" && "$2" == "show" ]]; then
+  printf 'ActiveState=active\nSubState=running\nMainPID=4242\n'
+  exit 0
+fi
+if [[ "$1" == "--user" && "$2" == "stop" ]]; then
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$B21/bin/systemctl"
+RC21="$(run_harness case21 "$B21" '
+  STOP_TIMEOUT_SECS=1
+  verify_staged_runtime() { :; }
+  confirm_warning() { :; }
+  mkdir -p "$RELEASE_DIR/runtime.staging"
+  do_install
+')"
+[[ "$RC21" -ne 0 ]] || { echo "FAIL case21: expected non-zero rc when service stays active"; cat "$B21/output.log"; exit 1; }
+grep -q 'timed out' "$B21/output.log" || { echo "FAIL case21: missing stop timeout message"; cat "$B21/output.log"; exit 1; }
+[[ ! -f "$B21/state/rel-new/switch-journal.json" ]] || { echo "FAIL case21: wrote switch journal despite unconfirmed stop"; exit 1; }
+grep -q '"proxy"' "$B21/home/plugins/registry.json" || { echo "FAIL case21: mutated registry.json"; exit 1; }
+echo "PASS case21: unconfirmed stop aborts with zero offline writes"
+
+# Case 22: sync_gateway_plugin_registration requires exact key/id/manifest id == "gateway" and managed path.
+B22="$(make_fixture case22)"
+mkdir -p "$B22/home/plugins" "$B22/state/rel-new/runtime/gateway/scripts" "$B22/state/rel-new/runtime/gateway/dist-gateway" "$B22/state/rel-old/runtime/gateway" "$B22/unmanaged/gateway"
+printf 'console.log("gw-new")\n' > "$B22/state/rel-new/runtime/gateway/scripts/nexus-gateway.mjs"
+printf 'console.log("hd-new")\n' > "$B22/state/rel-new/runtime/gateway/dist-gateway/headless.mjs"
+cat > "$B22/state/rel-new/runtime/gateway/nexus-plugin.json.template" <<'EOF'
+{"id":"gateway","version":"0.3.10","binary":"scripts/nexus-gateway.mjs","tier":"privileged","capabilities":["gateway.remote"]}
+EOF
+# 22a: impostor key "other-gw" must NOT be selected.
+cat > "$B22/home/plugins/registry.json" <<EOF
+{"plugins":{"other-gw":{"id":"other-gw","state":"enabled","installDir":"${B22}/state/rel-old/runtime/gateway","manifest":{"id":"other-gw","tier":"privileged","capabilities":["gateway.remote"]}}}}
+EOF
+RC22A="$(run_harness case22a "$B22" '
+  sync_gateway_plugin_registration "$RELEASE_DIR/runtime" "test_gw"
+')"
+[[ "$RC22A" -eq 0 ]] || { echo "FAIL case22a: rc=$RC22A"; cat "$B22/output.log"; exit 1; }
+grep -q "SKIP:no exact 'gateway' plugin record" "$B22/output.log" || { echo "FAIL case22a: selected non-gateway plugin!"; cat "$B22/output.log"; exit 1; }
+# 22b: exact "gateway" with unmanaged installDir must be skipped.
+cat > "$B22/home/plugins/registry.json" <<EOF
+{"plugins":{"gateway":{"id":"gateway","state":"enabled","installDir":"${B22}/unmanaged/gateway","manifest":{"id":"gateway","tier":"privileged","capabilities":["gateway.remote"]}}}}
+EOF
+RC22B="$(run_harness case22b "$B22" '
+  sync_gateway_plugin_registration "$RELEASE_DIR/runtime" "test_gw"
+')"
+[[ "$RC22B" -eq 0 ]] || { echo "FAIL case22b: rc=$RC22B"; cat "$B22/output.log"; exit 1; }
+grep -q "SKIP:unmanaged gateway installDir" "$B22/output.log" || { echo "FAIL case22b: updated unmanaged gateway!"; cat "$B22/output.log"; exit 1; }
+# 22c: exact "gateway" with managed path under STATE_ROOT updates cleanly with SHA-256.
+cat > "$B22/home/plugins/registry.json" <<EOF
+{"plugins":{"gateway":{"id":"gateway","state":"enabled","installDir":"${B22}/state/rel-old/runtime/gateway","manifest":{"id":"gateway","tier":"privileged","capabilities":["gateway.remote"]}}}}
+EOF
+RC22C="$(run_harness case22c "$B22" '
+  sync_gateway_plugin_registration "$RELEASE_DIR/runtime" "test_gw"
+')"
+[[ "$RC22C" -eq 0 ]] || { echo "FAIL case22c: rc=$RC22C"; cat "$B22/output.log"; exit 1; }
+grep -q "UPDATED:gateway:" "$B22/output.log" || { echo "FAIL case22c: did not update managed gateway"; cat "$B22/output.log"; exit 1; }
+grep -q "${B22}/state/rel-new/runtime/gateway" "$B22/home/plugins/registry.json" || { echo "FAIL case22c: wrong installDir"; cat "$B22/home/plugins/registry.json"; exit 1; }
+echo "PASS case22: gateway registration enforces exact id=='gateway' and managed path"
+
+# Case 23: Rollback never removes lens/pact unless custom-path check passes AND installer-ownership marker matches.
+B23="$(make_fixture case23)"
+mkdir -p "$B23/home/plugins/lens" "$B23/home/plugins/pact" "$B23/custom/lens"
+printf '1\n' > "$B23/state/rel-new/pre-switch-lens-absent"
+printf '1\n' > "$B23/state/rel-new/pre-switch-pact-absent"
+printf '{"id":"lens","version":"0.2.2"}\n' > "$B23/home/plugins/lens/nexus-plugin.json"
+printf '{"id":"pact","version":"0.1.0"}\n' > "$B23/home/plugins/pact/nexus-plugin.json"
+PACT_SHA="$(sha256sum "$B23/home/plugins/pact/nexus-plugin.json" | cut -d' ' -f1)"
+printf '{"plugin":"pact","version":"0.1.0","manifestSha256":"%s"}\n' "$PACT_SHA" > "$B23/state/rel-new/pre-switch-pact-installer-installed"
+# lens has NO installer marker (installed later by Lens app!) -> MUST be kept.
+# pact has matching installer marker -> MUST be removed on rollback.
+B23_HOME="${B23}/home"
+cat > "$B23/home/plugins/registry.json" <<EOF
+{"plugins":{"lens":{"id":"lens","state":"enabled","installDir":"${B23_HOME}/plugins/lens","manifest":{"id":"lens","version":"0.2.2"}},"pact":{"id":"pact","state":"enabled","installDir":"${B23_HOME}/plugins/pact","manifest":{"id":"pact","version":"0.1.0"}}}}
+EOF
+RC23="$(run_harness case23 "$B23" '
+  sync_bundled_plugins_offline "$ROLLBACK_DIR/runtime" "test_rb" 1
+')"
+[[ "$RC23" -eq 0 ]] || { echo "FAIL case23: rc=$RC23"; cat "$B23/output.log"; exit 1; }
+[[ -f "$B23/home/plugins/lens/nexus-plugin.json" ]] || { echo "FAIL case23: deleted non-installer-owned lens!"; exit 1; }
+[[ ! -d "$B23/home/plugins/pact" ]] || { echo "FAIL case23: failed to remove installer-owned pact"; exit 1; }
+grep -q 'lens=kept_not_installer_owned' "$B23/output.log" || { echo "FAIL case23: missing kept_not_installer_owned"; cat "$B23/output.log"; exit 1; }
+# 23b: modified pact (Lens upgraded it) must be kept even with marker; custom path must be skipped first.
+mkdir -p "$B23/home/plugins/pact"
+printf '{"id":"pact","version":"0.9.9"}\n' > "$B23/home/plugins/pact/nexus-plugin.json"
+cat > "$B23/home/plugins/registry.json" <<EOF
+{"plugins":{"lens":{"id":"lens","state":"enabled","installDir":"${B23}/custom/lens","manifest":{"id":"lens","version":"0.2.2"}},"pact":{"id":"pact","state":"enabled","installDir":"${B23_HOME}/plugins/pact","manifest":{"id":"pact","version":"0.9.9"}}}}
+EOF
+RC23B="$(run_harness case23b "$B23" '
+  sync_bundled_plugins_offline "$ROLLBACK_DIR/runtime" "test_rb2" 1
+')"
+[[ "$RC23B" -eq 0 ]] || { echo "FAIL case23b: rc=$RC23B"; cat "$B23/output.log"; exit 1; }
+[[ -f "$B23/home/plugins/pact/nexus-plugin.json" ]] || { echo "FAIL case23b: deleted modified pact!"; exit 1; }
+grep -q 'lens=skipped_custom_path' "$B23/output.log" || { echo "FAIL case23b: custom path check did not run first"; cat "$B23/output.log"; exit 1; }
+grep -q 'pact=kept_modified_since_install' "$B23/output.log" || { echo "FAIL case23b: missing kept_modified_since_install"; cat "$B23/output.log"; exit 1; }
+echo "PASS case23: rollback preserves later-installed, modified, and custom-path plugins"
+
+# Case 24: Snapshot + journal restores plugin dir, registry.json, and current symlink on mid-switch abort.
+B24="$(make_fixture case24)"
+mkdir -p "$B24/home/plugins/proxy"
+printf 'old-proxy\n' > "$B24/home/plugins/proxy/data.txt"
+printf '{"plugins":{"proxy":{"id":"proxy","state":"enabled","manifest":{"version":"old"}}}}\n' > "$B24/home/plugins/registry.json"
+ln -sfnT "$B24/state/rel-old" "$B24/state/current"
+RC24="$(run_harness case24 "$B24" '
+  verify_staged_runtime() { :; }
+  confirm_warning() { :; }
+  backup_pre_switch_state() { :; }
+  snapshot_pre_switch_lens_plugin() { :; }
+  mkdir -p "$RELEASE_DIR/runtime.staging"
+  sync_bundled_plugins_offline() {
+    echo "new-proxy" > "$NEXUS_HOME_DIR/plugins/proxy/data.txt"
+    printf "{\"plugins\":{\"proxy\":{\"id\":\"proxy\",\"state\":\"enabled\",\"manifest\":{\"version\":\"new\"}}}}\n" > "$NEXUS_HOME_DIR/plugins/registry.json"
+    return 0
+  }
+  sync_gateway_plugin_registration() {
+    set_last_failure "gw_reg" "boom"
+    return 1
+  }
+  start_and_wait_stack() { echo "RESTARTED:$1"; return 0; }
+  do_install
+')"
+[[ "$RC24" -ne 0 ]] || { echo "FAIL case24: expected non-zero rc"; cat "$B24/output.log"; exit 1; }
+[[ "$(cat "$B24/home/plugins/proxy/data.txt")" == "old-proxy" ]] || { echo "FAIL case24: plugin dir not restored!"; cat "$B24/home/plugins/proxy/data.txt"; exit 1; }
+grep -q '"old"' "$B24/home/plugins/registry.json" || { echo "FAIL case24: registry.json not restored!"; cat "$B24/home/plugins/registry.json"; exit 1; }
+[[ "$(readlink -f -- "$B24/state/current")" == "$B24/state/rel-old" ]] || { echo "FAIL case24: current symlink not restored!"; exit 1; }
+grep -q '"ROLLED_BACK"' "$B24/state/rel-new/switch-journal.json" || { echo "FAIL case24: journal not marked ROLLED_BACK"; cat "$B24/state/rel-new/switch-journal.json"; exit 1; }
+grep -q 'RESTARTED:rel-old' "$B24/output.log" || { echo "FAIL case24: did not restart rel-old after restore"; cat "$B24/output.log"; exit 1; }
+echo "PASS case24: mid-switch abort restores plugin snapshot, registry.json, and current symlink"
+
+# Case 25: Re-running installer after crash/power cut (journal phase=SWAPPING) recovers snapshot first,
+# and refuses restart if snapshot is missing/corrupt.
+B25="$(make_fixture case25)"
+mkdir -p "$B25/home/plugins/proxy" "$B25/state/rel-new/switch-snap-old"
+printf 'old-proxy\n' > "$B25/home/plugins/proxy/data.txt"
+printf '{"plugins":{"proxy":{"id":"proxy","state":"enabled","manifest":{"version":"old"}}}}\n' > "$B25/home/plugins/registry.json"
+ln -sfnT "$B25/state/rel-old" "$B25/state/current"
+# Take a clean snapshot, then simulate crash with mutated live files and SWAPPING journal.
+RC25S="$(run_harness case25s "$B25" '
+  snapshot_plugins_and_registry "$RELEASE_DIR/switch-snap-old" "snap"
+  echo "half-written" > "$NEXUS_HOME_DIR/plugins/proxy/data.txt"
+  ln -sfnT "$RELEASE_DIR" "$CURRENT_LINK"
+  write_switch_journal "SWAPPING" "install" "$ROLLBACK_DIR" "$RELEASE_DIR" "$RELEASE_DIR/switch-snap-old" "0"
+')"
+[[ "$RC25S" -eq 0 ]] || { echo "FAIL case25 setup: rc=$RC25S"; cat "$B25/output.log"; exit 1; }
+RC25="$(run_harness case25 "$B25" '
+  verify_staged_runtime() { :; }
+  confirm_warning() { :; }
+  backup_pre_switch_state() { :; }
+  snapshot_pre_switch_lens_plugin() { :; }
+  sync_bundled_plugins_offline() { return 0; }
+  sync_gateway_plugin_registration() { return 0; }
+  start_and_wait_stack() { return 0; }
+  wait_daemon_ready() { return 0; }
+  wait_gateway_health() { return 0; }
+  verify_post_switch_with_retry() { return 0; }
+  do_install
+')"
+[[ "$RC25" -eq 0 ]] || { echo "FAIL case25: expected rc=0 after journal recovery"; cat "$B25/output.log"; exit 1; }
+grep -q 'interrupted_journal_recovered' "$B25/output.log" || { echo "FAIL case25: did not log recovery"; cat "$B25/output.log"; exit 1; }
+[[ "$(cat "$B25/home/plugins/proxy/data.txt")" == "old-proxy" ]] || { echo "FAIL case25: crash state not recovered!"; exit 1; }
+grep -q '"COMMITTED"' "$B25/state/rel-new/switch-journal.json" || { echo "FAIL case25: journal not committed after rerun"; exit 1; }
+# 25b: Corrupt/missing snapshot refuses restart.
+printf '{"version":1,"phase":"SWAPPING","mode":"install","prevCurrentTarget":"%s/state/rel-old","targetDir":"%s/state/rel-new","snapshotDir":"%s/state/rel-new/missing-snap"}\n' "$B25" "$B25" "$B25" > "$B25/state/rel-new/switch-journal.json"
+RC25B="$(run_harness case25b "$B25" '
+  verify_staged_runtime() { :; }
+  confirm_warning() { :; }
+  do_install
+')"
+[[ "$RC25B" -ne 0 ]] || { echo "FAIL case25b: expected fail-closed rc on missing snapshot"; exit 1; }
+grep -q 'missing snapshot' "$B25/output.log" || { echo "FAIL case25b: missing error text"; cat "$B25/output.log"; exit 1; }
+echo "PASS case25: crash-journal recovery restores snapshot on rerun and fails closed on missing snapshot"
+
+# Case 26: backup_pre_switch_state copies .pact files alongside DBs and prints size + duration.
+B26="$(make_fixture case26)"
+mkdir -p "$B26/home/recordings/a" "$B26/custom-rec/b" "$B26/home/plugins"
+printf 'db-data\n' > "$B26/home/nexus.db"
+printf 'pact-default\n' > "$B26/home/recordings/a/one.pact"
+printf 'pact-custom\n' > "$B26/custom-rec/b/two.pact"
+printf '[recording]\nroot = "%s/custom-rec"\n' "$B26" > "$B26/home/nexus.toml"
+RC26="$(run_harness case26 "$B26" '
+  backup_pre_switch_state
+')"
+[[ "$RC26" -eq 0 ]] || { echo "FAIL case26: rc=$RC26"; cat "$B26/output.log"; exit 1; }
+grep -q 'pre_switch_backup:files=3:' "$B26/output.log" || { echo "FAIL case26: expected 3 files backed up"; cat "$B26/output.log"; exit 1; }
+grep -q 'duration=' "$B26/output.log" || { echo "FAIL case26: missing duration in log"; cat "$B26/output.log"; exit 1; }
+BDIR="$(find "$B26/state/rel-new" -maxdepth 1 -type d -name 'pre-switch-backup-*' | head -n 1)"
+[[ -f "$BDIR/recordings/a/one.pact" && -f "$BDIR/recording-root/b/two.pact" && -f "$BDIR/SHA256SUMS" ]] || {
+  echo "FAIL case26: missing backed up .pact files or SHA256SUMS in $BDIR"
+  find "$BDIR" -type f
+  exit 1
+}
+(cd "$BDIR" && sha256sum --check --strict --quiet SHA256SUMS)
+echo "PASS case26: backup_pre_switch_state copies DBs and .pact files with size, duration, and SHA256SUMS"
+
 echo "INSTALLER_FAILURE_PATH_TESTS_PASS"
