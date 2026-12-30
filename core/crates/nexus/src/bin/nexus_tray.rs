@@ -815,14 +815,16 @@ fn spawn_daemon_child(config: &TrayConfig) -> io::Result<Child> {
     cmd.spawn()
 }
 
-async fn drain_daemon_child(nexus_home: &Path, child: &mut Child) {
-    let pid = child.id();
-    let _ = request_daemon_shutdown(nexus_home, pid).await;
-    if tokio::time::timeout(GRACEFUL_DRAIN_BUDGET, child.wait())
-        .await
-        .is_ok()
-    {
-        return;
+async fn drain_daemon_child(nexus_home: &Path, child: &mut Child, user_initiated: bool) {
+    if user_initiated {
+        let pid = child.id();
+        let _ = request_daemon_shutdown(nexus_home, pid).await;
+        if tokio::time::timeout(GRACEFUL_DRAIN_BUDGET, child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
     }
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -914,7 +916,7 @@ async fn run_daemon_supervisor(
                                 STARTUP_READINESS_TIMEOUT.as_secs()
                             );
                         }
-                        drain_daemon_child(&config.nexus_home, &mut child).await;
+                        drain_daemon_child(&config.nexus_home, &mut child, false).await;
                         break;
                     }
                 }
@@ -926,14 +928,19 @@ async fn run_daemon_supervisor(
                                 guard.on_disconnect_or_restart();
                             }
                             ui_notify();
-                            drain_daemon_child(&config.nexus_home, &mut child).await;
+                            drain_daemon_child(&config.nexus_home, &mut child, true).await;
                             crash_timestamps.clear();
                             backoff_idx = 0;
                             restart_immediately = true;
                             break;
                         }
-                        Some(SupervisorCmd::StopAndExit) | None => {
-                            drain_daemon_child(&config.nexus_home, &mut child).await;
+                        Some(SupervisorCmd::StopAndExit) => {
+                            drain_daemon_child(&config.nexus_home, &mut child, true).await;
+                            stop_and_exit = true;
+                            break;
+                        }
+                        None => {
+                            drain_daemon_child(&config.nexus_home, &mut child, false).await;
                             stop_and_exit = true;
                             break;
                         }
@@ -978,7 +985,7 @@ async fn run_daemon_supervisor(
                             };
                             ui_notify();
                             if should_stop {
-                                drain_daemon_child(&config.nexus_home, &mut child).await;
+                                drain_daemon_child(&config.nexus_home, &mut child, true).await;
                                 stop_and_exit = true;
                                 break;
                             }
@@ -2332,5 +2339,78 @@ mod tests {
         assert_eq!(r_busy.title, "1 agent is still working");
         assert_eq!(r_busy.confirm_label, "Restart Nexus");
         assert_eq!(r_busy.agent_lines.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_daemon_child_sends_user_shutdown_only_when_user_initiated() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+        let manifest = json!({
+            "version": 1,
+            "path": sock_path,
+            "token": "tok",
+            "daemonBootId": "boot-test",
+            "createdAt": 1,
+        });
+        fs::write(
+            dir.path().join("daemon-ipc-endpoint.json"),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded = Arc::clone(&received);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(frame) = read_frame(&mut stream).await else {
+                    continue;
+                };
+                let req: serde_json::Value = serde_json::from_slice(&frame).expect("decode req");
+                let req_id = req["requestId"].as_str().unwrap_or("").to_string();
+                recorded.lock().unwrap().push(req);
+                let resp = json!({
+                    "version": 1,
+                    "requestId": req_id,
+                    "result": { "ok": true }
+                });
+                let bytes = serde_json::to_vec(&resp).expect("encode resp");
+                let _ = write_frame(&mut stream, &bytes).await;
+            }
+        });
+
+        // Automatic timeout/cleanup path: must NOT send local.daemon.shutdown with userInitiated:true.
+        let mut auto_child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn auto sleep child");
+        drain_daemon_child(dir.path(), &mut auto_child, false).await;
+        assert!(auto_child.try_wait().expect("try_wait auto").is_some());
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "automatic cleanup must not request user-initiated daemon shutdown"
+        );
+
+        // Explicit user quit/restart path: sends local.daemon.shutdown with exact pid and userInitiated:true.
+        let mut user_child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn user sleep child");
+        let user_pid = user_child.id().expect("user child pid");
+        drain_daemon_child(dir.path(), &mut user_child, true).await;
+        assert!(user_child.try_wait().expect("try_wait user").is_some());
+        let calls = received.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["call"]["method"], json!("local.daemon.shutdown"));
+        assert_eq!(calls[0]["call"]["params"]["processId"], json!(user_pid));
+        assert_eq!(calls[0]["call"]["params"]["userInitiated"], json!(true));
+
+        server.abort();
     }
 }
