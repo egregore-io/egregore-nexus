@@ -1204,6 +1204,52 @@ pub async fn revoke_tokens_best_effort(nexus_home: &Path, params: &HubTokenRevok
 
 /// Best-effort auth/tier sync over plugin IPC (`hub.sock`) when an agent's tier changes or keys are
 /// revoked.
+/// Synchronize an agent's tier and revoked keys to the live MCP Hub, failing closed if a running
+/// hub cannot be reached or rejects the update. Returns `Ok(())` when no hub discovery file exists.
+pub async fn sync_agent_auth_required(
+    nexus_home: &Path,
+    agent_id: &str,
+    tier: &str,
+    tier_version: u64,
+    revoked_key_ids: &[String],
+    revoke_excess_grants: bool,
+) -> Result<(), String> {
+    let discovery = match read_and_validate_discovery(nexus_home) {
+        Ok(Some(d)) => d,
+        Ok(None) => return Ok(()),
+        Err(err) => return Err(format!("invalid MCP Hub discovery: {err}")),
+    };
+    let payload = json!({
+        "agentId": agent_id,
+        "tier": tier,
+        "tierVersion": tier_version,
+        "revokeExcessGrants": revoke_excess_grants,
+    });
+    call_hub_socket_raw(
+        &discovery.ipc_socket,
+        "tokens.update_tier",
+        payload,
+        REVOKE_TIMEOUT,
+    )
+    .await
+    .map_err(|err| format!("tokens.update_tier failed: {err}"))?;
+    for key_id in revoked_key_ids {
+        let rev_payload = json!({
+            "agentId": agent_id,
+            "keyId": key_id,
+        });
+        call_hub_socket_raw(
+            &discovery.ipc_socket,
+            "tokens.revoke",
+            rev_payload,
+            REVOKE_TIMEOUT,
+        )
+        .await
+        .map_err(|err| format!("tokens.revoke failed for key '{key_id}': {err}"))?;
+    }
+    Ok(())
+}
+
 pub async fn sync_agent_auth_best_effort(
     nexus_home: &Path,
     agent_id: &str,

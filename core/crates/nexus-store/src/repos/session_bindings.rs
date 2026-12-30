@@ -833,6 +833,30 @@ impl<'a> SessionBindings<'a> {
             let binding = query_binding_tx(&tx, &agent_id)
                 .await?
                 .ok_or_else(|| NexusError::Store("session_binding vanished after update_auth".into()))?;
+            let effective_tier = match binding.effective_tier() {
+                Tier::Admin => "admin",
+                Tier::System => "system",
+                Tier::Agent => "agent",
+            };
+            // Keep `session_bindings` and live `sessions.tier` in lockstep: in unified mode
+            // both tables share `tx`; in split-authority mode, run the transport UPDATE before
+            // committing `tx` so a failed session write rolls back the binding update.
+            if self.store.identity_authority.is_some() {
+                self.store
+                    .conn
+                    .execute(
+                        "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
+                        params![effective_tier, agent_id.clone()],
+                    )
+                    .await
+                    .map_err(|e| NexusError::Store(format!("update live session tier: {e}")))?;
+            } else {
+                tx.execute(
+                    "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
+                    params![effective_tier, agent_id.clone()],
+                )
+                .await?;
+            }
             let tier_downgraded = previous_tier.is_some_and(|prev| verified_level < prev);
             Ok(UpdateAuthOutcome {
                 binding,
@@ -1028,5 +1052,61 @@ mod tests {
         assert_eq!(arch.status, SessionBindingStatus::Archived);
         assert_eq!(arch.active_session_id, None);
         assert!(repo.set(agent_id, "s_2", 1009).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn update_auth_rolls_back_binding_when_sessions_update_fails() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        let repo = SessionBindings::new(&store);
+        let (op_sk, op_pk) = test_operator_key(11);
+        let (_, agent_pk) = test_operator_key(12);
+        let agent_id = "agt_txn_rollback";
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO sessions (session_id, name, agent, kind, tier, agent_id, presence, paused, created_at, project) \
+                 VALUES ('s_txn', 'txn-agent', 'claude', 'agent', 'admin', ?1, 'online', 0, 1000, 'default')",
+                params![agent_id],
+            )
+            .await
+            .unwrap();
+
+        let initial = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "privileged", 1, "2026-12-14T10:00:00Z"),
+        };
+        repo.update_auth(&initial, &op_pk, 1001).await.unwrap();
+
+        // Inject a write failure on `sessions` tier sync.
+        store
+            .conn
+            .execute(
+                "CREATE TRIGGER fail_session_tier_update BEFORE UPDATE ON sessions \
+                 BEGIN SELECT RAISE(ABORT, 'injected session update failure'); END",
+                (),
+            )
+            .await
+            .unwrap();
+
+        let downgrade = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "agent", 2, "2026-12-14T10:01:00Z"),
+        };
+        assert!(
+            repo.update_auth(&downgrade, &op_pk, 1002).await.is_err(),
+            "update_auth must fail when live session tier update fails"
+        );
+
+        let after = repo.get(agent_id).await.unwrap().unwrap();
+        assert_eq!(after.tier, IdentityTierLevel::Privileged);
+        assert_eq!(after.tier_version, 1);
     }
 }

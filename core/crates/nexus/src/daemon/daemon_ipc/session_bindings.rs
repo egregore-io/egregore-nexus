@@ -271,36 +271,14 @@ pub(super) async fn handle_query(
                 Ok(outcome) => outcome,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
-            // Synchronize live session row tier to the mapped effective tier so next-request
-            // daemon authorization sees the updated tier immediately.
-            let effective_tier = match outcome.binding.effective_tier() {
-                Tier::Admin => "admin",
-                Tier::System => "system",
-                Tier::Agent => "agent",
-            };
-            if let Err(error) = state
-                .store
-                .conn
-                .execute(
-                    "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
-                    libsql::params![effective_tier, outcome.binding.agent_id.clone()],
-                )
-                .await
-            {
-                return failure(
-                    request_id,
-                    codes::INTERNAL_ERROR,
-                    format!(
-                        "failed to synchronize live session tier for '{}': {error}",
-                        outcome.binding.agent_id
-                    ),
-                );
-            }
-            // Sync live MCP Hub tokens on any tier change (upgrade or downgrade) or key revocation.
+            // `SessionBindings::update_auth` already updates `sessions.tier` inside the same
+            // transaction (or before committing the identity transaction in split-authority mode).
+            // Sync live MCP Hub tokens on any tier change or key revocation; fail closed on
+            // downgrade or revocation if the running hub cannot be updated.
             if outcome.previous_tier != Some(outcome.binding.tier)
                 || !outcome.newly_revoked_keys.is_empty()
             {
-                crate::daemon::mcp_hub_client::sync_agent_auth_best_effort(
+                let sync_res = crate::daemon::mcp_hub_client::sync_agent_auth_required(
                     Path::new(state.nexus_home()),
                     &outcome.binding.agent_id,
                     outcome.binding.tier.as_str(),
@@ -309,6 +287,23 @@ pub(super) async fn handle_query(
                     outcome.tier_downgraded,
                 )
                 .await;
+                if let Err(err) = sync_res {
+                    if outcome.tier_downgraded || !outcome.newly_revoked_keys.is_empty() {
+                        return failure(
+                            request_id,
+                            codes::INTERNAL_ERROR,
+                            format!(
+                                "session binding updated, but live MCP Hub auth sync failed: {err}"
+                            ),
+                        );
+                    }
+                    tracing::warn!(
+                        target: "nexus::auth",
+                        agent_id = %outcome.binding.agent_id,
+                        error = %err,
+                        "best-effort MCP Hub tier upgrade sync failed"
+                    );
+                }
             }
             let enriched = enrich_binding_snapshot(state, outcome.binding).await;
             DaemonIpcResponse::success(
