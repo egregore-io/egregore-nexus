@@ -1,6 +1,14 @@
 /** Proxy stream listener: one shape across all formats and programs. Never throws. */
 
-import { makeEvent, normalizeCaller, UNKNOWN, UnsupportedStopError } from '../shape/events.mjs';
+import {
+  makeEvent,
+  normalizeCaller,
+  classifyProxyAvailability,
+  PROXY_UNAVAILABLE_REASONS,
+  ProxyNotAvailable,
+  UNKNOWN,
+  UnsupportedStopError,
+} from '../shape/events.mjs';
 import { errorKindFromStatus } from '../formats/format.mjs';
 import { anthropic } from '../formats/anthropic/index.mjs';
 import { openai } from '../formats/openai/index.mjs';
@@ -28,6 +36,10 @@ export class Nexus {
   #harnesses;
   #labels = {};
   #activeExchanges = new Map();
+  #proxyStatusSource = undefined;
+  #checkProxy = undefined;
+  #lastProxyUnavailable = false;
+  #availabilitySeq = 0;
 
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -35,6 +47,8 @@ export class Nexus {
     this.#harnesses = opts.harnesses && typeof opts.harnesses === 'object'
       ? { ...DEFAULT_HARNESSES, ...opts.harnesses }
       : { ...DEFAULT_HARNESSES };
+    if (opts.proxyStatus !== undefined) this.#proxyStatusSource = opts.proxyStatus;
+    if (typeof opts.checkProxy === 'function') this.#checkProxy = opts.checkProxy;
     if (opts.labels && typeof opts.labels === 'object') {
       for (const [k, v] of Object.entries(opts.labels)) {
         if (typeof k === 'string' && k && typeof v === 'string') this.#labels[k] = v;
@@ -42,9 +56,92 @@ export class Nexus {
     }
   }
 
+  /** Update the proxy status source (object or sync callback). Emits an error event if it goes unavailable. */
+  setProxyStatus(status) {
+    this.#proxyStatusSource = status;
+    if (status === undefined) {
+      this.#lastProxyUnavailable = false;
+      return;
+    }
+    const resolved = typeof status === 'function' ? status() : status;
+    const err = classifyProxyAvailability(resolved, { rawStream: true });
+    if (err) {
+      this.#lastProxyUnavailable = true;
+      this.reportProxyUnavailable(err);
+    } else {
+      this.#lastProxyUnavailable = false;
+    }
+    if (resolved && Array.isArray(resolved.agentsWithoutProxy)) {
+      for (const agent of resolved.agentsWithoutProxy) {
+        if (typeof agent === 'string' && agent.trim()) {
+          this.reportProxyUnavailable(err?.reason ?? 'switched_off', { agent });
+        }
+      }
+    }
+  }
+
+  /** Synchronously check the configured proxy status and throw ProxyNotAvailable if unavailable. */
+  assertProxyAvailable(requirements = { rawStream: true }) {
+    if (this.#proxyStatusSource === undefined) return;
+    const resolved = typeof this.#proxyStatusSource === 'function'
+      ? this.#proxyStatusSource()
+      : this.#proxyStatusSource;
+    const err = classifyProxyAvailability(resolved, requirements);
+    if (err) {
+      this.#lastProxyUnavailable = true;
+      throw err;
+    }
+    this.#lastProxyUnavailable = false;
+  }
+
+  /** Asynchronously query Nexus proxy status (via configured `checkProxy` or `proxyStatus`) and throw ProxyNotAvailable if unavailable. */
+  async checkProxyAvailability(requirements = { rawStream: true }) {
+    if (this.#checkProxy) {
+      const status = await this.#checkProxy();
+      const err = classifyProxyAvailability(status, requirements);
+      if (err) {
+        this.#lastProxyUnavailable = true;
+        throw err;
+      }
+      this.#lastProxyUnavailable = false;
+      return;
+    }
+    this.assertProxyAvailable(requirements);
+  }
+
+  /** Emit a ProxyNotAvailable failure as a one-shape `error` event to active listeners. */
+  reportProxyUnavailable(errorOrReason, options = {}) {
+    const err = errorOrReason instanceof ProxyNotAvailable
+      ? errorOrReason
+      : new ProxyNotAvailable(errorOrReason, options);
+    this.#availabilitySeq += 1;
+    const caller = normalizeCaller(
+      err.agent ? { agent: err.agent } : undefined,
+      this.#labels,
+    );
+    const event = makeEvent(
+      {
+        kind: 'error',
+        reason: err.message,
+        errorKind: err.reason,
+        proxyError: err,
+      },
+      {
+        number: this.#availabilitySeq,
+        caller,
+        original: { reason: err.reason, agent: err.agent, detail: err.detail },
+      },
+    );
+    this.#tell('error', event);
+    return event;
+  }
+
   /** Register a listener for any one-shape event or tool-role event. */
   on(name, run) {
     if (typeof name === 'string' && typeof run === 'function') {
+      if (name !== 'error') {
+        this.assertProxyAvailable({ rawStream: true });
+      }
       this.#listeners.push({ name, run });
     }
     return this;
@@ -56,6 +153,9 @@ export class Nexus {
     const scope = {
       on: (name, run) => {
         if (typeof name === 'string' && typeof run === 'function') {
+          if (name !== 'error') {
+            this.assertProxyAvailable({ rawStream: true });
+          }
           this.#listeners.push({ name, program: target, run });
         }
         return scope;
@@ -256,8 +356,11 @@ export class Nexus {
 
 export {
   EVENT_KINDS,
+  PROXY_UNAVAILABLE_REASONS,
+  ProxyNotAvailable,
   UNKNOWN,
   UnsupportedStopError,
+  classifyProxyAvailability,
   makeEvent,
   normalizeCaller,
 } from '../shape/events.mjs';

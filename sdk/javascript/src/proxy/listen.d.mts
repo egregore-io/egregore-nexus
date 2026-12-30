@@ -1,7 +1,11 @@
 import type {
+  ErrorEvent,
   Event,
   Kind,
   PartialCaller,
+  ProxyAvailabilityRequirements,
+  ProxyAvailabilityStatus,
+  ProxyUnavailableReason,
   ToolCallEvent,
 } from '../shape/events.mjs';
 import type { Format, HeaderSource } from '../formats/format.mjs';
@@ -9,8 +13,11 @@ import type { HarnessTable } from '../harnesses/index.mjs';
 
 export {
   EVENT_KINDS,
+  PROXY_UNAVAILABLE_REASONS,
+  ProxyNotAvailable,
   UNKNOWN,
   UnsupportedStopError,
+  classifyProxyAvailability,
   makeEvent,
   normalizeCaller,
   type Bare,
@@ -24,6 +31,9 @@ export {
   type LimitWindow,
   type MessageEvent,
   type PartialCaller,
+  type ProxyAvailabilityRequirements,
+  type ProxyAvailabilityStatus,
+  type ProxyUnavailableReason,
   type TextEvent,
   type ThinkingEvent,
   type ToolCallEvent,
@@ -96,6 +106,8 @@ export interface NexusOptions {
   formats?: Format[];
   harnesses?: HarnessTable;
   labels?: Record<string, string>;
+  proxyStatus?: ProxyAvailabilityStatus | (() => ProxyAvailabilityStatus | null | undefined);
+  checkProxy?: () => Promise<ProxyAvailabilityStatus | null | undefined>;
 }
 
 export interface ScopedListener {
@@ -104,6 +116,15 @@ export interface ScopedListener {
 
 export declare class Nexus {
   constructor(options?: NexusOptions);
+  setProxyStatus(
+    status: ProxyAvailabilityStatus | (() => ProxyAvailabilityStatus | null | undefined) | undefined,
+  ): void;
+  assertProxyAvailable(requirements?: ProxyAvailabilityRequirements): void;
+  checkProxyAvailability(requirements?: ProxyAvailabilityRequirements): Promise<void>;
+  reportProxyUnavailable(
+    errorOrReason: ProxyNotAvailable | ProxyUnavailableReason,
+    options?: { agent?: string; detail?: string; cause?: unknown },
+  ): ErrorEvent;
   on<N extends keyof EventMap>(name: N, run: (event: EventMap[N]) => void): this;
   for(program: string): ScopedListener;
   label(name: string, value: string): this;

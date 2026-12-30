@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Nexus, UnsupportedStopError } from '../src/proxy/listen.mjs';
+import { Nexus, ProxyNotAvailable, UnsupportedStopError } from '../src/proxy/listen.mjs';
+import { connectNexusRawStream, createRawStreamConsumer } from '../src/proxy/raw-stream.mjs';
 
 test('same listener handles Claude, Hermes (Codex format), Google, and unknown programs', () => {
   const nexus = new Nexus();
@@ -154,4 +155,102 @@ test('stop() refuses loudly with UnsupportedStopError when no stop hook is wired
     assert.match(err.message, /stop\(\) is not supported/);
     return true;
   });
+});
+
+test('on() and for().on() raise ProxyNotAvailable at registration for all four reasons', async () => {
+  const cases = [
+    {
+      reason: 'not_installed',
+      status: { installed: false, enabled: false, running: false },
+      actionHint: /Install the nexus-proxy plugin/i,
+    },
+    {
+      reason: 'switched_off',
+      status: { installed: true, enabled: false, running: false },
+      actionHint: /Enable the proxy/i,
+    },
+    {
+      reason: 'not_running',
+      status: { installed: true, enabled: true, running: false },
+      actionHint: /restart Nexus/i,
+    },
+    {
+      reason: 'unsupported_version',
+      status: { installed: true, enabled: true, running: true, capabilities: { rawStream: false, bodyHooks: false } },
+      actionHint: /Upgrade the nexus-proxy plugin/i,
+    },
+  ];
+
+  for (const { reason, status, actionHint } of cases) {
+    const nexus = new Nexus({ proxyStatus: status });
+    assert.throws(
+      () => nexus.on('toolCall', () => {}),
+      (err) => err instanceof ProxyNotAvailable && err.reason === reason && actionHint.test(err.message),
+      `nexus.on must throw ProxyNotAvailable(${reason})`,
+    );
+    assert.throws(
+      () => nexus.for('claude').on('text', () => {}),
+      (err) => err instanceof ProxyNotAvailable && err.reason === reason && actionHint.test(err.message),
+      `nexus.for().on must throw ProxyNotAvailable(${reason})`,
+    );
+    const errEvents = [];
+    // Subscribing to 'error' stays allowed so callers can observe availability transitions.
+    nexus.on('error', (e) => errEvents.push(e));
+    assert.equal(errEvents.length, 0);
+
+    // Async checkProxy on connectNexusRawStream also rejects immediately with no RPC calls.
+    let rpcCalls = 0;
+    const handle = connectNexusRawStream(new Nexus(), {
+      checkProxy: async () => status,
+      rpc: async () => { rpcCalls += 1; return { records: [] }; },
+    });
+    await assert.rejects(
+      () => handle.done,
+      (err) => err instanceof ProxyNotAvailable && err.reason === reason,
+      `connectNexusRawStream must reject ProxyNotAvailable(${reason})`,
+    );
+    assert.equal(rpcCalls, 0);
+  }
+});
+
+test('proxy outage delivers ProxyNotAvailable as an error event, names agents without proxy, and recovers when back', async () => {
+  const nexus = new Nexus({ proxyStatus: { installed: true, enabled: true, running: true, capabilities: { rawStream: true } } });
+  const errors = [];
+  const texts = [];
+  nexus.on('error', (e) => errors.push(e));
+  nexus.on('text', (t) => texts.push(t.value));
+
+  const consumer = createRawStreamConsumer(nexus);
+
+  // Proxy goes away mid-run.
+  await consumer.feedRecord({ kind: 'proxy_unavailable', reason: 'not_running' });
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].errorKind, 'not_running');
+  assert.ok(errors[0].proxyError instanceof ProxyNotAvailable);
+
+  // An agent running without the proxy is named explicitly.
+  await consumer.feedRecord({ kind: 'agent_without_proxy', agent: 'helper-1', reason: 'switched_off' });
+  assert.equal(errors.length, 2);
+  assert.equal(errors[1].agent, 'helper-1');
+  assert.match(errors[1].reason, /helper-1/);
+
+  // When the proxy comes back, the same listener hears again.
+  nexus.setProxyStatus({ installed: true, enabled: true, running: true, capabilities: { rawStream: true } });
+  await consumer.feedRecord({
+    kind: 'start',
+    number: 1,
+    exchangeId: 'back_1',
+    path: '/v1/messages',
+    caller: { agent: 'a1', session: 's1', program: 'claude' },
+  });
+  await consumer.feedRecord({ kind: 'response_head', number: 2, exchangeId: 'back_1', status: 200, headers: [] });
+  await consumer.feedRecord({
+    kind: 'response_piece',
+    number: 3,
+    exchangeId: 'back_1',
+    data: Buffer.from('data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Back online"}}\n\n').toString('base64'),
+  });
+  await consumer.feedRecord({ kind: 'end', number: 4, exchangeId: 'back_1', ok: true, status: 200 });
+
+  assert.deepEqual(texts, ['Back online']);
 });

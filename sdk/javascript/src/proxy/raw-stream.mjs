@@ -19,7 +19,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { headerValue } from '../formats/format.mjs';
 import { createStreamDecoder } from '../shape/codec.mjs';
-import { UnsupportedStopError } from '../shape/events.mjs';
+import { classifyProxyAvailability, ProxyNotAvailable, UnsupportedStopError } from '../shape/events.mjs';
 
 function toBytes(data) {
   if (data instanceof Uint8Array) return data;
@@ -132,6 +132,21 @@ export function createRawStreamConsumer(nexus, options = {}) {
 
   async function feedRecord(rec) {
     if (!rec || typeof rec !== 'object') return;
+    if (rec.kind === 'proxy_unavailable') {
+      resetAllExchanges();
+      nexus.reportProxyUnavailable?.(rec.reason, {
+        agent: rec.agent,
+        detail: rec.detail,
+      });
+      return;
+    }
+    if (rec.kind === 'agent_without_proxy') {
+      nexus.reportProxyUnavailable?.(rec.reason ?? 'switched_off', {
+        agent: rec.agent,
+        detail: rec.detail,
+      });
+      return;
+    }
     if (rec.kind === 'gap') {
       resetAllExchanges();
       if (onGap) {
@@ -630,6 +645,18 @@ export function connectNexusRawStream(nexus, options = {}) {
   }
 
   const loop = (async () => {
+    if (typeof opts.checkProxy === 'function' || opts.proxyStatus !== undefined) {
+      const status = typeof opts.checkProxy === 'function'
+        ? await opts.checkProxy()
+        : (typeof opts.proxyStatus === 'function' ? opts.proxyStatus() : opts.proxyStatus);
+      const unavailable = classifyProxyAvailability(status, { rawStream: true });
+      if (unavailable) {
+        if (onError) {
+          try { onError(unavailable); } catch {}
+        }
+        throw unavailable;
+      }
+    }
     while (!controller.signal.aborted) {
       try {
         await pullOnce();

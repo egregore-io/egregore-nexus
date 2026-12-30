@@ -56,6 +56,75 @@ export class UnsupportedStopError extends Error {
   }
 }
 
+export const PROXY_UNAVAILABLE_REASONS = Object.freeze([
+  'not_installed',
+  'switched_off',
+  'not_running',
+  'unsupported_version',
+]);
+
+const PROXY_REASON_MESSAGES = Object.freeze({
+  not_installed:
+    'Proxy plugin is not installed for Nexus. Install the nexus-proxy plugin and restart Nexus to use proxy listeners or hooks.',
+  switched_off:
+    'Proxy plugin is switched off in Nexus. Enable the proxy in Nexus settings (or run `nexus proxy on`) to use proxy listeners or hooks.',
+  not_running:
+    'Proxy plugin is installed and enabled, but not running. Check Nexus proxy status and logs, or restart Nexus to start it.',
+  unsupported_version:
+    'The installed Nexus proxy version does not support this feature. Upgrade the nexus-proxy plugin and restart Nexus.',
+});
+
+export class ProxyNotAvailable extends Error {
+  constructor(reason, options = {}) {
+    const code = PROXY_UNAVAILABLE_REASONS.includes(reason) ? reason : 'not_running';
+    const agent = typeof options?.agent === 'string' && options.agent.trim() ? options.agent.trim() : undefined;
+    const detail = typeof options?.detail === 'string' && options.detail.trim() ? options.detail.trim() : undefined;
+    const base = PROXY_REASON_MESSAGES[code];
+    const parts = [];
+    if (agent) parts.push(`Agent '${agent}' is running without the proxy.`);
+    parts.push(base);
+    if (detail) parts.push(`(${detail})`);
+    super(parts.join(' '), options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'ProxyNotAvailable';
+    this.reason = code;
+    if (agent) this.agent = agent;
+    if (detail) this.detail = detail;
+  }
+}
+
+export function classifyProxyAvailability(status, requirements = {}) {
+  if (!status || typeof status !== 'object') {
+    return new ProxyNotAvailable('not_installed');
+  }
+  const req = requirements && typeof requirements === 'object' ? requirements : {};
+  const agent = typeof req.agent === 'string' && req.agent.trim() ? req.agent.trim() : undefined;
+  const opts = agent ? { agent } : {};
+  if (status.installed === false) {
+    return new ProxyNotAvailable('not_installed', opts);
+  }
+  if (status.enabled === false) {
+    return new ProxyNotAvailable('switched_off', opts);
+  }
+  if (status.running === false) {
+    return new ProxyNotAvailable('not_running', opts);
+  }
+  const caps = status.capabilities && typeof status.capabilities === 'object' ? status.capabilities : undefined;
+  if (req.bodyHooks && caps && caps.bodyHooks === false) {
+    return new ProxyNotAvailable('unsupported_version', { ...opts, detail: 'missing bodyHooks support' });
+  }
+  if (req.rawStream && caps && caps.rawStream === false) {
+    return new ProxyNotAvailable('unsupported_version', { ...opts, detail: 'missing rawStream support' });
+  }
+  if (Array.isArray(req.requireCapabilities) && caps) {
+    for (const cap of req.requireCapabilities) {
+      if (caps[cap] === false) {
+        return new ProxyNotAvailable('unsupported_version', { ...opts, detail: `missing ${cap} support` });
+      }
+    }
+  }
+  return null;
+}
+
 export function makeEvent(bare, meta) {
   const info = meta && typeof meta === 'object' ? meta : {};
   const caller = normalizeCaller(info.caller, info.extraLabels);

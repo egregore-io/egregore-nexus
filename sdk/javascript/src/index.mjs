@@ -362,7 +362,10 @@ export {
 
 export {
   Nexus,
+  PROXY_UNAVAILABLE_REASONS,
+  ProxyNotAvailable,
   UnsupportedStopError,
+  classifyProxyAvailability,
   DEFAULT_FORMATS,
   DEFAULT_HARNESSES,
   EVENT_KINDS,

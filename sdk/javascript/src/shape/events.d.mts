@@ -4,6 +4,46 @@ export declare class UnsupportedStopError extends Error {
   constructor(message?: string);
 }
 
+export type ProxyUnavailableReason =
+  | 'not_installed'
+  | 'switched_off'
+  | 'not_running'
+  | 'unsupported_version';
+
+export declare const PROXY_UNAVAILABLE_REASONS: readonly ProxyUnavailableReason[];
+
+export interface ProxyAvailabilityStatus {
+  installed?: boolean;
+  enabled?: boolean;
+  running?: boolean;
+  version?: string;
+  capabilities?: {
+    rawStream?: boolean;
+    bodyHooks?: boolean;
+    [key: string]: boolean | undefined;
+  };
+  agentsWithoutProxy?: string[];
+}
+
+export interface ProxyAvailabilityRequirements {
+  rawStream?: boolean;
+  bodyHooks?: boolean;
+  agent?: string;
+  requireCapabilities?: string[];
+}
+
+export declare class ProxyNotAvailable extends Error {
+  readonly reason: ProxyUnavailableReason;
+  readonly agent?: string;
+  readonly detail?: string;
+  constructor(reason: ProxyUnavailableReason, options?: { agent?: string; detail?: string; cause?: unknown });
+}
+
+export declare function classifyProxyAvailability(
+  status: ProxyAvailabilityStatus | null | undefined,
+  requirements?: ProxyAvailabilityRequirements,
+): ProxyNotAvailable | null;
+
 export declare const EVENT_KINDS: readonly [
   'message',
   'text',
