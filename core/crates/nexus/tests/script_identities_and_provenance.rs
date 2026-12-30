@@ -1041,6 +1041,19 @@ async fn inventory_notify_callers_never_stamp_human_with_switches_off_or_on() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+fn script_owner_uid(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).expect("stat script file").uid()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        1000
+    }
+}
+
 #[tokio::test]
 async fn session_key_changed_script_refused_without_ancestry_or_systemd_and_recovers_after_refresh() {
     let (state, worker) = test_state_with_worker().await;
@@ -1063,7 +1076,11 @@ async fn session_key_changed_script_refused_without_ancestry_or_systemd_and_reco
     let script_path_str = script_path.to_string_lossy().into_owned();
     let initial_sha = compute_file_sha256(&script_path).expect("hash script v1");
 
-    let mut probe = SyntheticProbe::new(1000);
+    let uid = script_owner_uid(&script_file);
+    let cgroup = format!(
+        "0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-gnome-kitty-1.scope\n"
+    );
+    let mut probe = SyntheticProbe::new(uid);
     probe.add_proc(
         700,
         Some(1),
@@ -1079,7 +1096,7 @@ async fn session_key_changed_script_refused_without_ancestry_or_systemd_and_reco
         Some(1),
         "bash",
         vec!["-bash".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(cgroup.clone()),
         Some("/usr/bin/bash"),
         Some(&tmp),
         Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 790, tpgid: 800 }),
@@ -1089,18 +1106,18 @@ async fn session_key_changed_script_refused_without_ancestry_or_systemd_and_reco
         Some(790),
         "nexus",
         vec!["nexus".into(), "admin".into(), "scripts".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(cgroup),
         Some("/usr/local/bin/nexus"),
         Some(&tmp),
         Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 800, tpgid: 800 }),
     );
     let operator_peer = PeerProvenance::UnixSocket {
         pid: Some(800),
-        uid: Some(1000),
+        uid: Some(uid),
     };
     let script_peer = PeerProvenance::UnixSocket {
         pid: Some(700),
-        uid: Some(1000),
+        uid: Some(uid),
     };
 
     let reg = daemon_ipc::handle_request_with_key_proof(
@@ -1315,7 +1332,11 @@ async fn session_key_report_only_preserves_record_and_fresh_513mib_unreadable_fl
     let script_path_str = script_path.to_string_lossy().into_owned();
     let initial_sha = compute_file_sha256(&script_path).expect("hash script v1");
 
-    let mut probe = SyntheticProbe::new(1000);
+    let uid = script_owner_uid(&script_file);
+    let cgroup = format!(
+        "0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-gnome-kitty-1.scope\n"
+    );
+    let mut probe = SyntheticProbe::new(uid);
     probe.add_proc(
         701,
         Some(1),
@@ -1331,7 +1352,7 @@ async fn session_key_report_only_preserves_record_and_fresh_513mib_unreadable_fl
         Some(1),
         "bash",
         vec!["-bash".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(cgroup.clone()),
         Some("/usr/bin/bash"),
         Some(&tmp),
         Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 791, tpgid: 801 }),
@@ -1341,18 +1362,18 @@ async fn session_key_report_only_preserves_record_and_fresh_513mib_unreadable_fl
         Some(791),
         "nexus",
         vec!["nexus".into(), "admin".into(), "scripts".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(cgroup),
         Some("/usr/local/bin/nexus"),
         Some(&tmp),
         Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 801, tpgid: 801 }),
     );
     let operator_peer = PeerProvenance::UnixSocket {
         pid: Some(801),
-        uid: Some(1000),
+        uid: Some(uid),
     };
     let script_peer = PeerProvenance::UnixSocket {
         pid: Some(701),
-        uid: Some(1000),
+        uid: Some(uid),
     };
 
     let reg = daemon_ipc::handle_request_with_key_proof(
@@ -1533,7 +1554,11 @@ async fn session_key_storage_failure_is_surfaced_and_stale_revision_refused() {
     let script_path_str = script_path.to_string_lossy().into_owned();
     let initial_sha = compute_file_sha256(&script_path).expect("hash script v1");
 
-    let mut probe = SyntheticProbe::new(1000);
+    let uid = script_owner_uid(&script_file);
+    let cgroup = format!(
+        "0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-gnome-kitty-1.scope\n"
+    );
+    let mut probe = SyntheticProbe::new(uid);
     probe.add_proc(
         702,
         Some(1),
@@ -1549,7 +1574,7 @@ async fn session_key_storage_failure_is_surfaced_and_stale_revision_refused() {
         Some(1),
         "bash",
         vec!["-bash".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(cgroup.clone()),
         Some("/usr/bin/bash"),
         Some(&tmp),
         Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 792, tpgid: 802 }),
@@ -1559,18 +1584,18 @@ async fn session_key_storage_failure_is_surfaced_and_stale_revision_refused() {
         Some(792),
         "nexus",
         vec!["nexus".into(), "admin".into(), "scripts".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(cgroup),
         Some("/usr/local/bin/nexus"),
         Some(&tmp),
         Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 802, tpgid: 802 }),
     );
     let operator_peer = PeerProvenance::UnixSocket {
         pid: Some(802),
-        uid: Some(1000),
+        uid: Some(uid),
     };
     let script_peer = PeerProvenance::UnixSocket {
         pid: Some(702),
-        uid: Some(1000),
+        uid: Some(uid),
     };
 
     let reg = daemon_ipc::handle_request_with_key_proof(
