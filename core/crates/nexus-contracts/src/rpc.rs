@@ -147,4 +147,7 @@ pub mod codes {
     /// The caller is authenticated but may not perform this specific write (HTTP 403), e.g. a
     /// non-operator changing an agent's operator-only `metadata.role`.
     pub const FORBIDDEN: i32 = -32015;
+    /// The default recordings folder has not been created yet (fresh install with nothing recorded).
+    /// Distinct from permission errors, symlinks, unreadable directories, or unavailable configured roots.
+    pub const RECORDINGS_NOT_INITIALIZED: i32 = -32016;
 }

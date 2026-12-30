@@ -521,14 +521,32 @@ pub(crate) fn resolve_pact_reader_config(nexus_home: &Path) -> Result<Option<Pac
     if !installed && configured.is_none() && explicit.is_none() {
         return Ok(None);
     }
+    let is_configured = configured.is_some();
     let root = configured.unwrap_or_else(|| nexus_home.join("recordings"));
-    let hooks_root = root.join("hooks");
-    for dir in [&root, &hooks_root] {
-        if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
-            || std::fs::read_dir(dir).is_err()
-        {
-            return Err(recording_error("the recordings folder or its hooks directory is missing or unreadable"));
+    if !is_configured {
+        match std::fs::symlink_metadata(&root) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RpcError {
+                    code: nexus_contracts::codes::RECORDINGS_NOT_INITIALIZED,
+                    message: "PACT history unavailable: no recordings folder yet".into(),
+                    data: Some(serde_json::json!({ "reason": "recordings_not_initialized" })),
+                });
+            }
+            Ok(meta) if meta.is_dir() && std::fs::read_dir(&root).is_ok() => {}
+            _ => {
+                return Err(recording_error("the recordings folder or its hooks directory is missing or unreadable"));
+            }
         }
+    } else if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir())
+        || std::fs::read_dir(&root).is_err()
+    {
+        return Err(recording_error("the recordings folder or its hooks directory is missing or unreadable"));
+    }
+    let hooks_root = root.join("hooks");
+    if !std::fs::symlink_metadata(&hooks_root).is_ok_and(|m| m.is_dir())
+        || std::fs::read_dir(&hooks_root).is_err()
+    {
+        return Err(recording_error("the recordings folder or its hooks directory is missing or unreadable"));
     }
     let binary = match explicit {
         Some(path) => check_executable_binary(&path).then_some(path),
@@ -4539,5 +4557,75 @@ printf '\n'
         assert_eq!(bound_res.status, "unknown");
         assert!(!bound_res.saved);
         assert_eq!(bound_res.reason, "scan_bound_exceeded");
+    }
+
+    #[test]
+    fn resolve_pact_reader_config_distinguishes_absent_default_root_from_errors() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        let plugins_dir = home.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).expect("plugins dir");
+        std::fs::write(
+            plugins_dir.join("registry.json"),
+            serde_json::json!({
+                "schemaVersion": 1,
+                "plugins": {
+                    "pact-recorder": {
+                        "id": "pact-recorder",
+                        "state": "enabled",
+                        "stateDir": plugins_dir.to_string_lossy(),
+                        "installDir": plugins_dir.to_string_lossy(),
+                        "installedAt": 1,
+                        "updatedAt": 1,
+                        "manifest": {
+                            "schemaVersion": 1,
+                            "id": "pact-recorder",
+                            "package": "@egregore/nexus-pact-recorder",
+                            "version": "0.1.0",
+                            "binary": "missing",
+                            "capabilities": ["recording.pact"],
+                            "files": {}
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("registry.json");
+
+        // 1. Fresh default home with no recordings folder yet -> RECORDINGS_NOT_INITIALIZED.
+        let err = resolve_pact_reader_config(home).expect_err("absent default root should error with code");
+        assert_eq!(err.code, nexus_contracts::codes::RECORDINGS_NOT_INITIALIZED);
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d.get("reason")).and_then(|v| v.as_str()),
+            Some("recordings_not_initialized")
+        );
+
+        // 2. Default root exists as a directory but hooks/ is missing -> INTERNAL_ERROR.
+        let default_root = home.join("recordings");
+        std::fs::create_dir_all(&default_root).expect("create recordings dir");
+        let err = resolve_pact_reader_config(home).expect_err("missing hooks dir should stay INTERNAL_ERROR");
+        assert_eq!(err.code, nexus_contracts::codes::INTERNAL_ERROR);
+        std::fs::remove_dir_all(&default_root).expect("remove recordings dir");
+
+        // 3. Default root is a symlink -> INTERNAL_ERROR (even dangling).
+        #[cfg(unix)]
+        {
+            let nonexistent = home.join("does-not-exist");
+            std::os::unix::fs::symlink(&nonexistent, &default_root).expect("symlink");
+            let err = resolve_pact_reader_config(home).expect_err("symlink root should stay INTERNAL_ERROR");
+            assert_eq!(err.code, nexus_contracts::codes::INTERNAL_ERROR);
+            std::fs::remove_file(&default_root).expect("remove symlink");
+        }
+
+        // 4. Configured [recording] root that is missing -> INTERNAL_ERROR.
+        let missing_configured = home.join("custom-drive-missing");
+        std::fs::write(
+            home.join("nexus.toml"),
+            format!("[recording]\nroot = \"{}\"\n", missing_configured.display()),
+        )
+        .expect("nexus.toml");
+        let err = resolve_pact_reader_config(home).expect_err("missing configured root should stay INTERNAL_ERROR");
+        assert_eq!(err.code, nexus_contracts::codes::INTERNAL_ERROR);
     }
 }
