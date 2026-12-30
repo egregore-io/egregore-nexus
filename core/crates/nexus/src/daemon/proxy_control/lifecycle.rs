@@ -1591,9 +1591,9 @@ mod tests {
         );
 
         state.arm_proxy_boot_pending();
-        assert!(state.proxy_lifecycle.is_supervised());
-        state.proxy_lifecycle.set_global_enabled(true, None);
-        assert_eq!(state.proxy_lifecycle.mode(), ProxyMode::Recovering);
+        assert!(state.generic_proxy_lifecycle.is_supervised());
+        state.generic_proxy_lifecycle.set_global_enabled(true, None);
+        assert_eq!(state.generic_proxy_lifecycle.mode(), ProxyMode::Recovering);
 
         let st = state.clone();
         let waiter = tokio::spawn(async move {
@@ -1601,9 +1601,9 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert!(!waiter.is_finished(), "supervised recovering proxy must park launches");
-        state.proxy_lifecycle.mark_healthy();
+        state.generic_proxy_lifecycle.mark_healthy();
         let (settled_slot, settled_mode) = waiter.await.unwrap();
-        assert_eq!(settled_slot, ProxySlot::Legacy);
+        assert_eq!(settled_slot, ProxySlot::Generic);
         assert_eq!(settled_mode, ProxyMode::On);
     }
 
