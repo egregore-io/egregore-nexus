@@ -1981,6 +1981,7 @@ drain_recordings() {
 
 # Inspect the same sources before shutdown and again once writers have stopped.
 backup_inventory() {
+  local copies="$1"
   backup_files=(\
     "nexus.db" "nexus.db-wal" "nexus.db-shm" \
     "transport.db" "transport.db-wal" "transport.db-shm" \
@@ -2051,24 +2052,26 @@ for line in sys.stdin:
         chats += size
 def label(n):
     return f"{n / 1e9:.1f} GB" if n >= 100000000 else f"{n:,} bytes"
+needed *= int(sys.argv[2])
 if needed > free:
     sys.exit(f"ERROR: Backup needs {needed:,} bytes but only {free:,} bytes are available in {sys.argv[1]}.")
 print(count, label(chats))
-' "$RELEASE_DIR")" || return 1
+' "$RELEASE_DIR" "$copies")" || return 1
   read -r chat_count chat_size <<< "$totals"
 }
 
 check_backup_space() {
   local -a backup_files pact_roots
   local chat_count chat_size cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
-  backup_inventory
+  backup_inventory "$1"
 }
 
 backup_pre_switch_state() {
   local -a backup_files pact_roots
   local chat_count chat_size cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
-  backup_inventory || return 1
-  local prefix="${1:-pre-switch-backup}"
+  local prefix="${1:-pre-switch-backup}" copies=2
+  if [[ "$prefix" == pre-recovery-backup ]]; then copies=1; fi
+  backup_inventory "$copies" || return 1
   local stamp
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   local bdir="${RELEASE_DIR}/${prefix}-${stamp}"
@@ -2099,14 +2102,18 @@ backup_pre_switch_state() {
   done
 
 
+  # Check each producer before consuming its NUL-delimited list. Process
+  # substitution would hide a failed scan even after it emitted every file.
+  local listing="$bdir/.backup-list"
   if [[ -e "$cache" || -L "$cache" ]]; then
     [[ -d "$cache" && ! -L "$cache" ]] || return 1
     mkdir -m700 "$bdir/gateway" || return 1
     cp -a -- "$cache" "$bdir/gateway/hotcache" || return 1
+    find "$bdir/gateway/hotcache" -type f -printf '%s\0' > "$listing" || return 1
     while IFS= read -r -d '' fsize; do
       total_bytes=$((total_bytes + fsize))
       copied=$((copied + 1))
-    done < <(find "$bdir/gateway/hotcache" -type f -printf '%s\0')
+    done < "$listing"
     sync -f "$bdir" || return 1
   fi
 
@@ -2124,6 +2131,7 @@ backup_pre_switch_state() {
     else
       sub_label="recording-root"
     fi
+    find "$pbase" -type f -name '*.pact' -print0 > "$listing" || return 1
     while IFS= read -r -d '' pfile; do
       pact_rel="${pfile#${pbase}/}"
       dst_dir="$(dirname -- "${bdir}/${sub_label}/${pact_rel}")"
@@ -2136,11 +2144,12 @@ backup_pre_switch_state() {
       copied=$((copied + 1))
       chat_done=$((chat_done + 1))
       echo "  Chat files copied: $chat_done/$chat_count"
-    done < <(find "${pbase}" -type f -name '*.pact' -print0 2>/dev/null)
+    done < "$listing"
   done
 
+  find "$NEXUS_HOME_DIR" -maxdepth 1 -type f -name '*.pact' -print0 > "$listing" || return 1
   while IFS= read -r -d '' pfile; do
-    pact_rel="$(basename -- "${pfile}")"
+    pact_rel="${pfile##*/}"
     cp -p -- "${pfile}" "${bdir}/${pact_rel}" || return $?
     chmod 600 "${bdir}/${pact_rel}" || return $?
     fsize="$(stat -c '%s' -- "${bdir}/${pact_rel}" 2>/dev/null || echo 0)"
@@ -2148,7 +2157,13 @@ backup_pre_switch_state() {
     copied=$((copied + 1))
     chat_done=$((chat_done + 1))
     echo "  Chat files copied: $chat_done/$chat_count"
-  done < <(find "${NEXUS_HOME_DIR}" -maxdepth 1 -type f -name '*.pact' -print0 2>/dev/null)
+  done < "$listing"
+  rm -- "$listing" || return 1
+
+  if (( chat_done != chat_count )); then
+    echo "ERROR: Copied $chat_done chat files, expected $chat_count. Backup incomplete." >&2
+    return 1
+  fi
 
   if (( chat_done )); then
     echo "Chat backup copied in $((SECONDS - chat_start))s. Writing checksums..."
@@ -2916,7 +2931,7 @@ PY
   if [[ "$phase" == SWAPPING && "$actual" == "$target" && ! -L "$NEXUS_HOME_DIR/plugins" &&
         ( -d "${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}" ||
           -e "$JOURNAL_FILE.recording" || -L "$JOURNAL_FILE.recording" ) ]]; then
-    check_backup_space || return 1
+    check_backup_space 1 || return 1
   fi
   stop_services_and_confirm_stopped 0 interrupted_journal_stop || return 1
   [[ -d "$previous/runtime" && ( "$actual" == "$previous" || "$actual" == "$target" ) ]] || {
@@ -3078,7 +3093,9 @@ switch_release() {
     chmod 600 "$target/rollback-baseline"
   fi
 
-  check_backup_space || exit 1
+  # In either direction a failed start can produce new chats. Keep room
+  # for a fresh snapshot before recovery switches the runtime back.
+  check_backup_space 2 || exit 1
   local active sub pid digest
   IFS=$'\t' read -r active sub pid < <(read_service_state nexus-mcp-hub.service)
   case "$active" in
