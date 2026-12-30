@@ -1235,7 +1235,12 @@ pub async fn revoke_agent_tokens_required(
 }
 
 /// Synchronize an agent's tier and revoked keys to the live MCP Hub, failing closed if a running
-/// hub cannot be reached or rejects the update. Returns `Ok(())` when no hub discovery file exists.
+/// hub cannot be reached or rejects the update.
+///
+/// Returns `Ok(true)` when a live Hub confirmed the sync (including `grantsReset: true` when
+/// `revoke_excess_grants` is set), or `Ok(false)` when no `mcp.hub` plugin is enabled so callers
+/// never clear durable pending reset markers without Hub confirmation. When an `mcp.hub` plugin IS
+/// enabled and discovery is missing while `revoke_excess_grants` is set, returns `Err(...)`.
 pub async fn sync_agent_auth_required(
     nexus_home: &Path,
     agent_id: &str,
@@ -1243,10 +1248,18 @@ pub async fn sync_agent_auth_required(
     tier_version: u64,
     revoked_key_ids: &[String],
     revoke_excess_grants: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let discovery = match read_and_validate_discovery(nexus_home) {
         Ok(Some(d)) => d,
-        Ok(None) => return Ok(()),
+        Ok(None) => {
+            if revoke_excess_grants && find_enabled_mcp_hub_plugin(nexus_home).is_some() {
+                return Err(
+                    "MCP Hub discovery is missing while mcp.hub plugin is enabled; pending grants reset cannot be confirmed"
+                        .to_string(),
+                );
+            }
+            return Ok(false);
+        }
         Err(err) => return Err(format!("invalid MCP Hub discovery: {err}")),
     };
     let payload = json!({
@@ -1287,7 +1300,7 @@ pub async fn sync_agent_auth_required(
             )
         })?;
     }
-    Ok(())
+    Ok(true)
 }
 
 pub async fn sync_agent_auth_best_effort(

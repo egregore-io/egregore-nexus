@@ -268,56 +268,65 @@ pub(super) async fn handle_query(
                 revoked_key_ids: req.revoked_key_ids,
                 signed_tier: req.signed_tier,
             };
-            let outcome = match SessionBindings::new(&state.store)
+            let mut outcome = match SessionBindings::new(&state.store)
                 .update_auth(&update, &operator_pub, now())
                 .await
             {
                 Ok(outcome) => outcome,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
-            // `SessionBindings::update_auth` keeps `sessions.tier` synchronized in lockstep (single
-            // transaction in unified mode; direction-ordered in split-authority mode).
-            // Persist downgrade reset intent across retries/restarts so ordinary syncs and
-            // upgrades never reset unrelated grants, while a failed downgrade reset is retried
-            // until the Hub confirms `grantsReset: true`.
-            let nexus_home = Path::new(state.nexus_home());
-            let needs_reset = if outcome.tier_downgraded {
-                if let Err(err) = mark_pending_hub_downgrade_reset(nexus_home, &outcome.binding.agent_id) {
-                    return failure(
-                        request_id,
-                        codes::INTERNAL_ERROR,
-                        format!("failed to persist pending hub downgrade reset: {err}"),
-                    );
-                }
-                true
-            } else {
-                has_pending_hub_downgrade_reset(nexus_home, &outcome.binding.agent_id)
-            };
-            let sync_res = crate::daemon::mcp_hub_client::sync_agent_auth_required(
-                nexus_home,
+            // `SessionBindings::update_auth` persists `pending_hub_reset_version` atomically
+            // inside the binding transaction alongside `sessions.tier` (direction-ordered in
+            // split-authority mode). Only clear that marker by exact confirmed version once the
+            // live MCP Hub actually confirms `grantsReset: true`.
+            let pending_reset_version = outcome.binding.pending_hub_reset_version;
+            let needs_reset = pending_reset_version.is_some();
+            let confirmed = match crate::daemon::mcp_hub_client::sync_agent_auth_required(
+                Path::new(state.nexus_home()),
                 &outcome.binding.agent_id,
                 outcome.binding.tier.as_str(),
                 outcome.binding.tier_version.max(0) as u64,
                 &outcome.binding.revoked_key_ids,
                 needs_reset,
             )
-            .await;
-            if let Err(err) = sync_res {
-                return failure(
-                    request_id,
-                    codes::INTERNAL_ERROR,
-                    format!(
-                        "session binding updated, but live MCP Hub auth sync failed: {err}"
-                    ),
-                );
-            }
-            if needs_reset {
-                if let Err(err) = clear_pending_hub_downgrade_reset(nexus_home, &outcome.binding.agent_id) {
+            .await
+            {
+                Ok(confirmed) => confirmed,
+                Err(err) => {
                     return failure(
                         request_id,
                         codes::INTERNAL_ERROR,
-                        format!("hub downgrade reset succeeded, but failed to clear pending marker: {err}"),
+                        format!(
+                            "session binding updated, but live MCP Hub auth sync failed: {err}"
+                        ),
                     );
+                }
+            };
+            if let (true, Some(reset_version)) = (confirmed, pending_reset_version) {
+                match SessionBindings::new(&state.store)
+                    .clear_pending_hub_reset_if_version(&outcome.binding.agent_id, reset_version)
+                    .await
+                {
+                    Ok(true) => outcome.binding.pending_hub_reset_version = None,
+                    Ok(false) => {
+                        // A newer downgrade already replaced pending_hub_reset_version; keep it.
+                        if let Ok(Some(fresh)) = SessionBindings::new(&state.store)
+                            .get(&outcome.binding.agent_id)
+                            .await
+                        {
+                            outcome.binding.pending_hub_reset_version =
+                                fresh.pending_hub_reset_version;
+                        }
+                    }
+                    Err(err) => {
+                        return failure(
+                            request_id,
+                            codes::INTERNAL_ERROR,
+                            format!(
+                                "hub downgrade reset succeeded, but failed to clear pending marker: {err}"
+                            ),
+                        );
+                    }
                 }
             }
             let enriched = enrich_binding_snapshot(state, outcome.binding).await;
@@ -559,83 +568,4 @@ async fn enrich_binding_snapshot(state: &AppState, binding: SessionBindingRow) -
         "presence": presence,
         "lastSeenAt": last_seen_at,
     })
-}
-
-const PENDING_HUB_RESETS_FILE: &str = "pending_hub_downgrade_resets.json";
-
-fn pending_resets_lock() -> &'static std::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
-}
-
-fn read_pending_hub_resets(nexus_home: &Path) -> std::collections::BTreeSet<String> {
-    std::fs::read(nexus_home.join(PENDING_HUB_RESETS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn write_pending_hub_resets(
-    nexus_home: &Path,
-    set: &std::collections::BTreeSet<String>,
-) -> std::io::Result<()> {
-    let path = nexus_home.join(PENDING_HUB_RESETS_FILE);
-    if set.is_empty() {
-        return match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
-        };
-    }
-    let tmp = nexus_home.join(format!("{PENDING_HUB_RESETS_FILE}.tmp.{}", std::process::id()));
-    let bytes = serde_json::to_vec(set)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    std::fs::create_dir_all(nexus_home)?;
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, &path)
-}
-
-fn has_pending_hub_downgrade_reset(nexus_home: &Path, agent_id: &str) -> bool {
-    let _guard = pending_resets_lock().lock().unwrap_or_else(|e| e.into_inner());
-    read_pending_hub_resets(nexus_home).contains(agent_id)
-}
-
-fn mark_pending_hub_downgrade_reset(nexus_home: &Path, agent_id: &str) -> std::io::Result<()> {
-    let _guard = pending_resets_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut set = read_pending_hub_resets(nexus_home);
-    if set.insert(agent_id.to_string()) {
-        write_pending_hub_resets(nexus_home, &set)?;
-    }
-    Ok(())
-}
-
-fn clear_pending_hub_downgrade_reset(nexus_home: &Path, agent_id: &str) -> std::io::Result<()> {
-    let _guard = pending_resets_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut set = read_pending_hub_resets(nexus_home);
-    if set.remove(agent_id) {
-        write_pending_hub_resets(nexus_home, &set)?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod pending_reset_tests {
-    use super::*;
-
-    #[test]
-    fn pending_downgrade_reset_persists_until_cleared() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!has_pending_hub_downgrade_reset(dir.path(), "agt_1"));
-        mark_pending_hub_downgrade_reset(dir.path(), "agt_1").unwrap();
-        assert!(has_pending_hub_downgrade_reset(dir.path(), "agt_1"));
-        assert!(!has_pending_hub_downgrade_reset(dir.path(), "agt_2"));
-        clear_pending_hub_downgrade_reset(dir.path(), "agt_1").unwrap();
-        assert!(!has_pending_hub_downgrade_reset(dir.path(), "agt_1"));
-        assert!(!dir.path().join(PENDING_HUB_RESETS_FILE).exists());
-    }
 }

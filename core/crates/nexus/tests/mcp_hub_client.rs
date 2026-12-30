@@ -295,6 +295,48 @@ async fn sync_agent_auth_required_and_archive_revoke_fail_while_offline_then_rec
 
     let revoked = vec!["key_old_1".to_string(), "key_old_2".to_string()];
 
+    // 0. Hub discovery absent while mcp.hub plugin IS enabled: reset MUST fail closed so pending
+    //    reset markers are never cleared without grantsReset confirmation.
+    let no_hub_dir = short_tmp();
+    assert_eq!(
+        sync_agent_auth_required(no_hub_dir.path(), "agt_r", "agent", 2, &revoked, true)
+            .await
+            .expect("no enabled mcp.hub plugin returns Ok(false), never confirmed"),
+        false
+    );
+    let absent_dir = short_tmp();
+    let absent_state = register_fake_mcp_hub_plugin(absent_dir.path(), "absent-hub-state");
+    assert!(
+        sync_agent_auth_required(absent_dir.path(), "agt_r", "agent", 2, &revoked, true)
+            .await
+            .is_err(),
+        "missing hub.json with enabled mcp.hub plugin must fail closed for pending reset"
+    );
+    let absent_sock = absent_state.join("hub.sock");
+    let absent_srv = spawn_fake_hub_ipc_socket(absent_sock.clone(), move |_method, _params| {
+        Ok(json!({ "ok": true, "grantsReset": true }))
+    })
+    .await;
+    write_private_file_atomic(
+        &absent_state.join("hub.json"),
+        &serde_json::to_string_pretty(&json!({
+            "pid": std::process::id(),
+            "mcpUrl": "http://127.0.0.1:4103/mcp",
+            "ipcSocket": absent_sock.display().to_string(),
+            "brokerMode": "live",
+            "ready": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        sync_agent_auth_required(absent_dir.path(), "agt_r", "agent", 2, &revoked, true)
+            .await
+            .expect("absent hub recovered with grantsReset=true must confirm"),
+        true
+    );
+    absent_srv.abort();
+
     // 1. Hub socket unavailable: both initial sync and identical retry fail closed.
     assert!(sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
         .await
@@ -326,16 +368,22 @@ async fn sync_agent_auth_required_and_archive_revoke_fail_while_offline_then_rec
     );
 
     // 3. Ordinary sync (revokeExcessGrants: false) succeeds even when grantsReset is false.
-    sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, false)
-        .await
-        .expect("ordinary sync without reset must succeed");
+    assert_eq!(
+        sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, false)
+            .await
+            .expect("ordinary sync without reset must succeed"),
+        true
+    );
 
     // 4. Retry after reset succeeds: reconciles authoritative tier, reset, and full revoked set.
     fail_reset.store(false, std::sync::atomic::Ordering::Relaxed);
     seen.lock().unwrap().clear();
-    sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
-        .await
-        .expect("retry after hub recovery must succeed");
+    assert_eq!(
+        sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
+            .await
+            .expect("retry after hub recovery must succeed"),
+        true
+    );
     revoke_agent_tokens_required(dir.path(), "agt_r")
         .await
         .expect("archive revoke after hub recovery must succeed");

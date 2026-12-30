@@ -185,6 +185,8 @@ pub struct SessionBindingRow {
     pub tier_signature: Option<String>,
     pub scopes: Vec<String>,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_hub_reset_version: Option<i64>,
 }
 
 impl SessionBindingRow {
@@ -394,7 +396,8 @@ impl<'a> SessionBindings<'a> {
             .query(
                 "SELECT agent_id, active_session_id, status, key_id, public_key, \
                         revoked_key_ids_json, tier, tier_version, tier_updated_at, \
-                        tier_signed_by, tier_signature, scopes_json, updated_at \
+                        tier_signed_by, tier_signature, scopes_json, updated_at, \
+                        pending_hub_reset_version \
                  FROM session_bindings WHERE agent_id = ?1",
                 params![agent_id],
             )
@@ -417,7 +420,8 @@ impl<'a> SessionBindings<'a> {
             .query(
                 "SELECT agent_id, active_session_id, status, key_id, public_key, \
                         revoked_key_ids_json, tier, tier_version, tier_updated_at, \
-                        tier_signed_by, tier_signature, scopes_json, updated_at \
+                        tier_signed_by, tier_signature, scopes_json, updated_at, \
+                        pending_hub_reset_version \
                  FROM session_bindings WHERE active_session_id = ?1 LIMIT 1",
                 params![session_id],
             )
@@ -437,7 +441,8 @@ impl<'a> SessionBindings<'a> {
             .query(
                 "SELECT agent_id, active_session_id, status, key_id, public_key, \
                         revoked_key_ids_json, tier, tier_version, tier_updated_at, \
-                        tier_signed_by, tier_signature, scopes_json, updated_at \
+                        tier_signed_by, tier_signature, scopes_json, updated_at, \
+                        pending_hub_reset_version \
                  FROM session_bindings ORDER BY agent_id",
                 (),
             )
@@ -742,7 +747,7 @@ impl<'a> SessionBindings<'a> {
             .store
             .begin_identity_write_txn("session_binding_update_auth")
             .await?;
-        let result: Result<UpdateAuthOutcome, NexusError> = async {
+        let result: Result<(UpdateAuthOutcome, Option<&'static str>), NexusError> = async {
             let existing = query_binding_tx(&tx, &agent_id).await?;
             let previous_tier = existing.as_ref().map(|r| r.tier);
 
@@ -809,11 +814,20 @@ impl<'a> SessionBindings<'a> {
             let scopes_json =
                 serde_json::to_string(&scopes).map_err(|e| NexusError::Store(e.to_string()))?;
 
+            let tier_downgraded = previous_tier.is_some_and(|prev| verified_level < prev);
+            let next_pending_hub_reset_version = if tier_downgraded {
+                Some(req.signed_tier.version)
+            } else {
+                existing.as_ref().and_then(|r| r.pending_hub_reset_version)
+            };
+            let must_restrict_first = tier_downgraded || !newly_revoked_keys.is_empty();
+
             tx.execute(
                 "INSERT INTO session_bindings \
                    (agent_id, active_session_id, status, key_id, public_key, revoked_key_ids_json, \
-                    tier, tier_version, tier_updated_at, tier_signed_by, tier_signature, scopes_json, updated_at) \
-                 VALUES (?1, NULL, 'offline', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                    tier, tier_version, tier_updated_at, tier_signed_by, tier_signature, scopes_json, \
+                    updated_at, pending_hub_reset_version) \
+                 VALUES (?1, NULL, 'offline', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
                  ON CONFLICT(agent_id) DO UPDATE SET \
                    key_id = excluded.key_id, \
                    public_key = excluded.public_key, \
@@ -824,7 +838,8 @@ impl<'a> SessionBindings<'a> {
                    tier_signed_by = excluded.tier_signed_by, \
                    tier_signature = excluded.tier_signature, \
                    scopes_json = excluded.scopes_json, \
-                   updated_at = excluded.updated_at",
+                   updated_at = excluded.updated_at, \
+                   pending_hub_reset_version = excluded.pending_hub_reset_version",
                 params![
                     agent_id.clone(),
                     effective_key_id,
@@ -837,6 +852,7 @@ impl<'a> SessionBindings<'a> {
                     req.signed_tier.signature.trim(),
                     scopes_json,
                     now_ms,
+                    next_pending_hub_reset_version,
                 ],
             )
             .await?;
@@ -844,8 +860,6 @@ impl<'a> SessionBindings<'a> {
             let binding = query_binding_tx(&tx, &agent_id)
                 .await?
                 .ok_or_else(|| NexusError::Store("session_binding vanished after update_auth".into()))?;
-            let tier_downgraded = previous_tier.is_some_and(|prev| verified_level < prev);
-            let must_restrict_first = tier_downgraded || !newly_revoked_keys.is_empty();
             let effective_tier = match binding.effective_tier() {
                 Tier::Admin => "admin",
                 Tier::System => "system",
@@ -855,7 +869,7 @@ impl<'a> SessionBindings<'a> {
             // Split-authority mode: order by direction so a failed commit never grants an
             // unapproved rank — downgrades/revocations update `sessions` before commit, while
             // upgrades commit `session_bindings` first and update `sessions` after.
-            let deferred_split_session_tier = if self.store.identity_authority.is_none() {
+            let deferred_split_session_tier = if !self.store.has_split_authority() {
                 tx.execute(
                     "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
                     params![effective_tier, agent_id.clone()],
@@ -917,6 +931,27 @@ impl<'a> SessionBindings<'a> {
             },
         }
     }
+    /// Clear `pending_hub_reset_version` only if it still equals `confirmed_version`, ensuring a
+    /// slower confirmation for an older downgrade can never wipe out a newer downgrade's marker.
+    /// Returns `true` if a row was cleared.
+    pub async fn clear_pending_hub_reset_if_version(
+        &self,
+        agent_id: &str,
+        confirmed_version: i64,
+    ) -> Result<bool, NexusError> {
+        let agent_id = validate_binding_agent_id(agent_id)?;
+        let changed = self
+            .store
+            .execute_identity_parameterized_write(
+                "session_binding_clear_pending_hub_reset",
+                "UPDATE session_bindings \
+                 SET pending_hub_reset_version = NULL \
+                 WHERE agent_id = ?1 AND pending_hub_reset_version = ?2",
+                params![agent_id, confirmed_version],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
 }
 
 async fn query_binding_tx(
@@ -927,7 +962,8 @@ async fn query_binding_tx(
         .query(
             "SELECT agent_id, active_session_id, status, key_id, public_key, \
                     revoked_key_ids_json, tier, tier_version, tier_updated_at, \
-                    tier_signed_by, tier_signature, scopes_json, updated_at \
+                    tier_signed_by, tier_signature, scopes_json, updated_at, \
+                    pending_hub_reset_version \
              FROM session_bindings WHERE agent_id = ?1",
             params![agent_id],
         )
@@ -956,6 +992,7 @@ fn row_to_binding(row: &libsql::Row) -> Result<SessionBindingRow, NexusError> {
     let scopes: Vec<String> = serde_json::from_str(&scopes_raw)
         .map_err(|e| NexusError::Store(format!("corrupt session_bindings.scopes_json: {e}")))?;
     let updated_at = get_opt_int(row, 12)?.unwrap_or(0);
+    let pending_hub_reset_version = get_opt_int(row, 13)?;
     Ok(SessionBindingRow {
         agent_id,
         active_session_id,
@@ -970,6 +1007,7 @@ fn row_to_binding(row: &libsql::Row) -> Result<SessionBindingRow, NexusError> {
         tier_signature,
         scopes,
         updated_at,
+        pending_hub_reset_version,
     })
 }
 
@@ -1213,5 +1251,101 @@ mod tests {
             tier, "agent",
             "live session must not gain admin tier when binding commit fails"
         );
+    }
+
+    #[tokio::test]
+    async fn pending_hub_reset_commits_atomically_survives_restart_and_clears_by_version() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "nexus-sb-reset-{}-{unique}.db",
+            std::process::id()
+        ));
+        let db_str = db_path.to_str().unwrap();
+        let (op_sk, op_pk) = test_operator_key(31);
+        let (_, agent_pk) = test_operator_key(32);
+        let agent_id = "agt_reset_replay";
+
+        // 1. First boot: privileged v1 -> downgrade to agent v2 records pending_hub_reset_version=2
+        //    atomically inside the same transaction.
+        let first_downgrade_request = {
+            let store = Store::open(db_str).await.unwrap();
+            store.migrate().await.unwrap();
+            let repo = SessionBindings::new(&store);
+            let initial_privileged = UpdateSessionBindingAuth {
+                agent_id: agent_id.into(),
+                key_id: Some("key_1".into()),
+                public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+                revoked_key_ids: vec![],
+                signed_tier: sign_tier(&op_sk, agent_id, "privileged", 1, "2026-12-14T10:00:00Z"),
+            };
+            let out1 = repo.update_auth(&initial_privileged, &op_pk, 1001).await.unwrap();
+            assert_eq!(out1.binding.pending_hub_reset_version, None);
+
+            let downgrade_to_agent = UpdateSessionBindingAuth {
+                agent_id: agent_id.into(),
+                key_id: Some("key_1".into()),
+                public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+                revoked_key_ids: vec![],
+                signed_tier: sign_tier(&op_sk, agent_id, "agent", 2, "2026-12-14T10:01:00Z"),
+            };
+            let out2 = repo.update_auth(&downgrade_to_agent, &op_pk, 1002).await.unwrap();
+            assert!(out2.tier_downgraded);
+            assert_eq!(out2.binding.pending_hub_reset_version, Some(2));
+            downgrade_to_agent
+        };
+
+        // 2. Simulated daemon restart: reopen Store from disk. Marker is still present, survives
+        //    an idempotent retry of v2, AND survives a subsequent upgrade to v3.
+        let store = Store::open(db_str).await.unwrap();
+        store.migrate().await.unwrap();
+        let repo = SessionBindings::new(&store);
+        let reloaded = repo.get(agent_id).await.unwrap().unwrap();
+        assert_eq!(reloaded.pending_hub_reset_version, Some(2));
+
+        let replay = repo.update_auth(&first_downgrade_request, &op_pk, 1003).await.unwrap();
+        assert!(!replay.tier_downgraded);
+        assert_eq!(replay.binding.pending_hub_reset_version, Some(2));
+
+        let subsequent_upgrade_request = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "privileged", 3, "2026-12-14T10:02:00Z"),
+        };
+        let out3 = repo.update_auth(&subsequent_upgrade_request, &op_pk, 1004).await.unwrap();
+        assert!(!out3.tier_downgraded);
+        assert_eq!(out3.binding.pending_hub_reset_version, Some(2));
+
+        // 3. A second downgrade (v4) supersedes pending_hub_reset_version=2 -> 4. A late
+        //    confirmation for v2 MUST NOT clear v4.
+        let second_downgrade_request = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "restricted", 4, "2026-12-14T10:03:00Z"),
+        };
+        let out4 = repo.update_auth(&second_downgrade_request, &op_pk, 1005).await.unwrap();
+        assert_eq!(out4.binding.pending_hub_reset_version, Some(4));
+
+        assert!(!repo.clear_pending_hub_reset_if_version(agent_id, 2).await.unwrap());
+        assert_eq!(
+            repo.get(agent_id).await.unwrap().unwrap().pending_hub_reset_version,
+            Some(4)
+        );
+
+        assert!(repo.clear_pending_hub_reset_if_version(agent_id, 4).await.unwrap());
+        assert_eq!(
+            repo.get(agent_id).await.unwrap().unwrap().pending_hub_reset_version,
+            None
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{db_str}-wal"));
+        let _ = std::fs::remove_file(format!("{db_str}-shm"));
     }
 }
