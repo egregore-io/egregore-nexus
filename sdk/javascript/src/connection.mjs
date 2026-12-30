@@ -19,8 +19,8 @@ export class Nexus {
       ? endpoint.capabilities.filter(value => typeof value === 'string') : []);
     const commands = commandSocket(endpoint, timeoutMs, decode);
     const { daemonBootId, token } = endpoint;
-    const identity = ({ version, daemonBootId, nodeId, path, token, capabilities }) =>
-      JSON.stringify([version, daemonBootId, nodeId, path, token, capabilities]);
+    const identity = ({ version, daemonBootId, nodeId, path, token, capabilities, commandEvents }) =>
+      JSON.stringify([version, daemonBootId, nodeId, path, token, capabilities, commandEvents]);
     const selected = identity(endpoint);
     let keyPair, registration, attestation;
     async function register() {
@@ -46,13 +46,13 @@ export class Nexus {
     async function write(bytes, options) {
       for await (const reply of exchange(bytes, options)) return reply;
     }
-    async function* exchange(bytes, { signal, current, authorize } = {}) {
+    async function* exchange(bytes, { signal, current, authorize, operator: optionsOperator } = {}) {
       let sent = false;
       const active = () => !signal?.aborted && (!current || current()) && identity(readEndpoint(home)) === selected;
       try {
         if (signal?.aborted || bytes.length > MAX_IPC_FRAME_BYTES) throw new Error();
         const unsigned = decode(bytes), command = unsigned.method === 'live.command';
-        const persistent = command || unsigned.method === 'local.operator.proof.register';
+        const persistent = endpoint.commandEvents === true && (command || unsigned.method === 'local.operator.proof.register');
         const permitted = () => (!authorize && !command) || authorize?.(unsigned, capabilities) === true;
         if ((current && !current()) || !permitted()) throw new Error();
         if (command && (!attestation || attestation.expiresAtMs <= Date.now() + 5000)) {
@@ -60,7 +60,18 @@ export class Nexus {
         }
         const call = command ? signed(unsigned) : unsigned;
         const requestId = randomUUID();
-        const payload = Buffer.from(JSON.stringify({ version: 1, token, requestId, call, persistent }));
+        const envelope = { version: 1, token, requestId, call };
+        if (persistent) envelope.persistent = true;
+        if (optionsOperator) {
+          if (command || !authorize || unsigned.mode !== 'query') throw new Error();
+          const status = decode(await write(Buffer.from(JSON.stringify({
+            mode: 'query', method: 'local.operator.session.status', params: {},
+          })), { current, signal }));
+          if (status.enforceOperatorLoginProof !== false) throw fault('refused', 'Operator proof required');
+          envelope.caller = { name: 'lens', project: 'default', sessionId: 'local-operator',
+            kind: 'human', locality: 'local', tier: 'admin' };
+        }
+        const payload = Buffer.from(JSON.stringify(envelope));
         const beforeWrite = () => {
           if (!active() || !permitted()) throw new Error();
           sent = true;

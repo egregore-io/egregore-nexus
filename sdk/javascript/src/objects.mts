@@ -1,0 +1,80 @@
+import { NexusObject, type Answer, type ObjectBinding } from '../src/object.mjs';
+export { NexusObject, type Answer, type Completion, type ObjectBinding } from '../src/object.mjs';
+
+type Data = Record<string, unknown>;
+const record = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
+const exact = (v: unknown, ...keys: string[]): v is Data =>
+  record(v) && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
+const text = (v: unknown): v is string => typeof v === 'string' && !!v.trim() && v.length <= 1024;
+const receipt = (value: unknown) => {
+  if (!record(value)) throw new TypeError('Missing command receipt');
+  return value;
+};
+
+export class Thread extends NexusObject {
+  static readonly renameCapability = 'thread.rename.guarded.v1';
+  static readonly renameMethod = 'thread.rename';
+  readonly name: string;
+  constructor(binding: ObjectBinding, snapshot: { threadId: string; name: string }) {
+    super(binding, snapshot.threadId);
+    this.name = snapshot.name;
+    Object.freeze(this);
+  }
+  rename(newName: string): Promise<Answer<void>> {
+    return this.call(Thread.renameMethod, { expectedThreadId: this.id, name: this.name, newName }, value => {
+      if (value !== null) throw new TypeError('Unexpected rename result');
+    }, { capability: Thread.renameCapability });
+  }
+}
+
+export type AgentSnapshot = Data & { agentId: string; name: string; sessionId?: string | null };
+export class Agent extends NexusObject {
+  static readonly roster = 'agents.roster';
+  static readonly prompt = 'chat.prompt';
+  static readonly stopMethod = 'agent.stop';
+  readonly sessionId: string | null;
+  readonly name: string;
+  constructor(binding: ObjectBinding, snapshot: AgentSnapshot) {
+    super(binding, snapshot.agentId);
+    this.sessionId = snapshot.sessionId ?? null;
+    this.name = snapshot.name;
+    Object.freeze(this);
+  }
+  static list(binding: ObjectBinding): Promise<Answer<Data & { agents: AgentSnapshot[] }>> {
+    const collection = new Agent(binding, { agentId: binding.daemonBootId, name: '' });
+    return collection.call(Agent.roster, {}, value => {
+      if (!record(value) || value.daemonBootId !== binding.daemonBootId || !Array.isArray(value.agents) ||
+          !value.agents.every(row => record(row) && text(row.agentId) && typeof row.name === 'string' &&
+            (row.sessionId == null || text(row.sessionId)))) throw new TypeError('Invalid roster');
+      return { ...value, agents: value.agents };
+    }, { query: true });
+  }
+  send(message: string, clientMessageId: string = crypto.randomUUID()): Promise<Answer<Data>> {
+    return this.call(Agent.prompt, { name: this.name, agentId: this.id, expectedSessionId: this.sessionId,
+      text: message, clientMessageId }, receipt, { callId: clientMessageId });
+  }
+  stop(callId: string = crypto.randomUUID()): Promise<Answer<unknown>> {
+    return this.call(Agent.stopMethod, { agentId: this.id, sessionId: this.sessionId }, value => value, { callId });
+  }
+}
+
+type Scope = { capabilities: readonly string[]; lookup(kind: string, id: string): Data | undefined };
+export function permits(call: unknown, scope: Scope): boolean {
+  if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
+  const target = call.params;
+  if (call.method === Agent.roster) return exact(target);
+  if (call.method !== 'live.command' || !exact(target, 'callId', 'method', 'params') || !text(target.callId)) return false;
+  const p = target.params;
+  if (target.method === Thread.renameMethod) {
+    if (!exact(p, 'expectedThreadId', 'name', 'newName') || !text(p.expectedThreadId) || !text(p.name) || !text(p.newName)) return false;
+    const row = scope.lookup('Thread', p.expectedThreadId);
+    return row?.threadId === p.expectedThreadId && row.name === p.name;
+  }
+  if (!record(p) || !text(p.agentId)) return false;
+  const agent = scope.lookup('Agent', p.agentId);
+  if (agent?.agentId !== p.agentId || !text(agent.sessionId)) return false;
+  if (target.method === Agent.stopMethod) return exact(p, 'agentId', 'sessionId') && agent.sessionId === p.sessionId;
+  return target.method === Agent.prompt && exact(p, 'agentId', 'name', 'expectedSessionId', 'text', 'clientMessageId') &&
+    agent.name === p.name && agent.sessionId === p.expectedSessionId && target.callId === p.clientMessageId &&
+    typeof p.text === 'string' && !!p.text.trim();
+}

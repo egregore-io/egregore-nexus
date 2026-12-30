@@ -7,6 +7,9 @@ const notReached = callId => ({ state: 'not_reached', callId });
 /** A snapshot never follows a name to a replacement, or a connection to another boot.
  * The binding stays private even when an object is handed to untrusted UI code. */
 export class NexusObject {
+  call(wire, params, decode, options = {}) {
+    return invoke(this, { wire, decode, ...options }, params);
+  }
   isCurrent() { const b = bindings.get(this); return !b.signal.aborted && b.current(); }
   constructor(binding, id) {
     if (typeof id !== 'string' || !id.trim()) throw new TypeError('Missing object identity');
@@ -15,21 +18,33 @@ export class NexusObject {
   }
 }
 
-// Only generated methods import this function. It is not exported by the package.
+// Internal to the SDK.
 export async function invoke(object, method, params) {
   const binding = bindings.get(object);
   if (!binding) throw new TypeError('Unbound Nexus object');
   const { transport, capabilities, signal, current } = binding;
-  const callId = crypto.randomUUID();
+  const callId = method.callId ?? crypto.randomUUID();
   if (signal?.aborted || !current()) return notReached(callId);
-  if (!capabilities.has(method.capability)) {
-    return { state: 'refused', callId, reason: 'This Nexus does not support the required operation.' };
-  }
-  if (Object.values(params).some(v => typeof v !== 'string' || !v.trim()))
+  const deferred = !!method.capability && capabilities.has(method.capability);
+  if (!callId.trim() || Object.values(params).some(v => typeof v === 'string' && !v.trim()))
     return { state: 'refused', callId, reason: 'Invalid command input' };
-  const bytes = encoder.encode(JSON.stringify({
-    mode: 'query', method: 'live.command', params: { callId, method: method.wire, params },
-  }));
+  const bytes = encoder.encode(JSON.stringify(method.query
+    ? { mode: 'query', method: method.wire, params }
+    : { mode: 'query', method: 'live.command', params: { callId, method: method.wire, params } }));
+  if (!deferred) {
+    try {
+      const reply = await transport.write(bytes, { signal, current, operator: !!method.query,
+        authorize: (_, advertised) => !method.capability || !advertised.includes(method.capability) });
+      const outcome = JSON.parse(decoder.decode(reply));
+      if (!object.isCurrent() || (!method.query &&
+          (outcome?.callId !== callId || outcome.ok !== true || outcome.status !== 'done'))) return unknown(callId);
+      return { state: 'done', callId, value: method.decode(method.query ? outcome : outcome.result) };
+    } catch (error) {
+      if (error?.state === 'not_reached') return notReached(callId);
+      if (object.isCurrent() && error?.state === 'refused') return { state: 'refused', callId, reason: error.message };
+      return unknown(callId);
+    }
+  }
   const matches = event => event?.callId === callId && event.target === object.id &&
     event.generation === binding.daemonBootId;
   const refused = event => typeof event.error?.message === 'string'

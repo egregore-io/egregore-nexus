@@ -363,8 +363,7 @@ pub(super) async fn handle_live_command(
         );
     }
     let method = req.method.trim().to_string();
-    let object = crate::daemon::routing::Thread::command(&method);
-    if object.is_none() && !ALLOWED_LIVE_COMMAND_METHODS.contains(&method.as_str())
+    if !ALLOWED_LIVE_COMMAND_METHODS.contains(&method.as_str())
         && !crate::daemon::accounts_bridge::is_accounts_live_command_method(&method)
     {
         return failure(
@@ -380,10 +379,10 @@ pub(super) async fn handle_live_command(
         Err(err) => return proof_failure(request_id, err),
     };
 
-    if let Some(entry) = object.filter(|_| req.params.get("expectedThreadId").is_some()) {
-        let fields = entry["fields"].as_object().expect("generated fields");
+    if method == nexus_store::command_kinds::thread::RENAME && req.params.get("expectedThreadId").is_some() {
+        let fields = ["expectedThreadId", "name", "newName"];
         if req.params.as_object().map(|p| p.len()) != Some(fields.len()) ||
-            !fields.keys().all(|k| req.params[k].as_str().is_some_and(|v|
+            !fields.into_iter().all(|k| req.params[k].as_str().is_some_and(|v|
                 !v.trim().is_empty() && v.len() <= 1024 && v.trim() == v)) {
             return failure(request_id, codes::INVALID_PARAMS, "invalid object fields");
         }

@@ -8,7 +8,7 @@ export type Completion<T> =
 export type Answer<T> =
   | { state: 'accepted'; callId: string; completion: Promise<Completion<T>> }
   | { state: 'not_reached'; callId: string }
-  | Exclude<Completion<T>, { state: 'done' }>;
+  | Completion<T>;
 
 export interface ObjectBinding {
   readonly completionTimeoutMs?: number;
@@ -21,6 +21,8 @@ export interface ObjectBinding {
 }
 
 export abstract class NexusObject {
+  protected call<T>(method: string, params: Record<string, unknown>, decode: (value: unknown) => T,
+    options?: { query?: boolean; callId?: string; capability?: string }): Promise<Answer<T>>;
   isCurrent(): boolean;
   protected constructor(binding: ObjectBinding, id: string);
   readonly id: string;

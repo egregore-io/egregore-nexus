@@ -3105,34 +3105,6 @@ async fn route_interrupt(
     ))
 }
 
-use nexus_object as nexus;
-
-pub struct Thread {
-    state: AppState,
-    caller: Caller,
-    id: Option<String>,
-    name: String,
-}
-
-impl Thread {
-    pub(super) fn command(method: &str) -> Option<&'static Value> {
-        Self::commands().iter().find(|entry| entry["wire"] == method)
-    }
-}
-
-#[nexus::object]
-impl Thread {
-    async fn rename(&self, new_name: String) -> Result<(), RpcError> {
-        let req = RenameThreadRequest { name: self.name.clone(), new_name: new_name.clone() };
-        self.state.bus.rename_thread_checked(&self.caller, req, self.id.clone())
-            .await.map_err(|e| contract_to_rpc(&e))?;
-        super::messaging_views::publish_thread_lifecycle_event_with_id(
-            &self.state, "renamed", &new_name, self.id.clone(), Some(&self.name), None,
-        ).await;
-        Ok(())
-    }
-}
-
 /// Inner registry: returns the success `Value` or an `RpcError`. Splitting it keeps the `match`
 /// arms terse (each ends in a serialized success value).
 async fn route_request_inner(
@@ -4393,13 +4365,15 @@ async fn route_request_inner(
             .await;
             Ok(Value::Null)
         }
-        method if Thread::command(method).is_some() => {
-            let caller = require_user_reach(caller)?.clone();
+        "thread.rename" => {
+            let c = require_user_reach(caller)?;
             let id = extract_expected_thread_id(p.as_ref())?;
-            let params = p.as_ref().ok_or_else(|| invalid_params("missing object"))?;
-            let name = params["name"].as_str().ok_or_else(|| invalid_params("missing name"))?;
-            let thread = Thread { state: state.clone(), caller, id, name: name.into() };
-            Box::pin(thread.dispatch(method, params)).await?;
+            let r: RenameThreadRequest = parse(p)?;
+            let (old, new) = (r.name.clone(), r.new_name.clone());
+            state.bus.rename_thread_checked(c, r, id.clone()).await.map_err(|e| contract_to_rpc(&e))?;
+            Box::pin(super::messaging_views::publish_thread_lifecycle_event_with_id(
+                state, "renamed", &new, id, Some(&old), None,
+            )).await;
             Ok(Value::Null)
         }
         "thread.addMember" => {

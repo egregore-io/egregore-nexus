@@ -1391,7 +1391,7 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guarded_rename_survives_restart_before_worker_and_refuses_reused_name() {
-    use nexus::daemon::{command_worker, routing::Thread};
+    use nexus::daemon::command_worker;
     use nexus_contracts::ids::ThreadId;
     use nexus_store::repos::CommandIntents;
 
@@ -1420,13 +1420,9 @@ async fn guarded_rename_survives_restart_before_worker_and_refuses_reused_name()
     let node = std::process::Command::new("node")
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sdk/javascript"))
         .env("NEXUS_HOME", home.path())
-        .env("COMMANDS", serde_json::to_string(Thread::commands()).unwrap())
         .args(["--input-type=module", "-e", r#"
-            import { generateObjects } from './scripts/generate-objects.mjs';
+            import { Thread } from './src/objects.mts';
             import { Nexus } from './src/connection.mjs';
-            const { javascript } = generateObjects(JSON.parse(process.env.COMMANDS));
-            const source = javascript.replace('./object.mjs', new URL('./src/object.mjs', import.meta.url).href);
-            const { Thread } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
             const binding = { ...await Nexus.connect(), observe: () => () => {}, current: () => true,
                 signal: new AbortController().signal };
             const ids = [];

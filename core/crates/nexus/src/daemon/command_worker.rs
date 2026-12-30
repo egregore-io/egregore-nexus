@@ -1518,7 +1518,7 @@ async fn complete_claimed_row_with_fence(
     let publish = |error: Option<&RpcError>| {
         let Some(call_id) = command_id.strip_prefix("object:") else { return };
         let Some(boot) = &row_for_defer.caller_validated_boot_epoch else { return };
-        if !is_local_operator(&row_for_defer) || super::routing::Thread::command(&row_for_defer.kind).is_none() {
+        if !is_local_operator(&row_for_defer) || row_for_defer.kind != command_kinds::thread::RENAME {
             return;
         }
         let Ok(params) = serde_json::from_str::<Value>(&row_for_defer.request_json) else { return };
@@ -2732,7 +2732,7 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::mcp_hub::GLOBAL => Some("mcp_hub.global"),
         command_kinds::mcp_hub::SET_GLOBAL => Some("mcp_hub.set_global"),
         command_kinds::mcp_hub::MIGRATE_AUTHORITY => Some("mcp_hub.migrate_authority"),
-        _ => super::routing::Thread::command(kind)?["wire"].as_str(),
+        _ => None,
     }
 }
 

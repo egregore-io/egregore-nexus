@@ -1,5 +1,6 @@
 export interface TransportOptions {
   authorize?(call: unknown, capabilities: readonly string[]): boolean;
+  readonly operator?: boolean;
   readonly signal?: AbortSignal;
   /** Rechecked synchronously at dispatch and before delivering each reply. */
   current?(): boolean;

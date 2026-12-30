@@ -758,8 +758,7 @@ fn write_daemon_ipc_endpoint(
     let tmp = manifest_path.with_extension(format!("json.tmp-{}", std::process::id()));
     let mut manifest = serde_json::to_value(endpoint).map_err(invalid_data)?;
     manifest["commandEvents"] = Value::Bool(true);
-    manifest["capabilities"] = super::routing::Thread::commands().iter()
-        .map(|entry| entry["capability"].clone()).collect();
+    manifest["capabilities"] = json!(["thread.rename.guarded.v1"]);
     let body = serde_json::to_string_pretty(&manifest).map_err(invalid_data)?;
     std::fs::write(&tmp, format!("{body}\n"))?;
     #[cfg(unix)]
@@ -1111,7 +1110,7 @@ where
                 // Flush before any synchronous command can run ahead of buffered admissions.
                 let object = matches!(&frame.request.call, DaemonIpcCall::Query { method, params }
                     if method == "live.command" && params["params"].get("expectedThreadId").is_some()
-                    && params["method"].as_str().and_then(crate::daemon::routing::Thread::command).is_some());
+                    && params["method"] == nexus_store::command_kinds::thread::RENAME);
                 if index > 1 && (!object || start.elapsed() >= std::time::Duration::from_millis(5)) {
                     carry = Some(frame);
                     break;
