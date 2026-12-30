@@ -10982,9 +10982,13 @@ async fn delayed_empty_repaint_preserves_original(
         writer: writer.clone(),
     }));
     output.send(format!("\x1b[2J\x1b[H────────────────────\r\n{prefix} {original}\r\n────────────────────\r\n\x1b[2;3H").into_bytes()).unwrap();
-    while !terminal.non_dim_contents().contains(original) {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !terminal.non_dim_contents().contains(original) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial draft rendered");
 
     let alive = LivenessProbeInput { alive: true };
     let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
@@ -11012,7 +11016,9 @@ async fn delayed_empty_repaint_preserves_original(
         ..Default::default()
     };
     let delayed_repaint = async {
-        writer.first_clear.notified().await;
+        tokio::time::timeout(Duration::from_secs(10), writer.first_clear.notified())
+            .await
+            .expect("first clear round must run");
         // Longer than the driver waits for an answer to its clearing keys, and well inside the
         // recovery window.
         tokio::time::sleep(Duration::from_millis(800)).await;
@@ -11029,10 +11035,9 @@ async fn delayed_empty_repaint_preserves_original(
             terminal.non_dim_contents().contains(original),
             "mirror must stay stale through the clear attempt"
         );
+        // Do not spin waiting for the mirror to stay empty: `restore_draft` can immediately
+        // consume the empty repaint and restore `original` before this task polls again.
         inner.repaint();
-        while terminal.non_dim_contents().contains(original) {
-            tokio::task::yield_now().await;
-        }
     };
     let (result, ()) = tokio::join!(
         headed_delivery::deliver_headed_prompt(&target, pending, &evidence, timing),
