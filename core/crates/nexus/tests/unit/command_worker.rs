@@ -2547,6 +2547,8 @@ async fn no_other_client_keyless_shape_can_enter_the_gateway_transport_principal
 #[tokio::test]
 async fn daemon_accepted_human_command_survives_only_a_real_boot_change() {
     let state = test_state().await;
+    // Fixture registers the human session directly without minting a session_mints row.
+    state.process_identity_policy.write().unwrap().enforce_session_mint = false;
     DaemonState::new(&state.store)
         .set_boot_epoch("boot_accept", 1)
         .await
@@ -2674,6 +2676,8 @@ async fn split_daemon_restart_executes_the_pre_restart_validated_human_command()
             .await
             .unwrap();
         let state = AppState::wire(Arc::new(daemon.compatibility_store()), &Config::default());
+        // Fixture registers the human session directly without minting a session_mints row.
+        state.process_identity_policy.write().unwrap().enforce_session_mint = false;
         DaemonState::new(&state.store)
             .set_boot_epoch("boot_split_accept", 1)
             .await

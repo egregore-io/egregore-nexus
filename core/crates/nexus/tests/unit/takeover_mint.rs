@@ -94,13 +94,17 @@ async fn takeover_authority_uses_takeover_mint_reason_and_enforced_failure_error
         .expect("takeover mint row persisted");
     assert_eq!(minted.reason, nexus_store::repos::MintReason::Takeover);
 
-    // With `session_mints` unavailable, log-only default still succeeds while enforced mode
-    // returns Err before publication proceeds.
+    // With `session_mints` unavailable, explicit log-only policy still succeeds while enforced
+    // mode returns Err before publication proceeds.
     store
         .identity_conn()
         .execute("DROP TABLE session_mints", ())
         .await
         .unwrap();
+    {
+        let mut pol = state.process_identity_policy.write().unwrap();
+        pol.enforce_session_mint = false;
+    }
     assert!(state
         .ensure_signed_session_mint(
             "s_takeover_fail_open",
@@ -187,12 +191,16 @@ async fn takeover_and_revive_session_mints_takeover_reason() {
     assert_eq!(minted.agent_id, aid);
 
     // With `session_mints` dropped, unhandled fallback delegates directly to
-    // `ensure_signed_session_mint`: log-only default succeeds, enforced mode returns Err.
+    // `ensure_signed_session_mint`: explicit log-only policy succeeds, enforced mode returns Err.
     store
         .identity_conn()
         .execute("DROP TABLE session_mints", ())
         .await
         .unwrap();
+    {
+        let mut pol = state.process_identity_policy.write().unwrap();
+        pol.enforce_session_mint = false;
+    }
     assert!(
         state.takeover_and_revive_session(&sid).await.is_ok(),
         "takeover fallback must follow log-only policy when session_mints is missing"

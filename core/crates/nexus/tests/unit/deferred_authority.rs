@@ -275,6 +275,13 @@ async fn codex_peer(
 
 async fn exercise(backend: Backend, change: Change) {
     let mut fixture = ShutdownModelFixture::new(Arc::new(DiscardClaudeDisplay)).await;
+    // Fixture inserts synthetic caller sessions directly into `sessions` without session mints.
+    fixture
+        .state
+        .process_identity_policy
+        .write()
+        .unwrap()
+        .enforce_session_mint = false;
     let store = fixture.state.store.clone();
     let session = register(&store, SESSION, "agent").await.session;
     Sessions::new(&store)
