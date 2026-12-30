@@ -6,6 +6,7 @@ usage() {
 Usage: scripts/nexus-pack-native-npm --binary PATH --output DIR [--target TARGET]
        [--platform-package] [--recording-worker DIR | --no-recording-worker]
        [--identities-dir DIR] [--mcp-hub-dir DIR] [--proxy-plugin-dir DIR]
+       [--verify-pins-remote]
        [--allow-unpublished-buildbox-paths]
        [--version-output TEXT --expected-sha256 HEX]
 
@@ -38,6 +39,7 @@ ACCOUNTS_BINARY=
 ACCOUNTS_MANIFEST=
 MEMORY_BINARY=
 RECORDER_DIR=
+VERIFY_PINS_REMOTE=0
 ALLOW_UNPUBLISHED_BUILDBOX_PATHS=0
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 "$ROOT/scripts/nexus-version" check >/dev/null
@@ -60,6 +62,7 @@ while [ "$#" -gt 0 ]; do
     --memory-binary) MEMORY_BINARY=${2:?missing value for --memory-binary}; shift 2 ;;
     --recording-worker) RECORDER_DIR=${2:?missing recorder checkout}; shift 2 ;;
     --no-recording-worker) RECORDER_DIR=; shift ;;
+    --verify-pins-remote) VERIFY_PINS_REMOTE=1; shift ;;
     --allow-unpublished-buildbox-paths) ALLOW_UNPUBLISHED_BUILDBOX_PATHS=1; shift ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -256,7 +259,7 @@ if [ "$PLATFORM_PACKAGE" -eq 1 ]; then
     "$OUTPUT" "$EXECUTABLE" "$TARGET" "$VERSION" "$ROOT/scripts/stage-acp.mjs" \
     "$ROOT/scripts/stage-runtime-subsystems.mjs" "$PROXY_DIR" "$IDENTITIES_DIR" \
     "$MCP_HUB_DIR" "$PROXY_PLUGIN_DIR" "$ACCOUNTS_BINARY" \
-    "$ACCOUNTS_MANIFEST" "$MEMORY_BINARY" "$RECORDER_DIR" <<'JS'
+    "$ACCOUNTS_MANIFEST" "$MEMORY_BINARY" "$RECORDER_DIR" "$VERIFY_PINS_REMOTE" <<'JS'
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, chmodSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -265,7 +268,7 @@ import { join, resolve } from "node:path";
 const [
   template, binary, output, executable, target, version, stageAcp,
   stageSubsystems, proxyDir, identitiesDir, mcpHubDir, proxyPluginDir,
-  accountsBinary, accountsManifest, memoryBinary, recorderDir,
+  accountsBinary, accountsManifest, memoryBinary, recorderDir, verifyPinsRemote,
 ] = process.argv.slice(2);
 try {
   const manifest = JSON.parse(readFileSync(join(template, "package.json"), "utf8"));
@@ -309,6 +312,7 @@ try {
   if (accountsManifest) subArgs.push("--accounts-manifest", accountsManifest);
   if (memoryBinary) subArgs.push("--memory-binary", memoryBinary);
   if (recorderDir) subArgs.push("--recording-worker", recorderDir);
+  if (verifyPinsRemote === "1") subArgs.push("--verify-pins-remote");
   execFileSync(process.execPath, subArgs);
   execFileSync(process.execPath, [stageSubsystems, "--dest", resolve(output), "--verify"]);
 

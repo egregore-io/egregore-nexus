@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { recorderSource } from "./recorder-package.mjs";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -34,14 +35,213 @@ Options:
   --recording-worker DIR     Include Python worker from the pinned recorder checkout
   --no-recording-worker      Explicitly skip staging recording-worker sources (default)
   --verify                   Verify an already-staged --dest directory against share/runtime-subsystems.json
+  --check-pins               Validate plugins/official.json commit pins (bundled plugins by default)
+  --verify-pins-remote       Verify each resolved plugin commit exists on GitHub via gh api
+  --require-source-provenance Require clean git checkout or build-receipt.json tying bytes to pin
+  --proxy-receipt PATH       Build receipt JSON tying @egregore/nexus-proxy files to its pinned commit
+  --identities-receipt PATH  Build receipt JSON tying identities plugin files to its pinned commit
+  --mcp-hub-receipt PATH     Build receipt JSON tying mcp-hub plugin files to its pinned commit
+  --accounts-receipt PATH    Build receipt JSON tying nexus-accounts binary to its pinned commit
+  --memory-receipt PATH      Build receipt JSON tying pact-memory-mcp binary to its pinned commit
 `);
+}
+
+export const SAME_AS_BUILD = "same as this build";
+const FULL_SHA_RE = /^[a-f0-9]{40}$/;
+
+function verifyBuildReceipt(pluginName, pin, receiptPath, expectedFiles) {
+  if (!existsSync(receiptPath) || !lstatSync(receiptPath).isFile()) {
+    throw new Error(`build receipt for '${pluginName}' not found: ${receiptPath}`);
+  }
+  const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
+  if (receipt.commit !== pin.commit) {
+    throw new Error(
+      `build receipt commit mismatch for '${pluginName}': receipt has ${receipt.commit}, catalog expects ${pin.commit}`,
+    );
+  }
+  if (typeof receipt.sha256 === "string" && expectedFiles.length === 1) {
+    if (receipt.sha256 !== expectedFiles[0].sha256) {
+      throw new Error(
+        `build receipt digest mismatch for '${pluginName}' (${expectedFiles[0].path}): receipt has ${receipt.sha256}, actual is ${expectedFiles[0].sha256}`,
+      );
+    }
+    return { commit: pin.commit, provenance: "receipt" };
+  }
+  if (!receipt.files || typeof receipt.files !== "object") {
+    throw new Error(`build receipt for '${pluginName}' must contain 'files' or 'sha256'`);
+  }
+  for (const file of expectedFiles) {
+    const key = file.relPath ?? file.path;
+    const expected = receipt.files[key];
+    if (expected !== file.sha256) {
+      throw new Error(
+        `build receipt digest mismatch for '${pluginName}' (${key}): receipt has ${expected ?? "missing"}, actual is ${file.sha256}`,
+      );
+    }
+  }
+  return { commit: pin.commit, provenance: "receipt" };
+}
+
+export function verifyArtifactProvenance({
+  pluginName,
+  pin,
+  sourceDir = null,
+  expectedFiles = [],
+  receiptPath = null,
+  requireProvenance = false,
+}) {
+  const autoReceipt = receiptPath
+    || (sourceDir && existsSync(join(sourceDir, "build-receipt.json"))
+      ? join(sourceDir, "build-receipt.json")
+      : null);
+  if (autoReceipt) {
+    return verifyBuildReceipt(pluginName, pin, autoReceipt, expectedFiles);
+  }
+  if (sourceDir && existsSync(join(sourceDir, ".git"))) {
+    const git = (...args) =>
+      execFileSync("git", ["-C", sourceDir, ...args], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    const head = git("rev-parse", "HEAD");
+    if (head !== pin.commit) {
+      throw new Error(
+        `source checkout commit mismatch for '${pluginName}': checkout is at ${head}, catalog expects ${pin.commit}`,
+      );
+    }
+    if (git("status", "--porcelain", "--untracked-files=all")) {
+      throw new Error(
+        `source checkout for '${pluginName}' at ${head} has uncommitted or untracked changes`,
+      );
+    }
+    const trackedRaw = execFileSync(
+      "git",
+      ["-C", sourceDir, "ls-tree", "-r", "-z", "--name-only", pin.commit],
+      { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const tracked = new Set(trackedRaw.split("\0").filter(Boolean));
+    for (const file of expectedFiles) {
+      const rel = file.relPath ?? file.path;
+      if (!tracked.has(rel)) {
+        throw new Error(
+          `staged file '${rel}' for '${pluginName}' is not tracked at pinned commit ${pin.commit} (ignored generated files require a build-receipt.json)`,
+        );
+      }
+      const blob = execFileSync(
+        "git",
+        ["-C", sourceDir, "show", `${pin.commit}:${rel}`],
+        { maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const expectedSha = createHash("sha256").update(blob).digest("hex");
+      if (expectedSha !== file.sha256) {
+        throw new Error(
+          `staged file '${rel}' for '${pluginName}' does not match pinned commit ${pin.commit}: expected ${expectedSha}, actual ${file.sha256}`,
+        );
+      }
+    }
+    return { commit: pin.commit, provenance: "git" };
+  }
+  if (requireProvenance) {
+    throw new Error(
+      `cannot verify provenance for '${pluginName}' against pinned commit ${pin.commit}: provide a clean git checkout or matching build-receipt.json`,
+    );
+  }
+  return { commit: null, provenance: "unverified" };
+}
+
+function defaultCheckRemoteCommit(repo, commit) {
+  execFileSync("gh", ["api", `repos/${repo}/commits/${commit}`, "--jq", ".sha"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function resolveSelfBuildCommit(repoRoot) {
+  const sha = execFileSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  if (!FULL_SHA_RE.test(sha)) {
+    throw new Error(`failed to resolve current build commit hash from ${repoRoot}`);
+  }
+  return sha;
+}
+
+export function resolveOfficialPluginPin(
+  repoRoot,
+  pluginName,
+  { verifyRemote = false, checkRemoteCommit = defaultCheckRemoteCommit, log = console.error } = {},
+) {
+  const catalogPath = join(repoRoot, "plugins", "official.json");
+  if (!existsSync(catalogPath)) {
+    throw new Error(`missing official plugin catalog: ${catalogPath}`);
+  }
+  const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+  const entry = catalog.find(item => item.name === pluginName);
+  if (!entry) {
+    throw new Error(`official plugin '${pluginName}' is missing from plugins/official.json`);
+  }
+  if (typeof entry.repo !== "string" || !entry.repo.includes("/")) {
+    throw new Error(`official plugin '${pluginName}' has invalid repository: ${entry.repo}`);
+  }
+  let resolvedCommit;
+  if (entry.commit === SAME_AS_BUILD) {
+    if (entry.repo !== "egregore-io/egregore-nexus") {
+      throw new Error(
+        `official plugin '${pluginName}' cannot use '${SAME_AS_BUILD}' for external repo ${entry.repo}`,
+      );
+    }
+    resolvedCommit = resolveSelfBuildCommit(repoRoot);
+    log(`official plugin '${pluginName}': '${SAME_AS_BUILD}' -> ${resolvedCommit}`);
+  } else if (typeof entry.commit === "string" && FULL_SHA_RE.test(entry.commit)) {
+    resolvedCommit = entry.commit;
+  } else {
+    throw new Error(
+      `official plugin '${pluginName}' (${entry.repo}) is missing a pinned 40-char commit in plugins/official.json`,
+    );
+  }
+  if (verifyRemote) {
+    try {
+      checkRemoteCommit(entry.repo, resolvedCommit);
+    } catch (error) {
+      throw new Error(
+        `official plugin '${pluginName}' commit ${resolvedCommit} is not reachable on GitHub (${entry.repo}): ${error.message}`,
+      );
+    }
+  }
+  return { ...entry, commit: resolvedCommit };
+}
+
+export function validateOfficialPluginPins(
+  repoRoot,
+  { names = null, verifyRemote = false, checkRemoteCommit, log } = {},
+) {
+  const catalogPath = join(repoRoot, "plugins", "official.json");
+  const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+  const targetNames = names ?? catalog.map(entry => entry.name);
+  const resolved = {};
+  for (const name of targetNames) {
+    resolved[name] = resolveOfficialPluginPin(repoRoot, name, {
+      verifyRemote,
+      checkRemoteCommit,
+      log,
+    });
+  }
+  return resolved;
 }
 
 function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
-function copyTreeNoSymlinks(src, dest, { excludeNames = new Set(["__pycache__", ".git", "node_modules", ".DS_Store"]) } = {}) {
+function copyTreeNoSymlinks(
+  src,
+  dest,
+  {
+    excludeNames = new Set(["__pycache__", ".git", "node_modules", ".DS_Store"]),
+    skipRootNames = new Set(),
+  } = {},
+) {
   const stat = lstatSync(src);
   if (stat.isSymbolicLink()) {
     throw new Error(`refusing symlink while staging runtime subsystem: ${src}`);
@@ -49,7 +249,12 @@ function copyTreeNoSymlinks(src, dest, { excludeNames = new Set(["__pycache__", 
   if (stat.isDirectory()) {
     mkdirSync(dest, { recursive: true });
     for (const entry of readdirSync(src).sort()) {
-      if (excludeNames.has(entry) || entry.endsWith(".pyc") || entry.endsWith(".pyo")) {
+      if (
+        excludeNames.has(entry)
+        || skipRootNames.has(entry)
+        || entry.endsWith(".pyc")
+        || entry.endsWith(".pyo")
+      ) {
         continue;
       }
       copyTreeNoSymlinks(join(src, entry), join(dest, entry), { excludeNames });
@@ -111,7 +316,7 @@ function stageBundledPluginDir({ root, pluginName, srcDir, siblingBinName, isWin
   }
   const pluginDest = join(root, "plugins", pluginName);
   rmSync(pluginDest, { recursive: true, force: true });
-  copyTreeNoSymlinks(resolvedSrc, pluginDest);
+  copyTreeNoSymlinks(resolvedSrc, pluginDest, { skipRootNames: new Set(["build-receipt.json"]) });
 
   // Verify every declared manifest file exists and matches its pinned SHA-256, and ensure executable bit on bin/*.
   if (manifest.files && typeof manifest.files === "object") {
@@ -169,6 +374,14 @@ export function stageRuntimeSubsystems({
   memoryBinary,
   recorderDir,
   repoRoot = REPO_ROOT,
+  verifyPinsRemote = false,
+  requireProvenance = verifyPinsRemote,
+  proxyReceipt,
+  identitiesReceipt,
+  mcpHubReceipt,
+  accountsReceipt,
+  memoryReceipt,
+  checkRemoteCommit,
 }) {
   if (!dest) throw new Error("--dest is required");
   const isWin = target.startsWith("win32-");
@@ -178,6 +391,14 @@ export function stageRuntimeSubsystems({
   mkdirSync(join(root, "plugins"), { recursive: true });
   mkdirSync(join(root, "share"), { recursive: true });
 
+  const pinOpts = { verifyRemote: verifyPinsRemote, checkRemoteCommit };
+  const resolvedPin = name => resolveOfficialPluginPin(repoRoot, name, pinOpts);
+  const relFiles = (files, prefix) =>
+    files.map(f => ({
+      ...f,
+      relPath: f.path.startsWith(prefix) ? f.path.slice(prefix.length) : f.path,
+    }));
+
   const subsystems = {};
 
   // 1. @egregore/nexus-proxy (pure Node ESM)
@@ -186,6 +407,7 @@ export function stageRuntimeSubsystems({
     : (proxyPluginDir && isValidProxyDir(resolve(proxyPluginDir))
       ? resolve(proxyPluginDir)
       : (isValidProxyDir(resolve(repoRoot, "..", "nexus-proxy")) ? resolve(repoRoot, "..", "nexus-proxy") : null));
+  const proxyPin = (resolvedProxyDir || proxyPluginDir) ? resolvedPin("proxy") : null;
   if (resolvedProxyDir) {
     if (!isValidProxyDir(resolvedProxyDir)) {
       throw new Error(`invalid @egregore/nexus-proxy package directory: ${resolvedProxyDir}`);
@@ -200,45 +422,102 @@ export function stageRuntimeSubsystems({
       }
     }
     const proxyPkg = JSON.parse(readFileSync(join(proxyDest, "package.json"), "utf8"));
+    const proxyFiles = collectFileDigests(proxyDest, root);
+    const prov = verifyArtifactProvenance({
+      pluginName: "proxy",
+      pin: proxyPin,
+      sourceDir: resolvedProxyDir,
+      expectedFiles: relFiles(proxyFiles, "share/nexus-proxy/"),
+      receiptPath: proxyReceipt ? resolve(proxyReceipt) : null,
+      requireProvenance,
+    });
     subsystems.proxy = {
       name: proxyPkg.name,
       version: proxyPkg.version,
+      catalogCommit: proxyPin.commit,
+      commit: prov.commit,
+      provenance: prov.provenance,
       path: "share/nexus-proxy",
-      files: collectFileDigests(proxyDest, root),
+      files: proxyFiles,
     };
   }
 
   // 1b. Bundled core plugins in plugins/{identities,mcp-hub,proxy} (auto-registered on fresh homes)
   if (identitiesDir) {
-    subsystems.identitiesPlugin = stageBundledPluginDir({
+    const identitiesPin = resolvedPin("identities");
+    const staged = stageBundledPluginDir({
       root,
       pluginName: "identities",
       srcDir: identitiesDir,
       siblingBinName: `nexus-identities${exeSuffix}`,
       isWin,
     });
+    const prov = verifyArtifactProvenance({
+      pluginName: "identities",
+      pin: identitiesPin,
+      sourceDir: resolve(identitiesDir),
+      expectedFiles: relFiles(staged.files, "plugins/identities/"),
+      receiptPath: identitiesReceipt ? resolve(identitiesReceipt) : null,
+      requireProvenance,
+    });
+    subsystems.identitiesPlugin = {
+      catalogCommit: identitiesPin.commit,
+      commit: prov.commit,
+      provenance: prov.provenance,
+      ...staged,
+    };
   }
   if (mcpHubDir) {
-    subsystems.mcpHubPlugin = stageBundledPluginDir({
+    const mcpHubPin = resolvedPin("mcp-hub");
+    const staged = stageBundledPluginDir({
       root,
       pluginName: "mcp-hub",
       srcDir: mcpHubDir,
       siblingBinName: `nexus-mcp-hub${exeSuffix}`,
       isWin,
     });
+    const prov = verifyArtifactProvenance({
+      pluginName: "mcp-hub",
+      pin: mcpHubPin,
+      sourceDir: resolve(mcpHubDir),
+      expectedFiles: relFiles(staged.files, "plugins/mcp-hub/"),
+      receiptPath: mcpHubReceipt ? resolve(mcpHubReceipt) : null,
+      requireProvenance,
+    });
+    subsystems.mcpHubPlugin = {
+      catalogCommit: mcpHubPin.commit,
+      commit: prov.commit,
+      provenance: prov.provenance,
+      ...staged,
+    };
   }
   if (proxyPluginDir) {
-    subsystems.proxyPlugin = stageBundledPluginDir({
+    const staged = stageBundledPluginDir({
       root,
       pluginName: "proxy",
       srcDir: proxyPluginDir,
       siblingBinName: null,
       isWin,
     });
+    const prov = verifyArtifactProvenance({
+      pluginName: "proxy",
+      pin: proxyPin,
+      sourceDir: resolve(proxyPluginDir),
+      expectedFiles: relFiles(staged.files, "plugins/proxy/"),
+      receiptPath: proxyReceipt ? resolve(proxyReceipt) : null,
+      requireProvenance,
+    });
+    subsystems.proxyPlugin = {
+      catalogCommit: proxyPin.commit,
+      commit: prov.commit,
+      provenance: prov.provenance,
+      ...staged,
+    };
   }
 
   // 2. nexus-accounts plugin (binary + manifest template)
   if (accountsBinary) {
+    const accountsPin = resolvedPin("accounts");
     const srcBin = resolve(accountsBinary);
     if (!existsSync(srcBin) || !lstatSync(srcBin).isFile()) {
       throw new Error(`--accounts-binary is not a regular file: ${srcBin}`);
@@ -257,18 +536,34 @@ export function stageRuntimeSubsystems({
       throw new Error(`nexus-accounts manifest template not found: ${manifestSrc}`);
     }
     copyFileSync(manifestSrc, join(accountsShareDir, "nexus-plugin.json.template"));
+    const binEntry = { path: destBinRel, sha256: sha256File(destBin), bytes: lstatSync(destBin).size };
+    const accountsFiles = [
+      binEntry,
+      ...collectFileDigests(accountsShareDir, root),
+    ];
+    const defaultAccountsReceipt = existsSync(`${srcBin}.build-receipt.json`)
+      ? `${srcBin}.build-receipt.json`
+      : null;
+    const prov = verifyArtifactProvenance({
+      pluginName: "accounts",
+      pin: accountsPin,
+      expectedFiles: accountsFiles,
+      receiptPath: accountsReceipt ? resolve(accountsReceipt) : defaultAccountsReceipt,
+      requireProvenance,
+    });
     subsystems.accounts = {
+      catalogCommit: accountsPin.commit,
+      commit: prov.commit,
+      provenance: prov.provenance,
       binary: destBinRel,
       manifestTemplate: "share/nexus-accounts/nexus-plugin.json.template",
-      files: [
-        { path: destBinRel, sha256: sha256File(destBin), bytes: lstatSync(destBin).size },
-        ...collectFileDigests(accountsShareDir, root),
-      ],
+      files: accountsFiles,
     };
   }
 
-  // 3. pact-memory-mcp binary (sibling of bin/nexus[.exe])
+  // 3. pact-memory-mcp binary (sibling of bin/nexus[.exe]) — refused unless pinned in official.json
   if (memoryBinary) {
+    const memoryPin = resolvedPin("pact-memory");
     const srcMem = resolve(memoryBinary);
     if (!existsSync(srcMem) || !lstatSync(srcMem).isFile()) {
       throw new Error(`--memory-binary is not a regular file: ${srcMem}`);
@@ -277,15 +572,30 @@ export function stageRuntimeSubsystems({
     const destMem = join(root, destMemRel);
     copyFileSync(srcMem, destMem);
     chmodSync(destMem, 0o755);
+    const binEntry = { path: destMemRel, sha256: sha256File(destMem), bytes: lstatSync(destMem).size };
+    const defaultMemoryReceipt = existsSync(`${srcMem}.build-receipt.json`)
+      ? `${srcMem}.build-receipt.json`
+      : null;
+    const prov = verifyArtifactProvenance({
+      pluginName: "pact-memory",
+      pin: memoryPin,
+      expectedFiles: [binEntry],
+      receiptPath: memoryReceipt ? resolve(memoryReceipt) : defaultMemoryReceipt,
+      requireProvenance,
+    });
     subsystems.memory = {
+      catalogCommit: memoryPin.commit,
+      commit: prov.commit,
+      provenance: prov.provenance,
       binary: destMemRel,
-      files: [{ path: destMemRel, sha256: sha256File(destMem), bytes: lstatSync(destMem).size }],
+      files: [binEntry],
     };
   }
 
   // 4. recording-worker pure-Python sources (nexus_pact_recorder + egregore.nexus)
   const workerDest = join(root, "share", "recording-worker");
   if (recorderDir) {
+    const recorderPin = resolvedPin("pact-recorder");
     const source = recorderSource(recorderDir, join(repoRoot, "plugins", "official.json"));
     const recorderSrc = join(source.subdir, "integrations", "pact-recorder", "src", "nexus_pact_recorder");
     const sdkSrc = join(repoRoot, "sdk", "python", "src", "egregore");
@@ -296,7 +606,7 @@ export function stageRuntimeSubsystems({
     copyTreeNoSymlinks(recorderSrc, join(workerDest, "site-packages", "nexus_pact_recorder"));
     copyTreeNoSymlinks(sdkSrc, join(workerDest, "site-packages", "egregore"));
     subsystems.recordingWorker = {
-      commit: source.plugin.commit,
+      commit: recorderPin.commit,
       path: "share/recording-worker",
       sitePackages: "share/recording-worker/site-packages",
       files: collectFileDigests(workerDest, root),
@@ -358,6 +668,14 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
   let memoryBinary;
   let recorderDir;
   let verifyOnly = false;
+  let checkPins = false;
+  let verifyPinsRemote = false;
+  let requireProvenance = false;
+  let proxyReceipt;
+  let identitiesReceipt;
+  let mcpHubReceipt;
+  let accountsReceipt;
+  let memoryReceipt;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -389,6 +707,22 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
       recorderDir = undefined;
     } else if (arg === "--verify") {
       verifyOnly = true;
+    } else if (arg === "--check-pins") {
+      checkPins = true;
+    } else if (arg === "--verify-pins-remote") {
+      verifyPinsRemote = true;
+    } else if (arg === "--require-source-provenance") {
+      requireProvenance = true;
+    } else if (arg === "--proxy-receipt") {
+      proxyReceipt = args[++i];
+    } else if (arg === "--identities-receipt") {
+      identitiesReceipt = args[++i];
+    } else if (arg === "--mcp-hub-receipt") {
+      mcpHubReceipt = args[++i];
+    } else if (arg === "--accounts-receipt") {
+      accountsReceipt = args[++i];
+    } else if (arg === "--memory-receipt") {
+      memoryReceipt = args[++i];
     } else {
       console.error(`unknown argument: ${arg}`);
       process.exit(2);
@@ -396,7 +730,19 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
   }
 
   try {
-    if (verifyOnly) {
+    if (checkPins) {
+      const catalog = JSON.parse(readFileSync(join(REPO_ROOT, "plugins", "official.json"), "utf8"));
+      const releaseNames = catalog
+        .filter(entry => entry.name !== "pact-memory")
+        .map(entry => entry.name);
+      const resolved = validateOfficialPluginPins(REPO_ROOT, {
+        names: releaseNames,
+        verifyRemote: verifyPinsRemote,
+      });
+      for (const [name, entry] of Object.entries(resolved)) {
+        console.log(`${name}: ${entry.repo} @ ${entry.commit}`);
+      }
+    } else if (verifyOnly) {
       verifyRuntimeSubsystems(dest);
     } else {
       stageRuntimeSubsystems({
@@ -410,6 +756,13 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
         accountsManifest,
         memoryBinary,
         recorderDir,
+        verifyPinsRemote,
+        requireProvenance: requireProvenance || verifyPinsRemote,
+        proxyReceipt,
+        identitiesReceipt,
+        mcpHubReceipt,
+        accountsReceipt,
+        memoryReceipt,
       });
     }
   } catch (error) {
