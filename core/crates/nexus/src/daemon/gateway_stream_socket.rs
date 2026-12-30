@@ -444,6 +444,17 @@ impl GatewayStreamPublisher {
             .unwrap_or_else(|e| e.into_inner()) = Some(feeder);
     }
 
+    /// Detach any currently attached daemon-owned PACT recorder feeder and return it so the
+    /// caller can shut it down cleanly outside the lock (releasing `.gateway-owner.fence`).
+    pub fn detach_daemon_pact_recorder(
+        &self,
+    ) -> Option<crate::daemon::pact_recorder::PactRecorderFeeder> {
+        self.daemon_pact_feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     pub(crate) fn has_daemon_pact_recorder(&self) -> bool {
         self.daemon_pact_feeder
             .lock()

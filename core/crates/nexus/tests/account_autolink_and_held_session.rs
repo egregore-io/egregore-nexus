@@ -434,6 +434,7 @@ fn doctor_findings_reports_unlinked_agents_with_remediation() {
             harness: "claude".into(),
         }],
         failed_plugins: vec![],
+        pact_recorder: None,
         store_error: None,
     };
 

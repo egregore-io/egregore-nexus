@@ -1838,6 +1838,7 @@ pub struct DaemonStatus {
     pub gateway_retention: Option<crate::gateway_lifecycle::GatewayRetentionDiagnostics>,
     pub unlinked_agents: Vec<crate::daemon::account_launch::UnlinkedAgent>,
     pub failed_plugins: Vec<FailedPluginDiagnostic>,
+    pub pact_recorder: Option<crate::daemon::pact_recorder::DaemonPactRecorderStatus>,
     pub store_error: Option<String>,
 }
 
@@ -1920,6 +1921,7 @@ struct StoreStatusProbe {
     startup_revive: Option<nexus_contracts::StartupReviveStatus>,
     memory: Option<crate::daemon::memory::DaemonMemoryReport>,
     unlinked_agents: Vec<crate::daemon::account_launch::UnlinkedAgent>,
+    pact_recorder: Option<crate::daemon::pact_recorder::DaemonPactRecorderStatus>,
     store_error: Option<String>,
 }
 
@@ -1935,6 +1937,7 @@ impl StoreStatusProbe {
             startup_revive: None,
             memory: None,
             unlinked_agents: Vec::new(),
+            pact_recorder: None,
             store_error: Some(message),
         }
     }
@@ -1973,6 +1976,7 @@ async fn collect_status() -> DaemonStatus {
     let transport_pairs = probe.transport_pairs;
     let startup_revive = probe.startup_revive;
     let memory = probe.memory;
+    let pact_recorder = probe.pact_recorder;
     let store_error = probe.store_error;
     let node_id = snapshot_node_id.or_else(|| nexus_common::derive_node_id().ok());
     let (binary_current, binary_running, restart_pending) = binary_status(pid);
@@ -1999,6 +2003,7 @@ async fn collect_status() -> DaemonStatus {
         gateway_retention,
         unlinked_agents,
         failed_plugins,
+        pact_recorder,
         store_error,
     }
 }
@@ -2170,6 +2175,7 @@ async fn collect_store_status() -> StoreStatusProbe {
         startup_revive: snapshot.startup_revive,
         memory: snapshot.memory,
         unlinked_agents: snapshot.unlinked_agents,
+        pact_recorder: snapshot.pact_recorder,
         store_error: None,
     }
 }
@@ -2204,6 +2210,19 @@ fn print_status(status: &DaemonStatus) {
         }
     );
     println!("gateway: {}", gateway_label(&status.gateway));
+    if let Some(pr) = &status.pact_recorder {
+        let mut details = vec![format!("state={}", pr.state), format!("acquired={}", pr.acquired)];
+        if let Some(root) = &pr.root {
+            details.push(format!("root={root}"));
+        }
+        if let Some(reason) = &pr.reason {
+            details.push(format!("reason={reason}"));
+        }
+        if let Some(message) = &pr.message {
+            details.push(format!("message={message:?}"));
+        }
+        println!("pact_recorder: {}", details.join(" "));
+    }
     if let Some(storage) = &status.gateway_storage {
         println!(
             "gateway_storage: db={} wal={} freelist={} auto_vacuum={}{}",
@@ -2374,6 +2393,22 @@ pub fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
             "agent '{}' ({}, harness: {}) has no linked account and may fail to restart; run `nexus identities attach-account {} <account>` or `nexus doctor --link-accounts`",
             agent.name, agent.agent_id, agent.harness, agent.agent_id
         ));
+    }
+    if let Some(pr) = &status.pact_recorder {
+        let reason = pr.reason.as_deref().unwrap_or("unknown");
+        let message = pr.message.as_deref().unwrap_or("no detail");
+        if pr.state == "error" {
+            findings.push(format!("daemon PACT recorder error ({reason}): {message}"));
+        } else if pr.state == "not_configured"
+            && matches!(
+                pr.reason.as_deref(),
+                Some("plugin_not_registered" | "plugin_disabled" | "not_initialized")
+            )
+        {
+            findings.push(format!(
+                "daemon PACT recorder inactive ({reason}): {message}"
+            ));
+        }
     }
     for plugin in &status.failed_plugins {
         findings.push(format!(

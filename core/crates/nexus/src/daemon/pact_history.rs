@@ -501,8 +501,27 @@ pub(crate) fn discover_plugin_recorder_binary(
         if !canon_bin.starts_with(&canon_install) {
             continue;
         }
-        let Some(actual_sha) = cached_binary_sha256(&canon_bin) else {
-            continue;
+        let actual_sha = match cached_binary_sha256(&canon_bin) {
+            Some(sha) if sha.eq_ignore_ascii_case(expected_sha) => sha,
+            _ => {
+                // Re-hash directly on mismatch so an in-place upgrade that lands on the same
+                // filesystem mtime tick and byte length never fails against a stale cache entry.
+                let Ok(fresh) = sha256_file(&canon_bin) else {
+                    continue;
+                };
+                if let Ok(meta) = std::fs::metadata(&canon_bin) {
+                    if let Ok(mut guard) = VERIFIED_BINARY_SHA_CACHE
+                        .get_or_init(|| Mutex::new(HashMap::new()))
+                        .lock()
+                    {
+                        guard.insert(
+                            canon_bin.clone(),
+                            (meta.modified().ok(), meta.len(), fresh.clone()),
+                        );
+                    }
+                }
+                fresh
+            }
         };
         if actual_sha.eq_ignore_ascii_case(expected_sha) {
             return Some(canon_bin);
