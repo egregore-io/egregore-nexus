@@ -810,7 +810,6 @@ echo "PASS case26: backup_pre_switch_state copies DBs and .pact files with size,
 health_setup='
   verify_staged_runtime() { :; }
   confirm_warning() { :; }
-  backup_pre_switch_state() { :; }
   start_and_wait_stack() { echo "START $1"; }
   wait_daemon_ready() { :; }
   wait_gateway_health() { :; }
@@ -863,6 +862,7 @@ from pathlib import Path
 home = Path(sys.argv[1])
 cache = home / "gateway/hotcache"
 with sqlite3.connect(home / "nexus.db") as db:
+    db.execute("CREATE TABLE gateway_hotcache_gaps(id,consumer_id)")
     db.execute("CREATE TABLE gateway_hotcache_cursors(consumer_id,epoch,last_seq)")
     db.execute("INSERT INTO gateway_hotcache_cursors VALUES ('pact-recorder','0123456789abcdef',4)")
 for index, seq, lane in [(1,5,'["session","agent"]'),(2,6,'fanout:push')]:
@@ -897,6 +897,36 @@ rc="$(run_harness pending "$b" "$trial_setup do_rollback")"
 assert_selected "$b" new
 grep -q 'ROLLED_BACK: restored healthy rel-new' "$b/output.log"
 echo "PASS recording replay before install and unresolved journal prevents rollback"
+
+# A smaller live segment or a cursor advanced by roll-off cannot prove replay.
+python3 - "$cache" <<'PY'
+from pathlib import Path
+import sqlite3, sys
+root = Path(sys.argv[1])
+with sqlite3.connect(root / "stream.db") as db:
+    db.execute("DELETE FROM gateway_hotcache_batch_journal")
+with sqlite3.connect(root / "gateway-cache-0123456789abcdef-000001.sqlite") as db:
+    db.execute("UPDATE events SET seq=9")
+PY
+rc="$(run_harness high "$b" '[[ "$(recording_progress "$cache")" == pending ]]')"
+[[ "$rc" == 0 ]]
+python3 - "$cache" <<'PY'
+from pathlib import Path
+import sqlite3, sys
+with sqlite3.connect(Path(sys.argv[1]) / "gateway-cache-0123456789abcdef-000001.sqlite") as db:
+    db.execute("UPDATE events SET seq=6")
+PY
+rc="$(run_harness lower "$b" 'recording_progress "$cache"')"
+[[ "$rc" != 0 ]]
+python3 - "$b/home/nexus.db" <<'PY'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE gateway_hotcache_cursors SET last_seq=9")
+    db.execute("INSERT INTO gateway_hotcache_gaps VALUES (1,'pact-recorder')")
+PY
+rc="$(run_harness gap "$b" 'recording_progress "$cache"')"
+[[ "$rc" != 0 ]]
+echo "PASS shrinking recording target and cursor advanced by a gap both block switching"
 
 b="$(trial_fixture unknown)"
 rc="$(run_harness unknown "$b" '

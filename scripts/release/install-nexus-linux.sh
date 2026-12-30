@@ -1865,8 +1865,8 @@ show_status() {
 # segments and journal only after stop. During replay poll just the durable
 # consumer cursor against the stopped high water mark, then inspect again.
 recording_progress() {
-  python3 - "$NEXUS_HOME_DIR/nexus.db" "$1" "${2:-}" <<'PY'
-import contextlib, json, re, sqlite3, sys
+  python3 - "$NEXUS_HOME_DIR/nexus.db" "$1" "${2:-}" "$JOURNAL_FILE.recording" <<'PY'
+import contextlib, json, os, re, sqlite3, sys, tempfile
 from pathlib import Path
 
 db, root = map(Path, sys.argv[1:3])
@@ -1883,12 +1883,16 @@ def pact_lane(key):
     lane = json.loads(key)
     return isinstance(lane, list) and len(lane) == 2 and all(isinstance(v, str) and v for v in lane)
 
-if sys.argv[3]:
-    highs = json.loads(sys.argv[3])
-    unsettled = 0
-else:
-    highs = {}
-    unsettled = 0
+marker = Path(sys.argv[4])
+if marker.is_symlink():
+    raise SystemExit("Unexpected recording journal link")
+saved = json.loads(marker.read_text()) if marker.exists() else None
+poll = sys.argv[3] == "poll"
+if poll and not saved:
+    raise SystemExit("Missing recording replay targets")
+highs = {}
+unsettled = 0
+if not poll:
     for path in root.glob("gateway-cache-*.sqlite"):
         match = re.fullmatch(r"gateway-cache-([0-9a-f]{16})-[0-9]{6}\.sqlite", path.name)
         if not match:
@@ -1908,20 +1912,44 @@ else:
         if gaps:
             raise SystemExit(f"Recording has {gaps} unresolved journal gaps. Refusing release switch.")
 
-if not highs:
+if not highs and not saved:
     sys.exit(0)
 with reader(db) as core:
+    core.execute("BEGIN")
     cursor = core.execute("SELECT epoch,last_seq FROM gateway_hotcache_cursors WHERE consumer_id=?", (consumer,)).fetchone()
+    gaps = {row[0] for row in core.execute("SELECT id FROM gateway_hotcache_gaps WHERE consumer_id=?", (consumer,))}
 epoch, seq = cursor or ("", 0)
-if unsettled or any(key != epoch or last > seq for key,last in highs.items()):
+if saved:
+    # Roll-off can advance last_seq without recording any of the lost rows.
+    if gaps.difference(saved["gaps"]):
+        raise SystemExit("New durable PACT recording gap during replay. Refusing release switch.")
+    for key, last in saved["highs"].items():
+        if not poll and highs.get(key, 0) < last and (key != epoch or seq < last):
+            raise SystemExit("Accepted recording rows disappeared before their cursor caught up.")
+        highs[key] = max(highs.get(key, 0), last)
+behind = unsettled or any(key != epoch or last > seq for key,last in highs.items())
+if not poll:
+    # Keep the original evidence through retries and interrupted installer runs.
+    if behind:
+        fd, tmp = tempfile.mkstemp(dir=marker.parent)
+        with os.fdopen(fd, "w") as out:
+            json.dump({"highs": highs, "gaps": saved["gaps"] if saved else sorted(gaps)}, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, marker)
+    elif saved:
+        marker.unlink()
+    if behind or saved:
+        os.fsync(os.open(marker.parent, os.O_DIRECTORY))
+if behind:
     print(f"Recording cursor {epoch or 'missing'}/{seq}, accepted {highs}, unsettled batches {unsettled}", file=sys.stderr)
-    print(json.dumps(highs))
+    print("pending")
 PY
 }
 
 drain_recordings() {
   local label="${1##*/}" cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
-  [[ -e "$cache" || -L "$cache" ]] || return 0
+  [[ -e "$cache" || -L "$cache" || -e "$JOURNAL_FILE.recording" ]] || return 0
   [[ -d "$cache" && ! -L "$cache" ]] || return 1
   local pending remaining attempt start deadline
   pending="$(recording_progress "$cache")" || return 1
@@ -1932,18 +1960,13 @@ drain_recordings() {
     log_step recording_replay 0 "$label attempt $attempt/3, up to 180s"
     start_and_wait_stack "$label" "$deadline" "$start" || return 1
     while (( SECONDS < deadline )); do
-      remaining="$(recording_progress "$cache" "$pending")" || return 1
+      remaining="$(recording_progress "$cache" poll)" || break
       [[ -n "$remaining" ]] || break
       echo "Waiting for recorded turns ($((SECONDS - start))/180s, attempt $attempt/3)"
       sleep 2
     done
     stop_services_and_confirm_stopped 0 recording_recheck || return 1
-    remaining="$(recording_progress "$cache" "$pending")" || return 1
     pending="$(recording_progress "$cache")" || return 1
-    if [[ -z "$pending" && -n "$remaining" ]]; then
-      echo "Recording rows disappeared before the saved cursor caught up." >&2
-      return 1
-    fi
     if [[ -z "$pending" ]]; then
       log_step recording_caught_up 0 "$label attempt $attempt"
       return 0
