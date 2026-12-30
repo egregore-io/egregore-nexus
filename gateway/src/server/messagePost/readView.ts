@@ -348,16 +348,21 @@ export async function canonicalMessagesForTargetAfterWithCursor(
     const sorted = [...dedup.values()]
       .sort((a, b) => (a.createdAt - b.createdAt) || (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0));
     const truncated = sorted.length > limit;
+    const hitLimit = sorted.length >= limit;
     const messages = sorted.slice(0, limit).map(localRowToMessage);
+    const lastMessageCursor =
+      messages.length > 0
+        ? messageCursor(messages[messages.length - 1]!, {
+            createdAt: opts.after,
+            rowid: 0,
+            ...(afterMessageId ? { messageId: afterMessageId } : {}),
+          })
+        : undefined;
     const effectiveNextCursor = truncated
-      ? (messages.length > 0
-          ? messageCursor(messages[messages.length - 1]!, {
-              createdAt: opts.after,
-              rowid: 0,
-              ...(afterMessageId ? { messageId: afterMessageId } : {}),
-            })
-          : undefined)
-      : nextCursor;
+      ? lastMessageCursor
+      : hitLimit && nextCursor && lastMessageCursor && cursorBefore(lastMessageCursor, nextCursor)
+        ? lastMessageCursor
+        : nextCursor;
     return {
       messages,
       ...(effectiveNextCursor ? { nextCursor: effectiveNextCursor } : {}),
