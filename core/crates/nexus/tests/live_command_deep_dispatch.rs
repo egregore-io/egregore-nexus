@@ -1421,7 +1421,7 @@ async fn guarded_rename_survives_restart_before_worker_and_refuses_reused_name()
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sdk/javascript"))
         .env("NEXUS_HOME", home.path())
         .args(["--input-type=module", "-e", r#"
-            import { Thread } from './src/objects.mts';
+            import { Thread } from './src/thread.mts';
             import { Nexus } from './src/connection.mjs';
             const binding = { ...await Nexus.connect(), observe: () => () => {}, current: () => true,
                 signal: new AbortController().signal };

@@ -508,7 +508,7 @@ test('losing one grant after write leaves its sibling intact and idle sockets re
   }
 });
 
-test('one-shot daemon returns a final rename and accepts only signed, bound agent calls', async t => {
+test('one-shot daemon receives no unguarded rename and accepts only signed, bound agent calls', async t => {
   const { Nexus } = await import('../src/connection.mjs');
   const { Thread, Agent, permits } = await import('../dist/objects.mjs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-direct-'));
@@ -537,7 +537,7 @@ test('one-shot daemon returns a final rename and accepts only signed, bound agen
     transport: { write: (bytes, options) => nexus.transport.write(bytes, { ...options,
       authorize: call => permits(call, { capabilities: nexus.capabilities,
         lookup: kind => kind === 'Thread' ? thread : agent }) }) } };
-  assert.equal((await new Thread(binding, thread).rename('next')).state, 'done');
+  assert.equal((await new Thread(binding, thread).rename('next')).state, 'not_reached');
   const roster = await Agent.list(binding);
   const selected = new Agent(binding, roster.value.agents[0]);
   assert.equal((await selected.send('hello')).value.commandId, 'receipt');
@@ -546,7 +546,7 @@ test('one-shot daemon returns a final rename and accepts only signed, bound agen
   assert.equal((await selected.stop()).state, 'not_reached');
   enforced = true;
   assert.equal((await Agent.list(binding)).state, 'refused');
-  assert.deepEqual(seen, ['thread.rename', 'chat.prompt', 'agent.stop']);
+  assert.deepEqual(seen, ['chat.prompt', 'agent.stop']);
 });
 
 test('durable commands use the supplied delivery key and require verified local policy', async t => {

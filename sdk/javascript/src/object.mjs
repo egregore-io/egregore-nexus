@@ -28,7 +28,7 @@ export async function invoke(object, method, params) {
   if (signal?.aborted || !current()) return notReached(callId);
   const direct = method.query || method.command;
   if (method.command && (method.query || method.capability)) throw new TypeError("Conflicting command modes");
-  const deferred = !!method.capability && capabilities.has(method.capability);
+  if (method.capability && !capabilities.has(method.capability)) return notReached(callId);
   if (!callId.trim() || Object.values(params).some(v => typeof v === 'string' && !v.trim()))
     return { state: 'refused', callId, reason: 'Invalid command input' };
   const bytes = encoder.encode(JSON.stringify(method.command
@@ -36,10 +36,10 @@ export async function invoke(object, method, params) {
     : method.query
     ? { mode: 'query', method: method.wire, params }
     : { mode: 'query', method: 'live.command', params: { callId, method: method.wire, params } }));
-  if (!deferred) {
+  if (!method.capability) {
     try {
       const reply = await transport.write(bytes, { signal, current, operator: !!direct,
-        authorize: (_, advertised) => !method.capability || !advertised.includes(method.capability) });
+        authorize: () => true });
       const outcome = JSON.parse(decoder.decode(reply));
       if (!object.isCurrent() || (!direct && outcome?.callId !== callId)) return unknown(callId);
       if (!direct && outcome.ok === false && typeof outcome.status === 'string' && outcome.status.trim())

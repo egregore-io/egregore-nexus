@@ -43,21 +43,8 @@ const receipt = (value: unknown) => {
   return value;
 };
 
-export class Thread extends NexusObject {
-  static readonly renameCapability = 'thread.rename.guarded.v1';
-  static readonly renameMethod = 'thread.rename';
-  readonly name: string;
-  constructor(binding: ObjectBinding, snapshot: { threadId: string; name: string }) {
-    super(binding, snapshot.threadId);
-    this.name = snapshot.name;
-    Object.freeze(this);
-  }
-  rename(newName: string): Promise<Answer<void>> {
-    return this.call(Thread.renameMethod, { expectedThreadId: this.id, name: this.name, newName }, value => {
-      if (value !== null) throw new TypeError('Unexpected rename result');
-    }, { capability: Thread.renameCapability });
-  }
-}
+import { Thread } from './thread.mjs';
+export { Thread };
 
 export type AgentSnapshot = Data & { agentId: string; name: string; sessionId?: string | null };
 export class Agent extends NexusObject {
@@ -103,6 +90,7 @@ export function permits(call: unknown, scope: Scope): boolean {
   if (call.method !== 'live.command' || !exact(target, 'callId', 'method', 'params') || !text(target.callId)) return false;
   const p = target.params;
   if (target.method === Thread.renameMethod) {
+    if (!scope.capabilities.includes(Thread.renameCapability)) return false;
     if (!exact(p, 'expectedThreadId', 'name', 'newName') || !text(p.expectedThreadId) || !text(p.name) || !text(p.newName)) return false;
     const row = scope.lookup('Thread', p.expectedThreadId);
     return row?.threadId === p.expectedThreadId && row.name === p.name;
