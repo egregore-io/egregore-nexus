@@ -1462,6 +1462,19 @@ impl IdentityAdminService {
                 .await
                 .map_err(|e| crate::error::contract_to_rpc(&e))?;
             if let Some(obj) = req.metadata.as_object() {
+                let touches_auto_approve = obj
+                    .contains_key(nexus_store::repos::AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY)
+                    || obj.contains_key("auto_approve_permissions");
+                if touches_auto_approve
+                    && !writer.human_operator
+                    && !crate::daemon::system_identities::is_delegated_full_operator_caller(caller)
+                {
+                    return Err(crate::error::nexus_error_to_rpc(&NexusError::Forbidden(
+                        "agent metadata key `autoApprovePermissions` is operator-only: only a \
+                         local operator can set, change or clear auto-approve permissions"
+                            .into(),
+                    )));
+                }
                 let requested_proxy_off = obj
                     .get(nexus_store::repos::AGENT_PROXY_ENABLED_METADATA_KEY)
                     .and_then(serde_json::Value::as_bool)

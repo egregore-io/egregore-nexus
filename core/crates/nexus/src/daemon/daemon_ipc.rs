@@ -3535,6 +3535,43 @@ async fn handle_query(
     if method == "questions.pending" {
         return live_command::handle_pending_questions(state, request_id, caller, params).await;
     }
+    if method == "permissions.autoApprove.get" {
+        if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "permissions.autoApprove.get requires local operator authority",
+            );
+        }
+        let op_caller = live_command::operator_caller(state);
+        return match super::local_gaps::handle_auto_approve_get(state, &op_caller, &params).await {
+            Ok(val) => DaemonIpcResponse::success(request_id, val),
+            Err(err) => failure(request_id, err.code, err.message),
+        };
+    }
+    if method == "agent.activity" {
+        if caller.is_none() {
+            return failure(request_id, codes::UNAUTHORIZED, "authentication required");
+        }
+        return match super::local_gaps::handle_agent_activity(state, &params).await {
+            Ok(val) => DaemonIpcResponse::success(request_id, val),
+            Err(err) => failure(request_id, err.code, err.message),
+        };
+    }
+    if method == "notification.feed" {
+        if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "notification.feed requires local operator authority",
+            );
+        }
+        let op_caller = live_command::operator_caller(state);
+        return match super::local_gaps::handle_notification_feed(state, &op_caller, &params).await {
+            Ok(val) => DaemonIpcResponse::success(request_id, val),
+            Err(err) => failure(request_id, err.code, err.message),
+        };
+    }
     if method == "local.humanRead.markDelivered" {
         return handle_local_human_read_settlement(state, request_id, caller, params).await;
     }
@@ -7363,6 +7400,9 @@ fn is_routine_ipc_read_operation(operation: &str) -> bool {
             | "agents"
             | "agents.roster"
             | "questions.pending"
+            | "permissions.autoApprove.get"
+            | "agent.activity"
+            | "notification.feed"
             | "session.history"
             | "session.history.block"
             | "session.turn_saved"

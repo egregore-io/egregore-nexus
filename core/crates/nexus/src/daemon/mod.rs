@@ -51,6 +51,7 @@ pub mod jobs_brief;
 pub mod jobs_exec;
 pub mod launch_config;
 pub mod lifecycle;
+pub mod local_gaps;
 pub mod mcp_hub_client;
 pub mod memory;
 pub mod peer_delivery_failure;

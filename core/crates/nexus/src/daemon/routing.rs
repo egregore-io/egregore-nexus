@@ -3241,11 +3241,12 @@ async fn route_request_inner(
         }
         "owner.profile.get" => {
             let c = require(caller)?;
-            if !state
-                .identity_admin
-                .caller_is_local_operator(c)
-                .await
-                .map_err(|e| contract_to_rpc(&e))?
+            if !crate::daemon::system_identities::is_delegated_full_operator_caller(c)
+                && !state
+                    .identity_admin
+                    .caller_is_local_operator(c)
+                    .await
+                    .map_err(|e| contract_to_rpc(&e))?
             {
                 return Err(contract_to_rpc(
                     &NexusError::Forbidden("owner profile is operator-only".into())
@@ -3301,11 +3302,12 @@ async fn route_request_inner(
         }
         "owner.profile.update" => {
             let c = require(caller)?;
-            if !state
-                .identity_admin
-                .caller_is_local_operator(c)
-                .await
-                .map_err(|e| contract_to_rpc(&e))?
+            if !crate::daemon::system_identities::is_delegated_full_operator_caller(c)
+                && !state
+                    .identity_admin
+                    .caller_is_local_operator(c)
+                    .await
+                    .map_err(|e| contract_to_rpc(&e))?
             {
                 return Err(contract_to_rpc(
                     &NexusError::Forbidden("owner profile is operator-only".into())

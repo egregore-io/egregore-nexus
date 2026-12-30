@@ -66,6 +66,15 @@ pub(crate) const DELEGATION_SCOPE_FULL_OPERATOR: &str = "full_operator";
 /// an active delegated system mint (stripped from incoming wire requests).
 pub(crate) const DELEGATED_FULL_OPERATOR_ACCESS: &str = "system:full_operator";
 
+/// Returns `true` when `caller` carries the daemon-verified delegated full-operator marker on a
+/// local system identity (never an ordinary agent, remote caller, or unverified wire claim).
+pub(crate) fn is_delegated_full_operator_caller(caller: &nexus_contracts::Caller) -> bool {
+    caller.locality == nexus_contracts::Locality::Local
+        && caller.tier == nexus_contracts::Tier::System
+        && caller.agent_id.is_some()
+        && caller.access.as_deref() == Some(DELEGATED_FULL_OPERATOR_ACCESS)
+}
+
 /// Prefix for daemon-minted short-lived Gateway program bootstrap tokens.
 pub(crate) const SYSTEM_GATEWAY_TOKEN_PREFIX: &str = "nx_sys_";
 
