@@ -3970,3 +3970,124 @@ async fn a_handle_with_no_bound_root_keeps_todays_checks() {
     .await;
     assert!(response.error.is_none(), "{:?}", response.error);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_ipc_rejects_nested_raw_value_frames_and_stays_alive() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn nested_raw_value_payload(layers: usize) -> String {
+        let mut nested = "1".to_string();
+        let open = "[".repeat(120);
+        let close = "]".repeat(120);
+        for _ in 0..layers {
+            let text = format!("{open}{nested}{close}")
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        nested
+    }
+
+    let state = state().await;
+    let home = short_ipc_temp_dir().join(format!(
+        "nexus-daemon-ipc-nested-{}-{}",
+        std::process::id(),
+        nexus_common::now()
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let handle = daemon_ipc::spawn_daemon_ipc(state, "boot-nested".into(), &home).unwrap();
+    let endpoint = daemon_ipc::read_daemon_ipc_endpoint(&home).expect("endpoint manifest");
+
+    for layers in [2_usize, 400_usize] {
+        let nested = nested_raw_value_payload(layers);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&nested).is_err(),
+            "expected serde_json Value parse refusal for layers={layers}"
+        );
+        let raw_request = format!(
+            r#"{{"version":{},"token":{},"requestId":"rpc-nested-{layers}","caller":{{"name":"Local Operator","project":"metadata-only","sessionId":"local-operator","runtimeId":"local-operator","kind":"human","tier":"admin"}},"call":{{"mode":"query","method":"whoami","params":{nested}}}}}"#,
+            DAEMON_IPC_PROTOCOL_VERSION,
+            serde_json::to_string(&endpoint.token).unwrap(),
+        );
+        let bytes = raw_request.as_bytes();
+        assert!(bytes.len() < 16 * 1024 * 1024);
+
+        let mut bad_stream = tokio::net::UnixStream::connect(&endpoint.path)
+            .await
+            .unwrap();
+        bad_stream
+            .write_u32(u32::try_from(bytes.len()).unwrap())
+            .await
+            .unwrap();
+        bad_stream.write_all(bytes).await.unwrap();
+        bad_stream.flush().await.unwrap();
+
+        let mut reply_len_buf = [0_u8; 4];
+        let read_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            bad_stream.read_exact(&mut reply_len_buf),
+        )
+        .await
+        .expect("timed out waiting for daemon refusal");
+        match read_res {
+            Err(err) => assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "expected clean refusal for layers={layers}"
+            ),
+            Ok(_) => {
+                let reply_len = u32::from_be_bytes(reply_len_buf) as usize;
+                let mut reply_buf = vec![0_u8; reply_len];
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    bad_stream.read_exact(&mut reply_buf),
+                )
+                .await
+                .expect("timed out reading daemon refusal payload")
+                .unwrap();
+                let resp: nexus_contracts::DaemonIpcResponse =
+                    serde_json::from_slice(&reply_buf).unwrap();
+                assert!(
+                    resp.error.is_some(),
+                    "expected refusal response for layers={layers}"
+                );
+            }
+        }
+    }
+
+    let mut ok_stream = tokio::net::UnixStream::connect(&endpoint.path)
+        .await
+        .unwrap();
+    let ok_req = DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        token: endpoint.token,
+        request_id: "rpc-after-nested".into(),
+        caller: Some(DaemonIpcCaller {
+            name: Some("Local Operator".into()),
+            project: "metadata-only".into(),
+            session_id: Some("local-operator".into()),
+            agent_id: None,
+            runtime_id: Some("local-operator".into()),
+            client_key: None,
+            kind: Kind::Human,
+            locality: Default::default(),
+            access: None,
+            principal_id: None,
+            tier: Tier::Admin,
+            device_authority: None,
+        }),
+        call: DaemonIpcCall::Query {
+            method: "whoami".into(),
+            params: serde_json::Value::Null,
+        },
+    };
+    daemon_ipc::write_request_frame(&mut ok_stream, &ok_req)
+        .await
+        .unwrap();
+    let ok_resp = daemon_ipc::read_response_frame(&mut ok_stream).await.unwrap();
+    assert!(ok_resp.error.is_none(), "{:?}", ok_resp.error);
+
+    let _ = handle.endpoint();
+    let _ = std::fs::remove_dir_all(&home);
+}
