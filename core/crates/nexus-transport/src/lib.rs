@@ -25,7 +25,9 @@ pub const ENDPOINT_MANIFEST: &str = "daemon-ipc-endpoint.json";
 pub const SUPPORTED_ENDPOINT_VERSION: u32 = 1;
 
 const WINDOWS_ERROR_PIPE_BUSY: i32 = 231;
+#[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_PIPE_BUSY_RETRY_BUDGET: Duration = Duration::from_secs(2);
+#[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_PIPE_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Boot-scoped local endpoint published for CLI, MCP, gateway, and SDK callers.
