@@ -246,6 +246,7 @@ pub(crate) struct PlanMeta {
     pub(crate) fallback: Option<&'static str>,
     acp_identity: Option<AcpPublicationIdentity>,
     pub(super) mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+    mcp_hub_checked: bool,
     mcp_hub_guard: Option<crate::daemon::mcp_hub_client::IssuedHubTokenGuard>,
 }
 
@@ -263,6 +264,7 @@ impl PlanMeta {
             fallback,
             acp_identity: None,
             mcp_hub: None,
+            mcp_hub_checked: false,
             mcp_hub_guard: None,
         }
     }
@@ -1365,6 +1367,7 @@ impl AppState {
             fallback,
             acp_identity: None,
             mcp_hub: None,
+            mcp_hub_checked: false,
             mcp_hub_guard: None,
         };
         let effective_transport =
@@ -2252,7 +2255,7 @@ impl AppState {
             | RevivePlan::OpenCodePlugin(m, ..)
             | RevivePlan::HeadedPty(m, ..) => m,
         };
-        if meta.mcp_hub.is_none() {
+        if !meta.mcp_hub_checked && meta.mcp_hub.is_none() {
             meta.mcp_hub = self
                 .issue_mcp_hub_launch_config(
                     meta.agent_id(),
@@ -2266,6 +2269,7 @@ impl AppState {
                     Some(std::path::Path::new(&meta.cwd)),
                 )
                 .await?;
+            meta.mcp_hub_checked = true;
             meta.mcp_hub_guard = Some(self.guard_issued_mcp_hub_token(meta.mcp_hub.as_ref()));
         }
         Ok(meta.mcp_hub.as_ref().map(|h| h.token.clone()))
