@@ -778,7 +778,7 @@ export function permitsToolRight(call: unknown, scope?: ToolRightPermitScope): b
       return exact(params, 'agent') && text(params.agent);
     }
     if (call.method === ToolRight.auditMethod) {
-      if (exact(params)) return true;
+      if (Object.keys(params).length === 0) return true;
       return (
         exact(params, 'limit') &&
         nonNegInt(params.limit) &&
@@ -807,8 +807,10 @@ export function permitsToolRight(call: unknown, scope?: ToolRightPermitScope): b
     if (!text(p.agent) || tryCanonicalToolRightTarget(p.target) === null) return false;
     if (p.note !== undefined && !text(p.note)) return false;
     if (p.expectedRevision !== undefined && !nonNegInt(p.expectedRevision)) return false;
-    const agent = scope.lookup('Agent', p.agent);
-    return agent?.agentId === p.agent;
+    const agentId = p.agent.trim();
+    if (agentId !== p.agent) return false;
+    const agent = scope.lookup('Agent', agentId);
+    return agent?.agentId === agentId;
   }
 
   if (kind === ToolRight.resetMethod) {
@@ -816,8 +818,10 @@ export function permitsToolRight(call: unknown, scope?: ToolRightPermitScope): b
     if (!text(p.agent)) return false;
     if (p.target !== undefined && tryCanonicalToolRightTarget(p.target) === null) return false;
     if (p.expectedRevision !== undefined && !nonNegInt(p.expectedRevision)) return false;
-    const agent = scope.lookup('Agent', p.agent);
-    return agent?.agentId === p.agent;
+    const agentId = p.agent.trim();
+    if (agentId !== p.agent) return false;
+    const agent = scope.lookup('Agent', agentId);
+    return agent?.agentId === agentId;
   }
 
   if (kind === ToolRight.setGlobalMethod) {
