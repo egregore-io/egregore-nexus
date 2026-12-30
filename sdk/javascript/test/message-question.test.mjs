@@ -7,13 +7,12 @@ import path from 'node:path';
 
 async function startFakeDaemon(dir, onRequest) {
   const home = path.join(dir, 'nexus-home');
-  const runtimeDir = path.join(home, 'runtime');
-  fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
-  const sockPath = path.join(runtimeDir, 'daemon.sock');
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  const sockPath = path.join(home, 'daemon.sock');
   const daemonBootId = 'boot-test-msg-q';
   const token = 'secret-ipc-token';
   fs.writeFileSync(
-    path.join(runtimeDir, 'daemon-ipc.json'),
+    path.join(home, 'daemon-ipc-endpoint.json'),
     JSON.stringify({ version: 1, daemonBootId, nodeId: 'node-local', path: sockPath, token, capabilities: [] }),
     { mode: 0o600 },
   );
