@@ -318,6 +318,17 @@ impl StoreClient {
             .await
     }
 
+    /// Best-effort lookup of approved peer nodes that share `target` as a thread.
+    /// Used after a local-only `msg send --to`/`msg dm` call so the CLI warns when a message
+    /// stayed on this computer instead of mirroring through the Gateway REST post path.
+    /// Bounded by one short overall deadline so a stalled Gateway can never hide a durable ACK.
+    pub(crate) async fn shared_thread_peers_if_local_only(&self, target: &str) -> Vec<String> {
+        let StoreClientBackend::Daemon(home) = &self.backend else {
+            return Vec::new();
+        };
+        shared_thread_peers_with_deadline(home, target, SHARED_THREAD_NOTICE_TIMEOUT).await
+    }
+
     /// Send to an exact ID through the running Gateway, as this caller.
     pub async fn send_to_id(
         &self,
@@ -866,6 +877,82 @@ fn is_remote_dm_target(target: &SendTarget) -> bool {
         target,
         SendTarget::Dm { name: Some(name), .. } if is_remote_qualified_name(name)
     )
+}
+
+pub(crate) const SHARED_THREAD_NOTICE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
+pub(crate) async fn shared_thread_peers_with_deadline(
+    home: &std::path::Path,
+    target: &str,
+    timeout: std::time::Duration,
+) -> Vec<String> {
+    tokio::time::timeout(timeout, async {
+        let Ok(Some(gateway)) = GatewayReadClient::discover_if_present(home) else {
+            return Vec::new();
+        };
+        shared_thread_peers_for_gateway(&gateway, target).await
+    })
+    .await
+    .unwrap_or_default()
+}
+
+pub(crate) async fn shared_thread_peers_for_gateway_with_deadline(
+    gateway: &GatewayReadClient,
+    target: &str,
+    timeout: std::time::Duration,
+) -> Vec<String> {
+    tokio::time::timeout(timeout, shared_thread_peers_for_gateway(gateway, target))
+        .await
+        .unwrap_or_default()
+}
+
+pub(crate) async fn shared_thread_peers_for_gateway(
+    gateway: &GatewayReadClient,
+    target: &str,
+) -> Vec<String> {
+    let Ok(links_json) = gateway.get_link_json("/api/v1/links").await else {
+        return Vec::new();
+    };
+    let Some(links) = links_json.get("links").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let approved_nodes: Vec<String> = links
+        .iter()
+        .filter(|link| link.get("approvalState").and_then(|v| v.as_str()) == Some("approved"))
+        .filter_map(|link| {
+            link.get("node")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
+    if approved_nodes.is_empty() {
+        return Vec::new();
+    }
+    let checks = approved_nodes.into_iter().map(|node| async move {
+        let path = format!(
+            "/api/v1/links/{}/threads",
+            crate::cli::gateway_read_client::encode_component(&node)
+        );
+        let Ok(threads_json) = gateway.get_link_json(&path).await else {
+            return None;
+        };
+        let matched = threads_json
+            .get("threads")
+            .and_then(|v| v.as_array())
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row.get("threadName").and_then(|v| v.as_str()) == Some(target))
+            });
+        matched.then_some(node)
+    });
+    futures::future::join_all(checks)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 fn new_command_id(kind: &str) -> String {

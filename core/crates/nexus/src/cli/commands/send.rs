@@ -93,18 +93,59 @@ fn format_recipient_availability_notice(
     }
 }
 
+fn format_local_only_shared_thread_notice(target: &str, peers: &[String]) -> Option<String> {
+    if peers.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "only on this computer, not sent to {} (use 'nexus msg post {target}' to send to linked computers)",
+        peers.join(", ")
+    ))
+}
+
+fn local_dm_target_name(req: &SendRequest, ack: &Ack, json: bool) -> Option<String> {
+    if json || ack.recipient_availability.is_some() {
+        return None;
+    }
+    match &req.to {
+        SendTarget::Dm {
+            name: Some(name),
+            agent_id: None,
+        } if !nexus_contracts::is_remote_qualified_name(name) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+fn format_ack_line(ack: &Ack, local_dm_name: Option<&str>, shared_peers: &[String]) -> String {
+    if let Some(note) =
+        local_dm_name.and_then(|target| format_local_only_shared_thread_notice(target, shared_peers))
+    {
+        format!("{}\n{note}", ack.message_id.0)
+    } else if let Some(note) = ack
+        .recipient_availability
+        .as_ref()
+        .and_then(format_recipient_availability_notice)
+    {
+        format!("{}\n{note}", ack.message_id.0)
+    } else {
+        ack.message_id.0.clone()
+    }
+}
+
 async fn do_send(client: &StoreClient, req: SendRequest, json: bool) -> ExitCode {
     let res: Result<Ack, ContractError> = client.message_post_send(&req).await;
+    let (local_dm_name, shared_peers) = match &res {
+        Ok(ack) => match local_dm_target_name(&req, ack, json) {
+            Some(target) => {
+                let peers = client.shared_thread_peers_if_local_only(&target).await;
+                (Some(target), peers)
+            }
+            None => (None, Vec::new()),
+        },
+        Err(_) => (None, Vec::new()),
+    };
     finish_with(res, json, |a| {
-        if let Some(note) = a
-            .recipient_availability
-            .as_ref()
-            .and_then(format_recipient_availability_notice)
-        {
-            format!("{}\n{note}", a.message_id.0)
-        } else {
-            a.message_id.0.clone()
-        }
+        format_ack_line(a, local_dm_name.as_deref(), &shared_peers)
     })
 }
 
@@ -547,5 +588,51 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn local_shared_thread_notice_formats_and_bypasses_json_and_availability() {
+        let local_req = SendRequest {
+            to: SendTarget::dm_name("shared-room"),
+            summary: None,
+            body: "hello".into(),
+            mention: vec![],
+            metadata: None,
+            idempotency_key: None,
+            auto_reply: false,
+        };
+        let ack = Ack {
+            message_id: nexus_contracts::MessageId("m_123".into()),
+            fanout: None,
+            recipient_availability: None,
+        };
+        assert_eq!(
+            local_dm_target_name(&local_req, &ack, false).as_deref(),
+            Some("shared-room")
+        );
+        assert!(
+            local_dm_target_name(&local_req, &ack, true).is_none(),
+            "JSON output must bypass Gateway shared-thread lookup"
+        );
+        let avail_ack = Ack {
+            message_id: nexus_contracts::MessageId("m_124".into()),
+            fanout: None,
+            recipient_availability: Some(nexus_contracts::RecipientAvailability {
+                name: Some("worker".into()),
+                state: "stopped".into(),
+                until: None,
+                from_script: false,
+                suppressed: false,
+            }),
+        };
+        assert!(
+            local_dm_target_name(&local_req, &avail_ack, false).is_none(),
+            "availability-bearing DM ack must skip Gateway shared-thread lookup"
+        );
+        let rendered = format_ack_line(&ack, Some("shared-room"), &["desk".into()]);
+        assert_eq!(
+            rendered,
+            "m_123\nonly on this computer, not sent to desk (use 'nexus msg post shared-room' to send to linked computers)"
+        );
     }
 }
