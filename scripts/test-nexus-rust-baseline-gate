@@ -216,6 +216,52 @@ test gamma_bad ... FAILED
         except ValueError as exc:
             assert "too many unsteady entries" in str(exc), exc
 
+    # Verify timeout diagnostics extract still-running tests and keep trailing 40 lines,
+    # including multiword doctest names and `- should panic` completion annotations.
+    hang_log = "\n".join(
+        [f"line-{i}" for i in range(60)]
+        + [
+            "test slow_finished has been running for over 60 seconds",
+            "test slow_finished ... ok",
+            "test panic_case has been running for over 60 seconds",
+            "test panic_case - should panic ... ok",
+            "test src/lib.rs - done_demo (line 10) has been running for over 60 seconds",
+            "test src/lib.rs - done_demo (line 10) ... ok",
+            "test src/lib.rs - demo (line 23) has been running for over 60 seconds",
+            "test daemon::pty::hung_repaint has been running for over 60 seconds",
+            "test daemon::pty::started_only ... ",
+        ]
+    )
+    running, last_done = mod.extract_running_tests(hang_log)
+    assert running == [
+        "src/lib.rs - demo (line 23)",
+        "daemon::pty::hung_repaint",
+        "daemon::pty::started_only",
+    ], (running, last_done)
+    assert last_done == "src/lib.rs - done_demo (line 10)", last_done
+    diag = mod.format_timeout_diagnostics("--lib nexus", hang_log)
+    assert (
+        "src/lib.rs - demo (line 23), daemon::pty::hung_repaint, daemon::pty::started_only"
+        in diag
+    ), diag
+    assert "line-59" in diag and "line-0" not in diag, diag
+
+    # Fallback reports last completed test when no >60s notice appeared yet (including doctests).
+    diag_fallback = mod.format_timeout_diagnostics(
+        "--doc",
+        "test src/lib.rs - alpha (line 5) ... ok\ntest src/lib.rs - beta (line 12) ... ok\n",
+    )
+    assert "last completed test: src/lib.rs - beta (line 12)" in diag_fallback, diag_fallback
+
+    # Compiler error extraction surfaces rendered errors from cargo JSON stdout.
+    comp_json = "\n".join(
+        [
+            json.dumps({"reason": "compiler-message", "message": {"level": "warning", "rendered": "warn: unused"}}),
+            json.dumps({"reason": "compiler-message", "message": {"level": "error", "rendered": "error[E0063]: missing field"}}),
+        ]
+    )
+    assert mod.extract_compiler_errors(comp_json) == "error[E0063]: missing field"
+
     # Verify cargo JSON executable extraction filters by test profile and target kind.
     cargo_json = "\n".join(
         [
