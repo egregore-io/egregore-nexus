@@ -32,9 +32,10 @@ struct ExchangeClassification {
 }
 
 /// Structural guard for Claude Code's session-title helper request:
-/// zero tools, a single `user` message, and `output_config.format` enforcing a
-/// `json_schema` object with only a required string `title` property (no wording checks).
-/// Linked chats (`matched_prompt.is_some()`) always win before this check runs.
+/// explicit `"tools": []`, a single `user` message, no positive main `metadata.querySource`,
+/// and `output_config.format` enforcing a `json_schema` object with only a required string
+/// `title` property (no wording checks). Linked chats (`matched_prompt.is_some()`) always win
+/// before this check runs.
 fn is_standalone_title_schema_request(
     req_json: Option<&Value>,
     summary: &AnthropicRequestSummary,
@@ -45,9 +46,27 @@ fn is_standalone_title_schema_request(
     {
         return false;
     }
+    if summary.metadata.as_ref().is_some_and(|meta| {
+        meta.get("querySource")
+            .or_else(|| meta.get("query_source"))
+            .and_then(Value::as_str)
+            .is_some_and(|qs| {
+                let qsl = qs.trim().to_ascii_lowercase();
+                qsl == "repl_main_thread" || qsl == "main"
+            })
+    }) {
+        return false;
+    }
     let Some(root) = req_json.and_then(Value::as_object) else {
         return false;
     };
+    let has_explicit_empty_tools = root
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if !has_explicit_empty_tools {
+        return false;
+    }
     let single_user_message = root
         .get("messages")
         .and_then(Value::as_array)
@@ -2404,6 +2423,98 @@ mod tests {
             &mut multi_state,
         );
         assert_eq!(multi.request_kind, RequestKind::Chat);
+    }
+
+    #[test]
+    fn positive_main_metadata_and_omitted_tools_with_title_schema_stay_chat_turn() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let resp = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_m1\",\"model\":\"claude-haiku-5-5\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"{\\\"title\\\":\\\"Real turn\\\"}\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let schema_block = json!({
+            "format": {
+                "type": "json_schema",
+                "schema": {
+                    "type": "object",
+                    "properties": { "title": { "type": "string" } },
+                    "required": ["title"],
+                    "additionalProperties": false
+                }
+            }
+        });
+
+        for query_source in ["main", "repl_main_thread"] {
+            let main_meta_req = serde_json::to_vec(&json!({
+                "model": "claude-haiku-5-5",
+                "system": "You are Claude Code.",
+                "max_tokens": 1024,
+                "stream": true,
+                "tools": [],
+                "metadata": { "querySource": query_source },
+                "output_config": schema_block,
+                "messages": [{ "role": "user", "content": "Return a JSON title." }]
+            }))
+            .unwrap();
+            let mut state = AdapterLaneState::default();
+            let out = adapter.translate_exchange(
+                &RawProxyExchange {
+                    exchange_id: format!("ex-main-{query_source}"),
+                    attempt: 1,
+                    step_number: Some(1),
+                    method: "POST".into(),
+                    path: "/v1/messages".into(),
+                    status: Some(200),
+                    request_body: main_meta_req,
+                    response_chunks: vec![resp.as_bytes().to_vec()],
+                    caller: claude_caller(),
+                    occurred_at_ms: 1_798_649_202_000,
+                    ..Default::default()
+                },
+                &mut state,
+            );
+            assert_eq!(out.request_kind, RequestKind::Chat);
+            assert!(out
+                .recorder_pieces
+                .iter()
+                .any(|p| p.kind == AgentUpdateKind::TurnEnd));
+        }
+
+        // Omitted `tools` key (as distinct from explicit `"tools": []`) stays Chat.
+        let omitted_tools_req = serde_json::to_vec(&json!({
+            "model": "claude-haiku-5-5",
+            "system": "You are Claude Code.",
+            "max_tokens": 1024,
+            "stream": true,
+            "output_config": schema_block,
+            "messages": [{ "role": "user", "content": "Return a JSON title." }]
+        }))
+        .unwrap();
+        let mut omitted_state = AdapterLaneState::default();
+        let omitted = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-omitted-tools".into(),
+                attempt: 1,
+                step_number: Some(1),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: omitted_tools_req,
+                response_chunks: vec![resp.as_bytes().to_vec()],
+                caller: claude_caller(),
+                occurred_at_ms: 1_798_649_203_000,
+                ..Default::default()
+            },
+            &mut omitted_state,
+        );
+        assert_eq!(omitted.request_kind, RequestKind::Chat);
     }
 
     #[test]

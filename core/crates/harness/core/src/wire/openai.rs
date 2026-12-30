@@ -155,22 +155,21 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
                 }
             }
             Value::Array(items) => {
-                if let Some(last) = items
+                // Trim only trailing system/developer objects without filtering out raw strings.
+                let trimmed_len = items
                     .iter()
-                    .rev()
-                    .filter_map(Value::as_object)
-                    .find(|m| !is_trailing_system_item(m))
-                {
+                    .rposition(|item| !item.as_object().is_some_and(is_trailing_system_item))
+                    .map_or(0, |i| i + 1);
+                let active_items = &items[..trimmed_len];
+                if let Some(last) = active_items.last().and_then(Value::as_object) {
                     if last.get("type").and_then(Value::as_str) == Some("function_call_output") {
                         summary.last_message_is_tool_result = true;
                     }
                 }
-                for m in items
-                    .iter()
-                    .rev()
-                    .filter_map(Value::as_object)
-                    .skip_while(|m| is_trailing_system_item(m))
-                {
+                for item in active_items.iter().rev() {
+                    let Some(m) = item.as_object() else {
+                        break;
+                    };
                     if m.get("type").and_then(Value::as_str) != Some("function_call_output") {
                         break;
                     }
@@ -216,22 +215,20 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
 
     // Chat Completions shape: `{ messages: [...] }`.
     if let Some(messages) = obj.get("messages").and_then(Value::as_array) {
-        if let Some(last) = messages
+        let trimmed_len = messages
             .iter()
-            .rev()
-            .filter_map(Value::as_object)
-            .find(|m| !is_trailing_system_item(m))
-        {
+            .rposition(|item| !item.as_object().is_some_and(is_trailing_system_item))
+            .map_or(0, |i| i + 1);
+        let active_messages = &messages[..trimmed_len];
+        if let Some(last) = active_messages.last().and_then(Value::as_object) {
             if last.get("role").and_then(Value::as_str) == Some("tool") {
                 summary.last_message_is_tool_result = true;
             }
         }
-        for m in messages
-            .iter()
-            .rev()
-            .filter_map(Value::as_object)
-            .skip_while(|m| is_trailing_system_item(m))
-        {
+        for item in active_messages.iter().rev() {
+            let Some(m) = item.as_object() else {
+                break;
+            };
             if m.get("role").and_then(Value::as_str) != Some("tool") {
                 break;
             }
@@ -1239,5 +1236,20 @@ mod tests {
         assert_eq!(sc.trailing_tool_results.len(), 2);
         assert_eq!(sc.trailing_tool_results[0].call_id, "tc_1");
         assert_eq!(sc.trailing_tool_results[1].call_id, "tc_2");
+
+        // Raw string user input between `function_call_output` and trailing `system` MUST NOT
+        // be skipped by trimming; it is a new user turn, not a tool continuation.
+        let raw_string_after_tool = json!({
+            "model": "gpt-5.4",
+            "input": [
+                { "type": "function_call_output", "call_id": "call_1", "output": "ok-1" },
+                "new user message",
+                { "role": "system", "content": "budget status" }
+            ]
+        });
+        let sraw = summarize_openai_request(&raw_string_after_tool).unwrap();
+        assert!(!sraw.last_message_is_tool_result);
+        assert!(sraw.trailing_tool_results.is_empty());
+        assert_eq!(sraw.last_user_text.as_deref(), Some("new user message"));
     }
 }
