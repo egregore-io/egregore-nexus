@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 const MAX_ANCESTOR_DEPTH: usize = 64;
-const MAX_SCRIPT_HASH_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SCRIPT_HASH_BYTES: u64 = 512 * 1024 * 1024;
+const FILE_HASH_CACHE_MAX_ENTRIES: usize = 256;
 
 const INTERACTIVE_SHELL_NAMES: &[&str] = &[
     "bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish",
@@ -210,15 +211,101 @@ pub trait ProcessProvenanceProbe: Send + Sync {
     }
 }
 
-/// Compute lowercase 64-hex SHA-256 for a regular file (bounded to 16 MiB).
+/// Compute lowercase 64-hex SHA-256 for a regular file by streaming (no symlink follow on Unix).
+///
+/// Bounded to 512 MiB so large host binaries such as Electron or native runtimes verify cleanly
+/// without buffering the entire file in memory. On Unix, repeated calls for an unchanged inode
+/// (`dev`, `ino`, `len`, `mtime`, `ctime`) reuse a bounded in-memory digest cache.
 pub fn compute_file_sha256(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_SCRIPT_HASH_BYTES {
+    compute_file_sha256_with_cap(path, MAX_SCRIPT_HASH_BYTES)
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileHashCacheKey {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+fn cached_file_sha256(key: FileHashCacheKey) -> Option<String> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<FileHashCacheKey, String>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
+}
+
+#[cfg(unix)]
+fn store_file_sha256(key: FileHashCacheKey, digest: String) {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<FileHashCacheKey, String>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= FILE_HASH_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+        if let Some(evict) = guard.keys().next().copied() {
+            guard.remove(&evict);
+        }
+    }
+    guard.insert(key, digest);
+}
+
+fn compute_file_sha256_with_cap(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    let digest = Sha256::digest(&bytes);
-    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+    #[cfg(unix)]
+    let cache_key = {
+        use std::os::unix::fs::MetadataExt as _;
+        FileHashCacheKey {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    };
+    #[cfg(unix)]
+    if let Some(hit) = cached_file_sha256(cache_key) {
+        return Some(hit);
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    #[cfg(unix)]
+    store_file_sha256(cache_key, hex.clone());
+    Some(hex)
 }
 
 /// Default OS-backed provenance probe (`/proc` on Linux, `ps` on macOS, Toolhelp32 on Windows).
@@ -2031,5 +2118,37 @@ mod tests {
             verify_pid_operator_eligibility_with_probe(50, &probe),
             Ok(())
         );
+    }
+
+    #[test]
+    fn compute_file_sha256_streams_enforces_cap_and_refreshes_on_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("bin");
+        let first = b"first-binary-payload";
+        std::fs::write(&file_path, first).expect("write first");
+        let expected_first: String = Sha256::digest(first)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(compute_file_sha256(&file_path), Some(expected_first.clone()));
+        // Cache hit on unchanged file.
+        assert_eq!(compute_file_sha256(&file_path), Some(expected_first));
+        // Over-cap file returns None instead of allocating/reading.
+        assert_eq!(compute_file_sha256_with_cap(&file_path, 4), None);
+        // Modified file invalidates cache entry and returns the new digest.
+        let second = b"second-binary-payload-updated";
+        std::fs::write(&file_path, second).expect("write second");
+        let expected_second: String = Sha256::digest(second)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(compute_file_sha256(&file_path), Some(expected_second));
+        // Symlinks are rejected on Unix (O_NOFOLLOW).
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("bin-link");
+            std::os::unix::fs::symlink(&file_path, &link_path).expect("symlink");
+            assert_eq!(compute_file_sha256(&link_path), None);
+        }
     }
 }
