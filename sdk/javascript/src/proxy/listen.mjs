@@ -40,6 +40,10 @@ export class Nexus {
   #checkProxy = undefined;
   #lastProxyUnavailable = false;
   #availabilitySeq = 0;
+  #proxyHooks = [];
+  #path = 'seen';
+  #onPathChange = undefined;
+  #eventSource = 'seen';
 
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -49,32 +53,78 @@ export class Nexus {
       : { ...DEFAULT_HARNESSES };
     if (opts.proxyStatus !== undefined) this.#proxyStatusSource = opts.proxyStatus;
     if (typeof opts.checkProxy === 'function') this.#checkProxy = opts.checkProxy;
+    if (typeof opts.onPathChange === 'function') this.#onPathChange = opts.onPathChange;
     if (opts.labels && typeof opts.labels === 'object') {
       for (const [k, v] of Object.entries(opts.labels)) {
         if (typeof k === 'string' && k && typeof v === 'string') this.#labels[k] = v;
       }
     }
+    this.#syncPathFromStatus(false);
+
+    const registerProxyHook = (hookKind, run, requirements) => {
+      this.assertProxyAvailable(requirements);
+      if (typeof run === 'function') {
+        this.#proxyHooks.push({ kind: hookKind, run });
+      }
+      return this.proxy;
+    };
+
+    /** Explicit proxy hooks that require the proxy plugin and raise ProxyNotAvailable if absent. */
+    this.proxy = Object.freeze({
+      assertAvailable: (requirements = { rawStream: true, bodyHooks: true }) =>
+        this.assertProxyAvailable(requirements),
+      checkAvailability: (requirements = { rawStream: true, bodyHooks: true }) =>
+        this.checkProxyAvailability(requirements),
+      onRequest: (run) => registerProxyHook('request', run, { rawStream: true, bodyHooks: true }),
+      onResponse: (run) => registerProxyHook('response', run, { rawStream: true, bodyHooks: true }),
+      modify: (run) => registerProxyHook('modify', run, { rawStream: true, bodyHooks: true }),
+      stop: (run) => registerProxyHook('stop', run, { rawStream: true, bodyHooks: true }),
+    });
   }
 
-  /** Update the proxy status source (object or sync callback). Emits an error event if it goes unavailable. */
+  /** Active event path selected by Nexus availability: `'seen'` (proxy) or `'reported'` (program events). */
+  get path() {
+    return this.#path;
+  }
+
+  #syncPathFromStatus(emitTransition = true) {
+    if (this.#proxyStatusSource === undefined) return;
+    const resolved = typeof this.#proxyStatusSource === 'function'
+      ? this.#proxyStatusSource()
+      : this.#proxyStatusSource;
+    const err = classifyProxyAvailability(resolved, { rawStream: true });
+    const nextPath = err ? 'reported' : 'seen';
+    const changed = nextPath !== this.#path;
+    this.#path = nextPath;
+    this.#eventSource = nextPath;
+    this.#lastProxyUnavailable = Boolean(err);
+    if (emitTransition && changed && this.#onPathChange) {
+      try {
+        this.#onPathChange({ path: nextPath, reason: err?.reason ?? null });
+      } catch {
+        // Never break path sync on observer error.
+      }
+    }
+    if (emitTransition && err && this.#proxyHooks.length > 0) {
+      this.reportProxyUnavailable(err);
+    }
+  }
+
+  /** Update the proxy status source (object or sync callback). Redirects `on()` between `seen` and `reported`. */
   setProxyStatus(status) {
     this.#proxyStatusSource = status;
     if (status === undefined) {
       this.#lastProxyUnavailable = false;
+      this.#path = 'seen';
+      this.#eventSource = 'seen';
       return;
     }
     const resolved = typeof status === 'function' ? status() : status;
-    const err = classifyProxyAvailability(resolved, { rawStream: true });
-    if (err) {
-      this.#lastProxyUnavailable = true;
-      this.reportProxyUnavailable(err);
-    } else {
-      this.#lastProxyUnavailable = false;
-    }
+    this.#syncPathFromStatus(true);
     if (resolved && Array.isArray(resolved.agentsWithoutProxy)) {
       for (const agent of resolved.agentsWithoutProxy) {
         if (typeof agent === 'string' && agent.trim()) {
-          this.reportProxyUnavailable(err?.reason ?? 'switched_off', { agent });
+          this.reportProxyUnavailable('switched_off', { agent });
         }
       }
     }
@@ -89,9 +139,13 @@ export class Nexus {
     const err = classifyProxyAvailability(resolved, requirements);
     if (err) {
       this.#lastProxyUnavailable = true;
+      this.#path = 'reported';
+      this.#eventSource = 'reported';
       throw err;
     }
     this.#lastProxyUnavailable = false;
+    this.#path = 'seen';
+    this.#eventSource = 'seen';
   }
 
   /** Asynchronously query Nexus proxy status (via configured `checkProxy` or `proxyStatus`) and throw ProxyNotAvailable if unavailable. */
@@ -101,9 +155,13 @@ export class Nexus {
       const err = classifyProxyAvailability(status, requirements);
       if (err) {
         this.#lastProxyUnavailable = true;
+        this.#path = 'reported';
+        this.#eventSource = 'reported';
         throw err;
       }
       this.#lastProxyUnavailable = false;
+      this.#path = 'seen';
+      this.#eventSource = 'seen';
       return;
     }
     this.assertProxyAvailable(requirements);
@@ -129,6 +187,7 @@ export class Nexus {
       {
         number: this.#availabilitySeq,
         caller,
+        source: 'reported',
         original: { reason: err.reason, agent: err.agent, detail: err.detail },
       },
     );
@@ -136,32 +195,46 @@ export class Nexus {
     return event;
   }
 
-  /** Register a listener for any one-shape event or tool-role event. */
+  /** Register a listener for any one-shape event or tool-role event. Never throws ProxyNotAvailable. */
   on(name, run) {
     if (typeof name === 'string' && typeof run === 'function') {
-      if (name !== 'error') {
-        this.assertProxyAvailable({ rawStream: true });
-      }
+      this.#syncPathFromStatus(false);
       this.#listeners.push({ name, run });
     }
     return this;
   }
 
-  /** Scope listeners to a single agent program (case-insensitive). */
+  /** Scope listeners to a single agent program (case-insensitive). Never throws ProxyNotAvailable. */
   for(program) {
     const target = typeof program === 'string' ? program.trim().toLowerCase() : '';
     const scope = {
       on: (name, run) => {
         if (typeof name === 'string' && typeof run === 'function') {
-          if (name !== 'error') {
-            this.assertProxyAvailable({ rawStream: true });
-          }
+          this.#syncPathFromStatus(false);
           this.#listeners.push({ name, program: target, run });
         }
         return scope;
       },
     };
     return scope;
+  }
+
+  /** Emit a program-reported event (no proxy required); omits fields the source cannot supply. */
+  emitReported(bare, meta = {}) {
+    const event = makeEvent(bare, {
+      ...meta,
+      source: 'reported',
+      extraLabels: { ...this.#labels, ...(meta.extraLabels ?? {}) },
+    });
+    this.#tell(event.kind, event);
+    if (event.kind === 'toolCall') {
+      for (const [role, derivedName] of TOOL_ROLE_EVENTS) {
+        if (toolHasRole(event.caller.program, event.tool, role, this.#harnesses)) {
+          this.#tell(derivedName, event);
+        }
+      }
+    }
+    return event;
   }
 
   /** Attach a caller-defined label to every event emitted by this listener. */
@@ -208,6 +281,7 @@ export class Nexus {
       }
     };
 
+    const source = info.source === 'reported' ? 'reported' : 'seen';
     const emitBareList = (list, number, original) => {
       const caller = currentCaller();
       for (const bare of list) {
@@ -215,6 +289,7 @@ export class Nexus {
           number,
           caller,
           original,
+          source,
           stop: stopWith,
         });
         this.#tell(event.kind, event);

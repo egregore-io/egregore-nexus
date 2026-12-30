@@ -26,6 +26,7 @@ export {
   type ErrorEvent,
   type Event,
   type EventMeta,
+  type EventSource,
   type Kind,
   type LimitEvent,
   type LimitWindow,
@@ -71,6 +72,7 @@ export interface Refusal {
 export interface ExchangeOptions {
   path: string;
   caller?: PartialCaller;
+  source?: EventSource;
   stop?: (refusal: Refusal) => void;
 }
 
@@ -108,6 +110,16 @@ export interface NexusOptions {
   labels?: Record<string, string>;
   proxyStatus?: ProxyAvailabilityStatus | (() => ProxyAvailabilityStatus | null | undefined);
   checkProxy?: () => Promise<ProxyAvailabilityStatus | null | undefined>;
+  onPathChange?: (change: { path: EventSource; reason: ProxyUnavailableReason | null }) => void;
+}
+
+export interface NexusProxyHooks {
+  assertAvailable(requirements?: ProxyAvailabilityRequirements): void;
+  checkAvailability(requirements?: ProxyAvailabilityRequirements): Promise<void>;
+  onRequest(run: (ctx: unknown) => unknown): NexusProxyHooks;
+  onResponse(run: (ctx: unknown) => unknown): NexusProxyHooks;
+  modify(run: (ctx: unknown) => unknown): NexusProxyHooks;
+  stop(run: (ctx: unknown) => unknown): NexusProxyHooks;
 }
 
 export interface ScopedListener {
@@ -115,6 +127,8 @@ export interface ScopedListener {
 }
 
 export declare class Nexus {
+  readonly path: EventSource;
+  readonly proxy: NexusProxyHooks;
   constructor(options?: NexusOptions);
   setProxyStatus(
     status: ProxyAvailabilityStatus | (() => ProxyAvailabilityStatus | null | undefined) | undefined,
@@ -125,6 +139,7 @@ export declare class Nexus {
     errorOrReason: ProxyNotAvailable | ProxyUnavailableReason,
     options?: { agent?: string; detail?: string; cause?: unknown },
   ): ErrorEvent;
+  emitReported(bare: Bare, meta?: EventMeta): Event;
   on<N extends keyof EventMap>(name: N, run: (event: EventMap[N]) => void): this;
   for(program: string): ScopedListener;
   label(name: string, value: string): this;

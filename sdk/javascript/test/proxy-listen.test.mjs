@@ -157,7 +157,7 @@ test('stop() refuses loudly with UnsupportedStopError when no stop hook is wired
   });
 });
 
-test('on() and for().on() raise ProxyNotAvailable at registration for all four reasons', async () => {
+test('on() and for().on() redirect to reported path without throwing; explicit nexus.proxy.* hooks raise ProxyNotAvailable for all four reasons', async () => {
   const cases = [
     {
       reason: 'not_installed',
@@ -183,22 +183,34 @@ test('on() and for().on() raise ProxyNotAvailable at registration for all four r
 
   for (const { reason, status, actionHint } of cases) {
     const nexus = new Nexus({ proxyStatus: status });
-    assert.throws(
-      () => nexus.on('toolCall', () => {}),
-      (err) => err instanceof ProxyNotAvailable && err.reason === reason && actionHint.test(err.message),
-      `nexus.on must throw ProxyNotAvailable(${reason})`,
-    );
-    assert.throws(
-      () => nexus.for('claude').on('text', () => {}),
-      (err) => err instanceof ProxyNotAvailable && err.reason === reason && actionHint.test(err.message),
-      `nexus.for().on must throw ProxyNotAvailable(${reason})`,
-    );
-    const errEvents = [];
-    // Subscribing to 'error' stays allowed so callers can observe availability transitions.
-    nexus.on('error', (e) => errEvents.push(e));
-    assert.equal(errEvents.length, 0);
+    const seenTexts = [];
+    const scopedTexts = [];
+    // General listeners never throw ProxyNotAvailable — they redirect to the reported path.
+    nexus.on('text', (t) => seenTexts.push(t));
+    nexus.for('claude').on('text', (t) => scopedTexts.push(t));
+    assert.equal(nexus.path, 'reported', `on()/for().on() should select reported path for ${reason}`);
 
-    // Async checkProxy on connectNexusRawStream also rejects immediately with no RPC calls.
+    nexus.emitReported({ kind: 'text', value: 'hi' }, { caller: { agent: 'a1', session: 's1', program: 'claude' } });
+    assert.equal(seenTexts.length, 1);
+    assert.equal(seenTexts[0].source, 'reported');
+    assert.equal(scopedTexts.length, 1);
+    assert.equal(scopedTexts[0].source, 'reported');
+
+    // Explicit proxy hooks ALWAYS raise ProxyNotAvailable at registration with actionable reason.
+    for (const register of [
+      () => nexus.proxy.onRequest(() => {}),
+      () => nexus.proxy.onResponse(() => {}),
+      () => nexus.proxy.modify(() => {}),
+      () => nexus.proxy.stop(() => {}),
+    ]) {
+      assert.throws(
+        register,
+        (err) => err instanceof ProxyNotAvailable && err.reason === reason && actionHint.test(err.message),
+        `explicit nexus.proxy hook must throw ProxyNotAvailable(${reason})`,
+      );
+    }
+
+    // Async connectNexusRawStream (explicit proxy stream) also rejects immediately with no RPC calls.
     let rpcCalls = 0;
     const handle = connectNexusRawStream(new Nexus(), {
       checkProxy: async () => status,

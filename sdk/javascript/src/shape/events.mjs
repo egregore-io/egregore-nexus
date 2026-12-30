@@ -130,12 +130,14 @@ export function makeEvent(bare, meta) {
   const caller = normalizeCaller(info.caller, info.extraLabels);
   const number = typeof info.number === 'number' && Number.isFinite(info.number) ? info.number : 0;
   const original = info.original;
+  const source = info.source === 'reported' ? 'reported' : 'seen';
   const base = bare && typeof bare === 'object' && typeof bare.kind === 'string'
     ? bare
     : { kind: 'unknown' };
 
   const event = {
     ...base,
+    source,
     agent: caller.agent,
     session: caller.session,
     number,

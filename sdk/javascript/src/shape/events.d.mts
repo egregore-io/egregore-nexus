@@ -170,6 +170,7 @@ export interface EventMeta {
   caller?: PartialCaller;
   extraLabels?: Record<string, string>;
   original: unknown;
+  source?: EventSource;
   stop?: (reason: string) => void;
 }
 
