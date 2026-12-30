@@ -1097,6 +1097,9 @@ export function connectNexusRawStream(nexus, options = {}) {
         }
       }
       if (fatalError) throw fatalError;
+    } catch (err) {
+      if (fatalError) throw fatalError;
+      throw err;
     } finally {
       stopReportedSub();
       activeSocket?.stop();

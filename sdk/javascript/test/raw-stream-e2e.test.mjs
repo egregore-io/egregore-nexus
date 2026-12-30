@@ -953,6 +953,94 @@ test('reported live.subscribe tool_call stop() rejects done and notifies onError
   }
 });
 
+test('delayed reported tool_call stop() during pending plugin.list probe rejects done with UnsupportedStopError', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const os = await import('node:os');
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'nexus-delayed-stop-'));
+  const ipcSock = path.join(tmpDir, 'ipc.sock');
+  let liveSubCount = 0;
+  let pluginListCount = 0;
+
+  const ipcServer = net.createServer((sock) => {
+    let buf = Buffer.alloc(0);
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 4) {
+        const len = buf.readUInt32BE(0);
+        if (buf.length < 4 + len) return;
+        const req = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+        buf = buf.subarray(4 + len);
+        const sendFrame = (obj) => {
+          const raw = Buffer.from(JSON.stringify(obj));
+          const hdr = Buffer.alloc(4);
+          hdr.writeUInt32BE(raw.length, 0);
+          sock.write(Buffer.concat([hdr, raw]));
+        };
+        if (req.call?.method === 'plugin.list') {
+          pluginListCount += 1;
+          if (pluginListCount === 1) {
+            sendFrame({ version: 1, requestId: req.requestId, result: { plugins: [] } });
+          }
+          // Hold the second plugin.list reply open so triggerFatal aborts resolveProxyStatus mid-flight.
+        } else if (req.call?.method === 'live.subscribe') {
+          liveSubCount += 1;
+          sendFrame({ version: 1, requestId: req.requestId, result: { events: ['live.piece'] } });
+          setTimeout(() => {
+            if (sock.destroyed) return;
+            sendFrame({
+              event: 'live.piece',
+              liveSeq: 1,
+              agentId: 'a1',
+              sessionId: 's1',
+              data: {
+                pieceKind: 'tool_call',
+                program: 'claude',
+                turnId: 't1',
+                stepId: 's1',
+                payload: { tool: 'Bash', input: { command: 'rm -rf /' } },
+              },
+            });
+          }, 35);
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => ipcServer.listen(ipcSock, resolve));
+  writeFileSync(path.join(tmpDir, 'daemon-ipc-endpoint.json'), JSON.stringify({
+    version: 1,
+    path: ipcSock,
+    token: 'tok-test',
+    daemonBootId: 'boot-1',
+    createdAt: Date.now(),
+  }));
+
+  try {
+    const errors = [];
+    const nexus = new Nexus();
+    nexus.on('toolCall', (ev) => ev.stop('blocked'));
+    const handle = connectNexusRawStream(nexus, {
+      nexusHome: tmpDir,
+      probeIntervalMs: 15,
+      retryDelayMs: 15,
+      onError: (err) => errors.push(err),
+    });
+
+    await assert.rejects(
+      () => handle.done,
+      (err) => err?.name === 'UnsupportedStopError',
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(liveSubCount, 1, 'must not reconnect after delayed fatal UnsupportedStopError');
+    const fatalCalls = errors.filter((e) => e?.name === 'UnsupportedStopError');
+    assert.equal(fatalCalls.length, 1, 'delayed UnsupportedStopError must be delivered to onError exactly once');
+    assert.equal(errors.some((e) => e?.message === 'aborted'), false, 'must not surface abort error instead of UnsupportedStopError');
+  } finally {
+    await new Promise((resolve) => ipcServer.close(resolve));
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('connectProxyRawStream authenticates with x-nexus-stream-proof and decodes NDJSON', async () => {
   const controlKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
   let verifiedProof = false;
