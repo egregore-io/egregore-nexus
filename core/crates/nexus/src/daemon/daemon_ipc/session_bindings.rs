@@ -212,18 +212,22 @@ pub(super) async fn handle_query(
                 .mark_archived_for_agent(&binding.agent_id, ts)
                 .await
                 .unwrap_or(0);
-            // Best-effort revoke live MCP Hub tokens for the archived identity.
-            crate::daemon::mcp_hub_client::revoke_tokens_best_effort(
+            // Revoke live MCP Hub tokens for the archived identity; fail closed if a running hub
+            // cannot be reached or rejects the revocation.
+            if let Err(err) = crate::daemon::mcp_hub_client::revoke_agent_tokens_required(
                 Path::new(state.nexus_home()),
-                &crate::daemon::mcp_hub_client::HubTokenRevokeParams {
-                    token: None,
-                    session_id: None,
-                    agent_id: Some(binding.agent_id.clone()),
-                    incarnation_id: None,
-                    key_id: None,
-                },
+                &binding.agent_id,
             )
-            .await;
+            .await
+            {
+                return failure(
+                    request_id,
+                    codes::INTERNAL_ERROR,
+                    format!(
+                        "session binding archived, but live MCP Hub token revocation failed: {err}"
+                    ),
+                );
+            }
             let enriched = enrich_binding_snapshot(state, binding).await;
             DaemonIpcResponse::success(
                 request_id,
@@ -271,39 +275,29 @@ pub(super) async fn handle_query(
                 Ok(outcome) => outcome,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
-            // `SessionBindings::update_auth` already updates `sessions.tier` inside the same
-            // transaction (or before committing the identity transaction in split-authority mode).
-            // Sync live MCP Hub tokens on any tier change or key revocation; fail closed on
-            // downgrade or revocation if the running hub cannot be updated.
-            if outcome.previous_tier != Some(outcome.binding.tier)
-                || !outcome.newly_revoked_keys.is_empty()
-            {
-                let sync_res = crate::daemon::mcp_hub_client::sync_agent_auth_required(
-                    Path::new(state.nexus_home()),
-                    &outcome.binding.agent_id,
-                    outcome.binding.tier.as_str(),
-                    outcome.binding.tier_version.max(0) as u64,
-                    &outcome.newly_revoked_keys,
-                    outcome.tier_downgraded,
-                )
-                .await;
-                if let Err(err) = sync_res {
-                    if outcome.tier_downgraded || !outcome.newly_revoked_keys.is_empty() {
-                        return failure(
-                            request_id,
-                            codes::INTERNAL_ERROR,
-                            format!(
-                                "session binding updated, but live MCP Hub auth sync failed: {err}"
-                            ),
-                        );
-                    }
-                    tracing::warn!(
-                        target: "nexus::auth",
-                        agent_id = %outcome.binding.agent_id,
-                        error = %err,
-                        "best-effort MCP Hub tier upgrade sync failed"
-                    );
-                }
+            // `SessionBindings::update_auth` keeps `sessions.tier` synchronized in lockstep (single
+            // transaction in unified mode; direction-ordered in split-authority mode).
+            // Always reconcile the authoritative tier and full revoked key set with any running
+            // MCP Hub so an idempotent retry after a Hub outage cannot skip sync and falsely
+            // report success.
+            let sync_res = crate::daemon::mcp_hub_client::sync_agent_auth_required(
+                Path::new(state.nexus_home()),
+                &outcome.binding.agent_id,
+                outcome.binding.tier.as_str(),
+                outcome.binding.tier_version.max(0) as u64,
+                &outcome.binding.revoked_key_ids,
+                outcome.tier_downgraded
+                    || outcome.binding.tier != nexus_store::repos::IdentityTierLevel::Privileged,
+            )
+            .await;
+            if let Err(err) = sync_res {
+                return failure(
+                    request_id,
+                    codes::INTERNAL_ERROR,
+                    format!(
+                        "session binding updated, but live MCP Hub auth sync failed: {err}"
+                    ),
+                );
             }
             let enriched = enrich_binding_snapshot(state, outcome.binding).await;
             DaemonIpcResponse::success(

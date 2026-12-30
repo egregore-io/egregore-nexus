@@ -1204,6 +1204,36 @@ pub async fn revoke_tokens_best_effort(nexus_home: &Path, params: &HubTokenRevok
 
 /// Best-effort auth/tier sync over plugin IPC (`hub.sock`) when an agent's tier changes or keys are
 /// revoked.
+fn format_socket_call_error(err: SocketCallError) -> String {
+    match err {
+        SocketCallError::Offline => "hub IPC socket offline".to_string(),
+        SocketCallError::Protocol { code, message } => format!("{code}: {message}"),
+        SocketCallError::Transport(message) => message,
+    }
+}
+
+/// Revoke all live MCP Hub tokens for an agent, failing closed if a running hub cannot be reached
+/// or rejects the revocation. Returns `Ok(())` when no hub discovery file exists.
+pub async fn revoke_agent_tokens_required(
+    nexus_home: &Path,
+    agent_id: &str,
+) -> Result<(), String> {
+    let discovery = match read_and_validate_discovery(nexus_home) {
+        Ok(Some(d)) => d,
+        Ok(None) => return Ok(()),
+        Err(err) => return Err(format!("invalid MCP Hub discovery: {err}")),
+    };
+    call_hub_socket_raw(
+        &discovery.ipc_socket,
+        "tokens.revoke",
+        json!({ "agentId": agent_id }),
+        REVOKE_TIMEOUT,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| format!("tokens.revoke failed for agent '{agent_id}': {}", format_socket_call_error(err)))
+}
+
 /// Synchronize an agent's tier and revoked keys to the live MCP Hub, failing closed if a running
 /// hub cannot be reached or rejects the update. Returns `Ok(())` when no hub discovery file exists.
 pub async fn sync_agent_auth_required(
@@ -1232,7 +1262,7 @@ pub async fn sync_agent_auth_required(
         REVOKE_TIMEOUT,
     )
     .await
-    .map_err(|err| format!("tokens.update_tier failed: {err}"))?;
+    .map_err(|err| format!("tokens.update_tier failed: {}", format_socket_call_error(err)))?;
     for key_id in revoked_key_ids {
         let rev_payload = json!({
             "agentId": agent_id,
@@ -1245,7 +1275,12 @@ pub async fn sync_agent_auth_required(
             REVOKE_TIMEOUT,
         )
         .await
-        .map_err(|err| format!("tokens.revoke failed for key '{key_id}': {err}"))?;
+        .map_err(|err| {
+            format!(
+                "tokens.revoke failed for key '{key_id}': {}",
+                format_socket_call_error(err)
+            )
+        })?;
     }
     Ok(())
 }
