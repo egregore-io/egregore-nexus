@@ -232,6 +232,21 @@ fn classify_claude_exchange(
         };
     }
 
+    // Exact same-lane pending tool_use ID continuation also outranks structural heuristics
+    // (such as dropped_tools_vs_main_lane), while explicit header/metadata/system auxiliary
+    // guards above remain authoritative.
+    let matches_pending_tool_id = state.active_turn_id.is_some()
+        && summary
+            .trailing_tool_results
+            .iter()
+            .any(|tr| state.pending_tool_call_ids.contains(&tr.tool_use_id));
+    if matches_pending_tool_id {
+        return ExchangeClassification {
+            kind: RequestKind::Chat,
+            reason: "matched_pending_tool_result",
+        };
+    }
+
     // Structural startup / capability / quota check: tiny max_tokens, zero tools, <= 1 user turn.
     if summary.max_tokens.is_some_and(|n| n <= 16)
         && summary.tool_count == 0
@@ -310,6 +325,21 @@ fn classify_claude_exchange(
                 reason: "different_system_no_tools",
             };
         }
+    }
+
+    // Cold-start title-generation envelope observed on a zero-tool request before the main
+    // lane arms its guards. Unknown zero-tool requests stay unlinked Chat turns so a real
+    // tool-less agent turn is never silently dropped.
+    if summary.tool_count == 0
+        && summary
+            .user_texts
+            .iter()
+            .any(|t| t.contains("<tools-used-before-summary>"))
+    {
+        return ExchangeClassification {
+            kind: RequestKind::Helper,
+            reason: "title_envelope_no_tools",
+        };
     }
 
     ExchangeClassification {
@@ -1572,5 +1602,322 @@ mod tests {
         assert!(out.recorder_pieces.iter().any(|p| {
             p.kind == AgentUpdateKind::TurnEnd && p.data["incomplete"] == true
         }));
+    }
+
+    #[test]
+    fn cold_start_uncorrelated_title_call_stays_auxiliary_before_first_main_turn() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+
+        // Auxiliary title call arriving FIRST on a cold lane (before the first main turn
+        // arms main_has_tools / root_first_user_sha256 / main_system_head_sha256), with no
+        // prompt_refs, zero tools, and no title wording in the system prompt.
+        let title_req = serde_json::to_vec(&json!({
+            "model": "claude-haiku-5-5",
+            "system": "You are Claude Code.",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": [],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>"
+                }
+            ]
+        }))
+        .unwrap();
+        let title_resp = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_title\",\"model\":\"claude-haiku-5-5\",\"usage\":{\"input_tokens\":420}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"{\\\"title\\\": \\\"Bash echo proxy test\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let title_out = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "3f99be1b77aceb17057c281ee629727c".into(),
+                attempt: 1,
+                step_number: Some(1_000_000_003),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: title_req,
+                response_chunks: vec![title_resp.as_bytes().to_vec()],
+                caller: claude_caller(),
+                occurred_at_ms: 1_798_634_353_583,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(title_out.request_kind, RequestKind::Helper);
+        assert_eq!(title_out.classification_reason, "title_envelope_no_tools");
+        assert!(title_out.turn_id.is_none());
+        assert!(title_out.recorder_pieces.is_empty());
+        assert!(
+            title_out
+                .events
+                .iter()
+                .all(|e| e.turn_id.is_none()),
+            "auxiliary events must not attach to a primary turn id"
+        );
+        assert!(
+            title_out
+                .events
+                .iter()
+                .any(|e| matches!(e.event, NormalizedEvent::Usage { .. })),
+            "auxiliary call usage must be retained"
+        );
+        assert!(state.root_first_user_sha256.is_none());
+        assert!(state.main_system_head_sha256.is_none());
+        assert!(!state.main_has_tools);
+        assert_eq!(state.completed_turn_count, 0);
+
+        // Real main turn arriving next still records cleanly as turn 1.
+        let main_prompt = "Run echo ONE and echo TWO, then reply REAL_PROXY_OK.";
+        let main_req = make_messages_req(
+            "You are Claude Code.",
+            json!([{ "role": "user", "content": main_prompt }]),
+            json!([
+                { "name": "Bash", "input_schema": {} },
+                { "name": "Edit", "input_schema": {} }
+            ]),
+            8192,
+            true,
+        );
+        let main_resp = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_main\",\"model\":\"claude-haiku-5-5\",\"usage\":{\"input_tokens\":22000}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"REAL_PROXY_OK\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":8}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let main_out = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ac1737d08084f11f3f0ff2c3b27e336f".into(),
+                attempt: 1,
+                step_number: Some(1_000_000_004),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: main_req,
+                response_chunks: vec![main_resp.as_bytes().to_vec()],
+                prompt_refs: vec![PromptOriginRef {
+                    client_message_id: "cm_real_1".into(),
+                    text_sha256: prompt_text_sha256(main_prompt),
+                    turn_origin: Some("operator".into()),
+                    is_meta: false,
+                    wakeup_source: None,
+                }],
+                caller: claude_caller(),
+                occurred_at_ms: 1_798_634_353_900,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(main_out.request_kind, RequestKind::Chat);
+        assert_eq!(main_out.classification_reason, "matched_nexus_prompt");
+        assert_eq!(main_out.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(main_out.recorder_pieces[1].kind, AgentUpdateKind::Text);
+        assert_eq!(main_out.recorder_pieces[2].kind, AgentUpdateKind::TurnEnd);
+        assert_eq!(state.completed_turn_count, 1);
+    }
+
+    #[test]
+    fn exact_pending_tool_result_continues_turn_even_with_empty_tools() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+
+        let prompt_text = "Inspect the directory.";
+        let ex1 = RawProxyExchange {
+            exchange_id: "ex-t1".into(),
+            attempt: 1,
+            step_number: Some(1),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            status: Some(200),
+            request_body: make_messages_req(
+                "You are Claude Code.",
+                json!([{ "role": "user", "content": prompt_text }]),
+                json!([
+                    { "name": "Bash", "input_schema": {} },
+                    { "name": "Edit", "input_schema": {} }
+                ]),
+                8192,
+                true,
+            ),
+            response_chunks: vec![concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t1\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_bash_1\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )
+            .as_bytes()
+            .to_vec()],
+            prompt_refs: vec![PromptOriginRef {
+                client_message_id: "cm_t1".into(),
+                text_sha256: prompt_text_sha256(prompt_text),
+                turn_origin: Some("operator".into()),
+                is_meta: false,
+                wakeup_source: None,
+            }],
+            caller: claude_caller(),
+            occurred_at_ms: 1_798_640_000_000,
+            ..Default::default()
+        };
+        let out1 = adapter.translate_exchange(&ex1, &mut state);
+        let tid = out1.turn_id.expect("turn id assigned");
+        assert!(out1.awaiting_tool_result);
+        assert!(state.pending_tool_call_ids.contains("toolu_bash_1"));
+
+        // Exact pending tool_result with tools: [] and no prompt_refs must still continue
+        // the original turn instead of being dropped by dropped_tools_vs_main_lane.
+        let ex2 = RawProxyExchange {
+            exchange_id: "ex-t2".into(),
+            attempt: 1,
+            step_number: Some(2),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            status: Some(200),
+            request_body: make_messages_req(
+                "You are Claude Code.",
+                json!([
+                    { "role": "user", "content": prompt_text },
+                    { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_bash_1", "name": "Bash", "input": { "command": "ls" } }] },
+                    { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "Cargo.toml" }] }
+                ]),
+                json!([]),
+                8192,
+                true,
+            ),
+            response_chunks: vec![concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t2\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done.\"}}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )
+            .as_bytes()
+            .to_vec()],
+            caller: claude_caller(),
+            occurred_at_ms: 1_798_640_001_000,
+            ..Default::default()
+        };
+        let out2 = adapter.translate_exchange(&ex2, &mut state);
+        assert_eq!(out2.request_kind, RequestKind::Chat);
+        assert_eq!(out2.classification_reason, "matched_pending_tool_result");
+        assert_eq!(out2.turn_id.as_deref(), Some(tid.as_str()));
+        assert!(!out2.awaiting_tool_result);
+        assert!(out2
+            .recorder_pieces
+            .iter()
+            .any(|p| p.kind == AgentUpdateKind::TurnEnd && p.data["turnId"] == tid));
+        assert!(state.active_turn_id.is_none());
+        assert!(state.pending_tool_call_ids.is_empty());
+        assert_eq!(state.completed_turn_count, 1);
+    }
+
+    #[test]
+    fn toolless_agent_turn_stays_chat_both_unlinked_and_when_prompt_ref_arrives() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+
+        let prompt_text = "Summarize this paragraph in one sentence.";
+        let req = make_messages_req(
+            "You are a writing assistant with no tools.",
+            json!([{ "role": "user", "content": prompt_text }]),
+            json!([]),
+            512,
+            true,
+        );
+        let resp = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tl1\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"One sentence.\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        // Unlinked (no prompt_refs ever arrives) -> kept as an unlinked Chat turn, not dropped.
+        let unlinked = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-tl-unlinked".into(),
+                attempt: 1,
+                step_number: Some(1),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req.clone(),
+                response_chunks: vec![resp.as_bytes().to_vec()],
+                caller: claude_caller(),
+                occurred_at_ms: 1_798_641_000_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(unlinked.request_kind, RequestKind::Chat);
+        assert_eq!(unlinked.classification_reason, "main_generation_turn");
+        assert_eq!(unlinked.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        assert!(unlinked.recorder_pieces[0].data.get("clientMessageId").is_none());
+        assert!(unlinked
+            .recorder_pieces
+            .iter()
+            .any(|p| p.kind == AgentUpdateKind::TurnEnd));
+
+        // Same zero-tool request with prompt_refs linked -> Chat turn with clientMessageId.
+        let linked = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-tl-linked".into(),
+                attempt: 1,
+                step_number: Some(2),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req,
+                response_chunks: vec![resp.as_bytes().to_vec()],
+                prompt_refs: vec![PromptOriginRef {
+                    client_message_id: "cm_tl_1".into(),
+                    text_sha256: prompt_text_sha256(prompt_text),
+                    turn_origin: Some("operator".into()),
+                    is_meta: false,
+                    wakeup_source: None,
+                }],
+                caller: claude_caller(),
+                occurred_at_ms: 1_798_641_001_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(linked.request_kind, RequestKind::Chat);
+        assert_eq!(linked.classification_reason, "matched_nexus_prompt");
+        assert_eq!(linked.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(linked.recorder_pieces[0].data["clientMessageId"], "cm_tl_1");
     }
 }
