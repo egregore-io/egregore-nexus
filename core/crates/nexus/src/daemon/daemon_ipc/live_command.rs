@@ -149,12 +149,18 @@ fn verified_proof(
     Ok((proof, digest))
 }
 
-pub(super) fn operator_caller(state: &AppState) -> Caller {
+pub(super) fn operator_caller(state: &AppState, caller: Option<&DaemonIpcCaller>) -> Caller {
+    // Project selects the workspace. Never inherit identity or authority
+    // from the request when constructing a verified operator.
+    let project = caller.map(|c| c.project.trim())
+        .filter(|p| !p.is_empty())
+        .or_else(|| Some(state.project.trim()).filter(|p| !p.is_empty()))
+        .unwrap_or("default");
     Caller {
         agent_id: None,
         session: SessionId(LOCAL_OPERATOR_SESSION_ID.to_string()),
         name: local_operator_display_name(),
-        project: state.project.clone(),
+        project: project.to_owned(),
         tier: Tier::Admin,
         locality: Default::default(),
         access: None,
@@ -426,7 +432,7 @@ pub(super) async fn handle_live_command(
                 !v.trim().is_empty() && v.len() <= 1024 && v.trim() == v)) {
             return failure(request_id, codes::INVALID_PARAMS, "invalid object fields");
         }
-        let operator = operator_caller(state);
+        let operator = operator_caller(state, caller.as_ref());
         if let Err(e) = nexus_identity::permissions::authorize(&operator, "thread.write") {
             return failure(request_id, codes::FORBIDDEN, e.to_string());
         }
@@ -496,7 +502,7 @@ pub(super) async fn handle_live_command(
 
     let persist_call_id = call_id.clone();
     let persist_digest = expected_digest.clone();
-    let op_caller = operator_caller(state);
+    let op_caller = operator_caller(state, caller.as_ref());
     let response = match method.as_str() {
         "chat.prompt" => {
             Box::pin(dispatch_chat_prompt(
@@ -846,20 +852,7 @@ pub(super) async fn handle_live_command(
         | "settings.agentMemory.setAgent"
         | "settings.agentMemory.deleteAgent" => {
             let local_method = format!("local.{method}");
-            let op_ipc_caller = DaemonIpcCaller {
-                name: Some(local_operator_display_name()),
-                project: state.project.clone(),
-                session_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
-                agent_id: None,
-                runtime_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
-                client_key: None,
-                kind: Kind::Human,
-                locality: Default::default(),
-                access: None,
-                principal_id: None,
-                tier: Tier::Admin,
-                device_authority: None,
-            };
+            let op_ipc_caller = super::operator_evidence(&op_caller);
             let resp = Box::pin(super::handle_local_agent_memory_query(
                 state,
                 request_id.clone(),
@@ -2910,7 +2903,7 @@ async fn dispatch_agent_stop(
         .filter(|s| !s.is_empty())
     {
         nexus_store::repos::Sessions::new(&state.store)
-            .find_by_name(&state.project, name)
+            .find_by_name(&op_caller.project, name)
             .await
             .ok()
             .flatten()
@@ -3072,7 +3065,7 @@ async fn dispatch_agent_model(
             .flatten()
     } else if let Some(ref name) = name_in {
         nexus_store::repos::Sessions::new(&state.store)
-            .find_by_name(&state.project, name)
+            .find_by_name(&op_caller.project, name)
             .await
             .ok()
             .flatten()

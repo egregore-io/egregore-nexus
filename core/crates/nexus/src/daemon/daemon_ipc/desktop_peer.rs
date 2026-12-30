@@ -316,4 +316,99 @@ mod tests {
         assert!(verify(&state, &peer(20), &probe).await.is_err());
         assert!(verify(&state, &peer(21), &probe).await.is_err());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signed_desktop_shares_the_operator_project() {
+        use super::super::{handle_request_inner, live_command, DaemonIpcWireRequest};
+        use crate::daemon::operator_proof::{canonical_target_digest, SignedOperatorProof};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use ed25519_dalek::{Signer, SigningKey};
+        use nexus_store::repos::{scheduled_jobs::ScheduledJobs, Agents, CommandIntents, Threads, Topics};
+        use serde_json::{json, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("electron")).unwrap();
+        std::fs::write(root.join("electron/main.cjs"), b"").unwrap();
+        let mut cfg = nexus_common::Config::default();
+        cfg.db_path = root.join("nexus.db").to_string_lossy().into_owned();
+        let store = Arc::new(nexus_store::Store::open(&cfg.db_path).await.unwrap());
+        store.migrate().await.unwrap();
+        let mut state = AppState::wire(store.clone(), &cfg)
+            .with_nexus_home(root.to_string_lossy().into_owned());
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        state.project = "configured".into();
+        assert_eq!(live_command::operator_caller(&state, None).project, "configured");
+        state.project.clear();
+        let peer = PeerProvenance::UnixSocket { pid: Some(20), uid: Some(1000) };
+        let probe = Desktop { root, case: "service", generation: AtomicU64::new(20) };
+        let key = SigningKey::from_bytes(&[13; 32]);
+        let attestation = state.operator_proofs.register_desktop(
+            &STANDARD.encode(key.verifying_key().as_bytes()), (20, 20, None), nexus_common::now(),
+        ).unwrap();
+        let sign = |action: &str, target: &Value| {
+            let mut proof = SignedOperatorProof {
+                daemon_boot_id: attestation.daemon_boot_id.clone(),
+                action: action.into(),
+                target_digest: canonical_target_digest(target),
+                nonce: uuid::Uuid::new_v4().to_string(),
+                issued_at_ms: nexus_common::now(),
+                attestation: attestation.clone(),
+                sig: String::new(),
+            };
+            proof.sig = STANDARD.encode(key.sign(&proof.signing_bytes()).to_bytes());
+            json!(proof)
+        };
+        let send = async |call: Value, project: Option<&str>| {
+            let mut wire: DaemonIpcWireRequest = serde_json::from_value(json!({
+                "version":1, "token":"endpoint", "requestId":"desktop",
+                "call":call, "operatorProof":sign("daemon.ipc", &call),
+            })).unwrap();
+            if let Some(project) = project {
+                let mut caller = super::super::anonymous_caller();
+                caller.project = project.into();
+                wire.request.caller = Some(caller);
+            }
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(15),
+                handle_request_inner(&state, "endpoint", wire.request, &peer, &probe,
+                    None, None, wire.operator_proof.as_ref(), None)
+            ).await.expect("desktop response");
+            assert!(reply.error.is_none(), "{call}: {:?}", reply.error);
+            reply.result.unwrap_or(Value::Null)
+        };
+        for (hint, expected) in [(None, "default"), (Some("   "), "default"), (Some("work"), "work")] {
+            let who = send(json!({"mode":"query","method":"whoami","params":{}}), hint).await;
+            assert_eq!(who["project"], expected);
+            assert_eq!(who["sessionId"], "local-operator");
+        }
+        let worker = crate::daemon::command_worker::spawn(state.clone());
+        for (name, hint) in [("existing", Some("default")), ("desktop", None)] {
+            for (kind, params) in [
+                ("thread.create", json!({"name":name,"members":[]})),
+                ("admin.channel", json!({"op":"create","topic":name})),
+                ("agent.create", json!({"name":name})),
+            ] {
+                let id = uuid::Uuid::new_v4().to_string();
+                send(json!({"mode":"command","kind":kind,"params":params,"commandId":id}), hint).await;
+                let row = CommandIntents::new(&store).get(&id).await.unwrap().unwrap();
+                assert_eq!(row.project, "default");
+                assert_eq!(row.caller_runtime_id.as_deref(), Some("local-operator"));
+            }
+            let mut target = json!({"callId":name,"method":"jobs.create","params":{
+                "name":name,"target":"#general","delivery":"quiet","message":"check",
+                "scheduleKind":"interval","intervalSecs":3600
+            }});
+            target["operatorProof"] = sign("live.command", &target);
+            send(json!({"mode":"query","method":"live.command","params":target}), hint).await;
+        }
+        worker.abort();
+        let jobs = ScheduledJobs::new(&store).list().await.unwrap();
+        let topics = Topics::new(&store).list_all().await.unwrap();
+        for name in ["existing", "desktop"] {
+            assert!(Threads::new(&store).find_by_name("default", name).await.unwrap().is_some());
+            assert_eq!(Agents::new(&store).find_by_name(name).await.unwrap().unwrap().project, "default");
+            assert!(topics.iter().any(|topic| topic == name));
+            assert!(jobs.iter().any(|job| job.name == name));
+        }
+    }
 }
