@@ -529,7 +529,7 @@ describe("shared Message Post poller registry", () => {
       expect(second.messages.map((m) => m.id)).toEqual(["m_valid_past_cap"]);
       expect(second.nextCursor).toBeUndefined();
 
-      // Verify the poller registry advances subscriber.cursor on nextCursor and delivers on the next tick.
+      // Verify the poller registry continues automatically past the 200-page cap on a single wake.
       const onMessage = vi.fn();
       const changeBus = new GatewayChangeBus();
       const registry = createReadViewMessagePostRegistry({
@@ -546,8 +546,6 @@ describe("shared Message Post poller registry", () => {
       });
       try {
         await source.ready;
-        expect(onMessage).not.toHaveBeenCalled();
-        changeBus.publish("dm:a_target");
         await vi.waitFor(() =>
           expect(onMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "m_valid_past_cap" })),
         );
@@ -557,6 +555,155 @@ describe("shared Message Post poller registry", () => {
       }
     } finally {
       db.close();
+    }
+  });
+
+  it("continues after a partial matched page with same-timestamp IDs, preserves backpressure, and never spins on an unchanged cursor", async () => {
+    const db = createClient({ url: ":memory:" });
+    const sameTs = 5_000;
+    const rows: LocalMessageIpcRow[] = [
+      {
+        messageId: "m_000_first",
+        kind: "dm",
+        fromName: "worker",
+        fromAgentId: "a_target",
+        toName: "Owner",
+        toAgentId: "h_owner",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: "first match before rejected alias pages",
+        provenanceJson: "{}",
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+        createdAt: sameTs,
+      },
+      ...Array.from({ length: 405 }, (_, i) => ({
+        messageId: `m_001_rej_${String(i + 1).padStart(3, "0")}`,
+        kind: "dm",
+        fromName: "worker",
+        fromAgentId: "a_other",
+        toName: "Owner",
+        toAgentId: "h_owner",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: `rejected ${i + 1}`,
+        provenanceJson: "{}",
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+        createdAt: sameTs,
+      })),
+      {
+        messageId: "m_002_second",
+        kind: "dm",
+        fromName: "worker",
+        fromAgentId: "a_target",
+        toName: "Owner",
+        toAgentId: "h_owner",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: "second match after rejected alias pages",
+        provenanceJson: "{}",
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+        createdAt: sameTs,
+      },
+    ];
+    bindLocalMessagesPageReader(db, async (params) => {
+      const limit = params.limit ?? 50;
+      return rows
+        .filter((r) => {
+          if (params.afterCreatedAt !== undefined) {
+            if (r.createdAt < params.afterCreatedAt) return false;
+            if (r.createdAt === params.afterCreatedAt && params.afterMessageId && r.messageId <= params.afterMessageId) {
+              return false;
+            }
+          }
+          return true;
+        })
+        .sort((a, b) => (a.createdAt - b.createdAt) || (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0))
+        .slice(0, limit);
+    });
+
+    const changeBus = new GatewayChangeBus();
+    const fetchSpy = vi.fn((target, opts) =>
+      canonicalMessagesForTargetAfterWithCursor(db, target, { ...opts, limit: 2 }),
+    );
+    const registry = createReadViewMessagePostRegistry({
+      changeBus,
+      fetchMessages: fetchSpy,
+    });
+    const deliveredOpen: string[] = [];
+    const deliveredPaused: string[] = [];
+    let pauseFirstSubscriber = true;
+    const openSource = registry.createSource({
+      target: { verb: "dm", name: "worker", agentId: "a_target" },
+      after: sameTs,
+      selfName: "Owner",
+      selfAgentId: "h_owner",
+      pollIntervalMs: 60_000,
+      onMessage: (msg) => {
+        deliveredOpen.push(msg.id);
+        return true;
+      },
+    });
+    const pausedSource = registry.createSource({
+      target: { verb: "dm", name: "worker", agentId: "a_target" },
+      after: sameTs,
+      selfName: "Owner",
+      selfAgentId: "h_owner",
+      pollIntervalMs: 60_000,
+      onMessage: (msg) => {
+        if (pauseFirstSubscriber) {
+          pauseFirstSubscriber = false;
+          return false;
+        }
+        deliveredPaused.push(msg.id);
+        return true;
+      },
+    });
+    try {
+      await Promise.all([openSource.ready, pausedSource.ready]);
+      await vi.waitFor(() => expect(deliveredOpen).toEqual(["m_000_first", "m_002_second"]));
+      expect(deliveredPaused).toEqual([]);
+
+      pausedSource.resume?.();
+      await vi.waitFor(() => expect(deliveredPaused).toEqual(["m_000_first", "m_002_second"]));
+    } finally {
+      openSource.close();
+      pausedSource.close();
+      registry.close();
+      db.close();
+    }
+
+    // Unchanged nextCursor must never spin.
+    const unchangedFetch = vi.fn(async () => ({
+      messages: [] as MessagePostMessage[],
+      nextCursor: { createdAt: 999, rowid: 0 },
+    }));
+    const noSpinRegistry = createReadViewMessagePostRegistry({
+      fetchMessages: unchangedFetch,
+      now: () => 1_000,
+    });
+    const noSpinSource = noSpinRegistry.createSource({
+      target: { verb: "dm", name: "worker", agentId: "a_target" },
+      after: 999,
+      pollIntervalMs: 60_000,
+      onMessage: vi.fn(),
+    });
+    try {
+      await noSpinSource.ready;
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(unchangedFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      noSpinSource.close();
+      noSpinRegistry.close();
     }
   });
 });

@@ -345,13 +345,22 @@ export async function canonicalMessagesForTargetAfterWithCursor(
         dedup.set(row.messageId, row);
       }
     }
-    const messages = [...dedup.values()]
-      .sort((a, b) => (a.createdAt - b.createdAt) || (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0))
-      .slice(0, limit)
-      .map(localRowToMessage);
+    const sorted = [...dedup.values()]
+      .sort((a, b) => (a.createdAt - b.createdAt) || (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0));
+    const truncated = sorted.length > limit;
+    const messages = sorted.slice(0, limit).map(localRowToMessage);
+    const effectiveNextCursor = truncated
+      ? (messages.length > 0
+          ? messageCursor(messages[messages.length - 1]!, {
+              createdAt: opts.after,
+              rowid: 0,
+              ...(afterMessageId ? { messageId: afterMessageId } : {}),
+            })
+          : undefined)
+      : nextCursor;
     return {
       messages,
-      ...(nextCursor ? { nextCursor } : {}),
+      ...(effectiveNextCursor ? { nextCursor: effectiveNextCursor } : {}),
     };
   }
   const clause = canonicalSqlTarget(target, opts.selfName, opts.selfAgentId);
@@ -647,8 +656,8 @@ function canonicalPollerKey(target: SendTarget, selfName?: string, selfAgentId?:
 
 function cursorBefore(left: MessagePostCursor, right: MessagePostCursor): boolean {
   if (left.createdAt !== right.createdAt) return left.createdAt < right.createdAt;
-  if (left.messageId !== undefined && right.messageId !== undefined) {
-    return left.messageId < right.messageId;
+  if (left.messageId !== undefined || right.messageId !== undefined) {
+    return (left.messageId ?? "") < (right.messageId ?? "");
   }
   return left.rowid < right.rowid;
 }
@@ -773,10 +782,23 @@ export function createReadViewMessagePostRegistry(
               }
             }
           }
-          if (scanCursor && rows.length === 0) {
+          if (scanCursor && cursorBefore(cursor, scanCursor)) {
             for (const subscriber of readable) {
+              if (subscriber.closed || subscriber.paused) continue;
               if (cursorBefore(subscriber.cursor, scanCursor)) {
                 subscriber.cursor = scanCursor;
+              }
+            }
+            const remainingReadable = readable.filter((s) => !s.closed && !s.paused);
+            if (remainingReadable.length > 0) {
+              const nextMinCursor = remainingReadable.reduce(
+                (oldest, subscriber) => cursorBefore(subscriber.cursor, oldest)
+                  ? subscriber.cursor
+                  : oldest,
+                remainingReadable[0]!.cursor,
+              );
+              if (cursorBefore(cursor, nextMinCursor)) {
+                rerun = true;
               }
             }
           }
