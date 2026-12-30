@@ -654,8 +654,18 @@ async fn probe_slot_status_report(
         match probe {
             Ok(Ok(ready)) => {
                 installed = true;
-                let capabilities_reported = ready.capabilities.is_some();
-                let capabilities = ready.capabilities.unwrap_or_default();
+                let capabilities = match ready.capabilities {
+                    Some(caps) => Some(caps),
+                    None => tokio::time::timeout(
+                        Duration::from_secs(2),
+                        ready.client.probe_health_capabilities(&ready.instance_id),
+                    )
+                    .await
+                    .ok()
+                    .flatten(),
+                };
+                let capabilities_reported = capabilities.is_some();
+                let capabilities = capabilities.unwrap_or_default();
                 let reason = if !capabilities_reported {
                     Some("running proxy did not report capabilities in its health response".into())
                 } else {
@@ -756,8 +766,18 @@ async fn probe_slot_status_report(
     .await;
     match probe {
         Ok(Ok(ready)) => {
-            let capabilities_reported = ready.capabilities.is_some();
-            let capabilities = ready.capabilities.unwrap_or_default();
+            let capabilities = match ready.capabilities {
+                Some(caps) => Some(caps),
+                None => tokio::time::timeout(
+                    Duration::from_secs(2),
+                    ready.client.probe_health_capabilities(&ready.instance_id),
+                )
+                .await
+                .ok()
+                .flatten(),
+            };
+            let capabilities_reported = capabilities.is_some();
+            let capabilities = capabilities.unwrap_or_default();
             let reason = if !capabilities_reported {
                 Some("running proxy did not report capabilities in its health response".into())
             } else if !global_enabled || mode == ProxyMode::Off {
@@ -875,10 +895,20 @@ pub async fn build_proxy_status_response(
         ProxySlot::Generic => &generic,
     };
 
+    let clean_agent_id = agent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let mut per_agent = Vec::new();
     let per_agent_error = match Agents::new(&state.store).list(None, false).await {
         Ok(rows) => {
             for row in rows {
+                if let Some(ref target) = clean_agent_id {
+                    if row.agent_id != *target {
+                        continue;
+                    }
+                }
                 let enabled =
                     nexus_store::repos::resolve_agent_proxy_enabled(row.metadata_json.as_deref());
                 let slot = ProxySlot::parse(nexus_store::repos::resolve_agent_proxy_choice(
@@ -897,30 +927,13 @@ pub async fn build_proxy_status_response(
         Err(err) => Some(format!("agent list unavailable: {err}")),
     };
 
-    let clean_agent_id = agent_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let agent = match clean_agent_id.as_deref() {
-        Some(aid) => {
-            if let Some(found) = per_agent.iter().find(|a| a.agent_id == aid).cloned() {
-                Some(found)
-            } else {
-                let enabled =
-                    crate::daemon::account_launch::agent_proxy_enabled_in_store(&state.store, aid)
-                        .await;
-                let slot =
-                    crate::daemon::account_launch::agent_proxy_choice_in_store(&state.store, aid)
-                        .await;
-                Some(agent_report_from_slot(
-                    aid.to_string(),
-                    None,
-                    enabled,
-                    slot_for(slot),
-                ))
-            }
-        }
-        None => None,
+    let (agent, agent_lookup_reason) = match clean_agent_id.as_deref() {
+        Some(aid) => match per_agent.first().cloned() {
+            Some(found) => (Some(found), None),
+            None if per_agent_error.is_some() => (None, per_agent_error.clone()),
+            None => (None, Some(format!("agent not found: {aid}"))),
+        },
+        None => (None, per_agent_error.clone()),
     };
 
     let selected_slot = if let Some(s) = explicit_slot {
@@ -935,13 +948,30 @@ pub async fn build_proxy_status_response(
         ProxySlot::Generic
     };
     let selected = slot_for(selected_slot);
-    let top_enabled = match (&agent, explicit_slot) {
-        (Some(a), None) => a.enabled && selected.plugin_enabled && selected.global_enabled,
-        _ => selected.plugin_enabled && selected.global_enabled,
+    let top_enabled = if clean_agent_id.is_some() {
+        match &agent {
+            Some(a) => a.enabled && selected.plugin_enabled && selected.global_enabled,
+            None => false,
+        }
+    } else {
+        selected.plugin_enabled && selected.global_enabled
     };
-    let top_reason = match (&agent, explicit_slot) {
-        (Some(a), None) => a.reason.clone().or(per_agent_error),
-        _ => selected.reason.clone().or(per_agent_error),
+    let top_proxy_on = if clean_agent_id.is_some() {
+        match &agent {
+            Some(a) => a.enabled && selected.proxy_on,
+            None => false,
+        }
+    } else {
+        selected.proxy_on
+    };
+    let top_reason = if let Some(ref a) = agent {
+        if !a.enabled {
+            Some("disabled: proxy is switched off for this agent".into())
+        } else {
+            selected.reason.clone()
+        }
+    } else {
+        agent_lookup_reason.or_else(|| selected.reason.clone())
     };
 
     ProxyStatusResponse {
@@ -950,7 +980,7 @@ pub async fn build_proxy_status_response(
         installed: selected.installed,
         enabled: top_enabled,
         running: selected.running,
-        proxy_on: selected.proxy_on && agent.as_ref().is_none_or(|a| a.enabled),
+        proxy_on: top_proxy_on,
         capabilities: selected.capabilities,
         capabilities_reported: selected.capabilities_reported,
         reason: top_reason,
@@ -1667,13 +1697,42 @@ mod tests {
                 .is_some_and(|r| r.contains("not_installed"))
         );
 
-        // Filtered query for one agent sets top-level `agent` and `slot`.
+        // Filtered query for one agent returns only that agent in `per_agent`.
         let scoped = build_proxy_status_response(&state, Some("agent_off"), None).await;
         assert_eq!(scoped.slot, ProxySlot::Legacy);
         assert!(!scoped.enabled);
+        assert!(!scoped.proxy_on);
+        assert_eq!(scoped.per_agent.len(), 1);
+        assert_eq!(scoped.per_agent[0].agent_id, "agent_off");
         assert_eq!(
             scoped.agent.as_ref().map(|a| a.agent_id.as_str()),
             Some("agent_off")
+        );
+
+        // Missing agent never synthesizes enabled=true / legacy defaults.
+        let missing = build_proxy_status_response(&state, Some("agent_missing"), None).await;
+        assert!(missing.agent.is_none());
+        assert!(missing.per_agent.is_empty());
+        assert!(!missing.enabled);
+        assert!(!missing.proxy_on);
+        assert!(
+            missing
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("agent not found"))
+        );
+
+        // Combining agentId (disabled) + explicit proxyChoice keeps enabled/proxyOn/reason consistent.
+        let combo =
+            build_proxy_status_response(&state, Some("agent_off"), Some(ProxySlot::Generic)).await;
+        assert_eq!(combo.slot, ProxySlot::Generic);
+        assert!(!combo.enabled);
+        assert!(!combo.proxy_on);
+        assert!(
+            combo
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("switched off for this agent"))
         );
 
         // Registry entry installed with desired_state=Disabled reports installed=true, enabled=false, running=false.
