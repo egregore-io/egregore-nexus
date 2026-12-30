@@ -3580,8 +3580,12 @@ async fn handle_query(
         };
     }
     if method == "agent.activity" {
-        if caller.is_none() {
-            return failure(request_id, codes::UNAUTHORIZED, "authentication required");
+        if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "agent.activity requires local operator authority",
+            );
         }
         return match super::local_gaps::handle_agent_activity(state, &params).await {
             Ok(val) => DaemonIpcResponse::success(request_id, val),

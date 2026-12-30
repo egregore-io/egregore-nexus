@@ -391,6 +391,7 @@ pub(crate) async fn handle_notification_feed(
         .map(|v| v.clamp(1, MAX_NOTIFICATION_FEED_LIMIT as i64) as usize)
         .unwrap_or(DEFAULT_NOTIFICATION_FEED_LIMIT);
     let before = params.get("before").and_then(Value::as_i64);
+    let before_id = non_empty_opt_str(params.get("beforeId"));
     let filter_agent_id = non_empty_opt_str(params.get("agentId"));
     let filter_source = non_empty_opt_str(params.get("source"));
     let filter_kind = match non_empty_opt_str(params.get("kind")) {
@@ -476,64 +477,119 @@ pub(crate) async fn handle_notification_feed(
     }
     let mut raw_notifs: Vec<RawNotif> = Vec::new();
     let mut notif_message_ids: HashSet<String> = HashSet::new();
-    let notif_query = if let Some(b) = before {
-        state
-            .store
-            .identity_conn()
-            .query(
-                "SELECT notification_id, message_id, source, target_json, summary, body, created_at \
-                 FROM gateway_notifications \
-                 WHERE created_at < ?1 \
-                 ORDER BY created_at DESC, notification_id DESC \
-                 LIMIT ?2",
-                params![b, MAX_SOURCE_SCAN_ROWS],
-            )
-            .await
-    } else {
-        state
-            .store
-            .identity_conn()
-            .query(
-                "SELECT notification_id, message_id, source, target_json, summary, body, created_at \
-                 FROM gateway_notifications \
-                 ORDER BY created_at DESC, notification_id DESC \
-                 LIMIT ?1",
-                params![MAX_SOURCE_SCAN_ROWS],
-            )
-            .await
-    };
-    match notif_query {
-        Ok(mut rows) => {
-            while let Some(row) = rows.next().await.map_err(|e| ContractError {
-                code: codes::INTERNAL_ERROR,
-                message: format!("read notification row failed: {e}"),
-            })? {
-                let id: String = row.get(0).unwrap_or_default();
-                let message_id = opt_non_empty(row.get::<Option<String>>(1).unwrap_or(None));
-                if let Some(ref mid) = message_id {
-                    notif_message_ids.insert(mid.clone());
+    let mut notif_cursor_ts = before;
+    let mut notif_cursor_id = before_id.clone();
+    let mut notif_matches: usize = 0;
+    const MAX_SCAN_PAGES: usize = 50;
+    for _ in 0..MAX_SCAN_PAGES {
+        let notif_query = match (notif_cursor_ts, notif_cursor_id.as_deref()) {
+            (Some(b), Some(bid)) => {
+                state
+                    .store
+                    .identity_conn()
+                    .query(
+                        "SELECT notification_id, message_id, source, target_json, summary, body, created_at \
+                         FROM gateway_notifications \
+                         WHERE (created_at < ?1 OR (created_at = ?1 AND notification_id < ?2)) \
+                         ORDER BY created_at DESC, notification_id DESC \
+                         LIMIT ?3",
+                        params![b, bid, MAX_SOURCE_SCAN_ROWS],
+                    )
+                    .await
+            }
+            (Some(b), None) => {
+                state
+                    .store
+                    .identity_conn()
+                    .query(
+                        "SELECT notification_id, message_id, source, target_json, summary, body, created_at \
+                         FROM gateway_notifications \
+                         WHERE created_at < ?1 \
+                         ORDER BY created_at DESC, notification_id DESC \
+                         LIMIT ?2",
+                        params![b, MAX_SOURCE_SCAN_ROWS],
+                    )
+                    .await
+            }
+            (None, _) => {
+                state
+                    .store
+                    .identity_conn()
+                    .query(
+                        "SELECT notification_id, message_id, source, target_json, summary, body, created_at \
+                         FROM gateway_notifications \
+                         ORDER BY created_at DESC, notification_id DESC \
+                         LIMIT ?1",
+                        params![MAX_SOURCE_SCAN_ROWS],
+                    )
+                    .await
+            }
+        };
+        let mut page_rows: usize = 0;
+        let mut last_ts: Option<i64> = None;
+        let mut last_id: Option<String> = None;
+        match notif_query {
+            Ok(mut rows) => {
+                while let Some(row) = rows.next().await.map_err(|e| ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: format!("read notification row failed: {e}"),
+                })? {
+                    page_rows += 1;
+                    let id: String = row.get(0).unwrap_or_default();
+                    let message_id = opt_non_empty(row.get::<Option<String>>(1).unwrap_or(None));
+                    let source = opt_non_empty(row.get::<Option<String>>(2).unwrap_or(None));
+                    let created_at = row.get::<Option<i64>>(6).unwrap_or(None).unwrap_or(0);
+                    last_ts = Some(created_at);
+                    last_id = Some(id.clone());
+                    if let Some(ref mid) = message_id {
+                        notif_message_ids.insert(mid.clone());
+                    }
+                    let source_ok = filter_source
+                        .as_deref()
+                        .map(|s| source.as_deref() == Some(s))
+                        .unwrap_or(true);
+                    if source_ok {
+                        notif_matches += 1;
+                    }
+                    raw_notifs.push(RawNotif {
+                        id,
+                        message_id,
+                        source,
+                        target_json: opt_non_empty(row.get::<Option<String>>(3).unwrap_or(None)),
+                        summary: opt_non_empty(row.get::<Option<String>>(4).unwrap_or(None)),
+                        body: row
+                            .get::<Option<String>>(5)
+                            .unwrap_or(None)
+                            .unwrap_or_default(),
+                        created_at,
+                    });
                 }
-                raw_notifs.push(RawNotif {
-                    id,
-                    message_id,
-                    source: opt_non_empty(row.get::<Option<String>>(2).unwrap_or(None)),
-                    target_json: opt_non_empty(row.get::<Option<String>>(3).unwrap_or(None)),
-                    summary: opt_non_empty(row.get::<Option<String>>(4).unwrap_or(None)),
-                    body: row
-                        .get::<Option<String>>(5)
-                        .unwrap_or(None)
-                        .unwrap_or_default(),
-                    created_at: row.get::<Option<i64>>(6).unwrap_or(None).unwrap_or(0),
+            }
+            Err(err) if is_no_such_table(&err.to_string()) => break,
+            Err(err) => {
+                return Err(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: format!("query notifications failed: {err}"),
                 });
             }
         }
-        Err(err) if is_no_such_table(&err.to_string()) => {}
-        Err(err) => {
-            return Err(ContractError {
-                code: codes::INTERNAL_ERROR,
-                message: format!("query notifications failed: {err}"),
-            });
+        let has_extra_filter = filter_source.is_some()
+            || filter_agent_id.is_some()
+            || filter_needs_attention.is_some();
+        if page_rows < MAX_SOURCE_SCAN_ROWS as usize
+            || !has_extra_filter
+            || (filter_source.is_some()
+                && filter_agent_id.is_none()
+                && filter_needs_attention.is_none()
+                && notif_matches > limit)
+        {
+            break;
         }
+        let (Some(ts), Some(id)) = (last_ts, last_id) else {
+            break;
+        };
+        notif_cursor_ts = Some(ts);
+        notif_cursor_id = Some(id);
     }
 
     struct DeliverySummary {
@@ -915,7 +971,11 @@ pub(crate) async fn handle_notification_feed(
         .iter()
         .filter(|entry| {
             if let Some(b) = before {
-                if !(entry.when < b) {
+                let before_ok = match before_id.as_deref() {
+                    Some(bid) => (entry.when, entry.id.as_str()) < (b, bid),
+                    None => entry.when < b,
+                };
+                if !before_ok {
                     return false;
                 }
             }
@@ -949,15 +1009,19 @@ pub(crate) async fn handle_notification_feed(
         .take(limit)
         .map(|e| e.json.clone())
         .collect();
-    let next_before = if has_more {
-        filtered.get(limit.saturating_sub(1)).map(|e| e.when)
+    let (next_before, next_before_id) = if has_more {
+        match filtered.get(limit.saturating_sub(1)) {
+            Some(e) => (Some(e.when), Some(e.id.clone())),
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
 
     Ok(json!({
         "items": page,
         "nextBefore": next_before,
+        "nextBeforeId": next_before_id,
         "hasMore": has_more,
         "counts": {
             "unread": unread,

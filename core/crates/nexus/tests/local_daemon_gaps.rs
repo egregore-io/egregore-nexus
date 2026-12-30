@@ -620,6 +620,21 @@ async fn agent_activity_buckets_sent_thread_and_dm_messages_only() {
     .await;
     assert!(unauth.error.is_some());
 
+    // Ordinary agent caller is refused on agent.activity (counts cross-agent DMs).
+    let denied_agent = call_query(
+        &state,
+        Some(agent_ipc_caller("a_alpha", "alpha")),
+        "agent.activity",
+        json!({ "agentId": "a_beta" }),
+    )
+    .await;
+    assert_eq!(
+        denied_agent.error.as_ref().map(|e| e.code),
+        Some(nexus_contracts::codes::FORBIDDEN),
+        "ordinary agent must be refused on agent.activity: {:?}",
+        denied_agent.error
+    );
+
     // Invalid bucket rejected.
     let bad = call_query(
         &state,
@@ -846,6 +861,105 @@ async fn notification_feed_pages_past_scan_cap_with_before() {
     );
     assert_eq!(items[0]["id"], "n_4");
     assert_eq!(items[4]["id"], "n_0");
+}
+
+#[tokio::test]
+async fn notification_feed_tie_safe_cursor_and_filtered_older_match() {
+    let (_dir, state) = setup_state().await;
+    state
+        .store
+        .identity_conn()
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS gateway_notifications (
+                notification_id TEXT PRIMARY KEY,
+                message_id TEXT,
+                source TEXT,
+                target_json TEXT,
+                summary TEXT,
+                body TEXT,
+                created_at INTEGER
+            );",
+        )
+        .await
+        .unwrap();
+
+    // 1. Two rows with the exact same timestamp + one older row matching a filter behind 1,005 noise rows.
+    let tie_ts = 1_700_000_500_000i64;
+    let mut sql = String::from("BEGIN;");
+    sql.push_str(&format!(
+        "INSERT INTO gateway_notifications \
+         (notification_id, message_id, source, target_json, summary, body, created_at) \
+         VALUES ('n_old_match', NULL, 'target-job', '{{}}', 'found', 'ok', {});",
+        tie_ts - 5_000
+    ));
+    for i in 0..1_005i64 {
+        sql.push_str(&format!(
+            "INSERT INTO gateway_notifications \
+             (notification_id, message_id, source, target_json, summary, body, created_at) \
+             VALUES ('n_noise_{i}', NULL, 'noise', '{{}}', 'skip', 'ok', {});",
+            tie_ts - 1_000 + i
+        ));
+    }
+    sql.push_str(&format!(
+        "INSERT INTO gateway_notifications \
+         (notification_id, message_id, source, target_json, summary, body, created_at) \
+         VALUES ('n_tie_a', NULL, 'tie', '{{}}', 'a', 'ok', {tie_ts});\
+         INSERT INTO gateway_notifications \
+         (notification_id, message_id, source, target_json, summary, body, created_at) \
+         VALUES ('n_tie_b', NULL, 'tie', '{{}}', 'b', 'ok', {tie_ts});\
+         COMMIT;"
+    ));
+    state
+        .store
+        .identity_conn()
+        .execute_batch(&sql)
+        .await
+        .unwrap();
+
+    // limit=1 timestamp tie: page 1 returns n_tie_b, page 2 with (nextBefore, nextBeforeId) returns n_tie_a.
+    let p1 = call_query(
+        &state,
+        Some(local_operator_caller()),
+        "notification.feed",
+        json!({ "kind": "notification", "source": "tie", "limit": 1 }),
+    )
+    .await;
+    assert!(p1.error.is_none(), "{:?}", p1.error);
+    let p1v = p1.result.unwrap();
+    assert_eq!(p1v["items"][0]["id"], "n_tie_b");
+    assert_eq!(p1v["hasMore"], true);
+    assert_eq!(p1v["nextBefore"], tie_ts);
+    assert_eq!(p1v["nextBeforeId"], "n_tie_b");
+
+    let p2 = call_query(
+        &state,
+        Some(local_operator_caller()),
+        "notification.feed",
+        json!({
+            "kind": "notification",
+            "source": "tie",
+            "limit": 1,
+            "before": p1v["nextBefore"],
+            "beforeId": p1v["nextBeforeId"],
+        }),
+    )
+    .await;
+    assert!(p2.error.is_none(), "{:?}", p2.error);
+    let p2v = p2.result.unwrap();
+    assert_eq!(p2v["items"][0]["id"], "n_tie_a");
+
+    // Older filtered match hidden behind 1,005 newer noise rows is still found.
+    let older = call_query(
+        &state,
+        Some(local_operator_caller()),
+        "notification.feed",
+        json!({ "kind": "notification", "source": "target-job", "limit": 1 }),
+    )
+    .await;
+    assert!(older.error.is_none(), "{:?}", older.error);
+    let older_items = older.result.unwrap()["items"].as_array().cloned().unwrap();
+    assert_eq!(older_items.len(), 1);
+    assert_eq!(older_items[0]["id"], "n_old_match");
 }
 
 #[tokio::test]

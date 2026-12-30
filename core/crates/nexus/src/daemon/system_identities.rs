@@ -1637,6 +1637,11 @@ async fn refresh_fingerprint(
             "local.system.refresh requires fingerprint or pendingFingerprint".into(),
         ));
     }
+    if params.clear_delegation && params.fingerprint.is_none() {
+        return Err(NexusError::Invalid(
+            "local.system.refresh with clearDelegation requires fingerprint".into(),
+        ));
+    }
     if let Some(fp) = params.fingerprint {
         validate_fingerprint(&fp).map_err(|e| NexusError::Invalid(e.message))?;
         let prev = std::mem::replace(&mut record.fingerprint, fp.clone());
@@ -2735,10 +2740,17 @@ async fn active_manual_program_record(
         return None;
     }
     if let Some(sid) = session_id {
-        if let Ok(Some(mint)) = SessionMints::new(&state.store).find_by_session_id(sid).await {
-            if mint.retired_at_ms.is_some() || mint.agent_id != agent_id {
-                return None;
+        match SessionMints::new(&state.store)
+            .find_by_session_id(sid)
+            .await
+        {
+            Ok(Some(mint)) => {
+                if mint.retired_at_ms.is_some() || mint.agent_id != agent_id {
+                    return None;
+                }
             }
+            Ok(None) => {}
+            Err(_) => return None,
         }
     }
     Some(record)
@@ -2783,16 +2795,23 @@ pub(crate) async fn system_identity_session_is_active(
     if record.revoked() {
         return false;
     }
-    if matches!(
-        parent_authority_status(store, &record).await.ok(),
-        Some(ParentAuthorityStatus::Revoked(_))
+    if !matches!(
+        parent_authority_status(store, &record).await,
+        Ok(ParentAuthorityStatus::Active)
     ) {
         return false;
     }
-    if let Ok(Some(mint)) = SessionMints::new(store).find_by_session_id(session_id).await {
-        if mint.retired_at_ms.is_some() || mint.agent_id != agent_id {
-            return false;
+    match SessionMints::new(store)
+        .find_by_session_id(session_id)
+        .await
+    {
+        Ok(Some(mint)) => {
+            if mint.retired_at_ms.is_some() || mint.agent_id != agent_id {
+                return false;
+            }
         }
+        Ok(None) => {}
+        Err(_) => return false,
     }
     true
 }
