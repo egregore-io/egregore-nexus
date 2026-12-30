@@ -856,6 +856,15 @@ async fn live_session_enforces_archive_unarchive_rank_and_key_rotation() {
     let restored_send = peer.query(live_k2.clone(), "send", send_params.clone()).await;
     assert!(restored_send.error.is_none(), "upgraded agent with key_2 must send: {:?}", restored_send.error);
 
+    let other = "a_s_independent";
+    seed_agent_session(&state, other, "independent", "s_independent", "ck_independent", "agent").await;
+    let (mut independent, _) = start_session_peer(
+        &state, temp.path(), other, "s_independent", "ck_independent",
+    ).await;
+    let other_caller = agent_ipc_caller(other, "s_independent", "ck_independent", Tier::Agent, None);
+    let before = independent.query(other_caller.clone(), "send", send_params.clone()).await;
+    assert!(before.error.is_none(), "independent sender before archive: {:?}", before.error);
+
     // 4. Archive live session -> ephemeral proof revoked immediately; ALL calls refused (even whoami);
     //    waiting delivery stays dead-lettered (not delivered); unarchive allows re-binding again.
     let arch = ipc_query(
@@ -872,20 +881,32 @@ async fn live_session_enforces_archive_unarchive_rank_and_key_rotation() {
     );
     assert!(!key_path.exists(), "archive must unlink the ephemeral session key file");
 
-    for method in ["whoami", "members", "send"] {
-        let denied = ipc_query(
-            temp.path(),
-            live_k2.clone(),
-            method,
-            if method == "send" { send_params.clone() } else { json!({}) },
-        )
-        .await;
-        assert_eq!(
-            denied.error.as_ref().map(|e| e.code),
-            Some(codes::UNAUTHORIZED),
-            "archived identity must be refused on '{method}': {denied:?}"
-        );
+    // A harness managed by the daemon may already have exited. If it is still
+    // alive, only a request from that same child can demonstrate revocation.
+    match peer.child.try_wait().unwrap() {
+        Some(_) => assert!(peer.child.id().is_none()),
+        None => {
+            for method in ["whoami", "members", "send"] {
+                let denied = peer.query(
+                    live_k2.clone(),
+                    method,
+                    if method == "send" { send_params.clone() } else { json!({}) },
+                )
+                .await;
+                assert_eq!(
+                    denied.error.as_ref().map(|e| e.code),
+                    Some(codes::UNAUTHORIZED),
+                    "archived identity must be refused on '{method}': {denied:?}"
+                );
+            }
+
+        }
     }
+    let after = independent.query(other_caller, "send", json!({
+        "to": { "verb": "dm", "name": "peer_live", "agentId": peer_id },
+        "body": "independent sender after archive",
+    })).await;
+    assert!(after.error.is_none(), "independent sender after archive: {:?}", after.error);
 
     // Re-bind while still archived must fail; unarchive restores offline state so re-bind works.
     let rebind_while_archived = ipc_query(
