@@ -103,6 +103,7 @@ export function createRawStreamConsumer(nexus, options = {}) {
   const resolveCaller = typeof opts.resolveCaller === 'function' ? opts.resolveCaller : undefined;
   const onGap = typeof opts.onGap === 'function' ? opts.onGap : undefined;
   const onStopForExchange = typeof opts.stop === 'function' ? opts.stop : undefined;
+  const onProxyUnavailable = typeof opts.onProxyUnavailable === 'function' ? opts.onProxyUnavailable : undefined;
   const maxOutputLength =
     typeof opts.maxOutputLength === 'number' && opts.maxOutputLength > 0
       ? opts.maxOutputLength
@@ -138,6 +139,9 @@ export function createRawStreamConsumer(nexus, options = {}) {
         agent: rec.agent,
         detail: rec.detail,
       });
+      if (onProxyUnavailable && !rec.agent) {
+        try { onProxyUnavailable(rec); } catch {}
+      }
       return;
     }
     if (rec.kind === 'agent_without_proxy') {
@@ -501,14 +505,23 @@ export function connectNexusRawStreamSocket(nexus, options = {}) {
       } catch {}
     }
   }
-  const consumer = createRawStreamConsumer(nexus, opts);
+  let sock = null;
   const controller = new AbortController();
+  const consumer = createRawStreamConsumer(nexus, {
+    ...opts,
+    onProxyUnavailable: (rec) => {
+      if (typeof opts.onProxyUnavailable === 'function') {
+        try { opts.onProxyUnavailable(rec); } catch {}
+      }
+      // Close the socket so connectNexusRawStream re-enters reported fallback and recovery probing.
+      try { sock?.destroy(); } catch {}
+    },
+  });
   if (opts.signal) {
     if (opts.signal.aborted) controller.abort();
     else opts.signal.addEventListener('abort', () => controller.abort(), { once: true });
   }
 
-  let sock = null;
   const done = new Promise((resolve, reject) => {
     if (controller.signal.aborted) return resolve();
     sock = net.createConnection(socketPath);
@@ -676,14 +689,149 @@ function sleepWithAbort(ms, signal) {
   });
 }
 
+function resolveIpcEndpoint(opts) {
+  let socketPath = typeof opts.socketPath === 'string' && opts.socketPath ? opts.socketPath : '';
+  let token = typeof opts.token === 'string' && opts.token ? opts.token : '';
+  const nexusHome = typeof opts.nexusHome === 'string' ? opts.nexusHome : '';
+  if ((!socketPath || !token) && nexusHome) {
+    const endpointFile = path.join(nexusHome, 'daemon-ipc-endpoint.json');
+    if (existsSync(endpointFile)) {
+      try {
+        const ep = JSON.parse(readFileSync(endpointFile, 'utf8'));
+        if (!socketPath && typeof ep?.path === 'string' && ep.path) socketPath = ep.path;
+        if (!token && typeof ep?.token === 'string' && ep.token) token = ep.token;
+      } catch {}
+    }
+  }
+  return { socketPath, token };
+}
+
+function mapLivePieceToReported(frame) {
+  if (!frame || typeof frame !== 'object' || frame.event !== 'live.piece') return null;
+  const data = frame.data && typeof frame.data === 'object' ? frame.data : {};
+  const rawKind = typeof data.kind === 'string' ? data.kind.toLowerCase() : '';
+  const text = typeof data.text === 'string'
+    ? data.text
+    : (typeof data.value === 'string' ? data.value : (typeof data.delta === 'string' ? data.delta : ''));
+  let bare = null;
+  if (rawKind === 'text' || (!rawKind && text)) {
+    bare = { kind: 'text', value: text };
+  } else if (rawKind === 'thinking' || rawKind === 'reasoning') {
+    bare = { kind: 'thinking', value: text };
+  } else if (rawKind === 'tool_call' || rawKind === 'tool_use' || rawKind === 'toolcall') {
+    bare = {
+      kind: 'toolCall',
+      tool: typeof data.tool === 'string' ? data.tool : (typeof data.name === 'string' ? data.name : 'unknown'),
+      input: data.input ?? data.args ?? null,
+    };
+  } else if (rawKind === 'message') {
+    bare = { kind: 'message', role: typeof data.role === 'string' ? data.role : 'assistant', text };
+  } else if (rawKind === 'error') {
+    bare = { kind: 'error', reason: typeof data.reason === 'string' ? data.reason : (typeof data.message === 'string' ? data.message : text) };
+  }
+  if (!bare) return null;
+  const caller = {
+    agent: typeof frame.agentId === 'string' && frame.agentId ? frame.agentId : (typeof data.agent === 'string' ? data.agent : undefined),
+    session: typeof frame.sessionId === 'string' && frame.sessionId ? frame.sessionId : (typeof data.session === 'string' ? data.session : undefined),
+    program: typeof data.program === 'string' && data.program ? data.program : undefined,
+    model: typeof data.model === 'string' && data.model ? data.model : undefined,
+  };
+  return {
+    bare,
+    meta: {
+      number: typeof frame.liveSeq === 'number' ? frame.liveSeq : 0,
+      caller,
+      original: frame,
+    },
+  };
+}
+
+function subscribeNexusLiveReported(nexus, options = {}) {
+  const { socketPath, token } = resolveIpcEndpoint(options);
+  if (!socketPath) return null;
+  const signal = options.signal;
+  const agentId = typeof options.agentId === 'string' && options.agentId.trim() ? options.agentId.trim() : undefined;
+  let sock = null;
+  let closed = false;
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    try { sock?.destroy(); } catch {}
+  };
+  if (signal?.aborted) return { stop };
+  signal?.addEventListener('abort', stop, { once: true });
+
+  sock = net.createConnection(socketPath);
+  let buf = Buffer.alloc(0);
+  sock.on('connect', () => {
+    if (closed) return;
+    const req = {
+      version: 1,
+      token,
+      requestId: `live-reported-${Date.now()}`,
+      caller: options.caller ?? {
+        name: 'nexus-sdk',
+        project: 'default',
+        sessionId: 'local-operator',
+        runtimeId: 'local-operator',
+        kind: 'human',
+        locality: 'local',
+        tier: 'admin',
+      },
+      call: {
+        type: 'query',
+        method: 'live.subscribe',
+        params: {
+          events: ['live.piece', 'live.agent_status'],
+          ...(agentId ? { agents: [agentId] } : {}),
+        },
+      },
+    };
+    const body = Buffer.from(JSON.stringify(req), 'utf8');
+    const hdr = Buffer.alloc(4);
+    hdr.writeUInt32BE(body.length, 0);
+    try { sock.write(Buffer.concat([hdr, body])); } catch {}
+  });
+  sock.on('data', (chunk) => {
+    if (closed) return;
+    buf = buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([buf, chunk]);
+    while (buf.length >= 4) {
+      const len = buf.readUInt32BE(0);
+      if (len === 0 || len > MAX_IPC_FRAME_BYTES) {
+        stop();
+        return;
+      }
+      if (buf.length < 4 + len) return;
+      const raw = buf.subarray(4, 4 + len);
+      buf = buf.subarray(4 + len);
+      try {
+        const frame = JSON.parse(raw.toString('utf8'));
+        const mapped = mapLivePieceToReported(frame);
+        if (mapped) {
+          nexus.emitReported?.(mapped.bare, mapped.meta);
+        }
+      } catch {}
+    }
+  });
+  sock.on('error', () => {
+    // Fallback stream errors never block recovery probing.
+  });
+  sock.on('close', () => {
+    closed = true;
+    signal?.removeEventListener('abort', stop);
+  });
+  return { stop };
+}
+
 export function connectNexusRawStream(nexus, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const streamAddr = !opts.rpc && !opts.socketPath && typeof opts.nexusHome === 'string' && opts.nexusHome
     ? resolveRawStreamAddress(opts.nexusHome, '')
     : '';
+  const rpcSocketPath = opts.rpcSocketPath ?? opts.socketPath;
   const rpc = typeof opts.rpc === 'function'
     ? opts.rpc
-    : createNexusIpcRpc({ socketPath: opts.rpcSocketPath ?? opts.socketPath, nexusHome: opts.nexusHome });
+    : createNexusIpcRpc({ socketPath: rpcSocketPath, nexusHome: opts.nexusHome });
   const waitMs = typeof opts.waitMs === 'number' && opts.waitMs >= 0 ? opts.waitMs : 2000;
   const limit = typeof opts.limit === 'number' && opts.limit > 0 ? opts.limit : 256;
   const retryDelayMs = typeof opts.retryDelayMs === 'number' && opts.retryDelayMs >= 0 ? opts.retryDelayMs : 150;
@@ -691,6 +839,7 @@ export function connectNexusRawStream(nexus, options = {}) {
   const onError = typeof opts.onError === 'function' ? opts.onError : undefined;
   const requireProxy = opts.requireProxy === true;
   const pullReported = typeof opts.pullReported === 'function' ? opts.pullReported : undefined;
+  const useDefaultReported = opts.reportedEvents !== false;
 
   const consumer = createRawStreamConsumer(nexus, {
     after: opts.after,
@@ -709,6 +858,14 @@ export function connectNexusRawStream(nexus, options = {}) {
 
   let cursor = typeof opts.after === 'number' && Number.isFinite(opts.after) ? opts.after : 0;
   let activeSocket = null;
+  let activeReportedSub = null;
+
+  function stopReportedSub() {
+    if (activeReportedSub) {
+      activeReportedSub.stop();
+      activeReportedSub = null;
+    }
+  }
 
   async function pullOnce(overrideWaitMs) {
     const res = await rpc(
@@ -740,8 +897,12 @@ export function connectNexusRawStream(nexus, options = {}) {
       const status = await resolveProxyStatus(opts, rpc, controller.signal);
       nexus.setProxyStatus?.(status);
       const unavailable = classifyProxyAvailability(status, { rawStream: true, agent: opts.agentId });
-      if (!unavailable) return;
+      if (!unavailable) {
+        stopReportedSub();
+        return;
+      }
       if (requireProxy) {
+        stopReportedSub();
         if (onError) {
           try { onError(unavailable); } catch {}
         }
@@ -765,45 +926,71 @@ export function connectNexusRawStream(nexus, options = {}) {
           if (err instanceof UnsupportedStopError) throw err;
           // Reported fallback poll errors never stop recovery probing.
         }
+      } else if (useDefaultReported && !activeReportedSub) {
+        activeReportedSub = subscribeNexusLiveReported(nexus, {
+          socketPath: rpcSocketPath,
+          nexusHome: opts.nexusHome,
+          token: opts.token,
+          caller: opts.caller,
+          agentId: opts.agentId,
+          signal: controller.signal,
+        });
       }
       await sleepWithAbort(probeIntervalMs, controller.signal);
     }
+    stopReportedSub();
   }
 
   const loop = (async () => {
-    await waitForProxyReady();
-    if (controller.signal.aborted) return;
+    try {
+      while (!controller.signal.aborted) {
+        await waitForProxyReady();
+        if (controller.signal.aborted) return;
 
-    if (streamAddr) {
-      activeSocket = connectNexusRawStreamSocket(nexus, {
-        ...opts,
-        socketPath: streamAddr,
-        after: cursor,
-        signal: controller.signal,
-      });
-      await activeSocket.done;
-      cursor = Math.max(cursor, activeSocket.lastNumber);
-      activeSocket = null;
-      return;
-    }
+        if (streamAddr) {
+          activeSocket = connectNexusRawStreamSocket(nexus, {
+            ...opts,
+            socketPath: streamAddr,
+            after: cursor,
+            signal: controller.signal,
+          });
+          await activeSocket.done;
+          cursor = Math.max(cursor, activeSocket.lastNumber);
+          activeSocket = null;
+          if (controller.signal.aborted) return;
+          // Socket closed or proxy_unavailable arrived: re-enter fallback and re-probe until recovery.
+          await sleepWithAbort(retryDelayMs, controller.signal);
+          continue;
+        }
 
-    while (!controller.signal.aborted) {
-      try {
-        await pullOnce();
-      } catch (err) {
-        if (err instanceof UnsupportedStopError) {
-          if (onError) {
-            try { onError(err); } catch {}
+        while (!controller.signal.aborted) {
+          try {
+            await pullOnce();
+            if (nexus.path === 'reported') {
+              // proxy_unavailable flipped path to reported: stop raw reads, re-enter fallback & recovery probe.
+              break;
+            }
+          } catch (err) {
+            if (err instanceof UnsupportedStopError) {
+              if (onError) {
+                try { onError(err); } catch {}
+              }
+              controller.abort();
+              throw err;
+            }
+            if (controller.signal.aborted) return;
+            if (onError) {
+              try { onError(err); } catch {}
+            }
+            await sleepWithAbort(retryDelayMs, controller.signal);
+            break;
           }
-          controller.abort();
-          throw err;
         }
-        if (controller.signal.aborted) break;
-        if (onError) {
-          try { onError(err); } catch {}
-        }
-        await sleepWithAbort(retryDelayMs, controller.signal);
       }
+    } finally {
+      stopReportedSub();
+      activeSocket?.stop();
+      activeSocket = null;
     }
   })();
 
@@ -814,6 +1001,7 @@ export function connectNexusRawStream(nexus, options = {}) {
     pullOnce,
     stop() {
       controller.abort();
+      stopReportedSub();
       activeSocket?.stop();
     },
     done: loop,

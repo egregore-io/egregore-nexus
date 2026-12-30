@@ -290,6 +290,9 @@ test('proxy outage delivers ProxyNotAvailable as an error event, flips path to r
   // Second outage after recovery must flip path back to reported again.
   await consumer.feedRecord({ kind: 'proxy_unavailable', reason: 'not_running' });
   assert.equal(nexus.path, 'reported', 'post-recovery proxy_unavailable must flip nexus.path back to reported');
+  // Adding a new listener during an outage must NOT silently restore 'seen' from stale proxyStatus.
+  nexus.on('thinking', () => {});
+  assert.equal(nexus.path, 'reported', 'adding a listener during outage must not restore seen from stale status');
   assert.deepEqual(transitions, [
     { path: 'reported', reason: 'not_running' },
     { path: 'seen', reason: null },

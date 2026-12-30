@@ -49,6 +49,7 @@ export class Nexus {
   #eventSource = 'seen';
   #reportedMissingEventNotices = new Set();
   #hookTransport = undefined;
+  #outageOverride = null;
 
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -129,6 +130,10 @@ export class Nexus {
   }
 
   #syncPathFromStatus(emitTransition = true) {
+    if (this.#outageOverride) {
+      this.#applyPath('reported', this.#outageOverride.reason, emitTransition);
+      return;
+    }
     if (this.#proxyStatusSource === undefined) return;
     const resolved = typeof this.#proxyStatusSource === 'function'
       ? this.#proxyStatusSource()
@@ -144,6 +149,7 @@ export class Nexus {
   /** Update the proxy status source (object or sync callback). Redirects `on()` between `seen` and `reported`. */
   setProxyStatus(status) {
     this.#proxyStatusSource = status;
+    this.#outageOverride = null;
     if (status === undefined) {
       this.#applyPath('seen', null, false);
       return;
@@ -161,6 +167,9 @@ export class Nexus {
 
   /** Synchronously check the configured proxy status and throw ProxyNotAvailable if unavailable. */
   assertProxyAvailable(requirements = { rawStream: true }) {
+    if (this.#outageOverride) {
+      throw this.#outageOverride;
+    }
     if (this.#proxyStatusSource === undefined) return;
     const resolved = typeof this.#proxyStatusSource === 'function'
       ? this.#proxyStatusSource()
@@ -197,6 +206,7 @@ export class Nexus {
         throw err;
       }
       if (requirements?.rawStream) {
+        this.#outageOverride = null;
         this.#applyPath('seen', null, true);
       }
       return;
@@ -223,6 +233,7 @@ export class Nexus {
     const shouldFlipGlobal = !err.agent;
     const changedGlobal = shouldFlipGlobal && this.#path !== 'reported';
     if (shouldFlipGlobal) {
+      this.#outageOverride = err;
       this.#applyPath('reported', err.reason, false);
     }
     this.#availabilitySeq += 1;

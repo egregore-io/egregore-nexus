@@ -574,6 +574,209 @@ test('connectNexusRawStream socket branch still probes plugin.list before attach
   }
 });
 
+test('RPC transport re-enters fallback on proxy_unavailable, stops raw reads, and recovers', async () => {
+  let proxyUp = true;
+  let probes = 0;
+  let rawReadsDuringOutage = 0;
+  let sentOutage = false;
+  let pullReportedCalls = 0;
+  const transitions = [];
+  const texts = [];
+
+  const nexus = new Nexus({ onPathChange: (c) => transitions.push(c) });
+  nexus.on('text', (t) => texts.push(t));
+  nexus.on('usage', () => {});
+
+  const handle = connectNexusRawStream(nexus, {
+    probeIntervalMs: 15,
+    retryDelayMs: 15,
+    waitMs: 10,
+    checkProxy: async () => {
+      probes += 1;
+      if (proxyUp) {
+        return { installed: true, enabled: true, running: true, capabilities: { rawStream: true } };
+      }
+      return { installed: true, enabled: true, running: false };
+    },
+    pullReported: async () => {
+      pullReportedCalls += 1;
+      if (pullReportedCalls === 1) {
+        return [{ event: { kind: 'text', value: 'reported-during-outage' }, caller: { agent: 'a1', session: 's1', program: 'claude' } }];
+      }
+      return [];
+    },
+    rpc: async (method) => {
+      if (method !== 'proxy.raw_stream.read') return {};
+      if (!sentOutage) {
+        sentOutage = true;
+        proxyUp = false;
+        return { lastNumber: 1, records: [{ kind: 'proxy_unavailable', reason: 'not_running' }] };
+      }
+      if (!proxyUp) {
+        rawReadsDuringOutage += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return { lastNumber: 1, records: [] };
+      }
+      if (handle.lastNumber >= 5) {
+        await new Promise((r) => setTimeout(r, 15));
+        return { lastNumber: 5, records: [] };
+      }
+      return {
+        lastNumber: 5,
+        records: [
+          { kind: 'start', number: 2, exchangeId: 'r2', path: '/v1/messages', caller: { agent: 'a1', session: 's1', program: 'claude' } },
+          { kind: 'response_head', number: 3, exchangeId: 'r2', status: 200, headers: [] },
+          { kind: 'response_piece', number: 4, exchangeId: 'r2', data: Buffer.from('data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"recovered-rpc"}}\n\n').toString('base64') },
+          { kind: 'end', number: 5, exchangeId: 'r2', ok: true, status: 200 },
+        ],
+      };
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 55));
+  assert.equal(nexus.path, 'reported');
+  assert.equal(rawReadsDuringOutage, 0, 'must stop polling proxy.raw_stream.read during outage');
+  assert.ok(probes >= 2, 'must re-probe during outage');
+  assert.ok(pullReportedCalls >= 1, 'must invoke pullReported during outage');
+  // Adding a listener during outage must keep path reported.
+  nexus.on('limit', () => {});
+  assert.equal(nexus.path, 'reported');
+
+  proxyUp = true;
+  await new Promise((r) => setTimeout(r, 80));
+  handle.stop();
+  await handle.done;
+
+  assert.equal(nexus.path, 'seen');
+  assert.deepEqual(transitions, [
+    { path: 'reported', reason: 'not_running' },
+    { path: 'seen', reason: null },
+  ]);
+  assert.ok(texts.some((t) => t.value === 'reported-during-outage' && t.source === 'reported'));
+  assert.ok(texts.some((t) => t.value === 'recovered-rpc' && t.source === 'seen'));
+});
+
+test('socket transport uses default live.subscribe fallback during outage and auto-recovers without pullReported', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const os = await import('node:os');
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'nexus-sock-recov-'));
+  const runtimeDir = path.join(tmpDir, 'runtime');
+  mkdirSync(runtimeDir, { recursive: true });
+  const ipcSock = path.join(tmpDir, 'ipc.sock');
+  const rawSock = path.join(runtimeDir, 'proxy-raw-stream.sock');
+
+  let proxyUp = true;
+  let rawConnections = 0;
+  let liveSubscribed = false;
+
+  const ipcServer = net.createServer((sock) => {
+    let buf = Buffer.alloc(0);
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 4) {
+        const len = buf.readUInt32BE(0);
+        if (buf.length < 4 + len) return;
+        const req = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+        buf = buf.subarray(4 + len);
+        const sendFrame = (obj) => {
+          const raw = Buffer.from(JSON.stringify(obj));
+          const hdr = Buffer.alloc(4);
+          hdr.writeUInt32BE(raw.length, 0);
+          sock.write(Buffer.concat([hdr, raw]));
+        };
+        if (req.call?.method === 'plugin.list') {
+          sendFrame({
+            version: 1,
+            requestId: req.requestId,
+            result: {
+              plugins: proxyUp
+                ? [{ pluginId: 'nexus-proxy', enabled: true, running: true, capabilities: { rawStream: true } }]
+                : [],
+            },
+          });
+        } else if (req.call?.method === 'proxy.mode.get') {
+          sendFrame({
+            version: 1,
+            requestId: req.requestId,
+            result: { globalEnabled: true, proxyOn: proxyUp },
+          });
+        } else if (req.call?.method === 'live.subscribe') {
+          liveSubscribed = true;
+          sendFrame({ version: 1, requestId: req.requestId, result: { events: ['live.piece'] } });
+          sendFrame({
+            event: 'live.piece',
+            liveSeq: 1,
+            agentId: 'a1',
+            sessionId: 's1',
+            data: { kind: 'text', text: 'default-live-piece', program: 'claude' },
+          });
+        }
+      }
+    });
+  });
+
+  const rawServer = net.createServer((sock) => {
+    rawConnections += 1;
+    const connIndex = rawConnections;
+    sock.once('data', () => {
+      if (connIndex === 1) {
+        proxyUp = false;
+        sock.write(JSON.stringify({ kind: 'proxy_unavailable', reason: 'not_running' }) + '\n');
+      } else {
+        sock.write(JSON.stringify({ kind: 'start', number: 1, exchangeId: 's2', path: '/v1/messages', caller: { agent: 'a1', session: 's1', program: 'claude' } }) + '\n');
+        sock.write(JSON.stringify({ kind: 'response_head', number: 2, exchangeId: 's2', status: 200, headers: [] }) + '\n');
+        sock.write(JSON.stringify({ kind: 'response_piece', number: 3, exchangeId: 's2', data: Buffer.from('data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"recovered-sock"}}\n\n').toString('base64') }) + '\n');
+        sock.write(JSON.stringify({ kind: 'end', number: 4, exchangeId: 's2', ok: true, status: 200 }) + '\n');
+      }
+    });
+  });
+
+  await new Promise((resolve) => ipcServer.listen(ipcSock, resolve));
+  await new Promise((resolve) => rawServer.listen(rawSock, resolve));
+  writeFileSync(path.join(tmpDir, 'daemon-ipc-endpoint.json'), JSON.stringify({
+    version: 1,
+    path: ipcSock,
+    token: 'tok-test',
+    daemonBootId: 'boot-1',
+    createdAt: Date.now(),
+  }));
+
+  try {
+    const transitions = [];
+    const texts = [];
+    const nexus = new Nexus({ onPathChange: (c) => transitions.push(c) });
+    nexus.on('text', (t) => texts.push(t));
+    // NO pullReported injected — default live.subscribe must deliver reported events!
+    const handle = connectNexusRawStream(nexus, {
+      nexusHome: tmpDir,
+      probeIntervalMs: 15,
+      retryDelayMs: 15,
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(liveSubscribed, true, 'must subscribe to default live.subscribe during socket outage');
+    assert.equal(nexus.path, 'reported');
+    assert.ok(texts.some((t) => t.value === 'default-live-piece' && t.source === 'reported'));
+
+    proxyUp = true;
+    await new Promise((r) => setTimeout(r, 90));
+    handle.stop();
+    await handle.done;
+
+    assert.ok(rawConnections >= 2, 'must reconnect to raw stream socket after recovery');
+    assert.equal(nexus.path, 'seen');
+    assert.deepEqual(transitions, [
+      { path: 'reported', reason: 'not_running' },
+      { path: 'seen', reason: null },
+    ]);
+    assert.ok(texts.some((t) => t.value === 'recovered-sock' && t.source === 'seen'));
+  } finally {
+    await new Promise((resolve) => ipcServer.close(resolve));
+    await new Promise((resolve) => rawServer.close(resolve));
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('connectProxyRawStream authenticates with x-nexus-stream-proof and decodes NDJSON', async () => {
   const controlKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
   let verifiedProof = false;
