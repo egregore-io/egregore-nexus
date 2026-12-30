@@ -1337,93 +1337,63 @@ impl AppState {
             return status;
         }
 
+        // Never detach or replace an already-running daemon PACT recorder while Nexus is running:
+        // disabling, upgrading, or changing the recording folder takes effect on the next Nexus
+        // restart so in-flight turns and queued spool records are never disrupted mid-session.
+        if let Some(active) = gateway_stream.daemon_pact_feeder() {
+            let acquired = active.is_healthy();
+            let active_root = active.config().root.display().to_string();
+            let resolved = resolve_pact_writer_config_detailed(self.nexus_home_path());
+            let still_matches = match &resolved {
+                Ok(PactWriterResolution::Ready(writer_cfg)) => {
+                    let desired_fp = pact_writer_fingerprint(writer_cfg);
+                    self.pact_recorder_active_fingerprint
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        == Some(&desired_fp)
+                }
+                _ => false,
+            };
+            let status = if still_matches {
+                DaemonPactRecorderStatus {
+                    state: if acquired { "running" } else { "acquiring" }.to_string(),
+                    reason: None,
+                    message: None,
+                    root: Some(active_root),
+                    acquired,
+                }
+            } else {
+                DaemonPactRecorderStatus {
+                    state: if acquired { "running" } else { "acquiring" }.to_string(),
+                    reason: Some("restart_required".to_string()),
+                    message: Some(
+                        "PACT recorder plugin or configuration changed while running; change takes effect on next Nexus restart"
+                            .to_string(),
+                    ),
+                    root: Some(active_root.clone()),
+                    acquired,
+                }
+            };
+            if self.update_pact_recorder_status(status.clone()) && !still_matches {
+                tracing::info!(
+                    target: "nexus::pact_recorder",
+                    active_root = %active_root,
+                    "PACT recorder plugin or configuration changed while running; keeping active recorder until next Nexus restart"
+                );
+            }
+            return status;
+        }
+
         match resolve_pact_writer_config_detailed(self.nexus_home_path()) {
             Ok(PactWriterResolution::Ready(writer_cfg)) => {
                 let desired_fp = pact_writer_fingerprint(&writer_cfg);
-                let already_matching = {
-                    let current_fp = self
-                        .pact_recorder_active_fingerprint
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    current_fp.as_ref() == Some(&desired_fp)
-                        && gateway_stream.has_daemon_pact_recorder()
-                };
-                if already_matching {
-                    let acquired = gateway_stream
-                        .daemon_pact_feeder()
-                        .is_some_and(|f| f.is_healthy());
-                    let status = DaemonPactRecorderStatus {
-                        state: if acquired { "running" } else { "acquiring" }.to_string(),
-                        reason: None,
-                        message: None,
-                        root: Some(writer_cfg.root.display().to_string()),
-                        acquired,
-                    };
-                    let _ = self.update_pact_recorder_status(status.clone());
-                    return status;
-                }
-
-                // Check any currently attached feeder before replacing it.
-                let previous_feeder = gateway_stream.daemon_pact_feeder();
-                if let Some(ref old) = previous_feeder {
-                    if old.config().root != writer_cfg.root {
-                        let has_backlog = match old.spool().stats().await {
-                            Ok(stats) => {
-                                stats.pending_pieces > 0
-                                    || stats.pending_batches > 0
-                                    || old.tracked_open_turn_count() > 0
-                            }
-                            Err(_) => true,
-                        };
-                        if has_backlog {
-                            let acquired = old.is_healthy();
-                            let prev_root = old.config().root.display().to_string();
-                            let next_root = writer_cfg.root.display().to_string();
-                            let status = DaemonPactRecorderStatus {
-                                state: if acquired { "running" } else { "acquiring" }.to_string(),
-                                reason: Some("root_switch_deferred_pending_backlog".to_string()),
-                                message: Some(format!(
-                                    "deferring PACT root switch from {prev_root} to {next_root} while previous root still has pending spool backlog"
-                                )),
-                                root: Some(prev_root.clone()),
-                                acquired,
-                            };
-                            if self.update_pact_recorder_status(status.clone()) {
-                                tracing::warn!(
-                                    target: "nexus::pact_recorder",
-                                    previous_root = %prev_root,
-                                    requested_root = %next_root,
-                                    "deferring daemon-owned PACT recorder root switch while previous root has pending spool backlog"
-                                );
-                            }
-                            return status;
-                        }
-                    }
-
-                    // Keep `old` attached on `gateway_stream` in handoff mode so in-flight PACT
-                    // turns keep writing durably into `pact-spool.db` while `old` releases
-                    // `.gateway-owner.fence` and the replacement feeder starts on the same spool.
-                    tracing::info!(
-                        target: "nexus::pact_recorder",
-                        previous_root = %old.config().root.display(),
-                        "restarting daemon-owned PACT recorder after plugin or configuration change"
-                    );
-                    old.shutdown_for_handoff().await;
-                }
-
                 match PactRecorderFeeder::start_or_reacquire(writer_cfg.clone()).await {
                     Ok(feeder) => {
                         feeder.attach_store(self.store.clone());
                         let acquired = feeder.is_healthy();
                         let root_str = feeder.config().root.display().to_string();
-                        // Atomically swap `Some(old)` -> `Some(feeder)` with zero unattached gap,
-                        // then wake the new feeder's drain loop to pick up any pieces spooled
-                        // during handoff.
-                        gateway_stream.attach_daemon_pact_recorder(feeder.clone());
-                        feeder.wake_drain();
-                        if let Some(old) = previous_feeder {
-                            old.cancel_handoff();
-                        }
+                        gateway_stream.attach_daemon_pact_recorder(feeder);
                         *self
                             .pact_recorder_active_fingerprint
                             .lock()
@@ -1445,10 +1415,6 @@ impl AppState {
                         status
                     }
                     Err(error) => {
-                        if let Some(old) = previous_feeder {
-                            old.cancel_handoff();
-                            let _ = gateway_stream.detach_daemon_pact_recorder();
-                        }
                         *self
                             .pact_recorder_active_fingerprint
                             .lock()
@@ -1473,19 +1439,6 @@ impl AppState {
                 }
             }
             Ok(PactWriterResolution::NotConfigured(reason)) => {
-                if let Some(old) = gateway_stream.daemon_pact_feeder() {
-                    old.shutdown().await;
-                    let _ = gateway_stream.detach_daemon_pact_recorder();
-                    *self
-                        .pact_recorder_active_fingerprint
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = None;
-                    tracing::info!(
-                        target: "nexus::pact_recorder",
-                        reason = reason.as_str(),
-                        "stopped daemon-owned PACT recorder after plugin or configuration change"
-                    );
-                }
                 // Recording disabled or plugin not enabled/registered; block legacy Gateway writer attach.
                 gateway_stream.set_agent_hook_superseded_by_daemon(true);
                 let status = DaemonPactRecorderStatus {
@@ -1519,14 +1472,6 @@ impl AppState {
                 status
             }
             Err(error) => {
-                if let Some(old) = gateway_stream.daemon_pact_feeder() {
-                    old.shutdown().await;
-                    let _ = gateway_stream.detach_daemon_pact_recorder();
-                    *self
-                        .pact_recorder_active_fingerprint
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = None;
-                }
                 gateway_stream.set_agent_hook_superseded_by_daemon(false);
                 let err_msg = error.to_string();
                 let status = DaemonPactRecorderStatus {

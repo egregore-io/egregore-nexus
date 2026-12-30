@@ -4167,136 +4167,42 @@ else:
             initial_log_text.contains("batch:"),
             "hook-runner must have committed first turn batch: {initial_log_text}"
         );
-
-        // Hot in-place update while a PACT turn is ALREADY IN FLIGHT (no disable first, no daemon
-        // restart): hold old fence release open for 350ms, emit Text + TurnEnd DURING replacement,
-        // and prove spool ingestion carries them seamlessly into the replacement hook-runner.
         let hooks_root = nexus_home.join("recordings/hooks");
-        let slow_release_sentinel = hooks_root.join(".slow-fence-release");
-        fs::write(&slow_release_sentinel, "1").unwrap();
-
-        state
-            .ws
-            .emit(WsEvent::AgentUpdate {
-                session_id: sid.clone(),
-                kind: AgentUpdateKind::UserInput,
-                data: json!({ "text": "mid-upgrade-prompt" }),
-            })
-            .await;
-        let mid_upgrade_turn_id = latest_turn_id().await;
-        assert_ne!(mid_upgrade_turn_id, first_turn_id);
-
-        let mut reg = load_registry(&nexus_home).unwrap();
-        let log_live_upgrade = dir.path().join("events-live-upgrade.log");
-        let installed_bin = PathBuf::from(&reg.plugins["pact-recorder"].install_dir).join(bin_rel);
-        write_fake_recorder_binary(&installed_bin, &log_live_upgrade);
-        fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o700)).unwrap();
-        let live_upgrade_sha = hex::encode(Sha256::digest(fs::read(&installed_bin).unwrap()));
-        {
-            let rec = reg.plugins.get_mut("pact-recorder").unwrap();
-            rec.manifest.version = "0.1.1".to_string();
-            rec.manifest
-                .files
-                .insert(bin_rel.to_string(), live_upgrade_sha);
-        }
-        write_registry(&nexus_home, &reg);
-
-        let reconcile_state = state.clone();
-        let reconcile_task =
-            tokio::spawn(async move { reconcile_state.reconcile_daemon_pact_recorder().await });
-
-        // Wait until the outgoing root-fence has actually entered its slow shutdown window so
-        // Text and TurnEnd deterministically arrive DURING replacement.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let text = fs::read_to_string(&log_initial).unwrap_or_default();
-                if text.contains("fence_releasing") {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("outgoing root-fence must enter slow release window");
-
-        state
-            .ws
-            .emit(WsEvent::AgentUpdate {
-                session_id: sid.clone(),
-                kind: AgentUpdateKind::Text,
-                data: json!({ "text": "mid-upgrade-text" }),
-            })
-            .await;
-        state
-            .ws
-            .emit(WsEvent::AgentUpdate {
-                session_id: sid.clone(),
-                kind: AgentUpdateKind::TurnEnd,
-                data: json!({}),
-            })
-            .await;
-
-        let upgraded_status = reconcile_task.await.expect("reconcile task join");
-        let _ = fs::remove_file(&slow_release_sentinel);
-        assert_eq!(upgraded_status.state, "running");
-        assert!(upgraded_status.acquired);
-
-        let upgraded_receipt = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
-                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
-                        && frame.data.get("turnId").and_then(|v| v.as_str())
-                            == Some(mid_upgrade_turn_id.as_str())
-                    {
-                        return frame.data;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("in-flight turn during live replacement must commit into PACT");
-        assert_eq!(upgraded_receipt["complete"], true);
-        let mid_owner: (String, i64) = {
-            let row = store
-                .identity_conn()
-                .query(
-                    "SELECT owner, incomplete FROM chat_turn_owners WHERE session_id = ?1 AND turn_id = ?2",
-                    libsql::params![sid.0.as_str(), mid_upgrade_turn_id.as_str()],
-                )
-                .await
-                .unwrap()
-                .next()
-                .await
-                .unwrap()
-                .expect("mid-upgrade turn owner row");
-            (row.get(0).unwrap(), row.get(1).unwrap())
-        };
-        assert_eq!(mid_owner, ("pact".to_string(), 0));
-        let live_upgrade_log = fs::read_to_string(&log_live_upgrade).unwrap_or_default();
-        assert!(
-            live_upgrade_log.contains("batch:"),
-            "replacement hook-runner must commit mid-upgrade pieces from spool: {live_upgrade_log}"
-        );
-        let committed_after_upgrade =
+        let committed_first =
             fs::read_to_string(hooks_root.join("committed_batches.jsonl")).unwrap_or_default();
         assert!(
-            committed_after_upgrade.contains("mid-upgrade-text")
-                && committed_after_upgrade.contains(&mid_upgrade_turn_id),
-            "mid-upgrade Text and TurnEnd must be durably committed for {mid_upgrade_turn_id}"
+            committed_first.contains("first-turn-fresh-home")
+                && committed_first.contains(&first_turn_id),
+            "committed_batches.jsonl must contain exact first turn {first_turn_id}"
         );
 
-        // Root-switch deferral when the active root still has an open/pending turn in pact-spool.db:
-        // switching [recording].root to a second root must defer instead of draining root A's spool
-        // into root B.
-        state
-            .ws
-            .emit(WsEvent::AgentUpdate {
-                session_id: sid.clone(),
-                kind: AgentUpdateKind::UserInput,
-                data: json!({ "text": "open-turn-blocking-root-switch" }),
-            })
-            .await;
-        let blocking_turn_id = latest_turn_id().await;
+        // Disabling, updating, or changing the recording folder while Nexus is already running
+        // must NEVER detach or replace the active recorder; instead it keeps the running recorder
+        // attached, reports `restart_required`, and continues recording turns cleanly into PACT.
+        let mut reg = load_registry(&nexus_home).unwrap();
+        reg.plugins.get_mut("pact-recorder").unwrap().state = PluginState::Disabled;
+        write_registry(&nexus_home, &reg);
+        let disabled_while_running = state.reconcile_daemon_pact_recorder().await;
+        assert_eq!(disabled_while_running.state, "running");
+        assert!(disabled_while_running.acquired);
+        assert_eq!(
+            disabled_while_running.reason.as_deref(),
+            Some("restart_required")
+        );
+        assert!(
+            disabled_while_running
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("next Nexus restart")),
+            "must report clearly that change takes effect on next restart: {disabled_while_running:?}"
+        );
+        assert!(
+            publisher.daemon_pact_feeder().is_some(),
+            "running recorder must remain attached until next restart"
+        );
+
+        // Changing [recording].root while running also keeps the active recorder on its original
+        // root and reports `restart_required` without touching the new folder.
         let alt_root = dir.path().join("alt-recordings");
         make_private_dir(&alt_root);
         let nexus_toml_path = nexus_home.join("nexus.toml");
@@ -4305,130 +4211,41 @@ else:
             format!("[recording]\nroot = \"{}\"\n", alt_root.display()),
         )
         .unwrap();
-        let deferred_status = state.reconcile_daemon_pact_recorder().await;
+        let root_changed_status = state.reconcile_daemon_pact_recorder().await;
+        assert_eq!(root_changed_status.state, "running");
         assert_eq!(
-            deferred_status.reason.as_deref(),
-            Some("root_switch_deferred_pending_backlog"),
-            "root switch with pending/open spool backlog must defer: {deferred_status:?}"
+            root_changed_status.reason.as_deref(),
+            Some("restart_required")
         );
         assert_eq!(
-            deferred_status.root.as_deref(),
+            root_changed_status.root.as_deref(),
             Some(nexus_home.join("recordings").to_string_lossy().as_ref())
         );
         assert!(
             !alt_root.join("hooks").join(".gateway-owner.fence").exists(),
-            "deferred alternate root must not acquire fence while previous root has backlog"
+            "new recording folder must not acquire fence until next Nexus restart"
         );
-        let _ = fs::remove_file(&nexus_toml_path);
-        state
-            .ws
-            .emit(WsEvent::AgentUpdate {
-                session_id: sid.clone(),
-                kind: AgentUpdateKind::TurnEnd,
-                data: json!({}),
-            })
-            .await;
-        let _blocking_receipt = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
-                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
-                        && frame.data.get("turnId").and_then(|v| v.as_str())
-                            == Some(blocking_turn_id.as_str())
-                    {
-                        return frame.data;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("blocking turn must commit cleanly to original root");
 
-        // Hot-disable `recording.pact` without restarting daemon -> recorder stops and reports reason.
-        reg.plugins.get_mut("pact-recorder").unwrap().state = PluginState::Disabled;
-        write_registry(&nexus_home, &reg);
-        let disabled_status = state.reconcile_daemon_pact_recorder().await;
-        assert_eq!(disabled_status.state, "not_configured");
-        assert_eq!(disabled_status.reason.as_deref(), Some("plugin_disabled"));
-        assert!(!disabled_status.acquired);
-        assert!(publisher.daemon_pact_feeder().is_none());
-
-        // Turn emitted while disabled falls back cleanly to plain SQLite.
+        // A follow-up turn emitted while changes are pending restart continues recording cleanly
+        // into the active PACT recorder with zero loss.
         state
             .ws
             .emit(WsEvent::AgentUpdate {
                 session_id: sid.clone(),
                 kind: AgentUpdateKind::UserInput,
-                data: json!({ "text": "turn-while-disabled" }),
+                data: json!({ "text": "turn-after-pending-restart-change" }),
             })
             .await;
-        let disabled_turn_id = latest_turn_id().await;
+        let second_turn_id = latest_turn_id().await;
+        assert_ne!(second_turn_id, first_turn_id);
         state
             .ws
             .emit(WsEvent::AgentUpdate {
                 session_id: sid.clone(),
-                kind: AgentUpdateKind::TurnEnd,
-                data: json!({}),
+                kind: AgentUpdateKind::Text,
+                data: json!({ "text": "answer-after-pending-restart-change" }),
             })
             .await;
-        let disabled_receipt = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
-                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
-                        && frame.data.get("turnId").and_then(|v| v.as_str())
-                            == Some(disabled_turn_id.as_str())
-                    {
-                        return frame.data;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("plain SQLite fallback turn must emit turn_recorded receipt");
-        assert_eq!(disabled_receipt["complete"], true);
-
-        let disabled_owner: String = store
-            .identity_conn()
-            .query(
-                "SELECT owner FROM chat_turn_owners WHERE session_id = ?1 AND turn_id = ?2",
-                libsql::params![sid.0.as_str(), disabled_turn_id.as_str()],
-            )
-            .await
-            .unwrap()
-            .next()
-            .await
-            .unwrap()
-            .unwrap()
-            .get(0)
-            .unwrap();
-        assert_eq!(disabled_owner, "sqlite");
-
-        // Hot re-enable + binary update without restart -> already-launched agent records to PACT via updated binary.
-        let log_updated = dir.path().join("events-updated.log");
-        let installed_bin = PathBuf::from(&reg.plugins["pact-recorder"].install_dir).join(bin_rel);
-        write_fake_recorder_binary(&installed_bin, &log_updated);
-        fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o700)).unwrap();
-        let updated_sha = hex::encode(Sha256::digest(fs::read(&installed_bin).unwrap()));
-        let rec = reg.plugins.get_mut("pact-recorder").unwrap();
-        rec.state = PluginState::Enabled;
-        rec.manifest.version = "0.2.0".to_string();
-        rec.manifest.files.insert(bin_rel.to_string(), updated_sha);
-        write_registry(&nexus_home, &reg);
-
-        let reenabled_status = state.reconcile_daemon_pact_recorder().await;
-        assert_eq!(reenabled_status.state, "running");
-        assert!(reenabled_status.acquired);
-        assert!(publisher.daemon_pact_feeder().is_some());
-
-        state
-            .ws
-            .emit(WsEvent::AgentUpdate {
-                session_id: sid.clone(),
-                kind: AgentUpdateKind::UserInput,
-                data: json!({ "text": "turn-after-hot-reenable-and-update" }),
-            })
-            .await;
-        let reenabled_turn_id = latest_turn_id().await;
-        assert_ne!(reenabled_turn_id, disabled_turn_id);
         state
             .ws
             .emit(WsEvent::AgentUpdate {
@@ -4438,12 +4255,12 @@ else:
             })
             .await;
 
-        let reenabled_receipt = tokio::time::timeout(Duration::from_secs(5), async {
+        let second_receipt = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
                     if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
                         && frame.data.get("turnId").and_then(|v| v.as_str())
-                            == Some(reenabled_turn_id.as_str())
+                            == Some(second_turn_id.as_str())
                     {
                         return frame.data;
                     }
@@ -4451,35 +4268,30 @@ else:
             }
         })
         .await
-        .expect("turn after hot re-enable and update must record into PACT");
-        assert_eq!(reenabled_receipt["complete"], true);
-        let reenabled_owner: (String, i64) = {
+        .expect("follow-up turn while restart-required must still commit cleanly into PACT");
+        assert_eq!(second_receipt["complete"], true);
+        let second_owner: (String, i64) = {
             let row = store
                 .identity_conn()
                 .query(
                     "SELECT owner, incomplete FROM chat_turn_owners WHERE session_id = ?1 AND turn_id = ?2",
-                    libsql::params![sid.0.as_str(), reenabled_turn_id.as_str()],
+                    libsql::params![sid.0.as_str(), second_turn_id.as_str()],
                 )
                 .await
                 .unwrap()
                 .next()
                 .await
                 .unwrap()
-                .expect("reenabled turn owner row");
+                .expect("second turn owner row");
             (row.get(0).unwrap(), row.get(1).unwrap())
         };
-        assert_eq!(reenabled_owner, ("pact".to_string(), 0));
-        let updated_log_text = fs::read_to_string(&log_updated).unwrap_or_default();
-        assert!(
-            updated_log_text.contains("batch:"),
-            "updated hook-runner binary must have committed the turn batch: {updated_log_text}"
-        );
+        assert_eq!(second_owner, ("pact".to_string(), 0));
         let committed_final =
             fs::read_to_string(hooks_root.join("committed_batches.jsonl")).unwrap_or_default();
         assert!(
-            committed_final.contains("turn-after-hot-reenable-and-update")
-                && committed_final.contains(&reenabled_turn_id),
-            "committed_batches.jsonl must contain the exact re-enabled turn {reenabled_turn_id}"
+            committed_final.contains("answer-after-pending-restart-change")
+                && committed_final.contains(&second_turn_id),
+            "committed_batches.jsonl must contain exact follow-up turn {second_turn_id}"
         );
 
         state.shutdown_daemon_pact_recorder().await;
