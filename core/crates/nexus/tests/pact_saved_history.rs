@@ -706,11 +706,9 @@ async fn pact_history_paginates_back_to_first_turn_with_zero_drops_or_duplicates
         .collect();
     assert_eq!(collected_prompts, expected);
     fs::rename(&custom, fx.nexus_home.join("offline")).unwrap();
-    let response = route_request(&state, Some(operator_caller()), Request {
-        jsonrpc: JSONRPC_VERSION.to_string(), id: None, method: "session.history".into(),
-        params: Some(json!({"agentId":"ag_long"})),
-    }).await;
-    assert!(response.error.unwrap().message.contains("PACT history unavailable"));
+    let fallback = call_rpc(&state, "session.history", json!({"agentId":"ag_long"})).await;
+    assert_eq!(fallback["historySource"], "plain");
+    assert_eq!(fallback["historySourceReason"], "recorder_not_running");
     assert!(!custom.exists());
 }
 
