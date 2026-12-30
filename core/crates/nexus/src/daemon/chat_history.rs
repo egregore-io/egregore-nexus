@@ -138,7 +138,7 @@ pub(crate) async fn owner_turn_for_client_message(
                  t.client = ?3
                  OR EXISTS (
                    SELECT 1 FROM chat_prompt_links l
-                   WHERE l.turn_position = t.position AND l.relation = 'client' AND l.id = ?3
+                   WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?3
                  )
                )
              ORDER BY t.position DESC LIMIT 1",
