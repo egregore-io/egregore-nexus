@@ -1,6 +1,9 @@
 // The composed command worker future exceeds the default test crate layout depth.
 #![recursion_limit = "256"]
 
+#[path = "support/safe_cleanup.rs"]
+mod safe_cleanup;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -4089,5 +4092,5 @@ async fn daemon_ipc_rejects_nested_raw_value_frames_and_stays_alive() {
     assert!(ok_resp.error.is_none(), "{:?}", ok_resp.error);
 
     let _ = handle.endpoint();
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = safe_cleanup::remove_dir_all_within(&short_ipc_temp_dir(), &home);
 }
