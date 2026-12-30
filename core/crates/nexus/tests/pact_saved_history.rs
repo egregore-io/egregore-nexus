@@ -3763,6 +3763,27 @@ async fn plain_interval_keeps_both_archive_boundaries_after_reopen() {
     let mut anchor = Value::Null;
     {
         let mut state = open().await;
+        use nexus_store::repos::{NewSession, Sessions};
+        Sessions::new(&state.store)
+            .create(NewSession {
+                session_id: SessionId(sid.into()),
+                name: Some("saved-fixture".into()),
+                agent: Some("claude".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some("saved-fixture-key".into()),
+                cwd: None,
+                project: "default".into(),
+                transport: None,
+            })
+            .await
+            .unwrap();
+        Sessions::new(&state.store)
+            .set_agent_id(&SessionId(sid.into()), aid)
+            .await
+            .unwrap();
         let _recorder = attach_recorder(&mut state).await;
         for (rev, text) in [
             (1, "older"),
@@ -3945,6 +3966,27 @@ async fn plain_rewinds_filter_legacy_pact_prompts_only_in_their_own_lane() {
     .unwrap();
     {
         let state = open().await;
+        use nexus_store::repos::{NewSession, Sessions};
+        Sessions::new(&state.store)
+            .create(NewSession {
+                session_id: SessionId(sid.into()),
+                name: Some("saved-rewind-fixture".into()),
+                agent: Some("claude".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some("saved-rewind-fixture-key".into()),
+                cwd: None,
+                project: "default".into(),
+                transport: None,
+            })
+            .await
+            .unwrap();
+        Sessions::new(&state.store)
+            .set_agent_id(&SessionId(sid.into()), aid)
+            .await
+            .unwrap();
         for (helper, client, parent, replaced) in [
             (None, "new", "branch", None),
             (None, "explicit", "replacement", Some("foreground-only")),
