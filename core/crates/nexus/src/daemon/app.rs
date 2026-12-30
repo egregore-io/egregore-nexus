@@ -1360,7 +1360,7 @@ impl AppState {
                     state: if acquired { "running" } else { "acquiring" }.to_string(),
                     reason: None,
                     message: None,
-                    root: Some(active_root),
+                    root: Some(active_root.clone()),
                     acquired,
                 }
             } else {
