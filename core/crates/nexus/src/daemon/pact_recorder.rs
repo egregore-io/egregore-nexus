@@ -2436,12 +2436,12 @@ impl PactRecorderFeeder {
             }
         }
         self.shutdown_token.cancel();
-        if let Some(relay) = self
+        let relay = self
             .compact_relay
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(relay) = relay {
             relay.abort();
             let _ = relay.await;
         }
