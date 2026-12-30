@@ -61,7 +61,7 @@ pub(crate) fn current_live_spawn_outcome_ctx() -> Option<(String, String)> {
         .ok()
 }
 
-const ALLOWED_LIVE_COMMAND_METHODS: [&str; 36] = [
+const ALLOWED_LIVE_COMMAND_METHODS: [&str; 37] = [
     "chat.prompt",
     "chat.send",
     "chat.stop",
@@ -98,6 +98,7 @@ const ALLOWED_LIVE_COMMAND_METHODS: [&str; 36] = [
     "settings.agentMemory.set",
     "settings.agentMemory.setAgent",
     "settings.agentMemory.deleteAgent",
+    "owner.profile.update",
 ];
 
 pub fn all_live_command_methods() -> Vec<&'static str> {
@@ -745,7 +746,8 @@ pub(super) async fn handle_live_command(
         | "jobs.resume"
         | "jobs.delete"
         | "jobs.runNow"
-        | "jobs.set_muted" => {
+        | "jobs.set_muted"
+        | "owner.profile.update" => {
             Box::pin(dispatch_routed_command(
                 state,
                 request_id,
@@ -775,7 +777,7 @@ pub(super) async fn handle_live_command(
                 tier: Tier::Admin,
                 device_authority: None,
             };
-            let resp = Box::pin(super::handle_local_agent_memory_query(
+            let resp = Box::pin(super::execute_local_agent_memory_query(
                 state,
                 request_id.clone(),
                 Some(op_ipc_caller),

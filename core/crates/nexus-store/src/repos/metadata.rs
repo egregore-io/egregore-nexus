@@ -1334,7 +1334,7 @@ fn image_magic_matches_mime(mime: &str, bytes: &[u8]) -> bool {
     }
 }
 
-fn normalize_and_validate_agent_avatar(
+pub fn normalize_and_validate_agent_avatar(
     metadata: &mut serde_json::Value,
 ) -> Result<(), NexusError> {
     let Some(map) = metadata.as_object_mut() else {

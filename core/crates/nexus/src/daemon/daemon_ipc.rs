@@ -133,6 +133,70 @@ fn apply_script_message_overrides(
     }
 }
 
+/// Explicit plugin id of the supervised Lens bridge (`@egregore/nexus-lens`).
+pub(crate) const LENS_BRIDGE_PLUGIN_ID: &str = "lens";
+
+/// Verify strict local operator provenance for scoped IPC surfaces. When `allow_lens_bridge` is
+/// `true`, the daemon-verified supervised `lens` bridge plugin (explicitly matched by id AND
+/// bound to `live.stream`) is also permitted on an operator-authenticated connection. Every other
+/// plugin (including other `live.stream` bindings), agents, managed agent process trees,
+/// delegated system/service principals, and remote callers are refused.
+pub(crate) async fn check_strict_local_operator_or_lens_bridge_provenance(
+    state: &AppState,
+    caller: Option<&DaemonIpcCaller>,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+    method: &str,
+    allow_lens_bridge: bool,
+) -> Result<(), (i32, String)> {
+    let valid_caller = caller.is_some_and(|c| {
+        is_local_operator(c)
+            && c.locality == Locality::Local
+            && c.agent_id.is_none()
+            && c.access.is_none()
+            && c.principal_id.is_none()
+    });
+    if !valid_caller {
+        return Err((
+            codes::UNAUTHORIZED,
+            format!(
+                "operator_only: {method} requires local human operator authority (agents, plugins, and remote callers are denied)"
+            ),
+        ));
+    }
+    if let Some(plugin) = calling_plugin(state, provenance, probe) {
+        let is_verified_lens_bridge = allow_lens_bridge
+            && plugin == LENS_BRIDGE_PLUGIN_ID
+            && state
+                .plugin_manager
+                .bindings_for(crate::cli::plugin_registry::ExtensionPointKind::LiveStream)
+                .iter()
+                .any(|b| b.plugin_id == LENS_BRIDGE_PLUGIN_ID);
+        if !is_verified_lens_bridge {
+            return Err((
+                codes::FORBIDDEN,
+                format!("plugin_forbidden: plugin '{plugin}' cannot invoke {method}"),
+            ));
+        }
+    }
+    if !matches!(provenance, PeerProvenance::InProcessTest) {
+        let peer_creds = extract_peer_credentials(provenance, probe);
+        let Some(peer_pid) = peer_creds.pid else {
+            return Err((
+                codes::UNAUTHORIZED,
+                format!("peer_pid_required: OS peer PID is required for {method}"),
+            ));
+        };
+        if live_command::is_managed_agent_process_tree(state, peer_pid, probe).await {
+            return Err((
+                codes::FORBIDDEN,
+                format!("agent_process_forbidden: managed agent processes cannot invoke {method}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Verify that a daemon IPC caller is a genuine local human operator (or the supervised local
 /// `live.stream` bridge plugin acting on the operator's behalf). Refuses all other plugins,
 /// agents, managed agent process trees, delegated system/service principals, and remote callers.
@@ -3579,7 +3643,35 @@ async fn handle_query(
             | "local.settings.agentMemory.setAgent"
             | "local.settings.agentMemory.deleteAgent"
     ) {
-        return handle_local_agent_memory_query(state, request_id, caller, &method, params).await;
+        let allow_lens_bridge = method == "local.settings.agentMemory.get";
+        if let Err((code, msg)) = Box::pin(check_strict_local_operator_or_lens_bridge_provenance(
+            state,
+            caller.as_ref(),
+            provenance,
+            probe,
+            &method,
+            allow_lens_bridge,
+        ))
+        .await
+        {
+            return failure(request_id, code, msg);
+        }
+        return execute_local_agent_memory_query(state, request_id, caller, &method, params).await;
+    }
+    if method == "owner.profile.get" || method == "owner.profile.update" {
+        let allow_lens_bridge = method == "owner.profile.get";
+        if let Err((code, msg)) = Box::pin(check_strict_local_operator_or_lens_bridge_provenance(
+            state,
+            caller.as_ref(),
+            provenance,
+            probe,
+            &method,
+            allow_lens_bridge,
+        ))
+        .await
+        {
+            return failure(request_id, code, msg);
+        }
     }
     if method == "local.mcp.resolveIdentity" {
         return handle_local_mcp_identity_query(state, request_id, caller, params).await;
@@ -3894,7 +3986,7 @@ struct LocalAgentMemorySetAgentRequest {
     env: std::collections::BTreeMap<String, String>,
 }
 
-pub(super) async fn handle_local_agent_memory_query(
+pub(super) async fn execute_local_agent_memory_query(
     state: &AppState,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
@@ -7350,6 +7442,7 @@ fn is_routine_ipc_read_operation(operation: &str) -> bool {
             | "local.gateway.deliveryMode.get"
             | "local.settings.agentMemory.get"
             | "local.settings.agentMemory.list"
+            | "owner.profile.get"
             | "plugin.db.query"
             | "plugin.db.execute"
             | "plugin.db.tables"
