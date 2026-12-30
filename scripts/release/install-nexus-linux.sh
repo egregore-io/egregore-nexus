@@ -32,6 +32,7 @@ LAST_FAIL_CHECK=""
 LAST_FAIL_DETAIL=""
 DAEMON_BOOT_ID=""
 MCP_HUB_WAS_ACTIVE=0
+PROGRAM_BACKUP=""
 
 MODE=""
 ASSUME_YES=0
@@ -131,8 +132,8 @@ confirm_warning() {
 WARNING — about to ${action_desc}:
   - nexus-gateway.service, nexus-daemon.service, and (if active) nexus-mcp-hub.service will be stopped and restarted.
   - Running agent turns may be interrupted briefly; headed mux sessions are adopted or resumable.
-  - Keeps ${ROLLBACK_DIR}/runtime in place. The first switch atomically moves the plugin directory
-    into that release and links ${NEXUS_HOME_DIR}/plugins through current. Both must be on one filesystem.
+  - Keeps ${ROLLBACK_DIR}/runtime in place. Program folders and registry.json are renamed inside
+    ${NEXUS_HOME_DIR}/plugins. Grants and other plugin data remain in the real home.
   - Existing ${NEXUS_HOME_DIR}/nexus.db and accounts registry are preserved in place (bundled plugins including lens, pact-recorder, and identities are updated, and restored on --rollback).
   - On --install, after services stop and before switching, a last-resort backup of nexus.db, transport.db,
     gateway.db (+ -wal/-shm), accounts/registry.sqlite3, lens-bridge/lens.db, plugins/registry.json, and .pact
@@ -554,10 +555,10 @@ write_switch_journal() {
   local digest="${5:-}"
   mkdir -p "${RELEASE_DIR}" || return $?
   chmod 700 "${RELEASE_DIR}" || return $?
-  python3 - "${JOURNAL_FILE}" "${phase}" "${jmode}" "${prev_dir}" "${target_dir}" "$digest" "$MCP_HUB_WAS_ACTIVE" <<'PY'
+  python3 - "${JOURNAL_FILE}" "${phase}" "${jmode}" "${prev_dir}" "${target_dir}" "$digest" "$MCP_HUB_WAS_ACTIVE" "$PROGRAM_BACKUP" <<'PY'
 import json, os, sys, tempfile, time
 
-journal_path, phase, jmode, prev_dir, target_dir, digest, hub = sys.argv[1:]
+journal_path, phase, jmode, prev_dir, target_dir, digest, hub, saved = sys.argv[1:]
 doc = {
     "version": 1,
     "phase": phase,
@@ -565,6 +566,7 @@ doc = {
     "prevCurrentTarget": prev_dir,
     "targetDir": target_dir,
     "previousDigest": digest,
+    "programBackup": saved,
     "restartHub": hub == "1",
     "updatedAt": int(time.time() * 1000),
 }
@@ -631,7 +633,7 @@ PY
 repair_plugin_root() {
   local live="$NEXUS_HOME_DIR/plugins"
   [[ -L "$live" ]] || return 0
-  python3 - "$live" "$CURRENT_LINK" "$1" <<'PY'
+  python3 - "$live" "$CURRENT_LINK" "$1" <<'PY' || return 1
 import ctypes, os, sys
 from pathlib import Path
 live, current, selected = map(Path, sys.argv[1:])
@@ -645,7 +647,7 @@ if rename(-100, os.fsencode(slot), -100, os.fsencode(live), 2):
     raise OSError(ctypes.get_errno(), "cannot restore real plugin directory")
 slot.unlink()
 PY
-  sync -f "$live"
+  sync -f "$live" || return 1
 }
 
 # These are package names, not a scan of plugin-owned storage. Publish the
@@ -691,7 +693,10 @@ for name in sys.argv[3:]:
 PY
 )" || return 1
   [[ -n "$changes" ]] || return 0
-  saved="$(mktemp -d "$live/.switch.XXXXXXXX")" || return 1
+  saved="$PROGRAM_BACKUP"
+  if [[ -z "$saved" ]]; then
+    saved="$(mktemp -d "$live/.switch.XXXXXXXX")" || return 1
+  fi
   log_step saved_programs 0 "$saved"
   while IFS= read -r name; do
     [[ ! -L "$source/$name" && ! -L "$live/$name" ]] || return 1
@@ -2550,7 +2555,7 @@ check_selected_generation() {
   [[ "$(readlink -e "$CURRENT_LINK")" == "$selected" && -d "$selected/runtime" &&
      ! -L "$selected" && ! -L "$selected/runtime" ]] || return 1
   [[ ! -L "$live" && ( -z "$digest" || -d "$live" ) ]] || return 1
-  if [[ -n "$digest" && -d "$selected/installed" ]]; then
+  if [[ -n "$digest" ]]; then
     [[ ! -L "$selected/installed" && -d "$selected/installed/plugins" &&
        ! -L "$selected/installed/plugins" ]] || return 1
   fi
@@ -2636,6 +2641,8 @@ PY
       return 1
     fi
     if [[ ! -L "$NEXUS_HOME_DIR/plugins" ]]; then
+      # Undo has its own directory, even after a failure in this process.
+      PROGRAM_BACKUP="$(mktemp -d "$NEXUS_HOME_DIR/plugins/.switch.XXXXXXXX")" || return 1
       publish_programs "$previous" || return 1
     fi
     select_generation "$previous" || return 1
@@ -2748,6 +2755,7 @@ switch_release() {
     *) echo "ERROR: cannot determine Hub state" >&2; exit 1 ;;
   esac
   sync -f "$previous"
+  PROGRAM_BACKUP=""
   write_switch_journal PREPARING "$mode" "$previous" "$target"
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -2761,6 +2769,7 @@ switch_release() {
   fi
   bind_plugin_root "$previous"
   digest="$(generation_digest "$previous")"
+  PROGRAM_BACKUP="$(mktemp -d "$NEXUS_HOME_DIR/plugins/.switch.XXXXXXXX")"
   write_switch_journal SWAPPING "$mode" "$previous" "$target" "$digest"
   stage_plugins "$previous" "$target" "$rollback"
   sync -f "$target"
