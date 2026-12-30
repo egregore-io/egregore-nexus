@@ -4459,9 +4459,71 @@ async fn cancelled_session_history_ipc_request_stops_reading_immediately() {
     );
     let state = fx.state_with(store);
 
-    let ipc_handle =
-        daemon_ipc::spawn_daemon_ipc(state, "boot-cancel".into(), &fx.nexus_home)
-            .expect("start daemon ipc");
+    struct TestOperatorProbe {
+        peer_pid: u32,
+        euid: u32,
+    }
+    impl nexus::operator_provenance::ProcessProvenanceProbe for TestOperatorProbe {
+        fn current_euid(&self) -> Option<u32> {
+            Some(self.euid)
+        }
+        fn process_start_ticks(&self, pid: u32) -> Option<u64> {
+            nexus::operator_provenance::OsProcessProvenanceProbe.process_start_ticks(pid)
+        }
+        fn process_tty(&self, pid: u32) -> Option<nexus::operator_provenance::ProcessTtyInfo> {
+            (pid == self.peer_pid).then_some(nexus::operator_provenance::ProcessTtyInfo {
+                tty_nr: 34817,
+                pgrp: pid as i32,
+                tpgid: pid as i32,
+            })
+        }
+        fn inspect_process(
+            &self,
+            pid: u32,
+        ) -> Result<nexus::operator_provenance::ProcessSnapshot, String> {
+            let shell_pid = u32::MAX;
+            if pid == shell_pid {
+                return Ok(nexus::operator_provenance::ProcessSnapshot {
+                    pid,
+                    ppid: Some(1),
+                    comm: Some("bash".into()),
+                    cmdline: vec!["-bash".into()],
+                    cgroup_text: Some("0::/user.slice/user-1000.slice/session-1.scope\n".into()),
+                });
+            }
+            if pid == self.peer_pid {
+                return Ok(nexus::operator_provenance::ProcessSnapshot {
+                    pid,
+                    ppid: Some(shell_pid),
+                    comm: Some("nexus-cli".into()),
+                    cmdline: vec!["nexus-cli".into()],
+                    cgroup_text: Some("0::/user.slice/user-1000.slice/session-1.scope\n".into()),
+                });
+            }
+            if pid != 1 {
+                return nexus::operator_provenance::OsProcessProvenanceProbe.inspect_process(pid);
+            }
+            Ok(nexus::operator_provenance::ProcessSnapshot {
+                pid,
+                ppid: None,
+                comm: Some("systemd".into()),
+                cmdline: vec!["/sbin/init".into()],
+                cgroup_text: Some("0::/init.scope\n".into()),
+            })
+        }
+    }
+    let probe = Arc::new(TestOperatorProbe {
+        peer_pid: std::process::id(),
+        euid: unsafe { libc::geteuid() },
+    });
+
+    let ipc_handle = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+        state,
+        "boot-cancel".into(),
+        &fx.nexus_home,
+        probe,
+    )
+    .expect("start daemon ipc");
     let ipc_sock = ipc_handle.endpoint().path.clone();
     let token = ipc_handle.endpoint().token.clone();
 

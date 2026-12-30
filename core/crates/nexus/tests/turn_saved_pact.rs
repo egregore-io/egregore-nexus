@@ -180,6 +180,66 @@ fn mk_row(rev: u64, ord: u64, kind: &str, data: Value, ts_ms: i64) -> Value {
     })
 }
 
+fn test_operator_probe() -> Arc<dyn nexus::operator_provenance::ProcessProvenanceProbe> {
+    struct TestOperatorProbe {
+        peer_pid: u32,
+        euid: u32,
+    }
+    impl nexus::operator_provenance::ProcessProvenanceProbe for TestOperatorProbe {
+        fn current_euid(&self) -> Option<u32> {
+            Some(self.euid)
+        }
+        fn process_start_ticks(&self, pid: u32) -> Option<u64> {
+            nexus::operator_provenance::OsProcessProvenanceProbe.process_start_ticks(pid)
+        }
+        fn process_tty(&self, pid: u32) -> Option<nexus::operator_provenance::ProcessTtyInfo> {
+            (pid == self.peer_pid).then_some(nexus::operator_provenance::ProcessTtyInfo {
+                tty_nr: 34817,
+                pgrp: pid as i32,
+                tpgid: pid as i32,
+            })
+        }
+        fn inspect_process(
+            &self,
+            pid: u32,
+        ) -> Result<nexus::operator_provenance::ProcessSnapshot, String> {
+            let shell_pid = u32::MAX;
+            if pid == shell_pid {
+                return Ok(nexus::operator_provenance::ProcessSnapshot {
+                    pid,
+                    ppid: Some(1),
+                    comm: Some("bash".into()),
+                    cmdline: vec!["-bash".into()],
+                    cgroup_text: Some("0::/user.slice/user-1000.slice/session-1.scope\n".into()),
+                });
+            }
+            if pid == self.peer_pid {
+                return Ok(nexus::operator_provenance::ProcessSnapshot {
+                    pid,
+                    ppid: Some(shell_pid),
+                    comm: Some("nexus-cli".into()),
+                    cmdline: vec!["nexus-cli".into()],
+                    cgroup_text: Some("0::/user.slice/user-1000.slice/session-1.scope\n".into()),
+                });
+            }
+            if pid != 1 {
+                return nexus::operator_provenance::OsProcessProvenanceProbe.inspect_process(pid);
+            }
+            Ok(nexus::operator_provenance::ProcessSnapshot {
+                pid,
+                ppid: None,
+                comm: Some("systemd".into()),
+                cmdline: vec!["/sbin/init".into()],
+                cgroup_text: Some("0::/init.scope\n".into()),
+            })
+        }
+    }
+    Arc::new(TestOperatorProbe {
+        peer_pid: std::process::id(),
+        euid: unsafe { libc::geteuid() },
+    })
+}
+
 fn local_operator() -> DaemonIpcCaller {
     DaemonIpcCaller {
         name: Some("Local Operator".into()),
@@ -530,8 +590,13 @@ async fn session_turn_saved_verifies_finalized_turns_and_fails_closed() {
     )
     .unwrap();
 
-    let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), "boot-turn-saved".into(), home.path())
-        .expect("spawn_daemon_ipc");
+    let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+        state.clone(),
+        "boot-turn-saved".into(),
+        home.path(),
+        test_operator_probe(),
+    )
+    .expect("spawn_daemon_ipc");
     let sock = PathBuf::from(&ipc.endpoint().path);
     let tok = ipc.endpoint().token.as_str();
 
@@ -827,7 +892,13 @@ async fn interrupted_plain_turn_never_claims_a_complete_receipt() {
         }
     }
     let state = open().await;
-    let ipc = daemon_ipc::spawn_daemon_ipc(state, "boot-partial".into(), home.path()).unwrap();
+    let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+        state,
+        "boot-partial".into(),
+        home.path(),
+        test_operator_probe(),
+    )
+    .unwrap();
     let sock = PathBuf::from(&ipc.endpoint().path);
     let token = ipc.endpoint().token.as_str();
     for (helper, id) in ids {
