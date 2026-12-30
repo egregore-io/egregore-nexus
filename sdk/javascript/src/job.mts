@@ -71,11 +71,12 @@ function decodeScriptIdentity(value: unknown, requireActivity: boolean): ScriptI
   if (value.state !== 'active' && value.state !== 'revoked') {
     throw new TypeError('Invalid script identity state');
   }
-  const base = {
+  const state: 'active' | 'revoked' = value.state;
+  const base: ScriptIdentitySnapshot = {
     agentId: nullableText(value.agentId),
     name: value.name.trim(),
     owner: nullableText(value.owner),
-    state: value.state,
+    state,
     fingerprint: decodeFingerprint(value.fingerprint),
     lastSeenAt: nullableFinite(value.lastSeenAt),
     createdAt: nullableFinite(value.createdAt),
