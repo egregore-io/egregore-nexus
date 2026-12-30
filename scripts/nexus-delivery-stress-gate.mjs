@@ -224,7 +224,13 @@ export function assertExactDeliverySet(received, expected, label) {
       assert.equal(actual.from, exp.from, `${label}: sender mismatch for "${exp.body}"`);
     }
   }
-  assert.equal(received.length, expected.length, `${label}: expected ${expected.length} messages, got ${received.length}`);
+  const expectedBodies = new Set(expected.map(exp => exp.body));
+  const extras = received.filter(msg => !expectedBodies.has(msg.body));
+  assert.equal(
+    received.length,
+    expected.length,
+    `${label}: expected ${expected.length} messages, got ${received.length}; extras=${JSON.stringify(extras)}`,
+  );
 }
 
 /**
@@ -245,6 +251,28 @@ function parseDmAckId(stdout, label) {
   return parsed.messageId;
 }
 
+/**
+ * Separate Nexus's synthetic post-restart/post-pause catch-up digest (`id: ""`, `from: "nexus"`,
+ * `"While you were away: ..."`) from real delivered messages. Never hides arbitrary `nexus` messages
+ * or entries with a real `messageId`.
+ */
+export function separateCatchUpNotices(messages) {
+  const realMessages = [];
+  const catchUpNotices = [];
+  for (const msg of messages) {
+    if (
+      msg.id === "" &&
+      msg.from === "nexus" &&
+      /^While you were away: \d+ messages? for you\./.test(msg.body)
+    ) {
+      catchUpNotices.push(msg);
+    } else {
+      realMessages.push(msg);
+    }
+  }
+  return { realMessages, catchUpNotices };
+}
+
 async function drainMessages(nexusBin, env, expectedCount, timeoutMs = 10_000, quietPollMs = 500) {
   const deadline = Date.now() + timeoutMs;
   const collected = [];
@@ -259,7 +287,8 @@ async function drainMessages(nexusBin, env, expectedCount, timeoutMs = 10_000, q
     assert.equal(r.code, 0, `msg listen --once failed: ${r.stderr || r.stdout}`);
     const batch = parseListenMessages(r.stdout);
     collected.push(...batch);
-    if (expectedCount !== null && collected.length >= expectedCount) {
+    const { realMessages } = separateCatchUpNotices(collected);
+    if (expectedCount !== null && realMessages.length >= expectedCount) {
       // One short follow-up poll catches delayed duplicates rather than stopping early.
       const extra = await runCmd(
         nexusBin,
@@ -406,10 +435,13 @@ export async function runDeliveryStressGate({
       assert.equal(r.code, 0, `fifo send ${tag} failed: ${r.stderr}`);
       fifoExpected.push({ id: parseDmAckId(r.stdout, `fifo ${tag}`), from: "stress-sender", body: tag });
     }
-    const fifoMsgs = await drainMessages(nexusBin, recvBEnv, fifoExpected.length, 10_000);
+    const fifoRaw = await drainMessages(nexusBin, recvBEnv, fifoExpected.length, 10_000);
+    const { realMessages: fifoMsgs, catchUpNotices: fifoDigests } = separateCatchUpNotices(fifoRaw);
+    assert.ok(fifoDigests.length <= 1, `expected at most 1 catch-up digest, got ${fifoDigests.length}`);
     assertExactDeliverySet(fifoMsgs, fifoExpected, "fifo delivery set");
     assertStrictFifo(fifoMsgs, fifoExpected.map(m => m.body), "fifo order");
     results.strictFifoOrdering = "pass";
+    results.fifoCatchUpDigests = fifoDigests.length;
 
     // 4. Dead/paused runtime with queued traffic NEVER blocks a live runtime.
     const pauseRes = await runCmd(nexusBin, ["status", "paused", "--json"], deadEnv);
@@ -438,10 +470,13 @@ export async function runDeliveryStressGate({
     // 5. Paused agent wakes cleanly and drains exact backlog promptly.
     const wakeStatus = await runCmd(nexusBin, ["status", "active", "--json"], deadEnv);
     assert.equal(wakeStatus.code, 0, `wake status active failed: ${wakeStatus.stderr || wakeStatus.stdout}`);
-    const wakeMsgs = await drainMessages(nexusBin, deadEnv, deadExpected.length, 8_000);
+    const wakeRaw = await drainMessages(nexusBin, deadEnv, deadExpected.length, 8_000);
+    const { realMessages: wakeMsgs, catchUpNotices: wakeDigests } = separateCatchUpNotices(wakeRaw);
+    assert.ok(wakeDigests.length <= 1, `expected at most 1 wake catch-up digest, got ${wakeDigests.length}`);
     assertExactDeliverySet(wakeMsgs, deadExpected, "wake backlog delivery set");
     assertStrictFifo(wakeMsgs, deadExpected.map(m => m.body), "wake backlog fifo");
     results.offlineWakeDrain = "pass";
+    results.wakeCatchUpDigests = wakeDigests.length;
 
     // 6. DLQ operator surface responsive and empty after clean run (`nexus admin dlq list --json`).
     const dlqList = await runCmd(nexusBin, ["admin", "dlq", "list", "--json"], env);

@@ -6,6 +6,7 @@ import {
   assertStrictFifo,
   parseListenMessages,
   runDeliveryStressGate,
+  separateCatchUpNotices,
 } from "./nexus-delivery-stress-gate.mjs";
 import {
   assertAccountIsolation,
@@ -87,4 +88,13 @@ test("listen JSON parser rejects malformed non-JSON output", () => {
     () => parseListenMessages("not-json-at-all"),
     /malformed listen --json output/i,
   );
+});
+
+test("catch-up digest filter isolates only synthetic digest and preserves real nexus messages", () => {
+  const digest = { id: "", from: "nexus", body: "While you were away: 2 messages for you.\n- a: one" };
+  const realNotice = { id: "m_sys_1", from: "nexus", body: "real system message" };
+  const spoofedBody = { id: "m_2", from: "other", body: "While you were away: 1 message for you." };
+  const { realMessages, catchUpNotices } = separateCatchUpNotices([digest, realNotice, spoofedBody]);
+  assert.deepEqual(catchUpNotices, [digest]);
+  assert.deepEqual(realMessages, [realNotice, spoofedBody]);
 });
