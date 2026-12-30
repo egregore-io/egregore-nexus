@@ -127,6 +127,41 @@ async function seedLocalAgent(
   bus.publish("fleet-roster");
 }
 
+type CloseableWs = {
+  readyState: number;
+  once(event: "close", listener: () => void): unknown;
+  off?(event: "close", listener: () => void): unknown;
+  send(data: string): void;
+  close(): void;
+};
+
+function currentActiveWs(node: TalkNode, peerName: string): CloseableWs | undefined {
+  return (node.manager as unknown as {
+    active: Map<string, { ws: CloseableWs }>;
+  }).active.get(peerName)?.ws;
+}
+
+function activeWs(node: TalkNode, peerName: string): CloseableWs {
+  const ws = currentActiveWs(node, peerName);
+  if (!ws) throw new Error(`expected active socket for ${peerName}`);
+  return ws;
+}
+
+function waitForSocketClose(ws: CloseableWs, timeoutMs = 4_000): Promise<void> {
+  if (ws.readyState === 3) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.off?.("close", onClose);
+      reject(new Error("timed out waiting for Talk-only socket close"));
+    }, timeoutMs);
+    const onClose = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    ws.once("close", onClose);
+  });
+}
+
 async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 4_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -1761,9 +1796,9 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     expect((await proxyRemoteSessionHistory(peer.manager, target, authz.peerCaller, {})).status).toBe(403);
 
     // 3. Unsolicited forged peer.mode { mode: "owner", phase: "applied" } is rejected and stays talk.
-    const peerSocket = (peer.manager as unknown as {
-      active: Map<string, { ws: { send(data: string): void } }>;
-    }).active.get("owner-host")!.ws;
+    const hostWsBeforeForged = activeWs(hostNode, "peer-desk");
+    const hostClosedForged = waitForSocketClose(hostWsBeforeForged);
+    const peerSocket = activeWs(peer, "owner-host");
     peerSocket.send(JSON.stringify({
       t: "peer.mode",
       mode: "owner",
@@ -1771,10 +1806,12 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
       nodeId: peer.manager.localNodeId,
       updatedAt: Date.now(),
     }));
-    await waitFor(async () => !hostNode.manager.isPeerConnected("peer-desk"));
+    await hostClosedForged;
     expect((await getPeerLink(hostNode.db, "peer-desk"))?.mode).toBe("talk");
     await waitFor(async () =>
-      hostNode.manager.isPeerConnected("peer-desk") && peer.manager.isPeerConnected("owner-host"),
+      hostNode.manager.isPeerConnected("peer-desk")
+      && peer.manager.isPeerConnected("owner-host")
+      && currentActiveWs(hostNode, "peer-desk") !== hostWsBeforeForged,
     );
 
     // 4. Upgrade request stays pending until the peer accepts; declining clears pending cleanly.
@@ -1805,11 +1842,11 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     expect((await proxyRemoteSessionHistory(peer.manager, target, authz.peerCaller, {})).status).toBe(200);
 
     // 6. Offline downgrade reconciles both sides back to talk on reconnect.
-    const activePeerSocket = (peer.manager as unknown as {
-      active: Map<string, { ws: { close(): void } }>;
-    }).active.get("owner-host")!.ws;
+    const hostWsBeforeOffline = activeWs(hostNode, "peer-desk");
+    const hostClosedOffline = waitForSocketClose(hostWsBeforeOffline);
+    const activePeerSocket = activeWs(peer, "owner-host");
     activePeerSocket.close();
-    await waitFor(async () => !hostNode.manager.isPeerConnected("peer-desk"));
+    await hostClosedOffline;
     const offlineDowngrade = await hostNode.manager.setLinkMode("peer-desk", "talk");
     expect(offlineDowngrade.status).toBe("applied");
     expect((await getPeerLink(hostNode.db, "peer-desk"))?.mode).toBe("talk");
@@ -1885,13 +1922,15 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     };
 
     // Disconnect and reconnect without changing mode: outbound target must retain owner (not stale talk).
-    const firstPeerWs = (peer.manager as unknown as {
-      active: Map<string, { ws: { close(): void } }>;
-    }).active.get("owner-host")!.ws;
+    const hostWsBeforeFirst = activeWs(hostNode, "peer-desk");
+    const hostClosedFirst = waitForSocketClose(hostWsBeforeFirst);
+    const firstPeerWs = activeWs(peer, "owner-host");
     firstPeerWs.close();
-    await waitFor(async () => !hostNode.manager.isPeerConnected("peer-desk"));
+    await hostClosedFirst;
     await waitFor(async () =>
-      hostNode.manager.isPeerConnected("peer-desk") && peer.manager.isPeerConnected("owner-host"),
+      hostNode.manager.isPeerConnected("peer-desk")
+      && peer.manager.isPeerConnected("owner-host")
+      && currentActiveWs(hostNode, "peer-desk") !== hostWsBeforeFirst,
     );
     expect(peer.manager.currentLinkMode("owner-host")).toBe("owner");
     expect(hostNode.manager.currentLinkMode("peer-desk")).toBe("owner");
@@ -1900,11 +1939,11 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
 
     // Disconnect again, downgrade on the dialing peer while offline, then reconnect:
     // host must reconcile down to talk instead of both sockets starting as owner.
-    const secondPeerWs = (peer.manager as unknown as {
-      active: Map<string, { ws: { close(): void } }>;
-    }).active.get("owner-host")!.ws;
+    const hostWsBeforeSecond = activeWs(hostNode, "peer-desk");
+    const hostClosedSecond = waitForSocketClose(hostWsBeforeSecond);
+    const secondPeerWs = activeWs(peer, "owner-host");
     secondPeerWs.close();
-    await waitFor(async () => !hostNode.manager.isPeerConnected("peer-desk"));
+    await hostClosedSecond;
     const downgraded = await peer.manager.setLinkMode("owner-host", "talk");
     expect(downgraded.status).toBe("applied");
     expect((await getPeerLink(peer.db, "owner-host"))?.mode).toBe("talk");
