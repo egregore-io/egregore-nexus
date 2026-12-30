@@ -1099,6 +1099,33 @@ impl WsSink {
                                 }
                             }
                         }
+                        if !decided
+                            && matches!(
+                                kind,
+                                nexus_contracts::AgentUpdateKind::ToolCall
+                                    | nexus_contracts::AgentUpdateKind::ToolResult
+                            )
+                        {
+                            let tool_id = data
+                                .get("toolCallId")
+                                .or_else(|| data.get("tool_call_id"))
+                                .or_else(|| data.get("id"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let Some(tid) = tool_id {
+                                if let Ok(Some(existing_turn_id)) =
+                                    crate::daemon::chat_history::owner_turn_for_tool_call(
+                                        store, &sid.0, helper_id, tid,
+                                    )
+                                    .await
+                                {
+                                    if native_turn_id != Some(existing_turn_id.as_str()) {
+                                        decided = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                     if let Some(ref k) = turn_key {
                         let mut map = self

@@ -7,7 +7,7 @@
 //! [`PactRecorderFeeder::observe_seen_durable`], and sends `{ "ack": spoolSeq }` ONLY AFTER
 //! durable commit across the safe-ack watermark of all open exchanges.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -165,11 +165,12 @@ pub struct FeedPieceEmission {
     pub kind: AgentUpdateKind,
     pub data: Value,
     pub exchange_id: String,
+    pub attempt: u32,
+    pub item_position: usize,
     pub step_number: Option<u64>,
 }
 
 const MAX_TRACKED_ADAPTER_LANES: usize = 512;
-const MAX_COMMITTED_EXCHANGES: usize = 2_048;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,36 +178,19 @@ struct PersistedAdapterHandlerState {
     version: u32,
     next_use_seq: u64,
     lanes: HashMap<String, (u64, AdapterLaneState)>,
-    committed_exchanges: Vec<String>,
 }
 
 #[derive(Default)]
 struct AdapterHandlerState {
     lanes: HashMap<String, (u64, AdapterLaneState)>,
     next_use_seq: u64,
-    committed_order: VecDeque<String>,
-    committed_set: HashSet<String>,
 }
 
 impl AdapterHandlerState {
     fn from_persisted(persisted: PersistedAdapterHandlerState) -> Self {
-        let mut committed_order = VecDeque::with_capacity(persisted.committed_exchanges.len());
-        let mut committed_set = HashSet::with_capacity(persisted.committed_exchanges.len());
-        for ex_id in persisted.committed_exchanges {
-            if committed_set.insert(ex_id.clone()) {
-                committed_order.push_back(ex_id);
-            }
-        }
-        while committed_order.len() > MAX_COMMITTED_EXCHANGES {
-            if let Some(evicted) = committed_order.pop_front() {
-                committed_set.remove(&evicted);
-            }
-        }
         Self {
             lanes: persisted.lanes,
             next_use_seq: persisted.next_use_seq,
-            committed_order,
-            committed_set,
         }
     }
 
@@ -215,15 +199,10 @@ impl AdapterHandlerState {
             version: PROTOCOL_VERSION as u32,
             next_use_seq: self.next_use_seq,
             lanes: self.lanes.clone(),
-            committed_exchanges: self.committed_order.iter().cloned().collect(),
         }
     }
 
-    fn is_committed(&self, exchange_id: &str) -> bool {
-        self.committed_set.contains(exchange_id)
-    }
-
-    fn record_commit(&mut self, lane_key: String, state: AdapterLaneState, exchange_id: String) {
+    fn record_commit(&mut self, lane_key: String, state: AdapterLaneState) {
         self.next_use_seq = self.next_use_seq.wrapping_add(1);
         let seq = self.next_use_seq;
         if self.lanes.len() >= MAX_TRACKED_ADAPTER_LANES && !self.lanes.contains_key(&lane_key) {
@@ -249,14 +228,6 @@ impl AdapterHandlerState {
             }
         }
         self.lanes.insert(lane_key, (seq, state));
-        if self.committed_set.insert(exchange_id.clone()) {
-            self.committed_order.push_back(exchange_id);
-            while self.committed_order.len() > MAX_COMMITTED_EXCHANGES {
-                if let Some(evicted) = self.committed_order.pop_front() {
-                    self.committed_set.remove(&evicted);
-                }
-            }
-        }
     }
 }
 
@@ -355,12 +326,14 @@ fn save_adapter_handler_state(path: &Path, state: &AdapterHandlerState) -> io::R
 pub struct ExchangeDispatchPlan {
     pub pieces: Vec<FeedPieceEmission>,
     pub commit_state: Option<Box<dyn FnOnce() + Send>>,
-    /// Session / helper / turn / clientMessageId metadata for shared durable ownership checks
-    /// against native (`"reported"`) turns written while the proxy feed was disconnected.
+    /// Session / helper / turn / clientMessageId / toolCallIds metadata for shared durable
+    /// ownership checks against native (`"reported"`) turns written while the proxy feed was
+    /// disconnected.
     pub session_id: Option<SessionId>,
     pub helper_id: String,
     pub turn_id: Option<String>,
     pub turn_client_message_id: Option<String>,
+    pub tool_call_ids: Vec<String>,
     /// Explicit operator-visible loss notice `(session_id, reason, message)` emitted when an
     /// evicted/truncated exchange could not recover any model-turn body.
     pub loss_notice: Option<(String, String, String)>,
@@ -375,6 +348,7 @@ impl ExchangeDispatchPlan {
             helper_id: String::new(),
             turn_id: None,
             turn_client_message_id: None,
+            tool_call_ids: Vec::new(),
             loss_notice: None,
         }
     }
@@ -387,6 +361,7 @@ impl ExchangeDispatchPlan {
             helper_id: String::new(),
             turn_id: None,
             turn_client_message_id: None,
+            tool_call_ids: Vec::new(),
             loss_notice: None,
         }
     }
@@ -626,12 +601,34 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
         let step_number = exchange.step_number();
         let helper_id = exchange.helper_id().map(ToOwned::to_owned);
         let lane_key = adapter_lane_key(&session_id, helper_id.as_deref());
-        let prompt_refs = if helper_id.is_some() {
+        let mut prompt_refs = if helper_id.is_some() {
             // Never attribute main-session user prompts onto labeled helper/subagent lanes.
             Vec::new()
         } else {
             parse_prompt_origin_refs(&exchange.prompt_refs)
         };
+        let mut caller = caller_from_binding(&exchange.binding, &session_id, program);
+        let replay_turn_cid = exchange
+            .binding
+            .pointer("/labels/replayTurnClientMessageId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref cid) = replay_turn_cid {
+            caller
+                .labels
+                .insert("clientMessageId".to_string(), cid.clone());
+            if !prompt_refs.iter().any(|r| r.client_message_id == *cid) {
+                prompt_refs.push(PromptOriginRef {
+                    client_message_id: cid.clone(),
+                    text_sha256: String::new(),
+                    turn_origin: None,
+                    is_meta: false,
+                    wakeup_source: None,
+                });
+            }
+        }
         let raw = RawProxyExchange {
             exchange_id: exchange.exchange_id.clone(),
             attempt: exchange.attempt,
@@ -646,31 +643,34 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
             request_blob_ref: None,
             response_blob_ref: None,
             prompt_refs,
-            caller: caller_from_binding(&exchange.binding, &session_id, program),
+            caller,
             occurred_at_ms: exchange.ts_ms,
             truncated,
         };
 
         let mut staged_state = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_committed(&exchange.exchange_id) {
-                // Exchange already durably committed before an unacked reconnect (for example,
-                // while an older interleaved exchange was still open); skip re-translating so
-                // lane state never double-advances on replay.
-                return ExchangeDispatchPlan::empty();
-            }
             guard
                 .lanes
                 .get(&lane_key)
                 .map(|(_, st)| st.clone())
                 .unwrap_or_default()
         };
+        if let Some(ref cid) = replay_turn_cid {
+            // Replaying an exchange whose exact `seen-turn-{exchange_id}` already exists in
+            // durable `chat_turn_owners` with `client = cid`: allow the exact same `cid` to bind
+            // again so replayed PACT payloads are byte-for-byte identical.
+            staged_state
+                .consumed_client_message_ids
+                .retain(|existing| existing != cid);
+        }
         let prior_active_cid = staged_state.active_turn_client_message_id.clone();
         let normalized = adapter.translate_exchange(&raw, &mut staged_state);
         let mut pieces: Vec<FeedPieceEmission> = normalized
             .recorder_pieces
             .into_iter()
-            .map(|mut piece| {
+            .enumerate()
+            .map(|(item_position, mut piece)| {
                 if let Some(ref hid) = helper_id {
                     if let Some(obj) = piece.data.as_object_mut() {
                         obj.entry("helperId".to_string())
@@ -682,6 +682,8 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
                     kind: piece.kind,
                     data: piece.data,
                     exchange_id: exchange.exchange_id.clone(),
+                    attempt: exchange.attempt.max(1),
+                    item_position,
                     step_number,
                 }
             })
@@ -747,6 +749,8 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
                 kind: AgentUpdateKind::TurnEnd,
                 data: Value::Object(obj),
                 exchange_id: exchange.exchange_id.clone(),
+                attempt: exchange.attempt.max(1),
+                item_position: 0,
                 step_number,
             });
             loss_notice = Some((
@@ -781,19 +785,38 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
                         .map(ToOwned::to_owned)
                 })
             });
+        let mut tool_call_ids = Vec::new();
+        for piece in &pieces {
+            if matches!(
+                piece.kind,
+                AgentUpdateKind::ToolCall | AgentUpdateKind::ToolResult
+            ) {
+                if let Some(tid) = piece.data["toolCallId"]
+                    .as_str()
+                    .or_else(|| piece.data["tool_call_id"].as_str())
+                    .or_else(|| piece.data["id"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !tool_call_ids.iter().any(|existing| existing == tid) {
+                        tool_call_ids.push(tid.to_string());
+                    }
+                }
+            }
+        }
 
         let state = Arc::clone(&self.state);
-        let exchange_id = exchange.exchange_id.clone();
         ExchangeDispatchPlan {
             pieces,
             commit_state: Some(Box::new(move || {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.record_commit(lane_key, staged_state, exchange_id);
+                guard.record_commit(lane_key, staged_state);
             })),
             session_id: Some(session_id),
             helper_id: helper_id.unwrap_or_default(),
             turn_id,
             turn_client_message_id,
+            tool_call_ids,
             loss_notice,
         }
     }
@@ -1702,51 +1725,115 @@ async fn persist_completed_exchange(
     cfg: &ProxyRecorderFeedClientConfig,
     completed: &CapturedProxyExchange,
 ) -> Result<(), ()> {
-    let plan = cfg.handler.plan_exchange(completed);
-    let created = completed.ts_ms;
-
-    // Shared durable ownership check across native ("reported") and proxy ("seen") paths:
-    // if the feed was disconnected while native hooks durably recorded this prompt under a native
-    // turnId, reconnecting and replaying the buffered proxy exchange MUST NOT write a second copy
-    // or emit a second receipt under `seen-turn-{exchange}`.
+    let mut effective_owned = None;
     if cfg.store.has_split_authority() {
-        if let (Some(ref sid), Some(ref turn_id), Some(ref cid)) = (
-            &plan.session_id,
-            &plan.turn_id,
-            &plan.turn_client_message_id,
-        ) {
-            match crate::daemon::chat_history::owner_turn_for_client_message(
+        if let Some(sid) = completed.session_id() {
+            let helper = completed.helper_id().unwrap_or("");
+            let candidate_turn_id = format!("seen-turn-{}", completed.exchange_id.trim());
+            if let Ok(Some(existing_cid)) = crate::daemon::chat_history::client_message_for_turn(
                 &cfg.store,
                 &sid.0,
-                &plan.helper_id,
-                cid,
+                helper,
+                &candidate_turn_id,
             )
             .await
             {
-                Ok(Some(existing_turn_id)) if existing_turn_id != *turn_id => {
-                    tracing::info!(
-                        target: "nexus::proxy_recorder_feed",
-                        session_id = %sid.0,
-                        client_message_id = %cid,
-                        existing_turn_id = %existing_turn_id,
-                        proxy_turn_id = %turn_id,
-                        exchange_id = %completed.exchange_id,
-                        "skipping duplicate proxy replay for prompt already durably owned by native turn"
-                    );
-                    if let Some(commit) = plan.commit_state {
-                        commit();
+                let mut cloned = completed.clone();
+                if let Some(obj) = cloned.binding.as_object_mut() {
+                    let labels = obj
+                        .entry("labels".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(lobj) = labels.as_object_mut() {
+                        lobj.insert(
+                            "replayTurnClientMessageId".to_string(),
+                            json!(existing_cid),
+                        );
                     }
-                    return Ok(());
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        target: "nexus::proxy_recorder_feed",
-                        exchange_id = %completed.exchange_id,
-                        %err,
-                        "withholding proxy recorder feed ack after durable ownership lookup failure"
-                    );
-                    return Err(());
+                effective_owned = Some(cloned);
+            }
+        }
+    }
+    let effective = effective_owned.as_ref().unwrap_or(completed);
+    let plan = cfg.handler.plan_exchange(effective);
+    let created = completed.ts_ms;
+
+    // Shared durable ownership check across native ("reported") and proxy ("seen") paths:
+    // if the feed was disconnected while native hooks durably recorded this prompt or model tool
+    // call under a different turnId, reconnecting and replaying the buffered proxy exchange MUST
+    // NOT write a second copy or emit a second receipt under `seen-turn-{exchange}`.
+    if cfg.store.has_split_authority() {
+        if let (Some(ref sid), Some(ref turn_id)) = (&plan.session_id, &plan.turn_id) {
+            if let Some(ref cid) = plan.turn_client_message_id {
+                match crate::daemon::chat_history::owner_turn_for_client_message(
+                    &cfg.store,
+                    &sid.0,
+                    &plan.helper_id,
+                    cid,
+                )
+                .await
+                {
+                    Ok(Some(existing_turn_id)) if existing_turn_id != *turn_id => {
+                        tracing::info!(
+                            target: "nexus::proxy_recorder_feed",
+                            session_id = %sid.0,
+                            client_message_id = %cid,
+                            existing_turn_id = %existing_turn_id,
+                            proxy_turn_id = %turn_id,
+                            exchange_id = %completed.exchange_id,
+                            "skipping duplicate proxy replay for prompt already durably owned by another turn"
+                        );
+                        if let Some(commit) = plan.commit_state {
+                            commit();
+                        }
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "nexus::proxy_recorder_feed",
+                            exchange_id = %completed.exchange_id,
+                            %err,
+                            "withholding proxy recorder feed ack after durable ownership lookup failure"
+                        );
+                        return Err(());
+                    }
+                }
+            }
+            for tid in &plan.tool_call_ids {
+                match crate::daemon::chat_history::owner_turn_for_tool_call(
+                    &cfg.store,
+                    &sid.0,
+                    &plan.helper_id,
+                    tid,
+                )
+                .await
+                {
+                    Ok(Some(existing_turn_id)) if existing_turn_id != *turn_id => {
+                        tracing::info!(
+                            target: "nexus::proxy_recorder_feed",
+                            session_id = %sid.0,
+                            tool_call_id = %tid,
+                            existing_turn_id = %existing_turn_id,
+                            proxy_turn_id = %turn_id,
+                            exchange_id = %completed.exchange_id,
+                            "skipping duplicate proxy replay for tool call already durably owned by another turn"
+                        );
+                        if let Some(commit) = plan.commit_state {
+                            commit();
+                        }
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "nexus::proxy_recorder_feed",
+                            exchange_id = %completed.exchange_id,
+                            %err,
+                            "withholding proxy recorder feed ack after durable tool ownership lookup failure"
+                        );
+                        return Err(());
+                    }
                 }
             }
         }
@@ -1792,7 +1879,10 @@ async fn persist_completed_exchange(
                         emission.kind,
                         &emission.data,
                         &emission.exchange_id,
+                        emission.attempt,
+                        emission.item_position,
                         emission.step_number,
+                        Some(created),
                     )
                     .await
                 {
@@ -2213,6 +2303,8 @@ for line in sys.stdin:
                         kind: AgentUpdateKind::UserInput,
                         data: json!({ "turnId": "seen-t1", "pieceSeq": 1, "text": "hello" }),
                         exchange_id: exchange.exchange_id.clone(),
+                        attempt: exchange.attempt.max(1),
+                        item_position: 0,
                         step_number: step,
                     },
                     FeedPieceEmission {
@@ -2220,6 +2312,8 @@ for line in sys.stdin:
                         kind: AgentUpdateKind::TurnEnd,
                         data: json!({ "turnId": "seen-t1", "pieceSeq": 2, "pieceCount": 2 }),
                         exchange_id: exchange.exchange_id.clone(),
+                        attempt: exchange.attempt.max(1),
+                        item_position: 1,
                         step_number: step,
                     },
                 ])
@@ -2422,14 +2516,14 @@ for line in sys.stdin:
         active_lane.active_turn_id = Some("seen-turn-active".into());
         active_lane.pending_tool_call_ids.insert("toolu_keep".into());
         active_lane.consume_client_message_id("cm_keep");
-        state.record_commit("s_active\0".into(), active_lane, "ex-active".into());
+        state.record_commit("s_active\0".into(), active_lane);
 
         for i in 0..=MAX_TRACKED_ADAPTER_LANES {
             let mut idle = AdapterLaneState::default();
             if i % 2 == 0 {
                 idle.consume_client_message_id(&format!("cm_idle_{i}"));
             }
-            state.record_commit(format!("s_idle_{i}\0"), idle, format!("ex-idle-{i}"));
+            state.record_commit(format!("s_idle_{i}\0"), idle);
         }
         assert!(
             state.lanes.contains_key("s_active\0"),
@@ -2459,7 +2553,7 @@ for line in sys.stdin:
         for i in 0..40 {
             let mut active = AdapterLaneState::default();
             active.active_turn_id = Some(format!("seen-turn-{i}-{big_pad}"));
-            huge_state.record_commit(format!("s_huge_{i}\0"), active, format!("ex-huge-{i}"));
+            huge_state.record_commit(format!("s_huge_{i}\0"), active);
         }
         let err = serialize_bounded_adapter_state(&huge_state)
             .expect_err("oversized active-only snapshot must fail instead of writing & ACKing");

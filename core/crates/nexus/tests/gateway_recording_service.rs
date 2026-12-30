@@ -230,6 +230,40 @@ def run_hook_runner(args):
                     }},
                 }}), flush=True)
             log_event(f"batch:{{req_id}}:{{len(events)}}:{{req.get('checkpoint')}}")
+            pact_records_path = root / "pact_records.jsonl"
+            existing_records = {{}}
+            if pact_records_path.exists():
+                for rec_line in pact_records_path.read_text(encoding="utf-8").splitlines():
+                    if not rec_line.strip():
+                        continue
+                    rec = json.loads(rec_line)
+                    existing_records[rec["recordId"]] = rec["canonicalDoc"]
+            staged_new = []
+            conflict = False
+            for ev in events:
+                rec_id = f"{{ev['binding']['agentId']}}|{{ev['binding']['sessionId']}}|{{ev['invocationId']}}"
+                canon_doc = json.dumps(ev["document"], sort_keys=True, separators=(",", ":"))
+                if rec_id in existing_records:
+                    if existing_records[rec_id] != canon_doc:
+                        conflict = True
+                        break
+                else:
+                    existing_records[rec_id] = canon_doc
+                    staged_new.append({{"recordId": rec_id, "canonicalDoc": canon_doc}})
+            if conflict:
+                log_event(f"idempotency_conflict:{{req_id}}")
+                print(json.dumps({{
+                    "protocol": proto,
+                    "requestId": req_id,
+                    "generation": generation,
+                    "error": {{"code": "idempotency_conflict"}},
+                }}), flush=True)
+                continue
+            if staged_new:
+                with open(pact_records_path, "a", encoding="utf-8") as pr:
+                    for item in staged_new:
+                        pr.write(json.dumps(item, sort_keys=True, separators=(",", ":")) + "\n")
+                    pr.flush()
             with open(root / "committed_batches.jsonl", "a", encoding="utf-8") as cb:
                 cb.write(json.dumps({{
                     "requestId": req_id,
@@ -5108,5 +5142,534 @@ else:
         let _ = client_task.await;
         let _ = server_task.await;
         feeder.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxy_feed_idempotent_across_rebatch_ten_thousand_exchanges_kill_and_conflict() {
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use base64::Engine as _;
+        use nexus::daemon::core_events::{CoreEventFilter, CoreEventHub, SubscriberDelivery, EVENT_LIVE_UNREAD};
+        use nexus::daemon::pact_recorder::{
+            deterministic_piece_invocation_id, AgentHookBinding, PactRecorderFeeder,
+            PactRecorderSupervisor, RecorderBatchEvent, RecorderWriteError,
+        };
+        use nexus::daemon::pact_spool::RecorderPieceSource;
+        use nexus::daemon::proxy_control::recorder_feed::{
+            load_recorder_feed_cursor, save_recorder_feed_cursor, spawn_proxy_recorder_feed_client,
+            AdapterRegistryExchangeHandler, CapturedProxyExchange, ProxyExchangeHandler,
+            ProxyRecorderFeedClientConfig, RecorderFeedCursor, RecorderFeedEndpoint,
+            RECORDER_FEED_ENDPOINT_FILENAME,
+        };
+        use nexus_harness_core::wire::prompt_text_sha256;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_util::sync::CancellationToken;
+
+        // 1. Shared model/client IDs produce identical invocationId across proxy ("seen") and
+        //    native hooks ("reported"), while proxy-only pieces derive strictly from immutable
+        //    (exchange_id, attempt, item_position, kind).
+        let tool_data = json!({ "toolCallId": "toolu_shared_42", "tool": "Bash" });
+        assert_eq!(
+            deterministic_piece_invocation_id(
+                RecorderPieceSource::Seen,
+                Some("ex-1"),
+                1,
+                1,
+                AgentUpdateKind::ToolCall,
+                &tool_data
+            ),
+            deterministic_piece_invocation_id(
+                RecorderPieceSource::Reported,
+                None,
+                1,
+                99,
+                AgentUpdateKind::ToolCall,
+                &tool_data
+            )
+        );
+        let user_data = json!({ "clientMessageId": "cm_shared_42", "text": "hello" });
+        assert_eq!(
+            deterministic_piece_invocation_id(
+                RecorderPieceSource::Seen,
+                Some("ex-1"),
+                1,
+                0,
+                AgentUpdateKind::UserInput,
+                &user_data
+            ),
+            deterministic_piece_invocation_id(
+                RecorderPieceSource::Reported,
+                None,
+                1,
+                5,
+                AgentUpdateKind::UserInput,
+                &user_data
+            )
+        );
+        let text_data = json!({ "text": "reply" });
+        let id_a = deterministic_piece_invocation_id(
+            RecorderPieceSource::Seen,
+            Some("ex-1"),
+            1,
+            2,
+            AgentUpdateKind::Text,
+            &text_data,
+        );
+        let id_a_repeat = deterministic_piece_invocation_id(
+            RecorderPieceSource::Seen,
+            Some("ex-1"),
+            1,
+            2,
+            AgentUpdateKind::Text,
+            &text_data,
+        );
+        let id_diff_attempt = deterministic_piece_invocation_id(
+            RecorderPieceSource::Seen,
+            Some("ex-1"),
+            2,
+            2,
+            AgentUpdateKind::Text,
+            &text_data,
+        );
+        assert_eq!(id_a, id_a_repeat);
+        assert_ne!(id_a, id_diff_attempt);
+
+        // 2. Replay the exact same spool 3x:
+        //    (a) initial run
+        //    (b) re-batched (singleton + re-grouped multi-event batches)
+        //    (c) after 10,000 intervening exchanges (no bounded committed_exchanges ring!)
+        //    (d) after kill between PACT commit and proxy ACK
+        //    Assert `pact_records.jsonl` is byte-for-byte identical after every replay.
+        let dir = tempfile::tempdir().unwrap();
+        let nexus_home = dir.path().join("nexus-home");
+        let runtime_dir = nexus_home.join("runtime");
+        make_private_dir(&nexus_home);
+        make_private_dir(&runtime_dir);
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        let log_path = dir.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
+        let cfg = resolve_pact_writer_config_with_explicit_binary(&nexus_home, Some(fake_bin), None)
+            .unwrap()
+            .unwrap();
+        let db = nexus_store::DaemonStore::open_with_transport(
+            &nexus_home.join("nexus.db").to_string_lossy(),
+            &nexus_home.join("transport.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let store = Arc::new(db.compatibility_store());
+        let sid = SessionId("s_idem_replay".to_string());
+        seed_agent_session(&store, "a_idem_replay", &sid, "idem-replay").await;
+
+        let prompt_text = "Run exact idempotency replay check.";
+        let prompt_hash = prompt_text_sha256(prompt_text);
+        let req1 = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": [{ "name": "Bash", "input_schema": {} }],
+            "messages": [{ "role": "user", "content": prompt_text }]
+        }))
+        .unwrap();
+        let sse1 = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_id1\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_idem_1\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let req2 = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": [{ "name": "Bash", "input_schema": {} }],
+            "messages": [
+                { "role": "user", "content": prompt_text },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_idem_1", "name": "Bash", "input": {"cmd": "pwd"} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_idem_1", "content": "/work" }] }
+            ]
+        }))
+        .unwrap();
+        let sse2 = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_id2\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"All good.\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let spool_frames = vec![
+            json!({
+                "spoolSeq": 1, "kind": "request_start", "exchangeId": "ex-idem-1", "bindingId": "b-1",
+                "binding": { "sessionId": sid.0, "agentId": "a_idem_replay", "program": "claude" },
+                "attempt": 1, "method": "POST", "path": "/v1/messages", "query": "",
+                "headers": [["content-type", "application/json"]],
+                "promptRefs": [{ "clientMessageId": "cm_idem_1", "textSha256": prompt_hash }],
+                "ts": 1_798_620_000_000i64
+            }),
+            json!({ "spoolSeq": 2, "kind": "request_piece", "exchangeId": "ex-idem-1", "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(&req1), "ts": 1_798_620_000_001i64 }),
+            json!({ "spoolSeq": 3, "kind": "response_head", "exchangeId": "ex-idem-1", "bindingId": "b-1", "attempt": 1, "status": 200, "headers": [["content-type", "text/event-stream"]], "ts": 1_798_620_000_002i64 }),
+            json!({ "spoolSeq": 4, "kind": "response_piece", "exchangeId": "ex-idem-1", "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(sse1.as_bytes()), "ts": 1_798_620_000_003i64 }),
+            json!({ "spoolSeq": 5, "kind": "exchange_end", "exchangeId": "ex-idem-1", "bindingId": "b-1", "attempt": 1, "ok": true, "status": 200, "ts": 1_798_620_000_004i64 }),
+            json!({
+                "spoolSeq": 6, "kind": "request_start", "exchangeId": "ex-idem-2", "bindingId": "b-1",
+                "binding": { "sessionId": sid.0, "agentId": "a_idem_replay", "program": "claude" },
+                "attempt": 1, "method": "POST", "path": "/v1/messages", "query": "",
+                "headers": [["content-type", "application/json"]],
+                "ts": 1_798_620_000_010i64
+            }),
+            json!({ "spoolSeq": 7, "kind": "request_piece", "exchangeId": "ex-idem-2", "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(&req2), "ts": 1_798_620_000_011i64 }),
+            json!({ "spoolSeq": 8, "kind": "response_head", "exchangeId": "ex-idem-2", "bindingId": "b-1", "attempt": 1, "status": 200, "headers": [["content-type", "text/event-stream"]], "ts": 1_798_620_000_012i64 }),
+            json!({ "spoolSeq": 9, "kind": "response_piece", "exchangeId": "ex-idem-2", "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(sse2.as_bytes()), "ts": 1_798_620_000_013i64 }),
+            json!({ "spoolSeq": 10, "kind": "exchange_end", "exchangeId": "ex-idem-2", "bindingId": "b-1", "attempt": 1, "ok": true, "status": 200, "ts": 1_798_620_000_014i64 }),
+        ];
+
+        let sock_path = runtime_dir.join("proxy-recorder-feed.sock");
+        let token_path = runtime_dir.join("recorder-feed.token");
+        fs::write(&token_path, "idem-tok").unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            runtime_dir.join(RECORDER_FEED_ENDPOINT_FILENAME),
+            serde_json::to_vec(&RecorderFeedEndpoint {
+                version: 1,
+                transport: "unix".into(),
+                address: sock_path.to_string_lossy().into_owned(),
+                token_path: token_path.to_string_lossy().into_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        async fn run_one_spool_pass(
+            sock_path: &Path,
+            nexus_home: &Path,
+            cfg: &nexus::daemon::pact_recorder::PactRecorderConfig,
+            store: &Arc<nexus_store::Store>,
+            frames: &[serde_json::Value],
+            handler: Arc<AdapterRegistryExchangeHandler>,
+        ) {
+            let _ = fs::remove_file(sock_path);
+            let listener = tokio::net::UnixListener::bind(sock_path).unwrap();
+            let frames_owned = frames.to_vec();
+            let acked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let acked_srv = Arc::clone(&acked);
+            let srv = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (mut r, mut w) = tokio::io::split(stream);
+                let len = r.read_u32().await.unwrap() as usize;
+                let mut hs = vec![0u8; len];
+                r.read_exact(&mut hs).await.unwrap();
+                let ready = json!({
+                    "version": 1, "ok": true, "instanceId": "proxy-idem",
+                    "oldestAvailableSeq": 1, "lastAckedSeq": 0
+                })
+                .to_string();
+                w.write_all(&(ready.len() as u32).to_be_bytes()).await.unwrap();
+                w.write_all(ready.as_bytes()).await.unwrap();
+                for f in &frames_owned {
+                    let b = f.to_string().into_bytes();
+                    w.write_all(&(b.len() as u32).to_be_bytes()).await.unwrap();
+                    w.write_all(&b).await.unwrap();
+                }
+                w.flush().await.unwrap();
+                while let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(10), r.read_u32()).await {
+                    let mut buf = vec![0u8; n as usize];
+                    if r.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) {
+                        if let Some(seq) = v["ack"].as_u64() {
+                            acked_srv.fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
+                            if seq >= 10 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            let feeder = PactRecorderFeeder::start_with_sinks(cfg.clone(), Some(store.clone()), None)
+                .await
+                .unwrap();
+            let shutdown = CancellationToken::new();
+            let feed_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let client = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+                nexus_home: nexus_home.to_path_buf(),
+                store: store.clone(),
+                feeder: feeder.clone(),
+                handler,
+                core_events: None,
+                feed_ready,
+                shutdown: shutdown.clone(),
+            });
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while acked.load(std::sync::atomic::Ordering::Acquire) < 10 {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("spool pass must ack seq 10");
+            // Wait until PACT spool drains completely to hook-runner.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let stats = feeder.spool().stats().await.unwrap();
+                    if stats.pending_pieces == 0 && stats.pending_batches == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("spool drain");
+            shutdown.cancel();
+            let _ = client.await;
+            let _ = srv.await;
+            feeder.shutdown().await;
+        }
+
+        // Pass 1: initial spool commit.
+        let handler1 = Arc::new(AdapterRegistryExchangeHandler::open(
+            &nexus_home,
+            nexus::harness_registry::builtin_model_exchange_adapters(),
+        ));
+        run_one_spool_pass(&sock_path, &nexus_home, &cfg, &store, &spool_frames, handler1).await;
+        let pact_records_path = cfg.hooks_root.join("pact_records.jsonl");
+        let baseline_bytes = fs::read(&pact_records_path).expect("baseline pact_records.jsonl");
+        let baseline_lines: Vec<String> = String::from_utf8(baseline_bytes.clone())
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(baseline_lines.len(), 5, "exact 5 unique PACT records for 2-exchange Claude turn");
+
+        // Pass 2: simulate daemon killed between PACT commit and proxy ACK (reset proxy cursor +
+        // reset pact-spool.db so pieces hit hook-runner fresh!).
+        let _ = fs::remove_file(nexus_home.join("pact-spool.db"));
+        let _ = fs::remove_file(nexus_home.join("pact-spool.db-wal"));
+        let _ = fs::remove_file(nexus_home.join("pact-spool.db-shm"));
+        save_recorder_feed_cursor(
+            &nexus_home,
+            &RecorderFeedCursor {
+                proxy_instance_id: None,
+                acked_seq: 0,
+            },
+        )
+        .unwrap();
+        let handler2 = Arc::new(AdapterRegistryExchangeHandler::open(
+            &nexus_home,
+            nexus::harness_registry::builtin_model_exchange_adapters(),
+        ));
+        run_one_spool_pass(&sock_path, &nexus_home, &cfg, &store, &spool_frames, handler2).await;
+        assert_eq!(
+            fs::read(&pact_records_path).unwrap(),
+            baseline_bytes,
+            "replay after kill between PACT commit and proxy ACK must leave PACT byte-identical"
+        );
+        assert_eq!(load_recorder_feed_cursor(&nexus_home).acked_seq, 10);
+
+        // Pass 3: replay after 10,000 intervening exchanges (zero committed_exchanges ring!).
+        let handler3 = Arc::new(AdapterRegistryExchangeHandler::open(
+            &nexus_home,
+            nexus::harness_registry::builtin_model_exchange_adapters(),
+        ));
+        let tiny_req = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "ping" }]
+        }))
+        .unwrap();
+        let tiny_resp = br#"{"id":"msg_p","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn"}"#.to_vec();
+        for i in 0..10_000u32 {
+            let ex = CapturedProxyExchange {
+                first_seq: 100 + i as u64,
+                last_seq: 100 + i as u64,
+                exchange_id: format!("ex-bulk-{i}"),
+                binding_id: "b-bulk".into(),
+                binding: json!({ "sessionId": format!("s_bulk_{}", i % 64), "program": "claude" }),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                query: String::new(),
+                request_headers: vec![("content-type".into(), "application/json".into())],
+                request_body: tiny_req.clone(),
+                step: None,
+                prompt_refs: json!([]),
+                hook_changes: Vec::new(),
+                before_headers: None,
+                before_body: None,
+                failed_attempts: Vec::new(),
+                status: Some(200),
+                response_headers: vec![("content-type".into(), "application/json".into())],
+                response_chunks: vec![tiny_resp.clone()],
+                response_hook_outcomes: Vec::new(),
+                ok: true,
+                end_reason: None,
+                stopped_by_hook: false,
+                truncated: false,
+                ts_ms: 1_798_620_100_000 + i as i64,
+            };
+            let plan = handler3.plan_exchange(&ex);
+            if let Some(commit) = plan.commit_state {
+                commit();
+            }
+        }
+        let _ = fs::remove_file(nexus_home.join("pact-spool.db"));
+        let _ = fs::remove_file(nexus_home.join("pact-spool.db-wal"));
+        let _ = fs::remove_file(nexus_home.join("pact-spool.db-shm"));
+        save_recorder_feed_cursor(
+            &nexus_home,
+            &RecorderFeedCursor {
+                proxy_instance_id: None,
+                acked_seq: 0,
+            },
+        )
+        .unwrap();
+        run_one_spool_pass(&sock_path, &nexus_home, &cfg, &store, &spool_frames, handler3).await;
+        assert_eq!(
+            fs::read(&pact_records_path).unwrap(),
+            baseline_bytes,
+            "replay after 10,000 intervening exchanges must leave PACT byte-identical"
+        );
+
+        // Pass 4: re-batched replay (different batch groupings: singleton batches + re-grouped
+        // split batches) AND conflicting content for an existing invocationId.
+        let committed_batches = read_committed_batches(&cfg.hooks_root);
+        let original_events: Vec<RecorderBatchEvent> = committed_batches
+            .iter()
+            .flat_map(|b| b["events"].as_array().cloned().unwrap_or_default())
+            .take(5)
+            .map(|ev| RecorderBatchEvent {
+                invocation_id: ev["invocationId"].as_str().unwrap().to_string(),
+                binding: AgentHookBinding {
+                    agent_id: ev["binding"]["agentId"].as_str().unwrap().to_string(),
+                    runtime_id: "different-boot-runtime".to_string(),
+                    session_id: ev["binding"]["sessionId"].as_str().unwrap().to_string(),
+                },
+                kind: ev["document"]["kind"].as_str().unwrap().to_string(),
+                data: ev["document"]["data"].clone(),
+            })
+            .collect();
+        assert_eq!(original_events.len(), 5);
+
+        let sup = PactRecorderSupervisor::start(cfg.clone()).await.unwrap();
+        // Singleton batches (different grouping than initial multi-event batch!)
+        for (i, ev) in original_events.iter().enumerate() {
+            sup.write_batch(
+                &format!("rebatch-single-{i}"),
+                std::slice::from_ref(ev),
+                Some(&format!("cp-single-{i}")),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("singleton re-batch of known records must succeed idempotently");
+        }
+        // Re-grouped [0,1] + [2,3,4]
+        sup.write_batch(
+            "rebatch-group-a",
+            &original_events[..2],
+            Some("cp-group-a"),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("re-grouped batch A must succeed idempotently");
+        sup.write_batch(
+            "rebatch-group-b",
+            &original_events[2..],
+            Some("cp-group-b"),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("re-grouped batch B must succeed idempotently");
+        assert_eq!(
+            fs::read(&pact_records_path).unwrap(),
+            baseline_bytes,
+            "re-batched replay with different batch groupings must leave PACT byte-identical"
+        );
+
+        // Same invocationId with DIFFERENT content -> MUST return IdempotencyConflict and leave
+        // the original PACT record completely untouched!
+        let mut tampered = original_events[0].clone();
+        tampered.data["text"] = json!("TAMPERED_CONTENT");
+        let conflict_err = sup
+            .write_batch(
+                "conflict-check",
+                &[tampered],
+                Some("cp-conflict"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("different content for existing invocationId must fail with conflict");
+        assert!(
+            matches!(conflict_err, RecorderWriteError::IdempotencyConflict(_)),
+            "expected IdempotencyConflict, got {conflict_err:?}"
+        );
+        assert_eq!(
+            fs::read(&pact_records_path).unwrap(),
+            baseline_bytes,
+            "idempotency conflict must NEVER overwrite existing PACT record"
+        );
+        sup.shutdown().await;
+
+        // Also verify PactRecorderFeeder surfaces `idempotency_conflict` as a visible operator
+        // notice when a conflicting record hits the live feeder!
+        let _ = fs::remove_file(nexus_home.join("pact-spool.db"));
+        let _ = fs::remove_file(nexus_home.join("pact-spool.db-wal"));
+        let _ = fs::remove_file(nexus_home.join("pact-spool.db-shm"));
+        let hub = Arc::new(CoreEventHub::new());
+        let (notice_sub, _) = hub.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_UNREAD.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let conflict_feeder =
+            PactRecorderFeeder::start_with_sinks(cfg.clone(), Some(store.clone()), Some(hub.clone()))
+                .await
+                .unwrap();
+        let mut tampered_data = original_events[0].data.clone();
+        tampered_data["text"] = json!("TAMPERED_LIVE");
+        conflict_feeder
+            .observe_seen_durable(
+                &store,
+                &sid,
+                AgentUpdateKind::UserInput,
+                &tampered_data,
+                "ex-idem-1",
+                1,
+                0,
+                None,
+                Some(1_798_620_000_000),
+            )
+            .await
+            .unwrap();
+        let saw_conflict_notice = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = notice_sub.next().await {
+                    if frame.data["reason"] == "idempotency_conflict" {
+                        return true;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            saw_conflict_notice,
+            "idempotency_conflict must publish an explicit visible operator fault notice"
+        );
+        assert_eq!(
+            fs::read(&pact_records_path).unwrap(),
+            baseline_bytes,
+            "live feeder idempotency_conflict must not alter PACT"
+        );
+        conflict_feeder.shutdown().await;
     }
 }

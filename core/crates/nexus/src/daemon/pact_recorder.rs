@@ -133,6 +133,7 @@ pub enum RecorderWriteError {
     ProtocolInvalid(String),
     IdentityMismatch(String),
     BindingMismatch(String),
+    IdempotencyConflict(String),
 }
 
 impl std::fmt::Display for RecorderWriteError {
@@ -147,6 +148,9 @@ impl std::fmt::Display for RecorderWriteError {
             Self::ProtocolInvalid(m) => write!(f, "invalid recorder protocol reply: {m}"),
             Self::IdentityMismatch(m) => write!(f, "recorder generation/identity mismatch: {m}"),
             Self::BindingMismatch(m) => write!(f, "recorder batch binding mismatch: {m}"),
+            Self::IdempotencyConflict(m) => {
+                write!(f, "recorder idempotency conflict (different content for existing ID): {m}")
+            }
         }
     }
 }
@@ -1282,8 +1286,102 @@ fn map_worker_error_code(code: &str) -> RecorderWriteError {
         "identity_mismatch" => RecorderWriteError::IdentityMismatch(code.to_string()),
         "binding_mismatch" => RecorderWriteError::BindingMismatch(code.to_string()),
         "invalid_request" => RecorderWriteError::InvalidRequest(code.to_string()),
+        "idempotency_conflict" => RecorderWriteError::IdempotencyConflict(code.to_string()),
         other => RecorderWriteError::Unavailable(other.to_string()),
     }
+}
+
+fn sha256_hex_parts(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            h.update([0u8]);
+        }
+        h.update(part.as_bytes());
+    }
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Derive a deterministic PACT `invocationId` for one piece — NEVER from a Core counter, wall
+/// clock, or arrival order:
+/// 1. When a model-native or prompt-native ID is shared by both proxy and harness hooks
+///    (`toolCallId` on `ToolCall`/`ToolResult`, `clientMessageId` on `UserInput`, or model
+///    `messageId` on `Text`/`Thinking`), derive directly from that shared ID so fallback hooks
+///    cannot double what the proxy already wrote.
+/// 2. Otherwise for proxy `"seen"` pieces, derive strictly from the proxy's immutable
+///    `(exchange_id, attempt, item_position, kind)` tuple so replaying the entire spool 3x or
+///    after 10,000 exchanges yields identical PACT `record_id`s.
+pub fn deterministic_piece_invocation_id(
+    source: RecorderPieceSource,
+    exchange_id: Option<&str>,
+    attempt: u32,
+    item_position: usize,
+    kind: AgentUpdateKind,
+    data: &Value,
+) -> String {
+    let kind_str = serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{kind:?}"));
+    match kind {
+        AgentUpdateKind::ToolCall => {
+            if let Some(tid) = extract_trimmed_str(data, &["toolCallId", "tool_call_id", "id"]) {
+                return format!("model_tool_call_{}", sha256_hex_parts(&["tool_call", &tid]));
+            }
+        }
+        AgentUpdateKind::ToolResult => {
+            if let Some(tid) = extract_trimmed_str(data, &["toolCallId", "tool_call_id", "id"]) {
+                return format!(
+                    "model_tool_result_{}",
+                    sha256_hex_parts(&["tool_result", &tid])
+                );
+            }
+        }
+        AgentUpdateKind::UserInput => {
+            if let Some(cid) =
+                extract_trimmed_str(data, &["clientMessageId", "client_message_id"])
+            {
+                return format!(
+                    "model_user_input_{}",
+                    sha256_hex_parts(&["user_input", &cid])
+                );
+            }
+        }
+        AgentUpdateKind::Text | AgentUpdateKind::Thinking => {
+            if let Some(mid) = extract_trimmed_str(data, &["messageId", "message_id"]) {
+                let block_idx = data
+                    .get("blockIndex")
+                    .or_else(|| data.get("index"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                return format!(
+                    "model_{}_{}",
+                    kind_str,
+                    sha256_hex_parts(&[&kind_str, &mid, &block_idx])
+                );
+            }
+        }
+        _ => {}
+    }
+    if source == RecorderPieceSource::Seen {
+        if let Some(ex) = exchange_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let att = attempt.to_string();
+            let pos = item_position.to_string();
+            return format!(
+                "proxy_{}",
+                sha256_hex_parts(&["proxy", ex, &att, &pos, &kind_str])
+            );
+        }
+    }
+    uuid::Uuid::new_v4().to_string()
 }
 
 fn parse_compact_finished(val: &Value, expected_generation: &str) -> Option<CompactFinishedEvent> {
@@ -2058,16 +2156,21 @@ impl PactRecorderFeeder {
                 data,
                 RecorderPieceSource::Reported,
                 None,
+                1,
+                0,
+                None,
                 None,
             )
             .await;
     }
 
-    /// Observe one normalized proxy-originated piece (`source = "seen"`, carrying `exchange_id`
-    /// and optional `step_number`) through the exact same durable way-station spool and certifying
-    /// receipt path as reported pieces. Returns `Ok(true)` once durably persisted (or cleanly
-    /// ignored as a duplicate / secondary-source piece) and `Err(reason)` if durable persistence
-    /// failed so the proxy feed client withholds `{ "ack": spoolSeq }`.
+    /// Observe one normalized proxy-originated piece (`source = "seen"`, carrying `exchange_id`,
+    /// `attempt`, `item_position`, optional `step_number`, and deterministic `created_at_ms`)
+    /// through the exact same durable way-station spool and certifying receipt path as reported
+    /// pieces. Returns `Ok(true)` once durably persisted (or cleanly ignored as a duplicate /
+    /// secondary-source piece) and `Err(reason)` if durable persistence failed so the proxy feed
+    /// client withholds `{ "ack": spoolSeq }`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn observe_seen_durable(
         &self,
         store: &Store,
@@ -2075,7 +2178,10 @@ impl PactRecorderFeeder {
         kind: AgentUpdateKind,
         data: &Value,
         exchange_id: &str,
+        attempt: u32,
+        item_position: usize,
         step_number: Option<u64>,
+        created_at_ms: Option<i64>,
     ) -> Result<bool, &'static str> {
         let trimmed = exchange_id.trim();
         let exchange_id = if trimmed.is_empty() {
@@ -2090,7 +2196,10 @@ impl PactRecorderFeeder {
             data,
             RecorderPieceSource::Seen,
             exchange_id,
+            attempt.max(1),
+            item_position,
             step_number,
+            created_at_ms,
         )
         .await
     }
@@ -2104,8 +2213,21 @@ impl PactRecorderFeeder {
         exchange_id: &str,
         step_number: Option<u64>,
     ) {
+        let item_position = extract_positive_u64(data, &["pieceSeq", "piece_seq"])
+            .map(|n| n.saturating_sub(1) as usize)
+            .unwrap_or(0);
         let _ = self
-            .observe_seen_durable(store, session_id, kind, data, exchange_id, step_number)
+            .observe_seen_durable(
+                store,
+                session_id,
+                kind,
+                data,
+                exchange_id,
+                1,
+                item_position,
+                step_number,
+                None,
+            )
             .await;
     }
 
@@ -2118,7 +2240,10 @@ impl PactRecorderFeeder {
         data: &Value,
         source: RecorderPieceSource,
         exchange_id: Option<String>,
+        attempt: u32,
+        item_position: usize,
         step_number: Option<u64>,
+        created_at_ms: Option<i64>,
     ) -> Result<bool, &'static str> {
         let turn_id = extract_trimmed_str(data, &["turnId", "turn_id"]);
         let helper_id = extract_trimmed_str(data, &["helperId", "helper_id"]);
@@ -2141,7 +2266,7 @@ impl PactRecorderFeeder {
             return Err("feeder_shutting_down");
         }
 
-        let binding = match resolve_verified_agent_binding(store, session_id).await {
+        let mut binding = match resolve_verified_agent_binding(store, session_id).await {
             Ok(binding) => binding,
             Err(reason) => {
                 self.notify_turn_dropped(
@@ -2154,6 +2279,11 @@ impl PactRecorderFeeder {
                 return Err(reason);
             }
         };
+        if source == RecorderPieceSource::Seen {
+            // Keep proxy-originated event envelopes independent of daemon boot runtimeId so
+            // replaying the spool across restarts produces byte-identical PACT payloads.
+            binding.runtime_id = "proxy-seen".to_string();
+        }
         let agent_id = binding.agent_id.clone();
         let approx_bytes = data.to_string().len().saturating_add(512);
         if approx_bytes > MAX_SINGLE_EVENT_BYTES {
@@ -2187,11 +2317,19 @@ impl PactRecorderFeeder {
             };
         }
 
+        let invocation_id = deterministic_piece_invocation_id(
+            source,
+            exchange_id.as_deref(),
+            attempt,
+            item_position,
+            kind,
+            data,
+        );
         let piece = SpoolPieceInput {
             source,
             exchange_id,
             step_number: step_number.or_else(|| extract_positive_u64(data, &["stepNumber", "step_number"])),
-            invocation_id: uuid::Uuid::new_v4().to_string(),
+            invocation_id,
             binding,
             helper_id: helper_id.clone(),
             turn_id: turn_id.clone(),
@@ -2201,7 +2339,7 @@ impl PactRecorderFeeder {
             late_after_end,
             kind,
             data: data.clone(),
-            created_at: nexus_common::now(),
+            created_at: created_at_ms.unwrap_or_else(nexus_common::now),
         };
 
         match self.spool.enqueue(piece).await {
@@ -2845,22 +2983,35 @@ async fn run_feeder_loop(
                 retry_delay = (retry_delay * 2).min(FEEDER_RETRY_MAX_DELAY);
             }
             Err(err) => {
+                let is_conflict = matches!(err, RecorderWriteError::IdempotencyConflict(_));
+                let drop_reason = if is_conflict {
+                    "idempotency_conflict"
+                } else {
+                    "recorder_write_failed"
+                };
                 tracing::warn!(
                     target: "nexus::pact_recorder",
                     request_id = %batch.request_id,
                     error = %err,
+                    drop_reason,
                     batch_len = batch.events.len(),
                     "daemon PACT batch write terminal rejection; discarding poisoned batch"
                 );
-                let _ = spool
-                    .discard_poisoned_batch(&batch, "recorder_write_failed")
-                    .await;
+                let _ = spool.discard_poisoned_batch(&batch, drop_reason).await;
                 let hub = core_events
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 let now_ms = nexus_common::now();
                 if let Some(hub) = hub.as_ref() {
+                    if is_conflict {
+                        hub.publish_recording_fallback_notice(
+                            &batch.binding.session_id,
+                            "idempotency_conflict",
+                            "PACT recorder refused a conflicting overwrite for an existing record ID; original record was preserved untouched.",
+                            now_ms,
+                        );
+                    }
                     for item in &batch.turn_meta {
                         if let Some(ref turn_id) = item.turn_id {
                             hub.mark_turn_dropped(
@@ -2868,7 +3019,7 @@ async fn run_feeder_loop(
                                 &item.session_id,
                                 item.helper_id.clone(),
                                 turn_id.clone(),
-                                "recorder_write_failed",
+                                drop_reason,
                                 now_ms,
                             );
                         }

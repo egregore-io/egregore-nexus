@@ -2686,6 +2686,12 @@ async fn run_supervisor_loop(
                                     startup_error = %detail,
                                     "installed generic proxy failed startup with recorderFeed config; retrying without recorderFeed so native hooks stay authoritative"
                                 );
+                                state.core_events.publish_recording_fallback_notice(
+                                    "system",
+                                    "proxy_recorder_feed_unsupported",
+                                    "Installed proxy does not support the recorder feed; recording continues from harness hooks (\"reported\").",
+                                    nexus_common::now(),
+                                );
                                 is_restart = true;
                                 continue;
                             }

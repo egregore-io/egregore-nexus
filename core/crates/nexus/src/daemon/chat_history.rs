@@ -152,6 +152,68 @@ pub(crate) async fn owner_turn_for_client_message(
     row.map(|r| r.get::<String>(0).map_err(error)).transpose()
 }
 
+/// Consult durable turn ownership for a model-native `tool_call_id` across both native
+/// (`"reported"`) and proxy (`"seen"`) paths so fallback hooks cannot double what the proxy
+/// already wrote (and vice versa).
+pub(crate) async fn owner_turn_for_tool_call(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    tool_call_id: &str,
+) -> Result<Option<String>, NexusError> {
+    let tid = tool_call_id.trim();
+    if tid.is_empty() {
+        return Ok(None);
+    }
+    let row = store
+        .identity_conn()
+        .query(
+            "SELECT t.turn_id FROM chat_tool_owners o
+             JOIN chat_turn_owners t ON t.position = o.turn_position
+             WHERE o.session_id = ?1 AND o.helper_id = ?2 AND o.tool_id = ?3
+             ORDER BY t.position DESC LIMIT 1",
+            params![session_id, helper_id, tid],
+        )
+        .await
+        .map_err(error)?
+        .next()
+        .await
+        .map_err(error)?;
+    row.map(|r| r.get::<String>(0).map_err(error)).transpose()
+}
+
+/// Look up the `clientMessageId` already durably bound to an exact `(session_id, helper_id,
+/// turn_id)` row so replaying the same proxy spool after restarts or thousands of exchanges
+/// reproduces byte-identical payloads for PACT per-record idempotency.
+pub(crate) async fn client_message_for_turn(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    turn_id: &str,
+) -> Result<Option<String>, NexusError> {
+    let tid = turn_id.trim();
+    if tid.is_empty() {
+        return Ok(None);
+    }
+    let row = store
+        .identity_conn()
+        .query(
+            "SELECT client FROM chat_turn_owners
+             WHERE session_id = ?1 AND helper_id = ?2 AND turn_id = ?3
+             LIMIT 1",
+            params![session_id, helper_id, tid],
+        )
+        .await
+        .map_err(error)?
+        .next()
+        .await
+        .map_err(error)?;
+    Ok(row
+        .and_then(|r| r.get::<Option<String>>(0).ok().flatten())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
 /// Called under the lane lock, before offering any piece to the recorder.
 pub async fn record(
     store: &Store,
