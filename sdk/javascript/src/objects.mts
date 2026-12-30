@@ -6,6 +6,7 @@ import { Program, permitsProgram } from './harness.mjs';
 import { ScheduledJob, permitsJob } from './scheduled-job.mjs';
 import { permitsMessage } from './message.mjs';
 import { permitsQuestion } from './question.mjs';
+import { permitsToolRight } from './tool-right.mjs';
 export { NexusObject, Refusal, type Answer, type Completion, type ObjectBinding } from '../src/object.mjs';
 export { Me, permitsMe, type OwnerMetadata, type OwnerProfileSnapshot, type OwnerProfileSummary } from './me.mjs';
 export {
@@ -15,6 +16,26 @@ export {
   type ScriptIdentityActivity,
   type ScriptIdentitySnapshot,
 } from './job.mjs';
+export {
+  ToolRight,
+  canonicalToolRightTarget,
+  permitsToolRight,
+  type ToolRightAuditEntry,
+  type ToolRightAuditResult,
+  type ToolRightEffect,
+  type ToolRightEffectiveProvider,
+  type ToolRightEffectiveResult,
+  type ToolRightEffectiveTool,
+  type ToolRightEntry,
+  type ToolRightGlobalProvider,
+  type ToolRightGlobalResult,
+  type ToolRightGlobalTool,
+  type ToolRightListResult,
+  type ToolRightMutationResult,
+  type ToolRightPermitScope,
+  type ToolRightResetResult,
+  type ToolRightSetGlobalResult,
+} from './tool-right.mjs';
 export {
   Account,
   permitsAccount,
@@ -179,6 +200,7 @@ export function permits(call: unknown, scope: Scope): boolean {
   if (permitsMe(call) || permitsScriptIdentity(call)) return true;
   if (permitsAccount(call, scope) || permitsProgram(call)) return true;
   if (permitsJob(call, scope)) return true;
+  if (permitsToolRight(call, scope)) return true;
   if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
   if (permitsMessage(call, scope) || permitsQuestion(call, scope)) return true;
   const target = call.params;
