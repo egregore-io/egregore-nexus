@@ -1778,6 +1778,15 @@ mod tests {
     use super::*;
     use nexus_contracts::{AgentId, Locality, Tier};
 
+    fn proxy_test_state(store: std::sync::Arc<nexus_store::Store>) -> AppState {
+        let mut state = AppState::wire(store, &nexus_common::Config::default());
+        // Disk fixtures do not run daemon keyring startup. Give each an isolated signer.
+        state.session_mints = std::sync::Arc::new(
+            crate::daemon::session_mint::SessionMintService::in_memory(),
+        );
+        state
+    }
+
     fn sample_event(kind: &str) -> ProxyDeliveryEvent {
         ProxyDeliveryEvent {
             kind: kind.into(),
@@ -1825,10 +1834,7 @@ mod tests {
             .await
             .unwrap();
         store.migrate().await.unwrap();
-        let state = AppState::wire(
-            std::sync::Arc::new(store),
-            &nexus_common::Config::default(),
-        );
+        let state = proxy_test_state(std::sync::Arc::new(store));
         let agent_caller = Caller {
             agent_id: Some(AgentId("a_rogue".into())),
             session: SessionId("s_agent".into()),
@@ -1854,10 +1860,7 @@ mod tests {
             .await
             .unwrap();
         store.migrate().await.unwrap();
-        let state = AppState::wire(
-            std::sync::Arc::new(store),
-            &nexus_common::Config::default(),
-        );
+        let state = proxy_test_state(std::sync::Arc::new(store));
         let mut rx = state.ws.subscribe();
         let operator_caller = Caller {
             agent_id: None,
@@ -1895,10 +1898,7 @@ mod tests {
             .await
             .unwrap();
         store.migrate().await.unwrap();
-        let state = AppState::wire(
-            std::sync::Arc::new(store),
-            &nexus_common::Config::default(),
-        );
+        let state = proxy_test_state(std::sync::Arc::new(store));
         let mut rx = state.ws.subscribe();
         let operator_caller = Caller {
             agent_id: None,
@@ -1953,7 +1953,7 @@ mod tests {
                 .unwrap(),
         );
         store.migrate().await.unwrap();
-        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let state = proxy_test_state(store.clone());
         state.model_reporting.initialize().await.unwrap();
 
         let operator_caller = Caller {
@@ -2180,7 +2180,7 @@ mod tests {
                 .unwrap(),
         );
         store.migrate().await.unwrap();
-        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let state = proxy_test_state(store.clone());
         state.model_reporting.initialize().await.unwrap();
 
         let op = Caller {
@@ -2385,7 +2385,7 @@ mod tests {
                 .unwrap(),
         );
         store.migrate().await.unwrap();
-        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let state = proxy_test_state(store.clone());
         state.model_reporting.initialize().await.unwrap();
 
         let op = Caller {
@@ -2553,10 +2553,7 @@ mod tests {
             .await
             .unwrap();
         store.migrate().await.unwrap();
-        let state = AppState::wire(
-            std::sync::Arc::new(store),
-            &nexus_common::Config::default(),
-        );
+        let state = proxy_test_state(std::sync::Arc::new(store));
         let mut rx = state.ws.subscribe();
         let operator_caller = Caller {
             agent_id: None,
@@ -2615,10 +2612,7 @@ mod tests {
             .await
             .unwrap();
         store.migrate().await.unwrap();
-        let state = AppState::wire(
-            std::sync::Arc::new(store),
-            &nexus_common::Config::default(),
-        );
+        let state = proxy_test_state(std::sync::Arc::new(store));
         let agent_caller = Caller {
             agent_id: Some(AgentId("a_rogue".into())),
             session: SessionId("s_agent".into()),
@@ -2729,7 +2723,7 @@ mod tests {
                 .unwrap(),
         );
         store.migrate().await.unwrap();
-        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let state = proxy_test_state(store.clone());
         let operator = Caller {
             agent_id: None,
             session: SessionId("s_op".into()),
@@ -2863,7 +2857,7 @@ mod tests {
                 .unwrap(),
         );
         store.migrate().await.unwrap();
-        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let state = proxy_test_state(store.clone());
         let operator = Caller {
             agent_id: None,
             session: SessionId("s_op".into()),
@@ -2929,7 +2923,7 @@ mod tests {
                 .unwrap(),
         );
         store.migrate().await.unwrap();
-        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let state = proxy_test_state(store.clone());
         let operator = Caller {
             agent_id: None,
             session: SessionId("s_op".into()),
@@ -3042,7 +3036,7 @@ mod tests {
                 .unwrap(),
         );
         store.migrate().await.unwrap();
-        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let state = proxy_test_state(store.clone());
         let operator = Caller {
             agent_id: None,
             session: SessionId("s_op".into()),

@@ -5,7 +5,7 @@ async fn proxy_id_wins_and_only_verified_fifo_head_can_fill_an_empty_id() {
         .await
         .unwrap();
     store.migrate().await.unwrap();
-    let state = AppState::wire(std::sync::Arc::new(store), &nexus_common::Config::default());
+    let state = proxy_test_state(std::sync::Arc::new(store));
     let mut rx = state.ws.subscribe();
     let operator_caller = Caller {
         agent_id: None,
