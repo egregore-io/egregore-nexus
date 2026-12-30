@@ -6350,6 +6350,22 @@ impl AntigravityNativeHarness {
     /// input on dispatch's native-queue path: never held here (dispatch parks it on a question),
     /// yields to Lens prompts until it pastes, and returns at agy's queue row with a settlement
     /// for the later receipt, so a long agy turn never runs out dispatch's completion timeout.
+    async fn wait_for_pending_model_switch(&self, deadline: Instant) -> Result<(), String> {
+        if !self.model_choice.has_pending_switch() {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                self.model_choice.pending_wait_message(),
+            ));
+        }
+        self.model_choice
+            .wait_for_pending_switch(remaining)
+            .await
+            .map_err(nexus_pty::headed_pre_entry_deferred_error)
+    }
+
     async fn submit_observed(
         &self,
         text: &str,
@@ -6366,49 +6382,110 @@ impl AntigravityNativeHarness {
         let hold_until = prewrite.map_or(started + OPERATOR_QUESTION_HOLD, |limit| {
             limit.min(started + OPERATOR_QUESTION_HOLD)
         });
+        // Share one bounded deadline across pending-switch wait, question checks, and input-lane
+        // acquisition so bus deliveries never reset BUS_INPUT_LANE_WAIT after waiting on a switch.
+        let wait_deadline = if bus {
+            started + BUS_INPUT_LANE_WAIT
+        } else {
+            hold_until
+        };
         let putbacks = self.completion.bus_lane_putbacks();
-        let lane = loop {
-            if self.completion.question_open() {
-                if bus || Instant::now() >= hold_until {
+        let mut interrupted_turn = false;
+        let lane = {
+            // Hold operator priority across any pending-switch wait through lane acquisition
+            // without holding the input lane itself, so a later/earlier-woken bus delivery yields.
+            let _operator_wait = (!bus).then(|| self.completion.begin_operator_wait());
+            loop {
+                if self.completion.question_open() {
+                    if bus || Instant::now() >= wait_deadline {
+                        return Err(nexus_pty::headed_pre_entry_deferred_error(
+                            nexus_pty::WAITING_ON_A_QUESTION,
+                        ));
+                    }
+                    tokio::time::sleep(OPERATOR_QUESTION_RECHECK).await;
+                    continue;
+                }
+                if self.model_choice.has_pending_switch() {
+                    // An interrupt-replacement prompt must interrupt a still-open turn first and drop
+                    // the lane so the queued model switch can run before the replacement prompt pastes.
+                    if interrupt && !interrupted_turn && self.completion.has_open_turn() {
+                        let lane = match tokio::time::timeout_at(
+                            tokio::time::Instant::from_std(wait_deadline),
+                            async {
+                                if bus {
+                                    self.completion.lock_bus_input().await
+                                } else {
+                                    self.completion.lock_operator_prompt_input().await
+                                }
+                            },
+                        )
+                        .await
+                        {
+                            Ok(lane) => lane,
+                            Err(_) => {
+                                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                                    INPUT_LANE_BUSY,
+                                ));
+                            }
+                        };
+                        if !self.completion.is_current() {
+                            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                                "native binding was replaced before bus paste",
+                            ));
+                        }
+                        // Never write Escape while a permission/question prompt is open: it could
+                        // dismiss the prompt instead of interrupting the turn.
+                        if self.completion.question_open() {
+                            drop(lane);
+                            if bus || Instant::now() >= wait_deadline {
+                                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                                    nexus_pty::WAITING_ON_A_QUESTION,
+                                ));
+                            }
+                            tokio::time::sleep(OPERATOR_QUESTION_RECHECK).await;
+                            continue;
+                        }
+                        if self.completion.has_open_turn() {
+                            self.input.interrupt_active_turn().await?;
+                            interrupted_turn = true;
+                            drop(lane);
+                            continue;
+                        }
+                        drop(lane);
+                    }
+                    self.wait_for_pending_model_switch(wait_deadline).await?;
+                    continue;
+                }
+                // Never wait for the lane past the caller's budget: a delivery can hold it while
+                // its paste waits behind a question or the operator's typing.
+                let putbacks_before = putbacks.load(std::sync::atomic::Ordering::SeqCst);
+                let lane = match tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(wait_deadline),
+                    async {
+                        if bus {
+                            self.completion.lock_bus_input().await
+                        } else {
+                            self.completion.lock_operator_prompt_input().await
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok(lane) => lane,
+                    Err(_) => {
+                        return Err(nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY));
+                    }
+                };
+                if bus && putbacks.load(std::sync::atomic::Ordering::SeqCst) != putbacks_before {
                     return Err(nexus_pty::headed_pre_entry_deferred_error(
-                        nexus_pty::WAITING_ON_A_QUESTION,
+                        EARLIER_BUS_INPUT_FIRST,
                     ));
                 }
-                tokio::time::sleep(OPERATOR_QUESTION_RECHECK).await;
-                continue;
+                if !self.completion.question_open() && !self.model_choice.has_pending_switch() {
+                    break lane;
+                }
+                drop(lane);
             }
-            // Never wait for the lane past the caller's budget: a delivery can hold it while
-            // its paste waits behind a question or the operator's typing.
-            let lane_deadline = if bus {
-                Instant::now() + BUS_INPUT_LANE_WAIT
-            } else {
-                hold_until
-            };
-            let putbacks_before = putbacks.load(std::sync::atomic::Ordering::SeqCst);
-            let lane = match tokio::time::timeout_at(
-                tokio::time::Instant::from_std(lane_deadline),
-                async {
-                    if bus {
-                        self.completion.lock_bus_input().await
-                    } else {
-                        self.completion.lock_operator_prompt_input().await
-                    }
-                },
-            )
-            .await
-            {
-                Ok(lane) => lane,
-                Err(_) => return Err(nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY)),
-            };
-            if bus && putbacks.load(std::sync::atomic::Ordering::SeqCst) != putbacks_before {
-                return Err(nexus_pty::headed_pre_entry_deferred_error(
-                    EARLIER_BUS_INPUT_FIRST,
-                ));
-            }
-            if !self.completion.question_open() {
-                break lane;
-            }
-            drop(lane);
         };
         if !self.completion.is_current() {
             return Err(nexus_pty::headed_pre_entry_deferred_error(
@@ -6442,7 +6519,7 @@ impl AntigravityNativeHarness {
             observer.clone(),
             receipt_kind.clone(),
         );
-        if interrupt {
+        if interrupt && !interrupted_turn {
             self.input.interrupt_active_turn().await?;
             tokio::time::sleep(ANTIGRAVITY_RAW_PASTE_SETTLE).await;
             if !self.completion.is_current() {
@@ -6883,10 +6960,19 @@ impl HarnessInput for AntigravityNativeHarness {
     ) -> Result<(), String> {
         self.check_setup_screen()?;
         // No wait for idle and no "turn already open" refusal: a busy agy queues the input
-        // natively. Operator prompts go first.
-        let lane = tokio::time::timeout(BUS_INPUT_LANE_WAIT, self.completion.lock_bus_input())
-            .await
-            .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+        // natively. Operator prompts go first, and any queued model switch settles first.
+        let deadline = Instant::now() + BUS_INPUT_LANE_WAIT;
+        let lane = loop {
+            self.wait_for_pending_model_switch(deadline).await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let lane = tokio::time::timeout(remaining, self.completion.lock_bus_input())
+                .await
+                .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+            if !self.model_choice.has_pending_switch() {
+                break lane;
+            }
+            drop(lane);
+        };
         if !self.completion.is_current() {
             return Err(nexus_pty::headed_pre_entry_deferred_error(
                 "native binding was replaced before bus paste",
@@ -7051,9 +7137,18 @@ impl HarnessInput for AntigravityNativeHarness {
     async fn send_turn(&self, text: &str) -> Result<(), String> {
         self.check_setup_screen()?;
         // A held delivery can keep the lane with no deadline: defer, unwritten, past the bound.
-        let lane = tokio::time::timeout(BUS_INPUT_LANE_WAIT, self.completion.lock_input())
-            .await
-            .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+        let deadline = Instant::now() + BUS_INPUT_LANE_WAIT;
+        let lane = loop {
+            self.wait_for_pending_model_switch(deadline).await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let lane = tokio::time::timeout(remaining, self.completion.lock_input())
+                .await
+                .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+            if !self.model_choice.has_pending_switch() {
+                break lane;
+            }
+            drop(lane);
+        };
         if !self.completion.is_current() {
             return Err(nexus_pty::headed_pre_entry_deferred_error(
                 "native binding was replaced before bus paste",
@@ -7077,9 +7172,18 @@ impl HarnessInput for AntigravityNativeHarness {
     ) -> Result<(), String> {
         self.check_setup_screen()?;
         // A held delivery can keep the lane with no deadline: defer, unwritten, past the bound.
-        let lane = tokio::time::timeout(BUS_INPUT_LANE_WAIT, self.completion.lock_input())
-            .await
-            .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+        let deadline = Instant::now() + BUS_INPUT_LANE_WAIT;
+        let lane = loop {
+            self.wait_for_pending_model_switch(deadline).await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let lane = tokio::time::timeout(remaining, self.completion.lock_input())
+                .await
+                .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+            if !self.model_choice.has_pending_switch() {
+                break lane;
+            }
+            drop(lane);
+        };
         if !self.completion.is_current() {
             return Err(nexus_pty::headed_pre_entry_deferred_error(
                 "native binding was replaced before bus paste",

@@ -774,3 +774,951 @@ fn headed_agy_acp_call_executes_screen_rewind_driver_end_to_end() {
         );
     });
 }
+
+#[test]
+fn queued_model_switch_wakes_on_stop_event_not_timer() {
+    run_with_watchdog("queued_model_switch_wakes_on_stop_event", || async {
+        let rig = setup_rig(AfterEnter::Confirm, None, None, None).await;
+        rig.owner.observe_hooks(
+            &[parse_hook_record(
+                &serde_json::json!({
+                    "event": "PreInvocation",
+                    "payload": {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": MODEL_ROOT,
+                        "invocationNum": 0,
+                        "lastUserInput": "first turn"
+                    }
+                }),
+                20,
+            )],
+            None,
+            true,
+        );
+        assert!(rig.owner.has_open_turn());
+
+        let state = Arc::new(NativeModelChoice::default());
+        let authorized: Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync> =
+            Arc::new(|| Ok(()));
+        state
+            .queue(
+                rig.owner.clone(),
+                rig.screen.clone(),
+                MODEL_ROOT.into(),
+                &rig.catalog,
+                QueuedModelSwitchParams {
+                    session_id: "s_model_switch".into(),
+                    model_id: "gemini-3.0-pro".into(),
+                    effort: Some("high".into()),
+                },
+                authorized,
+            )
+            .expect("queue model switch while turn is open");
+        assert!(state.has_pending_switch());
+
+        // Let the spawned switch task enter its event-driven wait on turn_notify.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stop_fired_at = Instant::now();
+        rig.owner.observe_hooks(
+            &[parse_hook_record(
+                &serde_json::json!({
+                    "event": "Stop",
+                    "payload": {
+                        "hookEventName": "Stop",
+                        "conversationId": MODEL_ROOT,
+                        "fullyIdle": true,
+                        "lastUserInput": "first turn"
+                    }
+                }),
+                30,
+            )],
+            None,
+            true,
+        );
+
+        state
+            .wait_for_pending_switch(Duration::from_secs(2))
+            .await
+            .expect("switch must settle after Stop");
+        let elapsed = stop_fired_at.elapsed();
+        let (_, facts) = state.snapshot(&rig.owner.owner_id().to_string());
+        assert_eq!(facts["confirmed"]["modelId"], "gemini-3.0-pro");
+        assert_eq!(facts["confirmed"]["effort"], "high");
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "expected immediate event-driven wake on Stop (<80ms), took {elapsed:?}"
+        );
+    });
+}
+
+struct ModelTrackingHarnessInput {
+    fake: Arc<FakeModelSwitchAgy>,
+    owner: Arc<AntigravityTurnCompletion>,
+    next_offset: std::sync::atomic::AtomicU64,
+    interrupts: std::sync::atomic::AtomicUsize,
+    submissions: Mutex<Vec<(String, ScreenPhase)>>,
+}
+
+#[async_trait::async_trait]
+impl super::super::HarnessInput for ModelTrackingHarnessInput {
+    async fn send_turn(&self, text: &str) -> Result<(), String> {
+        self.submit_prompt_with_receipt(text, &|| false)
+            .await
+            .map(|_| ())
+    }
+
+    async fn interrupt_active_turn(&self) -> Result<(), String> {
+        self.interrupts.fetch_add(1, Ordering::SeqCst);
+        let offset = self.next_offset.fetch_add(10, Ordering::SeqCst);
+        self.owner.observe_hooks(
+            &[parse_hook_record(
+                &serde_json::json!({
+                    "event": "Stop",
+                    "payload": {
+                        "hookEventName": "Stop",
+                        "conversationId": MODEL_ROOT,
+                        "fullyIdle": true,
+                        "lastUserInput": "active turn to interrupt"
+                    }
+                }),
+                offset,
+            )],
+            None,
+            true,
+        );
+        Ok(())
+    }
+
+    async fn submit_prompt_with_receipt(
+        &self,
+        text: &str,
+        _receipt_arrived: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        let phase = *self.fake.phase.lock().unwrap();
+        self.submissions
+            .lock()
+            .unwrap()
+            .push((text.to_owned(), phase));
+        let offset = self.next_offset.fetch_add(10, Ordering::SeqCst);
+        self.owner.observe_hooks(
+            &[parse_hook_record(
+                &serde_json::json!({
+                    "event": "PreInvocation",
+                    "payload": {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": MODEL_ROOT,
+                        "invocationNum": 0,
+                        "lastUserInput": text
+                    }
+                }),
+                offset,
+            )],
+            None,
+            true,
+        );
+        self.owner.credit_transcript_user_inputs(&[text.to_owned()]);
+        self.owner.accept_drained_inputs().await;
+        Ok(nexus_contracts::OperatorPromptAdmission::Submitted)
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn post_turn_model_switch_at_offsets_applies_before_immediate_message() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    rt.block_on(async {
+        for delay_ms in [0u64, 100, 255, 1000] {
+            let rig = setup_rig(AfterEnter::Confirm, None, None, None).await;
+            rig.owner.observe_hooks(
+                &[parse_hook_record(
+                    &serde_json::json!({
+                        "event": "PreInvocation",
+                        "payload": {
+                            "hookEventName": "PreInvocation",
+                            "conversationId": MODEL_ROOT,
+                            "invocationNum": 0,
+                            "lastUserInput": "opening turn"
+                        }
+                    }),
+                    20,
+                )],
+                None,
+                true,
+            );
+
+            // Simulate Stop arriving after the proxy response (40ms past queue for short offsets,
+            // already settled before queue for the 1000ms offset).
+            let stop_owner = rig.owner.clone();
+            let stop_at_ms = if delay_ms <= 255 { delay_ms + 40 } else { 300 };
+            let stop_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(stop_at_ms)).await;
+                stop_owner.observe_hooks(
+                    &[parse_hook_record(
+                        &serde_json::json!({
+                            "event": "Stop",
+                            "payload": {
+                                "hookEventName": "Stop",
+                                "conversationId": MODEL_ROOT,
+                                "fullyIdle": true,
+                                "lastUserInput": "opening turn"
+                            }
+                        }),
+                        30,
+                    )],
+                    None,
+                    true,
+                );
+            });
+
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+
+            let model_choice = Arc::new(NativeModelChoice::default());
+            let authorized: Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync> =
+                Arc::new(|| Ok(()));
+            let input = Arc::new(ModelTrackingHarnessInput {
+                fake: rig.fake.clone(),
+                owner: rig.owner.clone(),
+                next_offset: std::sync::atomic::AtomicU64::new(40),
+                interrupts: std::sync::atomic::AtomicUsize::new(0),
+                submissions: Mutex::new(Vec::new()),
+            });
+            let harness = super::super::AntigravityNativeHarness {
+                model_choice: model_choice.clone(),
+                input: input.clone(),
+                completion: rig.owner.clone(),
+                terminal: Some(rig.screen.clone()),
+            };
+
+            model_choice
+                .queue(
+                    rig.owner.clone(),
+                    rig.screen.clone(),
+                    MODEL_ROOT.into(),
+                    &rig.catalog,
+                    QueuedModelSwitchParams {
+                        session_id: "s_model_switch".into(),
+                        model_id: "gemini-3.0-pro".into(),
+                        effort: Some("high".into()),
+                    },
+                    authorized,
+                )
+                .expect("queue switch");
+
+            // Send the follow-up message immediately after the model choice.
+            let prompt_text = format!("follow-up after {delay_ms}ms offset");
+            let admission = harness
+                .submit_observed(
+                    &prompt_text,
+                    Arc::new(super::super::NoopBusAcceptance),
+                    false,
+                    super::super::ObservedInput::Operator,
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("follow-up message failed at {delay_ms}ms offset: {err}")
+                });
+            assert!(matches!(
+                admission,
+                super::super::ObservedAdmission::Submitted
+                    | super::super::ObservedAdmission::Retained
+            ));
+
+            stop_task.await.expect("stop task finished");
+            let submissions = input.submissions.lock().unwrap();
+            assert_eq!(submissions.len(), 1, "expected exactly one prompt submission");
+            assert_eq!(
+                submissions[0].1,
+                ScreenPhase::Confirmed,
+                "at {delay_ms}ms offset, follow-up message must run AFTER model switch confirmed (not on old model)"
+            );
+            let (_, facts) = model_choice.snapshot(&rig.owner.owner_id().to_string());
+            assert_eq!(facts["confirmed"]["modelId"], "gemini-3.0-pro");
+        }
+    });
+}
+
+#[test]
+fn message_waits_boundedly_and_defers_unwritten_when_switch_stays_pending() {
+    run_with_watchdog("message_waits_boundedly_on_pending_switch", || async {
+        let rig = setup_rig(AfterEnter::Confirm, None, None, None).await;
+        rig.owner.observe_hooks(
+            &[parse_hook_record(
+                &serde_json::json!({
+                    "event": "PreInvocation",
+                    "payload": {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": MODEL_ROOT,
+                        "invocationNum": 0,
+                        "lastUserInput": "long turn"
+                    }
+                }),
+                20,
+            )],
+            None,
+            true,
+        );
+
+        let model_choice = Arc::new(NativeModelChoice::default());
+        let authorized: Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync> =
+            Arc::new(|| Ok(()));
+        let input = Arc::new(ModelTrackingHarnessInput {
+            fake: rig.fake.clone(),
+            owner: rig.owner.clone(),
+            next_offset: std::sync::atomic::AtomicU64::new(40),
+            interrupts: std::sync::atomic::AtomicUsize::new(0),
+            submissions: Mutex::new(Vec::new()),
+        });
+        let harness = super::super::AntigravityNativeHarness {
+            model_choice: model_choice.clone(),
+            input: input.clone(),
+            completion: rig.owner.clone(),
+            terminal: Some(rig.screen.clone()),
+        };
+
+        model_choice
+            .queue(
+                rig.owner.clone(),
+                rig.screen.clone(),
+                MODEL_ROOT.into(),
+                &rig.catalog,
+                QueuedModelSwitchParams {
+                    session_id: "s_model_switch".into(),
+                    model_id: "gemini-3.0-pro".into(),
+                    effort: Some("high".into()),
+                },
+                authorized,
+            )
+            .expect("queue switch");
+
+        let attempt = crate::daemon::input_priority::OperatorAttempt {
+            deadline: Instant::now() + Duration::from_millis(300),
+            requeue: Arc::new(|| Duration::from_millis(50)),
+        };
+        let err = match crate::daemon::input_priority::with_operator_attempt(
+            attempt,
+            harness.submit_observed(
+                "must wait for switch",
+                Arc::new(super::super::NoopBusAcceptance),
+                false,
+                super::super::ObservedInput::Operator,
+            ),
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("message must defer unwritten instead of overtaking pending switch"),
+        };
+
+        let reason = nexus_pty::parse_headed_pre_entry_deferred(&err)
+            .expect("must return headed pre-entry deferred error");
+        assert!(
+            reason.contains("queued model switch"),
+            "unexpected deferral reason: {reason}"
+        );
+        assert!(
+            input.submissions.lock().unwrap().is_empty(),
+            "message must NOT be written when waiting for a pending switch times out"
+        );
+
+        // Release the background switch task cleanly.
+        rig.owner.invalidate();
+        let _ = model_choice
+            .wait_for_pending_switch(Duration::from_secs(1))
+            .await;
+    });
+}
+
+#[test]
+fn settled_and_stale_switch_guard_drops_never_clear_next_queued_switch() {
+    let state = Arc::new(NativeModelChoice::default());
+
+    // 1) Normal settlement disarms A inside the settlement lock; B queues BEFORE A's guard drops.
+    let (req_a, mut guard_a) = state.begin_pending_for_test();
+    assert_eq!(state.pending_request_id(), Some(req_a));
+    assert!(state.settle_pending_for_test(&mut guard_a, req_a));
+    assert!(!state.has_pending_switch());
+
+    let (req_b, mut guard_b) = state.begin_pending_for_test();
+    assert_eq!(state.pending_request_id(), Some(req_b));
+    drop(guard_a);
+    assert!(
+        state.has_pending_switch(),
+        "dropping settled switch A guard must never clear newly queued switch B"
+    );
+    assert_eq!(state.pending_request_id(), Some(req_b));
+
+    // 2) Even an armed stale guard from an earlier request ID cannot clear a newer pending switch.
+    assert!(state.settle_pending_for_test(&mut guard_b, req_b));
+    let (req_c, guard_c) = state.begin_pending_for_test();
+    let stale_guard_for_b = state.stale_armed_guard_for_test(req_b);
+    drop(stale_guard_for_b);
+    assert!(
+        state.has_pending_switch(),
+        "dropping an armed guard for stale request B must never clear active request C"
+    );
+    assert_eq!(state.pending_request_id(), Some(req_c));
+
+    // 3) An armed guard matching the currently pending request DOES clear pending on abnormal drop.
+    drop(guard_c);
+    assert!(
+        !state.has_pending_switch(),
+        "dropping armed guard for active request must clear pending on panic/abort"
+    );
+    assert_eq!(state.pending_request_id(), None);
+}
+
+#[test]
+fn interrupt_replacement_applies_queued_model_switch_before_sending_prompt() {
+    run_with_watchdog("interrupt_replacement_waits_for_switch", || async {
+        let rig = setup_rig(AfterEnter::Confirm, None, None, None).await;
+        rig.owner.observe_hooks(
+            &[parse_hook_record(
+                &serde_json::json!({
+                    "event": "PreInvocation",
+                    "payload": {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": MODEL_ROOT,
+                        "invocationNum": 0,
+                        "lastUserInput": "active turn to interrupt"
+                    }
+                }),
+                20,
+            )],
+            None,
+            true,
+        );
+        assert!(rig.owner.has_open_turn());
+
+        let model_choice = Arc::new(NativeModelChoice::default());
+        let authorized: Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync> =
+            Arc::new(|| Ok(()));
+        let input = Arc::new(ModelTrackingHarnessInput {
+            fake: rig.fake.clone(),
+            owner: rig.owner.clone(),
+            next_offset: std::sync::atomic::AtomicU64::new(40),
+            interrupts: std::sync::atomic::AtomicUsize::new(0),
+            submissions: Mutex::new(Vec::new()),
+        });
+        let harness = super::super::AntigravityNativeHarness {
+            model_choice: model_choice.clone(),
+            input: input.clone(),
+            completion: rig.owner.clone(),
+            terminal: Some(rig.screen.clone()),
+        };
+
+        model_choice
+            .queue(
+                rig.owner.clone(),
+                rig.screen.clone(),
+                MODEL_ROOT.into(),
+                &rig.catalog,
+                QueuedModelSwitchParams {
+                    session_id: "s_model_switch".into(),
+                    model_id: "gemini-3.0-pro".into(),
+                    effort: Some("high".into()),
+                },
+                authorized,
+            )
+            .expect("queue switch");
+
+        let admission = match harness
+            .submit_observed(
+                "replacement prompt after interrupt",
+                Arc::new(super::super::NoopBusAcceptance),
+                true,
+                super::super::ObservedInput::Direct,
+            )
+            .await
+        {
+            Ok(admission) => admission,
+            Err(err) => panic!("interrupt replacement should succeed after switch confirms: {err}"),
+        };
+        assert!(matches!(
+            admission,
+            super::super::ObservedAdmission::Submitted
+                | super::super::ObservedAdmission::Retained
+        ));
+        assert_eq!(
+            input.interrupts.load(Ordering::SeqCst),
+            1,
+            "active turn must be interrupted exactly once"
+        );
+        let submissions = input.submissions.lock().unwrap();
+        assert_eq!(submissions.len(), 1);
+        assert_eq!(
+            submissions[0].1,
+            ScreenPhase::Confirmed,
+            "interrupt replacement must submit AFTER the queued model switch confirms"
+        );
+        let (_, facts) = model_choice.snapshot(&rig.owner.owner_id().to_string());
+        assert_eq!(facts["confirmed"]["modelId"], "gemini-3.0-pro");
+    });
+}
+
+#[test]
+fn bus_submit_shares_one_deadline_across_switch_wait_and_lane_wait() {
+    run_with_watchdog("bus_submit_shares_one_deadline", || async {
+        let rig = setup_rig(AfterEnter::Confirm, None, None, None).await;
+        rig.owner.observe_hooks(
+            &[parse_hook_record(
+                &serde_json::json!({
+                    "event": "PreInvocation",
+                    "payload": {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": MODEL_ROOT,
+                        "invocationNum": 0,
+                        "lastUserInput": "open turn"
+                    }
+                }),
+                20,
+            )],
+            None,
+            true,
+        );
+
+        let model_choice = Arc::new(NativeModelChoice::default());
+        let allow_switch = Arc::new(AtomicBool::new(true));
+        let allow_flag = allow_switch.clone();
+        let authorized: Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync> =
+            Arc::new(move || {
+                if allow_flag.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err("native_model_command_canceled")
+                }
+            });
+
+        let input = Arc::new(ModelTrackingHarnessInput {
+            fake: rig.fake.clone(),
+            owner: rig.owner.clone(),
+            next_offset: std::sync::atomic::AtomicU64::new(40),
+            interrupts: std::sync::atomic::AtomicUsize::new(0),
+            submissions: Mutex::new(Vec::new()),
+        });
+        let harness = super::super::AntigravityNativeHarness {
+            model_choice: model_choice.clone(),
+            input: input.clone(),
+            completion: rig.owner.clone(),
+            terminal: Some(rig.screen.clone()),
+        };
+
+        // Hold the bus input lane for the whole test so lane acquisition must time out against the
+        // remaining portion of BUS_INPUT_LANE_WAIT (1s in unit tests), NOT a fresh 1s window.
+        let _held_lane = rig.owner.lock_bus_input().await;
+
+        model_choice
+            .queue(
+                rig.owner.clone(),
+                rig.screen.clone(),
+                MODEL_ROOT.into(),
+                &rig.catalog,
+                QueuedModelSwitchParams {
+                    session_id: "s_model_switch".into(),
+                    model_id: "gemini-3.0-pro".into(),
+                    effort: Some("high".into()),
+                },
+                authorized,
+            )
+            .expect("queue switch");
+
+        // Cancel the switch after 550ms (>50% of the 1000ms BUS_INPUT_LANE_WAIT) and wake it.
+        let wake_owner = rig.owner.clone();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            allow_switch.store(false, Ordering::SeqCst);
+            wake_owner.turn_notify().notify_waiters();
+        });
+
+        let started = Instant::now();
+        let err = match harness
+            .submit_observed(
+                "bus message under shared deadline",
+                Arc::new(super::super::NoopBusAcceptance),
+                false,
+                super::super::ObservedInput::Bus,
+            )
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("bus message must defer when held lane exceeds shared deadline"),
+        };
+        let elapsed = started.elapsed();
+        cancel_task.await.expect("cancel task finished");
+
+        let reason = nexus_pty::parse_headed_pre_entry_deferred(&err)
+            .expect("must return headed pre-entry deferred error");
+        assert_eq!(
+            reason,
+            format!("bus message waiting: {}", super::super::INPUT_LANE_BUSY),
+            "expected lane-busy deferral after switch settled, got: {reason}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1350),
+            "bus submit must share one BUS_INPUT_LANE_WAIT (1s) deadline across switch + lane wait, took {elapsed:?}"
+        );
+        assert!(input.submissions.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn interrupt_replacement_with_pending_switch_does_not_interrupt_when_question_open() {
+    run_with_watchdog("interrupt_replacement_question_open", || async {
+        let rig = setup_rig(AfterEnter::Confirm, None, None, None).await;
+        rig.owner.observe_hooks(
+            &[parse_hook_record(
+                &serde_json::json!({
+                    "event": "PreInvocation",
+                    "payload": {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": MODEL_ROOT,
+                        "invocationNum": 0,
+                        "lastUserInput": "active turn with question"
+                    }
+                }),
+                20,
+            )],
+            None,
+            true,
+        );
+
+        let question_open = Arc::new(AtomicBool::new(true));
+        let q_flag = question_open.clone();
+        rig.owner
+            .set_question_probe(Arc::new(move || q_flag.load(Ordering::SeqCst)));
+
+        let model_choice = Arc::new(NativeModelChoice::default());
+        let authorized: Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync> =
+            Arc::new(|| Ok(()));
+        let input = Arc::new(ModelTrackingHarnessInput {
+            fake: rig.fake.clone(),
+            owner: rig.owner.clone(),
+            next_offset: std::sync::atomic::AtomicU64::new(40),
+            interrupts: std::sync::atomic::AtomicUsize::new(0),
+            submissions: Mutex::new(Vec::new()),
+        });
+        let harness = super::super::AntigravityNativeHarness {
+            model_choice: model_choice.clone(),
+            input: input.clone(),
+            completion: rig.owner.clone(),
+            terminal: Some(rig.screen.clone()),
+        };
+
+        model_choice
+            .queue(
+                rig.owner.clone(),
+                rig.screen.clone(),
+                MODEL_ROOT.into(),
+                &rig.catalog,
+                QueuedModelSwitchParams {
+                    session_id: "s_model_switch".into(),
+                    model_id: "gemini-3.0-pro".into(),
+                    effort: Some("high".into()),
+                },
+                authorized,
+            )
+            .expect("queue switch");
+
+        // Case 1: question already open before entry -> defers without acquiring lane or sending Escape.
+        let err = match harness
+            .submit_observed(
+                "replacement while question open",
+                Arc::new(super::super::NoopBusAcceptance),
+                true,
+                super::super::ObservedInput::Bus,
+            )
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("must defer when question is open"),
+        };
+        let reason = nexus_pty::parse_headed_pre_entry_deferred(&err)
+            .expect("expected pre-entry deferred error");
+        assert!(
+            reason.contains(nexus_pty::WAITING_ON_A_QUESTION),
+            "expected waiting_on_a_question deferral, got: {reason}"
+        );
+        assert_eq!(input.interrupts.load(Ordering::SeqCst), 0);
+        assert!(input.submissions.lock().unwrap().is_empty());
+
+        // Case 2: question opens AFTER the outer check, while waiting for the input lane.
+        question_open.store(false, Ordering::SeqCst);
+        let held_lane = rig.owner.lock_operator_input().await;
+        let q_flip = question_open.clone();
+        let h_input = input.clone();
+        let h_completion = rig.owner.clone();
+        let h_choice = model_choice.clone();
+        let h_screen = rig.screen.clone();
+        let replace_task = tokio::spawn(async move {
+            let h = super::super::AntigravityNativeHarness {
+                model_choice: h_choice,
+                input: h_input,
+                completion: h_completion,
+                terminal: Some(h_screen),
+            };
+            h.submit_observed(
+                "replacement racing question open",
+                Arc::new(super::super::NoopBusAcceptance),
+                true,
+                super::super::ObservedInput::Bus,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        q_flip.store(true, Ordering::SeqCst);
+        drop(held_lane);
+
+        let err2 = match replace_task.await.expect("replace task finished") {
+            Err(err) => err,
+            Ok(_) => panic!("must defer when question opened while waiting for lane"),
+        };
+        let reason2 = nexus_pty::parse_headed_pre_entry_deferred(&err2)
+            .expect("expected pre-entry deferred error");
+        assert!(
+            reason2.contains(nexus_pty::WAITING_ON_A_QUESTION),
+            "expected waiting_on_a_question deferral under lane, got: {reason2}"
+        );
+        assert_eq!(
+            input.interrupts.load(Ordering::SeqCst),
+            0,
+            "must never send Escape when a question/permission prompt is open"
+        );
+        assert!(input.submissions.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn operator_prompt_waiting_on_switch_keeps_priority_over_bus_scheduled_first() {
+    run_with_watchdog("operator_priority_across_switch_wait", || async {
+        let rig = setup_rig(AfterEnter::Confirm, None, None, None).await;
+        rig.owner.observe_hooks(
+            &[parse_hook_record(
+                &serde_json::json!({
+                    "event": "PreInvocation",
+                    "payload": {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": MODEL_ROOT,
+                        "invocationNum": 0,
+                        "lastUserInput": "open turn"
+                    }
+                }),
+                20,
+            )],
+            None,
+            true,
+        );
+
+        let model_choice = Arc::new(NativeModelChoice::default());
+        let allow_switch = Arc::new(AtomicBool::new(true));
+        let allow_flag = allow_switch.clone();
+        let authorized: Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync> =
+            Arc::new(move || {
+                if allow_flag.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err("native_model_command_canceled")
+                }
+            });
+
+        let input = Arc::new(ModelTrackingHarnessInput {
+            fake: rig.fake.clone(),
+            owner: rig.owner.clone(),
+            next_offset: std::sync::atomic::AtomicU64::new(40),
+            interrupts: std::sync::atomic::AtomicUsize::new(0),
+            submissions: Mutex::new(Vec::new()),
+        });
+
+        model_choice
+            .queue(
+                rig.owner.clone(),
+                rig.screen.clone(),
+                MODEL_ROOT.into(),
+                &rig.catalog,
+                QueuedModelSwitchParams {
+                    session_id: "s_model_switch".into(),
+                    model_id: "gemini-3.0-pro".into(),
+                    effort: Some("high".into()),
+                },
+                authorized,
+            )
+            .expect("queue switch");
+
+        // Start Bus FIRST so it registers earlier on switch_done (FIFO wake ahead of Operator).
+        let bus_harness = super::super::AntigravityNativeHarness {
+            model_choice: model_choice.clone(),
+            input: input.clone(),
+            completion: rig.owner.clone(),
+            terminal: Some(rig.screen.clone()),
+        };
+        let bus_task = tokio::spawn(async move {
+            bus_harness
+                .submit_observed(
+                    "bus message",
+                    Arc::new(super::super::NoopBusAcceptance),
+                    false,
+                    super::super::ObservedInput::Bus,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let op_harness = super::super::AntigravityNativeHarness {
+            model_choice: model_choice.clone(),
+            input: input.clone(),
+            completion: rig.owner.clone(),
+            terminal: Some(rig.screen.clone()),
+        };
+        let op_task = tokio::spawn(async move {
+            op_harness
+                .submit_observed(
+                    "operator prompt",
+                    Arc::new(super::super::NoopBusAcceptance),
+                    false,
+                    super::super::ObservedInput::Operator,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            rig.owner.operator_waiting(),
+            "operator prompt must hold operator_waiting across the pending switch wait"
+        );
+        assert!(
+            rig.owner.try_lock_operator_input().is_some(),
+            "operator_waiting across switch wait must not hold the input lane"
+        );
+
+        allow_switch.store(false, Ordering::SeqCst);
+        rig.owner.turn_notify().notify_waiters();
+
+        assert!(op_task.await.expect("op task finished").is_ok());
+        assert!(bus_task.await.expect("bus task finished").is_ok());
+        assert!(
+            !rig.owner.operator_waiting(),
+            "operator_waiting must clear after operator prompt finishes"
+        );
+
+        let submissions = input.submissions.lock().unwrap();
+        assert_eq!(submissions.len(), 2, "both operator and bus must submit");
+        assert_eq!(
+            submissions[0].0, "operator prompt",
+            "operator prompt must paste before bus even when bus wakes first on switch_done"
+        );
+        assert_eq!(submissions[1].0, "bus message");
+    });
+}
+
+#[test]
+fn cancelled_operator_prompt_waiting_on_switch_releases_priority_for_bus() {
+    run_with_watchdog("cancelled_operator_releases_switch_wait", || async {
+        let rig = setup_rig(AfterEnter::Confirm, None, None, None).await;
+        rig.owner.observe_hooks(
+            &[parse_hook_record(
+                &serde_json::json!({
+                    "event": "PreInvocation",
+                    "payload": {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": MODEL_ROOT,
+                        "invocationNum": 0,
+                        "lastUserInput": "open turn"
+                    }
+                }),
+                20,
+            )],
+            None,
+            true,
+        );
+
+        let model_choice = Arc::new(NativeModelChoice::default());
+        let allow_switch = Arc::new(AtomicBool::new(true));
+        let allow_flag = allow_switch.clone();
+        let authorized: Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync> =
+            Arc::new(move || {
+                if allow_flag.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err("native_model_command_canceled")
+                }
+            });
+
+        let input = Arc::new(ModelTrackingHarnessInput {
+            fake: rig.fake.clone(),
+            owner: rig.owner.clone(),
+            next_offset: std::sync::atomic::AtomicU64::new(40),
+            interrupts: std::sync::atomic::AtomicUsize::new(0),
+            submissions: Mutex::new(Vec::new()),
+        });
+
+        model_choice
+            .queue(
+                rig.owner.clone(),
+                rig.screen.clone(),
+                MODEL_ROOT.into(),
+                &rig.catalog,
+                QueuedModelSwitchParams {
+                    session_id: "s_model_switch".into(),
+                    model_id: "gemini-3.0-pro".into(),
+                    effort: Some("high".into()),
+                },
+                authorized,
+            )
+            .expect("queue switch");
+
+        let op_harness = super::super::AntigravityNativeHarness {
+            model_choice: model_choice.clone(),
+            input: input.clone(),
+            completion: rig.owner.clone(),
+            terminal: Some(rig.screen.clone()),
+        };
+        let op_task = tokio::spawn(async move {
+            op_harness
+                .submit_observed(
+                    "cancelled operator prompt",
+                    Arc::new(super::super::NoopBusAcceptance),
+                    false,
+                    super::super::ObservedInput::Operator,
+                )
+                .await
+        });
+        let bus_harness = super::super::AntigravityNativeHarness {
+            model_choice: model_choice.clone(),
+            input: input.clone(),
+            completion: rig.owner.clone(),
+            terminal: Some(rig.screen.clone()),
+        };
+        let bus_task = tokio::spawn(async move {
+            bus_harness
+                .submit_observed(
+                    "bus after cancel",
+                    Arc::new(super::super::NoopBusAcceptance),
+                    false,
+                    super::super::ObservedInput::Bus,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(rig.owner.operator_waiting());
+
+        op_task.abort();
+        let _ = op_task.await;
+        assert!(
+            !rig.owner.operator_waiting(),
+            "aborting operator prompt mid-switch wait must release operator_waiting"
+        );
+
+        allow_switch.store(false, Ordering::SeqCst);
+        rig.owner.turn_notify().notify_waiters();
+        assert!(bus_task.await.expect("bus task finished").is_ok());
+
+        let submissions = input.submissions.lock().unwrap();
+        assert_eq!(submissions.len(), 1);
+        assert_eq!(submissions[0].0, "bus after cancel");
+    });
+}

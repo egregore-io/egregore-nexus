@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 const STRATEGY: TuiSubmitStrategy = AntigravityRawPtyInput::COMPOSER_PROFILE.strategy;
 const POLL: Duration = Duration::from_millis(100);
+const AUTH_AND_FENCE_HEARTBEAT: Duration = Duration::from_millis(250);
+const SLOW_WAIT_LOG_THRESHOLD: Duration = Duration::from_secs(1);
 const UNREADY_BUDGET: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +33,20 @@ impl SwitchPhase {
             Self::Submitting => "submitting",
         }
     }
+
+    fn prompt_wait_message(self) -> &'static str {
+        match self {
+            Self::Turn => {
+                "queued model switch is still waiting for the current turn to finish; message was not sent yet"
+            }
+            Self::Composer => {
+                "queued model switch is still waiting for the composer to be ready; message was not sent yet"
+            }
+            Self::Submitting => {
+                "queued model switch is still applying in the terminal; message was not sent yet"
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -38,6 +54,7 @@ pub(super) struct NativeModelChoice {
     discovery: tokio::sync::OnceCell<Option<ModelCatalog>>,
     discovery_in_flight: AtomicBool,
     state: Mutex<Switch>,
+    switch_done: tokio::sync::Notify,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -45,10 +62,54 @@ pub(super) struct NativeModelChoice {
 struct Switch {
     revision: u64,
     pending: Option<SwitchPhase>,
+    pending_request_id: Option<u64>,
     requested: Value,
     confirmed: Value,
     confirmed_choice: Option<Selection>,
     rejected: Value,
+}
+
+pub(super) struct PendingSwitchGuard {
+    choice: Arc<NativeModelChoice>,
+    request_id: u64,
+    armed: bool,
+}
+
+impl PendingSwitchGuard {
+    fn new(choice: Arc<NativeModelChoice>, request_id: u64) -> Self {
+        Self {
+            choice,
+            request_id,
+            armed: true,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingSwitchGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let cleared = {
+            let mut switch = self.choice.state.lock().unwrap();
+            if switch.pending_request_id == Some(self.request_id) {
+                switch.pending = None;
+                switch.pending_request_id = None;
+                switch.revision += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.choice.switch_done.notify_waiters();
+            self.choice.notify_change();
+        }
+    }
 }
 
 impl Switch {
@@ -159,6 +220,93 @@ impl NativeModelChoice {
         }))
     }
 
+    pub(super) fn has_pending_switch(&self) -> bool {
+        self.state.lock().unwrap().pending.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_request_id(&self) -> Option<u64> {
+        self.state.lock().unwrap().pending_request_id
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_pending_for_test(self: &Arc<Self>) -> (u64, PendingSwitchGuard) {
+        let mut switch = self.state.lock().unwrap();
+        assert!(switch.pending.is_none(), "pending switch already active");
+        switch.revision += 1;
+        let request_id = switch.revision;
+        switch.pending = Some(SwitchPhase::Turn);
+        switch.pending_request_id = Some(request_id);
+        (request_id, PendingSwitchGuard::new(self.clone(), request_id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn stale_armed_guard_for_test(
+        self: &Arc<Self>,
+        request_id: u64,
+    ) -> PendingSwitchGuard {
+        PendingSwitchGuard::new(self.clone(), request_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn settle_pending_for_test(
+        &self,
+        guard: &mut PendingSwitchGuard,
+        request_id: u64,
+    ) -> bool {
+        let settled = {
+            let mut switch = self.state.lock().unwrap();
+            guard.disarm();
+            if switch.pending_request_id == Some(request_id) {
+                switch.pending = None;
+                switch.pending_request_id = None;
+                switch.revision += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if settled {
+            self.switch_done.notify_waiters();
+            self.notify_change();
+        }
+        settled
+    }
+
+    pub(super) fn pending_wait_message(&self) -> &'static str {
+        self.state
+            .lock()
+            .unwrap()
+            .pending
+            .map_or(
+                "queued model switch did not finish in time; message was not sent yet",
+                SwitchPhase::prompt_wait_message,
+            )
+    }
+
+    /// Wait (event-driven, bounded by `timeout`) for any queued model switch to settle before a
+    /// subsequent message is pasted into the terminal. Never overtakes an in-flight model switch.
+    pub(super) async fn wait_for_pending_switch(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), &'static str> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let done = self.switch_done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            let pending = self.state.lock().unwrap().pending;
+            let Some(phase) = pending else {
+                return Ok(());
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(phase.prompt_wait_message());
+            }
+            let _ = tokio::time::timeout(remaining, done).await;
+        }
+    }
+
     pub(super) fn queue(
         self: &Arc<Self>,
         owner: Arc<AntigravityTurnCompletion>,
@@ -173,55 +321,98 @@ impl NativeModelChoice {
             .ok_or_else(|| refusal("model or effort is not offered"))?;
         authorized().map_err(refusal)?;
         let binding = owner.owner_id().to_string();
-        let (request, reply) = {
+        let (request_id, request, reply) = {
             let mut state = self.state.lock().unwrap();
             if state.pending.is_some() {
                 return Err(refusal("a native model switch is already pending"));
             }
             state.revision += 1;
+            let request_id = state.revision;
+            state.rejected = Value::Null;
             state.pending = Some(if owner.has_open_turn() {
                 SwitchPhase::Turn
             } else {
                 SwitchPhase::Composer
             });
-            let request = json!({"bindingId":binding,"requestId":state.revision,"modelId":choice.model_id,
+            state.pending_request_id = Some(request_id);
+            let request = json!({"bindingId":binding,"requestId":request_id,"modelId":choice.model_id,
                 "effort":choice.effort,"source":"nexus.queue_model_switch","observedAt":nexus_common::now()});
             state.requested = request.clone();
-            (request, json!({"modelSwitch":state.facts(&binding)}))
+            (request_id, request, json!({"modelSwitch":state.facts(&binding)}))
         };
+        let mut pending_guard = PendingSwitchGuard::new(self.clone(), request_id);
         self.notify_change();
+        owner.request_fast_observation_poll();
         let state = self.clone();
         tokio::spawn(async move {
-            let result = switch_model(&state, &owner, &screen, &root, &choice, &authorized).await;
-            {
+            let result = switch_model_for_request(
+                &state,
+                Some(request_id),
+                &owner,
+                &screen,
+                &root,
+                &choice,
+                &authorized,
+            )
+            .await;
+            let settled = {
                 let mut switch = state.state.lock().unwrap();
-                switch.pending = None;
-                switch.revision += 1;
-                let mut fact = request;
-                fact["observedAt"] = json!(nexus_common::now());
-                match result {
-                    Ok(()) => {
-                        fact["source"] = json!(CONFIRMATION_SOURCE);
-                        fact["kind"] = json!("configured");
-                        fact["nativeSessionId"] = json!(root);
-                        switch.confirmed = fact;
-                        switch.confirmed_choice = Some(choice);
+                pending_guard.disarm();
+                if switch.pending_request_id == Some(request_id) {
+                    switch.pending = None;
+                    switch.pending_request_id = None;
+                    switch.revision += 1;
+                    let mut fact = request;
+                    fact["observedAt"] = json!(nexus_common::now());
+                    match result {
+                        Ok(()) => {
+                            tracing::info!(
+                                target: "nexus::native_model_choice",
+                                binding = %binding,
+                                native_session = %root,
+                                model = %choice.model_id,
+                                effort = %choice.effort,
+                                "headed native model switch confirmed"
+                            );
+                            fact["source"] = json!(CONFIRMATION_SOURCE);
+                            fact["kind"] = json!("configured");
+                            fact["nativeSessionId"] = json!(root);
+                            switch.rejected = Value::Null;
+                            switch.confirmed = fact;
+                            switch.confirmed_choice = Some(choice);
+                        }
+                        Err(reason) => {
+                            tracing::warn!(
+                                target: "nexus::native_model_choice",
+                                binding = %binding,
+                                model = %choice.model_id,
+                                effort = %choice.effort,
+                                reason,
+                                "headed native model switch failed"
+                            );
+                            fact["reason"] = json!(reason);
+                            switch.rejected = fact;
+                        }
                     }
-                    Err(reason) => {
-                        fact["reason"] = json!(reason);
-                        switch.rejected = fact;
-                    }
+                    true
+                } else {
+                    false
                 }
+            };
+            if settled {
+                state.switch_done.notify_waiters();
+                state.notify_change();
             }
-            state.notify_change();
         });
         Ok(reply)
     }
 
-    fn publish_phase(&self, phase: SwitchPhase) {
+    fn publish_phase(&self, request_id: Option<u64>, phase: SwitchPhase) {
         let changed = {
             let mut state = self.state.lock().unwrap();
-            if state.pending != Some(phase) {
+            if request_id.is_some() && state.pending_request_id != request_id {
+                false
+            } else if state.pending != Some(phase) {
                 state.pending = Some(phase);
                 state.revision += 1;
                 true
@@ -243,25 +434,64 @@ pub(super) async fn switch_model(
     choice: &Selection,
     authorized: &Authorization,
 ) -> Result<(), &'static str> {
+    switch_model_for_request(state, None, owner, terminal, root, choice, authorized).await
+}
+
+async fn switch_model_for_request(
+    state: &NativeModelChoice,
+    request_id: Option<u64>,
+    owner: &AntigravityTurnCompletion,
+    terminal: &ScreenModelBackend,
+    root: &str,
+    choice: &Selection,
+    authorized: &Authorization,
+) -> Result<(), &'static str> {
+    let _poll_guard = owner.enter_model_switch_wait();
     // Known turns and drafts may outlast any screen-readiness budget. Keep
     // the exact request queued and leave the input lane free between probes.
     let mut ready_deadline = None;
+    let wait_started = Instant::now();
+    let mut logged_slow_wait = false;
     let command = choice.command();
     let (lane, key_mark, mux_viewer_seq, submission) = loop {
+        // Register event listeners BEFORE reading turn or screen state so a Stop hook or PTY
+        // repaint landing between the check and the await wakes this loop immediately.
+        let turn_wake = owner.turn_notify().notified();
+        tokio::pin!(turn_wake);
+        turn_wake.as_mut().enable();
+        let frame_wake = terminal.frame_notify().notified();
+        tokio::pin!(frame_wake);
+        frame_wake.as_mut().enable();
+
         authorized()?;
         if owner.model_binding().as_deref() != Some(root) {
             return Err("native_binding_changed");
         }
         if owner.has_open_turn() {
-            state.publish_phase(SwitchPhase::Turn);
+            state.publish_phase(request_id, SwitchPhase::Turn);
             ready_deadline = None;
-            tokio::time::sleep(POLL).await;
+            if !logged_slow_wait && wait_started.elapsed() >= SLOW_WAIT_LOG_THRESHOLD {
+                logged_slow_wait = true;
+                log_slow_switch_wait(owner, terminal, root, SwitchPhase::Turn, wait_started);
+            }
+            tokio::select! {
+                () = &mut turn_wake => {}
+                () = tokio::time::sleep(AUTH_AND_FENCE_HEARTBEAT) => {}
+            }
             continue;
         }
-        state.publish_phase(SwitchPhase::Composer);
+        state.publish_phase(request_id, SwitchPhase::Composer);
         if composer_has_pending_input(terminal) {
             ready_deadline = None;
-            tokio::time::sleep(POLL).await;
+            if !logged_slow_wait && wait_started.elapsed() >= SLOW_WAIT_LOG_THRESHOLD {
+                logged_slow_wait = true;
+                log_slow_switch_wait(owner, terminal, root, SwitchPhase::Composer, wait_started);
+            }
+            tokio::select! {
+                () = &mut frame_wake => {}
+                () = &mut turn_wake => {}
+                () = tokio::time::sleep(AUTH_AND_FENCE_HEARTBEAT) => {}
+            }
             continue;
         }
         let deadline = *ready_deadline.get_or_insert_with(|| Instant::now() + UNREADY_BUDGET);
@@ -288,12 +518,37 @@ pub(super) async fn switch_model(
                 }
             }
         }
-        tokio::time::sleep(POLL.min(deadline.saturating_duration_since(Instant::now()))).await;
+        if !logged_slow_wait && wait_started.elapsed() >= SLOW_WAIT_LOG_THRESHOLD {
+            logged_slow_wait = true;
+            log_slow_switch_wait(owner, terminal, root, SwitchPhase::Composer, wait_started);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("native_composer_not_ready");
+        }
+        let quiet_wait = next_quiet_window_remaining(terminal);
+        let fallback_wait = quiet_wait
+            .map_or(AUTH_AND_FENCE_HEARTBEAT, |quiet| {
+                quiet.min(AUTH_AND_FENCE_HEARTBEAT)
+            })
+            .min(remaining);
+        tokio::select! {
+            () = &mut turn_wake => {}
+            () = &mut frame_wake => {}
+            () = tokio::time::sleep(fallback_wait) => {}
+        }
     };
 
-    state.publish_phase(SwitchPhase::Submitting);
+    state.publish_phase(request_id, SwitchPhase::Submitting);
     let type_deadline = Instant::now() + Duration::from_secs(2);
     loop {
+        let frame_wake = terminal.frame_notify().notified();
+        tokio::pin!(frame_wake);
+        frame_wake.as_mut().enable();
+        let turn_wake = owner.turn_notify().notified();
+        tokio::pin!(turn_wake);
+        turn_wake.as_mut().enable();
+
         enum SubmitIntent {
             Wait,
             Cancel,
@@ -376,15 +631,30 @@ pub(super) async fn switch_model(
         if sent {
             break;
         }
-        if Instant::now() >= type_deadline {
+        let remaining = type_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err("native_model_command_not_visible");
         }
-        tokio::time::sleep(POLL).await;
+        let wait = next_quiet_window_remaining(terminal)
+            .map_or(POLL, |quiet| quiet.min(POLL))
+            .min(remaining);
+        tokio::select! {
+            () = &mut frame_wake => {}
+            () = &mut turn_wake => {}
+            () = tokio::time::sleep(wait) => {}
+        }
     }
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut canceled_picker = false;
     loop {
+        let frame_wake = terminal.frame_notify().notified();
+        tokio::pin!(frame_wake);
+        frame_wake.as_mut().enable();
+        let turn_wake = owner.turn_notify().notified();
+        tokio::pin!(turn_wake);
+        turn_wake.as_mut().enable();
+
         if owner.model_binding().as_deref() != Some(root)
             || terminal.key_input_snapshot() != key_mark
             || terminal.human_input_snapshot().mux_viewer_seq != mux_viewer_seq
@@ -464,10 +734,78 @@ pub(super) async fn switch_model(
             }
             ConfirmStep::Pending => {}
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err("native_model_confirmation_timeout");
         }
-        tokio::time::sleep(POLL).await;
+        tokio::select! {
+            () = &mut frame_wake => {}
+            () = &mut turn_wake => {}
+            () = tokio::time::sleep(POLL.min(remaining)) => {}
+        }
+    }
+}
+
+fn log_slow_switch_wait(
+    owner: &AntigravityTurnCompletion,
+    terminal: &ScreenModelBackend,
+    root: &str,
+    phase: SwitchPhase,
+    wait_started: Instant,
+) {
+    let turn_state = owner.observe_turn().state;
+    let has_open_turn = owner.has_open_turn();
+    let composer_pending = composer_has_pending_input(terminal);
+    let keyboard_settled_now = keyboard_settled(terminal.key_input_snapshot());
+    let daemon_quiet_ms = terminal
+        .daemon_keys_quiet_remaining()
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let question_open = owner.question_open();
+    let native_queue_empty = native_queue_rows(terminal, STRATEGY).map(|rows| rows.is_empty());
+    let (prompt_rendered, empty_focused, cursor_row, cursor_col) = terminal
+        .with_input_frame(STRATEGY, |frame| {
+            (
+                Some(STRATEGY.prompt_rendered(&frame.full)),
+                Some(empty_composer_focused(&frame)),
+                Some(frame.cursor_row),
+                Some(frame.cursor_col),
+            )
+        })
+        .unwrap_or((None, None, None, None));
+    tracing::info!(
+        target: "nexus::native_model_choice",
+        binding = %owner.owner_id(),
+        native_session = %root,
+        phase = phase.reason(),
+        elapsed_ms = u64::try_from(wait_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        ?turn_state,
+        has_open_turn,
+        composer_pending,
+        keyboard_settled = keyboard_settled_now,
+        ?daemon_quiet_ms,
+        question_open,
+        ?native_queue_empty,
+        ?prompt_rendered,
+        ?empty_focused,
+        ?cursor_row,
+        ?cursor_col,
+        "queued headed native model switch still waiting for idle composer"
+    );
+}
+
+fn next_quiet_window_remaining(terminal: &ScreenModelBackend) -> Option<Duration> {
+    let human = terminal.key_input_snapshot().and_then(|(_, at)| {
+        let elapsed = at?.elapsed();
+        nexus_pty::HUMAN_TYPING_QUIET_WINDOW
+            .checked_sub(elapsed)
+            .filter(|left| !left.is_zero())
+    });
+    let daemon = terminal.daemon_keys_quiet_remaining();
+    match (human, daemon) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 

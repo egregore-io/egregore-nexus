@@ -155,6 +155,7 @@ pub struct ScreenModelBackend {
     /// Cleared (`None`) when `read_screen` exits so attached viewers observe `RecvError::Closed`.
     viewer_output: Mutex<Option<broadcast::Sender<Vec<u8>>>>,
     output_notify: std::sync::RwLock<Option<Arc<Notify>>>,
+    frame_notify: Notify,
     output_coherent: AtomicBool,
     consumer_epoch: Mutex<Option<Arc<LosslessConsumerEpoch>>>,
     parser_faulted: AtomicBool,
@@ -423,6 +424,7 @@ impl ScreenModelBackend {
             parsers: Mutex::new(initial_parsers),
             viewer_output: Mutex::new(Some(viewer_output)),
             output_notify: std::sync::RwLock::new(None),
+            frame_notify: Notify::new(),
             output_coherent: AtomicBool::new(initial_coherent),
             consumer_epoch: Mutex::new(initial_epoch),
             parser_faulted: AtomicBool::new(initial_parser_faulted),
@@ -472,6 +474,7 @@ impl ScreenModelBackend {
         if let Ok(mut tx) = self.viewer_output.lock() {
             drop(tx.take());
         }
+        self.frame_notify.notify_waiters();
     }
 
     fn subscribe_viewer_output(&self) -> Option<broadcast::Receiver<Vec<u8>>> {
@@ -492,6 +495,11 @@ impl ScreenModelBackend {
         }
     }
 
+    /// Event-driven wakeup notified whenever committed PTY output updates the screen model.
+    pub fn frame_notify(&self) -> &Notify {
+        &self.frame_notify
+    }
+
     fn send_viewer_output(&self, bytes: Vec<u8>) {
         if bytes.is_empty() {
             return;
@@ -506,6 +514,7 @@ impl ScreenModelBackend {
                 notify.notify_one();
             }
         }
+        self.frame_notify.notify_waiters();
     }
 
     // An unwind can leave the grid partially updated. Discard it under the lock
