@@ -1626,6 +1626,12 @@ pub(crate) async fn route_request_with_provenance(
     // that path beneath the large general registry's poll frame. Both handlers remain
     // one awaited operation with the same borrowed owner/attempt and cancellation lifetime.
     let result = match req.method.as_str() {
+        // A send can wake a cold recipient. Keep that path outside the large
+        // general router's poll frame just like launch and revive.
+        "send" => match require(&caller) {
+            Ok(c) => Box::pin(route_send_request(state, c, &req.params, provenance)).await,
+            Err(e) => Err(e),
+        },
         "launch" | "admin.spawn" => Box::pin(route_launch(state, &caller, &req)).await,
         "revive" => Box::pin(route_revive(state, &caller, &req)).await,
         "takeover" => Box::pin(route_takeover(state, &caller, &req)).await,
@@ -3947,10 +3953,6 @@ async fn route_request_inner(
             crate::daemon::jobs_brief::rpc_jobs_recent_messages(state, c, &params)
                 .await
                 .map_err(map_job_rpc_error)
-        }
-        "send" => {
-            let c = require(caller)?;
-            Box::pin(route_send_request(state, c, p, provenance)).await
         }
         // NATIVE context compaction — same resolve+revive spine as `prompt`, but the
         // transport runs the REAL operation (structured app-server RPC `thread/compact/start`;

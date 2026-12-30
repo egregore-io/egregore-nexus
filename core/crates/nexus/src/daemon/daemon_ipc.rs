@@ -4346,7 +4346,7 @@ async fn handle_query(
             }
         }
     };
-    let route = crate::daemon::routing::route_request_with_sender_kind(
+    let route = boxed_dispatch(|| crate::daemon::routing::route_request_with_sender_kind(
         state,
         caller,
         Request {
@@ -4357,9 +4357,9 @@ async fn handle_query(
         },
         None,
         peer_kind,
-    );
+    ));
     let response = REGISTERED_QUERY_CREDENTIAL
-        .scope(registered, Box::pin(route))
+        .scope(registered, route)
         .await;
     match (response.result, response.error) {
         (Some(result), None) => DaemonIpcResponse::success(request_id, result),
