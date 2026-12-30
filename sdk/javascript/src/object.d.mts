@@ -24,7 +24,7 @@ export class Refusal extends Error {}
 
 export abstract class NexusObject {
   protected call<T>(method: string, params: Record<string, unknown>, decode: (value: unknown) => T,
-    options?: { query?: boolean; command?: boolean; callId?: string; capability?: string }): Promise<Answer<T>>;
+    options?: { query?: boolean; command?: boolean; callId?: string; capability?: string; allowBlank?: readonly string[] }): Promise<Answer<T>>;
   isCurrent(): boolean;
   protected constructor(binding: ObjectBinding, id: string);
   readonly id: string;

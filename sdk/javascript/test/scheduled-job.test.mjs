@@ -62,13 +62,14 @@ describe('ScheduledJob SDK object', () => {
       if (call.method === 'jobs.list') {
         return {
           jobs: [
-            sampleJob(),
+            sampleJob({ timeZone: 'Asia/Singapore' }),
             sampleJob({
               id: 'job_script_2',
               name: 'Disk audit',
               kind: 'script',
               target: '',
               message: '',
+              timeZone: '',
               program: '/usr/local/bin/disk-audit.sh',
               args: ['--quiet'],
               cwd: '/tmp',
@@ -142,7 +143,9 @@ describe('ScheduledJob SDK object', () => {
     const list = await ScheduledJob.list(binding);
     assert.equal(list.state, 'done');
     assert.equal(list.value.length, 2);
+    assert.equal(list.value[0].timeZone, 'Asia/Singapore');
     assert.equal(list.value[1].target, '');
+    assert.equal(list.value[1].timeZone, 'UTC');
     assert.equal(list.value[1].notifyWhen, 'never');
 
     const job = new ScheduledJob(binding, list.value[0]);
@@ -222,7 +225,19 @@ describe('ScheduledJob SDK object', () => {
         return { ok: true, status: 'done', callId: call.params.callId, result: { job: sampleJob({ name: p.name, target: p.target ?? '' }) } };
       }
       if (inner === 'jobs.update') {
-        return { ok: true, status: 'done', callId: call.params.callId, result: { job: sampleJob({ id: p.id, name: p.name ?? 'Hourly check' }) } };
+        return {
+          ok: true,
+          status: 'done',
+          callId: call.params.callId,
+          result: {
+            job: sampleJob({
+              id: p.id,
+              name: p.name ?? 'Hourly check',
+              message: 'message' in p ? p.message : 'Check queue health',
+              enabled: 'enabled' in p ? p.enabled : true,
+            }),
+          },
+        };
       }
       if (inner === 'jobs.pause') {
         return { ok: true, status: 'done', callId: call.params.callId, result: { job: sampleJob({ id: p.id, enabled: false }) } };
@@ -260,6 +275,13 @@ describe('ScheduledJob SDK object', () => {
 
     const job = new ScheduledJob(binding, created.value);
     assert.equal((await job.update({ name: 'Renamed check' }, 'call-update')).state, 'done');
+    // Clearing a script message explicitly preserves message: '' on the wire and verifies enabled.
+    const cleared = await job.update({ message: '', enabled: false }, 'call-clear-msg');
+    assert.equal(cleared.state, 'done');
+    assert.equal(cleared.value.message, '');
+    assert.equal(cleared.value.enabled, false);
+    assert.equal(seen[2].call.params.params.message, '');
+    assert.equal(seen[2].call.params.params.enabled, false);
     assert.equal((await job.pause('call-pause')).value.enabled, false);
     assert.equal((await job.resume('call-resume')).value.enabled, true);
     assert.equal((await job.runNow('call-run')).value.status, 'ok');
@@ -298,5 +320,32 @@ describe('ScheduledJob SDK object', () => {
       method: 'live.command',
       params: { callId: 'c4', method: 'jobs.set_muted', params: { source: 'job_1', agentId: 'a_1', enabled: 'yes' } },
     }), false);
+  });
+
+  it('rejects id overrides on update before transport and verifies confirmed enabled state on update', async () => {
+    const { binding, seen } = makeBinding((call) => {
+      if (call.method === 'live.command' && call.params.method === 'jobs.update') {
+        return {
+          ok: true,
+          status: 'done',
+          callId: call.params.callId,
+          result: { job: sampleJob({ id: call.params.params.id, enabled: true }) },
+        };
+      }
+      throw new Error(`unexpected ${call.method}`);
+    });
+
+    const jobA = new ScheduledJob(binding, { id: 'job_a' });
+    assert.throws(
+      () => jobA.update({ id: 'job_b', enabled: false }, 'call-override'),
+      /Cannot override scheduled job id/,
+    );
+    assert.equal(seen.length, 0);
+
+    // Updating enabled: false returns unknown if the daemon replies with enabled: true.
+    const mismatch = await jobA.update({ enabled: false }, 'call-enabled-mismatch');
+    assert.equal(mismatch.state, 'unknown');
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].call.params.params.id, 'job_a');
   });
 });

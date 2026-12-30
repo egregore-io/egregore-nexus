@@ -237,7 +237,7 @@ function decodeJobRow(value: unknown, expectedId?: string): ScheduledJobSnapshot
   if (!boundedString(value.message, 8192)) {
     throw new TypeError('Invalid scheduled job message');
   }
-  if (!text(value.scheduleKind, 64) || !text(value.timeZone, 128)) {
+  if (!text(value.scheduleKind, 64) || !boundedString(value.timeZone, 128)) {
     throw new TypeError('Invalid scheduled job schedule');
   }
   if (typeof value.misfirePolicy !== 'string' || !JOB_MISFIRE_POLICIES.has(value.misfirePolicy as JobMisfirePolicy)) {
@@ -266,7 +266,7 @@ function decodeJobRow(value: unknown, expectedId?: string): ScheduledJobSnapshot
     clockMinute: nullableFinite(value.clockMinute),
     weekdays: stringArray(value.weekdays, 32),
     runAtMs: nullableFinite(value.runAtMs),
-    timeZone: value.timeZone.trim(),
+    timeZone: value.timeZone.trim() || 'UTC',
     misfirePolicy: value.misfirePolicy as JobMisfirePolicy,
     ownerActorId: value.ownerActorId.trim(),
     allowedActors: stringArray(value.allowedActors, 256),
@@ -442,8 +442,7 @@ const CREATE_KEYS = [
   'eventFilter',
 ] as const;
 
-const UPDATE_KEYS = [
-  'id',
+const UPDATE_PATCH_KEYS = [
   'name',
   'target',
   'delivery',
@@ -467,10 +466,18 @@ const UPDATE_KEYS = [
   'eventFilter',
 ] as const;
 
-function buildJobMutationParams(input: Record<string, unknown>, base?: Record<string, unknown>): Record<string, unknown> {
-  const params: Record<string, unknown> = { ...(base ?? {}) };
+const UPDATE_KEYS = ['id', ...UPDATE_PATCH_KEYS] as const;
+const CREATE_KEY_SET = new Set<string>(CREATE_KEYS);
+const UPDATE_PATCH_KEY_SET = new Set<string>(UPDATE_PATCH_KEYS);
+const EXPLICIT_EMPTY_UPDATE_FIELDS = new Set<string>(['message', 'target']);
+
+function buildCreateParams(input: Record<string, unknown>): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(input)) {
     if (val === undefined) continue;
+    if (!CREATE_KEY_SET.has(key)) {
+      throw new TypeError(`Unsupported scheduled job create field: ${key}`);
+    }
     if (typeof val === 'string') {
       const trimmed = val.trim();
       if (!trimmed) continue;
@@ -479,6 +486,40 @@ function buildJobMutationParams(input: Record<string, unknown>, base?: Record<st
     }
     params[key] = val;
   }
+  return params;
+}
+
+function buildUpdateParams(boundId: string, patch: Record<string, unknown>): Record<string, unknown> {
+  if (Object.hasOwn(patch, 'id')) {
+    throw new TypeError('Cannot override scheduled job id');
+  }
+  const params: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(patch)) {
+    if (val === undefined) continue;
+    if (!UPDATE_PATCH_KEY_SET.has(key)) {
+      throw new TypeError(`Unsupported scheduled job update field: ${key}`);
+    }
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed) {
+        if (EXPLICIT_EMPTY_UPDATE_FIELDS.has(key)) {
+          params[key] = '';
+        } else if (key === 'cwd') {
+          params[key] = null;
+        } else {
+          throw new TypeError(`Invalid empty value for scheduled job field: ${key}`);
+        }
+        continue;
+      }
+      params[key] = trimmed;
+      continue;
+    }
+    params[key] = val;
+  }
+  if (Object.keys(params).length === 0) {
+    throw new TypeError('Scheduled job update requires at least one field');
+  }
+  params.id = boundId;
   return params;
 }
 
@@ -628,7 +669,7 @@ export class ScheduledJob extends NexusObject {
     if (!record(input) || !text(input.name, 256)) {
       throw new TypeError('Missing scheduled job name');
     }
-    const params = buildJobMutationParams(input as unknown as Record<string, unknown>);
+    const params = buildCreateParams(input as unknown as Record<string, unknown>);
     const root = new ScheduledJob(binding, { id: binding.daemonBootId });
     return root.call(
       ScheduledJob.createMethod,
@@ -640,12 +681,13 @@ export class ScheduledJob extends NexusObject {
 
   update(patch: ScheduledJobUpdateInput, callId?: string): Promise<Answer<ScheduledJobSnapshot>> {
     if (!record(patch)) throw new TypeError('Invalid scheduled job patch');
-    const params = buildJobMutationParams(patch as unknown as Record<string, unknown>, { id: this.id });
+    const params = buildUpdateParams(this.id, patch as unknown as Record<string, unknown>);
+    const expectedEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : undefined;
     return this.call(
       ScheduledJob.updateMethod,
       params,
-      value => decodeWrappedJob(value, this.id),
-      { callId },
+      value => decodeWrappedJob(value, this.id, expectedEnabled),
+      { callId, allowBlank: ['message', 'target'] },
     );
   }
 
@@ -758,7 +800,7 @@ function validOptionalJobFields(p: Data): boolean {
   if (p.clockMinute !== undefined && p.clockMinute !== null && (typeof p.clockMinute !== 'number' || !Number.isInteger(p.clockMinute) || p.clockMinute < 0 || p.clockMinute > 59)) return false;
   if (p.weekdays !== undefined && (!Array.isArray(p.weekdays) || !p.weekdays.every(w => text(w, 16)))) return false;
   if (p.runAtMs !== undefined && p.runAtMs !== null && (typeof p.runAtMs !== 'number' || !Number.isFinite(p.runAtMs))) return false;
-  if (p.timeZone !== undefined && !text(p.timeZone, 128)) return false;
+  if (p.timeZone !== undefined && !boundedString(p.timeZone, 128)) return false;
   if (p.misfirePolicy !== undefined && (typeof p.misfirePolicy !== 'string' || !JOB_MISFIRE_POLICIES.has(p.misfirePolicy as JobMisfirePolicy))) return false;
   if (p.allowedActors !== undefined && (!Array.isArray(p.allowedActors) || !p.allowedActors.every(a => text(a, 256)))) return false;
   if (p.enabled !== undefined && typeof p.enabled !== 'boolean') return false;

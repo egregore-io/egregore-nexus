@@ -29,7 +29,8 @@ export async function invoke(object, method, params) {
   const direct = method.query || method.command;
   if (method.command && (method.query || method.capability)) throw new TypeError("Conflicting command modes");
   if (method.capability && !capabilities.has(method.capability)) return notReached(callId);
-  if (!callId.trim() || Object.values(params).some(v => typeof v === 'string' && !v.trim()))
+  const allowedBlank = method.allowBlank ? new Set(method.allowBlank) : null;
+  if (!callId.trim() || Object.entries(params).some(([k, v]) => typeof v === 'string' && !v.trim() && !allowedBlank?.has(k)))
     return { state: 'refused', callId, reason: 'Invalid command input' };
   const bytes = encoder.encode(JSON.stringify(method.command
     ? { mode: 'command', kind: method.wire, commandId: callId, idempotencyKey: callId, params }
