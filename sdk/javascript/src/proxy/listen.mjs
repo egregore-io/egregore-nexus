@@ -146,14 +146,20 @@ export class Nexus {
       : this.#proxyStatusSource;
     const err = classifyProxyAvailability(resolved, requirements);
     if (err) {
-      this.#lastProxyUnavailable = true;
-      this.#path = 'reported';
-      this.#eventSource = 'reported';
+      // Only rawStream unavailability flips the ordinary listener path to 'reported';
+      // missing bodyHooks must NOT downgrade an otherwise working rawStream path.
+      if (requirements?.rawStream && classifyProxyAvailability(resolved, { rawStream: true })) {
+        this.#lastProxyUnavailable = true;
+        this.#path = 'reported';
+        this.#eventSource = 'reported';
+      }
       throw err;
     }
-    this.#lastProxyUnavailable = false;
-    this.#path = 'seen';
-    this.#eventSource = 'seen';
+    if (requirements?.rawStream) {
+      this.#lastProxyUnavailable = false;
+      this.#path = 'seen';
+      this.#eventSource = 'seen';
+    }
   }
 
   /** Asynchronously query Nexus proxy status (via configured `checkProxy` or `proxyStatus`) and throw ProxyNotAvailable if unavailable. */
@@ -162,17 +168,32 @@ export class Nexus {
       const status = await this.#checkProxy();
       const err = classifyProxyAvailability(status, requirements);
       if (err) {
-        this.#lastProxyUnavailable = true;
-        this.#path = 'reported';
-        this.#eventSource = 'reported';
+        if (requirements?.rawStream && classifyProxyAvailability(status, { rawStream: true })) {
+          this.#lastProxyUnavailable = true;
+          this.#path = 'reported';
+          this.#eventSource = 'reported';
+        }
         throw err;
       }
-      this.#lastProxyUnavailable = false;
-      this.#path = 'seen';
-      this.#eventSource = 'seen';
+      if (requirements?.rawStream) {
+        this.#lastProxyUnavailable = false;
+        this.#path = 'seen';
+        this.#eventSource = 'seen';
+      }
       return;
     }
     this.assertProxyAvailable(requirements);
+  }
+
+  /** Invoke registered explicit proxy hooks for `kind` (`request` | `response` | `modify` | `stop`). */
+  async runProxyHooks(kind, ctx) {
+    let current = ctx;
+    for (const hook of this.#proxyHooks) {
+      if (hook.kind !== kind) continue;
+      const result = await hook.run(current);
+      if (result !== undefined) current = result;
+    }
+    return current;
   }
 
   /** Emit a ProxyNotAvailable failure as a one-shape `error` event to active listeners. */

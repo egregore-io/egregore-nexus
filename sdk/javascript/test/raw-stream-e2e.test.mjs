@@ -408,7 +408,8 @@ test('default connection with zero proxy options rejects ProxyNotAvailable(not_i
   }));
 
   try {
-    const nexus = new Nexus();
+    const transitions = [];
+    const nexus = new Nexus({ onPathChange: (c) => transitions.push(c) });
     const errorEvents = [];
     nexus.on('error', (e) => errorEvents.push(e));
     // Default connection: NO proxyStatus and NO checkProxy option!
@@ -418,8 +419,20 @@ test('default connection with zero proxy options rejects ProxyNotAvailable(not_i
       (err) => err instanceof ProxyNotAvailable && err.reason === 'not_installed',
     );
     assert.deepEqual(seenMethods, ['plugin.list']);
-    assert.equal(errorEvents.length, 1);
-    assert.equal(errorEvents[0].errorKind, 'not_installed');
+    assert.equal(nexus.path, 'reported', 'connectNexusRawStream must sync nexus.path to reported');
+    assert.deepEqual(transitions, [{ path: 'reported', reason: 'not_installed' }]);
+    assert.throws(
+      () => nexus.proxy.onRequest(() => {}),
+      (err) => err instanceof ProxyNotAvailable && err.reason === 'not_installed',
+      'explicit proxy.onRequest must be rejected after auto-probe sees empty plugin.list',
+    );
+    // Recovery back to seen works seamlessly.
+    nexus.setProxyStatus({ installed: true, enabled: true, running: true, capabilities: { rawStream: true, bodyHooks: true } });
+    assert.equal(nexus.path, 'seen');
+    assert.deepEqual(transitions, [
+      { path: 'reported', reason: 'not_installed' },
+      { path: 'seen', reason: null },
+    ]);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     rmSync(tmpDir, { recursive: true, force: true });

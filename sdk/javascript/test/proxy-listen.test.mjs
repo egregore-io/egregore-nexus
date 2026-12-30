@@ -328,3 +328,30 @@ test('on("usage") and on("limit") without the proxy stay registered, emit one no
   assert.equal(limits[0].source, 'seen');
   assert.equal(limits[0].windows[0]?.usedPercent, 25);
 });
+
+test('missing bodyHooks refuses nexus.proxy.modify without downgrading ordinary rawStream path, and registered hooks execute via runProxyHooks', async () => {
+  const nexus = new Nexus({
+    proxyStatus: { installed: true, enabled: true, running: true, capabilities: { rawStream: true, bodyHooks: false } },
+  });
+  assert.equal(nexus.path, 'seen');
+  assert.throws(
+    () => nexus.proxy.modify(() => {}),
+    (err) => err instanceof ProxyNotAvailable && err.reason === 'unsupported_version',
+  );
+  assert.equal(nexus.path, 'seen', 'missing bodyHooks must NOT downgrade ordinary rawStream path to reported');
+
+  nexus.setProxyStatus({ installed: true, enabled: true, running: true, capabilities: { rawStream: true, bodyHooks: true } });
+  const calls = [];
+  nexus.proxy.onRequest((ctx) => {
+    calls.push(`req:${ctx.path}`);
+    return { ...ctx, tag: 'ok' };
+  });
+  nexus.proxy.modify((ctx) => {
+    calls.push(`mod:${ctx.tag}`);
+    return { ...ctx, modified: true };
+  });
+  const afterReq = await nexus.runProxyHooks('request', { path: '/v1/messages' });
+  const afterMod = await nexus.runProxyHooks('modify', afterReq);
+  assert.deepEqual(calls, ['req:/v1/messages', 'mod:ok']);
+  assert.equal(afterMod.modified, true);
+});

@@ -136,6 +136,7 @@ export declare class Nexus {
   ): void;
   assertProxyAvailable(requirements?: ProxyAvailabilityRequirements): void;
   checkProxyAvailability(requirements?: ProxyAvailabilityRequirements): Promise<void>;
+  runProxyHooks(kind: 'request' | 'response' | 'modify' | 'stop', ctx: unknown): Promise<unknown>;
   reportProxyUnavailable(
     errorOrReason: ProxyNotAvailable | ProxyUnavailableReason,
     options?: { agent?: string; detail?: string; cause?: unknown },

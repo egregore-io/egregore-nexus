@@ -715,20 +715,13 @@ export function connectNexusRawStream(nexus, options = {}) {
       : (opts.proxyStatus !== undefined
         ? (typeof opts.proxyStatus === 'function' ? opts.proxyStatus() : opts.proxyStatus)
         : await queryNexusProxyStatus(rpc, { signal: controller.signal, agentId: opts.agentId }));
+    nexus.setProxyStatus?.(status);
     const unavailable = classifyProxyAvailability(status, { rawStream: true, agent: opts.agentId });
     if (unavailable) {
-      nexus.reportProxyUnavailable?.(unavailable);
       if (onError) {
         try { onError(unavailable); } catch {}
       }
       throw unavailable;
-    }
-    if (Array.isArray(status?.agentsWithoutProxy)) {
-      for (const agent of status.agentsWithoutProxy) {
-        if (typeof agent === 'string' && agent.trim()) {
-          nexus.reportProxyUnavailable?.('switched_off', { agent });
-        }
-      }
     }
     while (!controller.signal.aborted) {
       try {
