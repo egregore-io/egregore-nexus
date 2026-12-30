@@ -4032,7 +4032,10 @@ async fn legacy_sql_helper_matches_only_its_own_pact_prompt_without_step_keys() 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mid_read() {
+    use nexus_contracts::{AgentUpdateKind, EventSink, WsEvent};
+
     let mut fx = PactTestFixture::create();
+    let settings = fx.nexus_home.join("nexus.toml");
     let db_path = fx.nexus_home.join("nexus.db");
     let tx_path = fx.nexus_home.join("transport.db");
     let daemon_store = nexus_store::DaemonStore::open_with_transport(
@@ -4045,54 +4048,77 @@ async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mi
     let sid = SessionId("sess_toggle_live".into());
     insert_session(&store, &sid.0, "ag_toggle", "togglechat").await;
 
+    let mut state = fx.state_with(store.clone());
+    let _recorder = attach_recorder(&mut state).await;
+
+    async fn emit_turn(
+        state: &AppState,
+        sid: &SessionId,
+        prompt: &str,
+        reply: &str,
+    ) -> String {
+        for (kind, data) in [
+            (
+                AgentUpdateKind::UserInput,
+                json!({ "text": prompt, "clientMessageId": prompt }),
+            ),
+            (AgentUpdateKind::Text, json!({ "text": reply })),
+            (AgentUpdateKind::TurnEnd, json!({ "ok": true })),
+        ] {
+            state
+                .ws
+                .emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(),
+                    kind,
+                    data,
+                })
+                .await;
+        }
+        state
+            .store
+            .identity_conn()
+            .query(
+                "SELECT turn_id FROM chat_turn_owners ORDER BY position DESC LIMIT 1",
+                (),
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap()
+    }
+
     // 1. Recorder ON: record turn 1 via recorder & verify `historySource == "recorder"`.
+    fs::write(&settings, "[recording]\nenabled=true\n").unwrap();
+    let turn_id_1 = emit_turn(&state, &sid, "recorded while on", "recorder reply one").await;
     let rec_rows_1 = vec![
         mk_row(
             1,
             0,
             "r_t1_1",
             "user_input",
-            json!({ "turnId": "turn-rec-1", "pieceSeq": 1, "text": "recorded while on" }),
+            json!({ "turnId": turn_id_1, "pieceSeq": 1, "text": "recorded while on", "clientMessageId": "recorded while on" }),
         ),
         mk_row(
             1,
             1,
             "r_t1_2",
             "text",
-            json!({ "turnId": "turn-rec-1", "pieceSeq": 2, "text": "recorder reply one" }),
+            json!({ "turnId": turn_id_1, "pieceSeq": 2, "text": "recorder reply one" }),
         ),
         mk_row(
             1,
             2,
             "r_t1_3",
             "turn_end",
-            json!({ "turnId": "turn-rec-1", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
+            json!({ "turnId": turn_id_1, "pieceSeq": 3, "pieceCount": 3, "ok": true }),
         ),
     ];
     fx.write_pact_rows("ag_toggle", &sid.0, &rec_rows_1);
-    for (seq, kind, data) in [
-        (
-            1,
-            nexus_contracts::AgentUpdateKind::UserInput,
-            json!({ "turnId": "turn-rec-1", "pieceSeq": 1, "text": "recorded while on" }),
-        ),
-        (
-            2,
-            nexus_contracts::AgentUpdateKind::Text,
-            json!({ "turnId": "turn-rec-1", "pieceSeq": 2, "text": "recorder reply one" }),
-        ),
-        (
-            3,
-            nexus_contracts::AgentUpdateKind::TurnEnd,
-            json!({ "turnId": "turn-rec-1", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
-        ),
-    ] {
-        nexus::daemon::chat_history::record(&store, &sid, kind, &data, 1000 + seq, true, false)
-            .await
-            .unwrap();
-    }
 
-    let state = fx.state_with(store.clone());
     let p_on = call_rpc(
         &state,
         "session.history",
@@ -4102,13 +4128,14 @@ async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mi
     assert_eq!(p_on["historySource"], "recorder");
     assert!(p_on["historySourceReason"].is_null());
     assert_eq!(p_on["turns"].as_array().unwrap().len(), 1);
-    assert_eq!(p_on["turns"][0]["turnId"], "turn-rec-1");
+    assert_eq!(p_on["turns"][0]["turnId"], turn_id_1);
 
     // 2. Switch recorder plugin OFF while chat is open (no restart!):
     //    `session.history` must NOT error or wait 15s; it answers immediately from plain history
     //    with `historySource == "plain"` and `historySourceReason == "recorder_disabled"`.
     fx.set_plugin_enabled(false);
     fx.stop_read_server();
+    fs::write(&settings, "[recording]\nenabled=false\n").unwrap();
     let t_off = std::time::Instant::now();
     let p_off_before_plain = call_rpc(
         &state,
@@ -4121,27 +4148,7 @@ async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mi
     assert_eq!(p_off_before_plain["historySourceReason"], "recorder_disabled");
 
     // Record turn 2 in plain history while recorder is OFF -> served cleanly in the same shape.
-    for (seq, kind, data) in [
-        (
-            1,
-            nexus_contracts::AgentUpdateKind::UserInput,
-            json!({ "turnId": "turn-plain-2", "pieceSeq": 1, "text": "recorded while off" }),
-        ),
-        (
-            2,
-            nexus_contracts::AgentUpdateKind::Text,
-            json!({ "turnId": "turn-plain-2", "pieceSeq": 2, "text": "plain reply two" }),
-        ),
-        (
-            3,
-            nexus_contracts::AgentUpdateKind::TurnEnd,
-            json!({ "turnId": "turn-plain-2", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
-        ),
-    ] {
-        nexus::daemon::chat_history::record(&store, &sid, kind, &data, 2000 + seq, false, false)
-            .await
-            .unwrap();
-    }
+    let turn_id_2 = emit_turn(&state, &sid, "recorded while off", "plain reply two").await;
     let p_off_plain = call_rpc(
         &state,
         "session.history",
@@ -4150,13 +4157,15 @@ async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mi
     .await;
     assert_eq!(p_off_plain["historySource"], "plain");
     assert_eq!(p_off_plain["turns"].as_array().unwrap().len(), 1);
-    assert_eq!(p_off_plain["turns"][0]["turnId"], "turn-plain-2");
+    assert_eq!(p_off_plain["turns"][0]["turnId"], turn_id_2);
 
     // 3. Switch recorder plugin BACK ON while chat is open (no restart!):
     //    record turn 3 via recorder -> newest page serves turn 3 from recorder, and older page
     //    still loads plain turn 2 cleanly!
     fx.set_plugin_enabled(true);
     fx.restart_read_server(None);
+    fs::write(&settings, "[recording]\nenabled=true\n").unwrap();
+    let turn_id_3 = emit_turn(&state, &sid, "recorded back on", "recorder reply three").await;
     let mut rec_rows_3 = rec_rows_1;
     rec_rows_3.extend([
         mk_row(
@@ -4164,45 +4173,25 @@ async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mi
             0,
             "r_t3_1",
             "user_input",
-            json!({ "turnId": "turn-rec-3", "pieceSeq": 1, "text": "recorded back on" }),
+            json!({ "turnId": turn_id_3, "pieceSeq": 1, "text": "recorded back on", "clientMessageId": "recorded back on" }),
         ),
         mk_row(
             2,
             1,
             "r_t3_2",
             "text",
-            json!({ "turnId": "turn-rec-3", "pieceSeq": 2, "text": "recorder reply three" }),
+            json!({ "turnId": turn_id_3, "pieceSeq": 2, "text": "recorder reply three" }),
         ),
         mk_row(
             2,
             2,
             "r_t3_3",
             "turn_end",
-            json!({ "turnId": "turn-rec-3", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
+            json!({ "turnId": turn_id_3, "pieceSeq": 3, "pieceCount": 3, "ok": true }),
         ),
     ]);
     fx.write_pact_rows("ag_toggle", &sid.0, &rec_rows_3);
-    for (seq, kind, data) in [
-        (
-            1,
-            nexus_contracts::AgentUpdateKind::UserInput,
-            json!({ "turnId": "turn-rec-3", "pieceSeq": 1, "text": "recorded back on" }),
-        ),
-        (
-            2,
-            nexus_contracts::AgentUpdateKind::Text,
-            json!({ "turnId": "turn-rec-3", "pieceSeq": 2, "text": "recorder reply three" }),
-        ),
-        (
-            3,
-            nexus_contracts::AgentUpdateKind::TurnEnd,
-            json!({ "turnId": "turn-rec-3", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
-        ),
-    ] {
-        nexus::daemon::chat_history::record(&store, &sid, kind, &data, 3000 + seq, true, false)
-            .await
-            .unwrap();
-    }
+
     let p_back_on = call_rpc(
         &state,
         "session.history",
@@ -4211,7 +4200,7 @@ async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mi
     .await;
     assert_eq!(p_back_on["historySource"], "recorder");
     assert!(p_back_on["historySourceReason"].is_null());
-    assert_eq!(p_back_on["turns"][0]["turnId"], "turn-rec-3");
+    assert_eq!(p_back_on["turns"][0]["turnId"], turn_id_3);
 
     // 4. Recorder KILLED during an in-flight read: socket drops before replying ->
     //    `session.history` returns immediately (< 500ms, no 15s wait) from plain history!
@@ -4231,7 +4220,7 @@ async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mi
     assert_eq!(p_killed["historySource"], "plain");
     assert_eq!(p_killed["historySourceReason"], "recorder_unavailable");
     assert_eq!(
-        p_killed["turns"][0]["turnId"], "turn-plain-2",
+        p_killed["turns"][0]["turnId"], turn_id_2,
         "plain fallback after recorder kill must still return plain history turns"
     );
 }
@@ -4251,13 +4240,33 @@ async fn cancelled_session_history_ipc_request_stops_reading_immediately() {
 
     let store = migrated().await;
     insert_session(&store, "sess_cancel", "ag_cancel", "cancelchat").await;
-    let state = Arc::new(fx.state_with(store));
+    fx.write_pact_rows(
+        "ag_cancel",
+        "sess_cancel",
+        &[
+            mk_row(
+                1,
+                0,
+                "c_1",
+                "user_input",
+                json!({ "turnId": "turn-cancel-1", "pieceSeq": 1, "text": "hello" }),
+            ),
+            mk_row(
+                1,
+                1,
+                "c_2",
+                "turn_end",
+                json!({ "turnId": "turn-cancel-1", "pieceSeq": 2, "pieceCount": 2, "ok": true }),
+            ),
+        ],
+    );
+    let state = fx.state_with(store);
 
-    let ipc_sock = fx.nexus_home.join("daemon-ipc.sock");
-    let token = "cancel-test-token".to_string();
-    let ipc_server = daemon_ipc::serve_unix(state.clone(), &ipc_sock, token.clone())
-        .await
-        .expect("start daemon ipc");
+    let ipc_handle =
+        daemon_ipc::spawn_daemon_ipc(state, "boot-cancel".into(), &fx.nexus_home)
+            .expect("start daemon ipc");
+    let ipc_sock = ipc_handle.endpoint().path.clone();
+    let token = ipc_handle.endpoint().token.clone();
 
     let mut stream = tokio::net::UnixStream::connect(&ipc_sock).await.unwrap();
     let req = DaemonIpcRequest {
@@ -4307,5 +4316,5 @@ async fn cancelled_session_history_ipc_request_stops_reading_immediately() {
         t0.elapsed()
     );
 
-    ipc_server.abort();
+    ipc_handle.shutdown().await;
 }
