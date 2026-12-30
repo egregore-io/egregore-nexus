@@ -4655,17 +4655,25 @@ else:
         let tmp = tempfile::tempdir().unwrap();
         let nexus_home = tmp.path().join("nexus-home");
         let runtime_dir = nexus_home.join("runtime");
-        fs::create_dir_all(&runtime_dir).unwrap();
-        let fake_bin = write_fake_pact_recorder(&tmp.path().join("fake-pact-recorder.py"), false);
+        make_private_dir(&nexus_home);
+        make_private_dir(&runtime_dir);
+        let fake_bin = tmp.path().join("nexus-pact-recorder");
+        let log_path = tmp.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
         let cfg = resolve_pact_writer_config_with_explicit_binary(&nexus_home, Some(fake_bin), None)
             .unwrap()
             .unwrap();
-        let db = nexus_store::DaemonStore::open(nexus_home.join("nexus.db").to_str().unwrap())
-            .await
-            .unwrap();
+        let db = DaemonStore::open_with_transport(
+            &nexus_home.join("nexus.db").to_string_lossy(),
+            &nexus_home.join("transport.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
         let store = Arc::new(db.compatibility_store());
-        let sid1 = seed_test_session(&store, "a_fb_1", "s_fb_1", "claude").await;
-        let sid2 = seed_test_session(&store, "a_fb_2", "s_fb_2", "claude").await;
+        let sid1 = SessionId("s_fb_1".to_string());
+        let sid2 = SessionId("s_fb_2".to_string());
+        seed_agent_session(&store, "a_fb_1", &sid1, "fb-1").await;
+        seed_agent_session(&store, "a_fb_2", &sid2, "fb-2").await;
         let hub = Arc::new(CoreEventHub::new());
         let (piece_sub, _) = hub.subscribe(CoreEventFilter {
             events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
