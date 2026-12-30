@@ -244,6 +244,15 @@ export function assertStrictFifo(received, expectedBodies, label) {
   );
 }
 
+export function parseStatusPaused(stdout, label) {
+  const parsed = JSON.parse(stdout);
+  assert.ok(
+    parsed && typeof parsed === "object" && typeof parsed.paused === "boolean",
+    `${label}: expected boolean paused in StatusResponse: ${stdout}`,
+  );
+  return parsed.paused;
+}
+
 function parseDmAckId(stdout, label) {
   const parsed = JSON.parse(stdout);
   assert.ok(parsed && typeof parsed.messageId === "string" && parsed.messageId.length > 0,
@@ -446,6 +455,8 @@ export async function runDeliveryStressGate({
     // 4. Dead/paused runtime with queued traffic NEVER blocks a live runtime.
     const pauseRes = await runCmd(nexusBin, ["status", "paused", "--json"], deadEnv);
     assert.equal(pauseRes.code, 0, `status paused failed: ${pauseRes.stderr || pauseRes.stdout}`);
+    assert.equal(parseStatusPaused(pauseRes.stdout, "status paused"), true,
+      "status paused must report paused=true");
     const deadExpected = [];
     for (let i = 0; i < 6; i++) {
       const tag = `dead-backlog-${i}`;
@@ -470,6 +481,8 @@ export async function runDeliveryStressGate({
     // 5. Paused agent wakes cleanly and drains exact backlog promptly.
     const wakeStatus = await runCmd(nexusBin, ["status", "active", "--json"], deadEnv);
     assert.equal(wakeStatus.code, 0, `wake status active failed: ${wakeStatus.stderr || wakeStatus.stdout}`);
+    assert.equal(parseStatusPaused(wakeStatus.stdout, "status active"), false,
+      "status active must report paused=false");
     const wakeRaw = await drainMessages(nexusBin, deadEnv, deadExpected.length, 8_000);
     const { realMessages: wakeMsgs, catchUpNotices: wakeDigests } = separateCatchUpNotices(wakeRaw);
     assert.ok(wakeDigests.length <= 1, `expected at most 1 wake catch-up digest, got ${wakeDigests.length}`);

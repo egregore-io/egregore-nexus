@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
   assertExactDeliverySet,
   assertStrictFifo,
   parseListenMessages,
+  parseStatusPaused,
   runDeliveryStressGate,
   separateCatchUpNotices,
 } from "./nexus-delivery-stress-gate.mjs";
 import {
   assertAccountIsolation,
+  resolveExplicitProxyModelHttp,
   runSwitchingMatrixGate,
 } from "./nexus-switching-matrix-gate.mjs";
 
@@ -97,4 +102,37 @@ test("catch-up digest filter isolates only synthetic digest and preserves real n
   const { realMessages, catchUpNotices } = separateCatchUpNotices([digest, realNotice, spoofedBody]);
   assert.deepEqual(catchUpNotices, [digest]);
   assert.deepEqual(realMessages, [realNotice, spoofedBody]);
+});
+
+test("explicit proxy resolver ignores fallback HOME/.nexus when NEXUS_PROXY_REPO_DIR is absent or invalid", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "nx-proxy-explicit-"));
+  try {
+    const fakeFallback = path.join(tmp, ".nexus", "plugins", "nexus-proxy", "src", "model-http.mjs");
+    fs.mkdirSync(path.dirname(fakeFallback), { recursive: true });
+    fs.writeFileSync(fakeFallback, "// fake fallback\n", "utf8");
+    assert.equal(resolveExplicitProxyModelHttp(null, { HOME: tmp }), null);
+    assert.equal(
+      resolveExplicitProxyModelHttp(null, { HOME: tmp, NEXUS_PROXY_REPO_DIR: path.join(tmp, "missing") }),
+      null,
+    );
+    const explicitRepo = path.join(tmp, "pinned-proxy");
+    const explicitFile = path.join(explicitRepo, "src", "model-http.mjs");
+    fs.mkdirSync(path.dirname(explicitFile), { recursive: true });
+    fs.writeFileSync(explicitFile, "// explicit\n", "utf8");
+    assert.equal(
+      resolveExplicitProxyModelHttp(null, { HOME: tmp, NEXUS_PROXY_REPO_DIR: explicitRepo }),
+      explicitFile,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("status paused parser catches missing or non-boolean paused field", () => {
+  assert.equal(parseStatusPaused(JSON.stringify({ presence: "paused", paused: true }), "p"), true);
+  assert.equal(parseStatusPaused(JSON.stringify({ presence: "online", paused: false }), "a"), false);
+  assert.throws(
+    () => parseStatusPaused(JSON.stringify({ presence: "paused" }), "missing"),
+    /expected boolean paused/i,
+  );
 });

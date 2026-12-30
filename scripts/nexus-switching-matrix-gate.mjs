@@ -4,18 +4,17 @@
  *
  * Exercises switching invariants on a real isolated `nexus` daemon + real `nexus-proxy`
  * `createModelServer` routed strictly to a 127.0.0.1 fake model upstream:
- *   1. Identity & session continuity across transport/harness switches (claude -> codex -> agy)
- *      with single-active-runtime invariant and doctor parity.
- *   2. Approval mode & auto-reply live updates (`nexus agents update --mode/--auto-reply`)
- *      with verified persistence in `nexus agents show`.
- *   3. Mid-session model & effort switch routed through real `nexus-proxy` to loopback fake
- *      upstream, verifying observed model IDs & `paidEgressCalls === 0`.
- *   4. Account switch (`personal <-> work`) + concurrent multi-account agents through real
- *      `nexus-proxy`, verifying per-request `accountRef` attribution and zero cross-account bleed.
- *   5. Per-agent MCP allow/deny policy (explicit deny cannot be overridden by role/skill config)
- *      and workspace/skill config continuity.
- *   6. Bounded daemon RSS & CPU (no runaway polling/memory regression across the full matrix).
- *   7. Host isolation proof via `scripts/nexus-v015-host-isolation-snapshot` BEFORE/AFTER compare.
+ *   1. Durable agent identity stability across approval mode & auto-reply updates
+ *      (`nexus agents update --mode/--auto-reply`) with persisted `defaultMode` verified in
+ *      `nexus agents show`.
+ *   2. Proxy-layer harness & model switching through real `nexus-proxy` to loopback fake
+ *      upstream (local route table only), asserting observed models and exact loopback request counts.
+ *   3. Proxy-layer account switch (`personal <-> work`) + concurrent distinct multi-account
+ *      requests through real `nexus-proxy`, asserting per-request `accountRef` attribution.
+ *   4. Presence, bus continuity, and doctor cleanliness across updates.
+ *   5. Bounded daemon RSS across the matrix.
+ *   6. Host isolation proof via `scripts/nexus-host-isolation-snapshot` when enabled and present
+ *      (otherwise explicitly reported as `hostIsolation: "skipped"`).
  */
 
 import assert from "node:assert/strict";
@@ -28,7 +27,21 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createFakeModelUpstream } from "./nexus-fake-model-upstream.mjs";
 import { parseListenMessages } from "./nexus-delivery-stress-gate.mjs";
-import { resolveNexusBinary, resolveProxyModelHttp } from "./nexus-zero-credit-soak.mjs";
+import { resolveNexusBinary } from "./nexus-zero-credit-soak.mjs";
+
+/**
+ * Resolve `nexus-proxy/src/model-http.mjs` strictly from an explicit file path or
+ * `NEXUS_PROXY_REPO_DIR`. Never falls back to installed `~/.nexus` or sibling directories.
+ */
+export function resolveExplicitProxyModelHttp(proxyModelHttp = null, env = process.env) {
+  if (proxyModelHttp !== null && proxyModelHttp !== undefined && String(proxyModelHttp).trim() !== "") {
+    return fs.existsSync(proxyModelHttp) ? proxyModelHttp : null;
+  }
+  const repoDir = typeof env?.NEXUS_PROXY_REPO_DIR === "string" ? env.NEXUS_PROXY_REPO_DIR.trim() : "";
+  if (!repoDir) return null;
+  const candidate = path.join(repoDir, "src", "model-http.mjs");
+  return fs.existsSync(candidate) ? candidate : null;
+}
 
 /**
  * Assert exact per-agent account attribution sequences from proxy usage events.
@@ -199,9 +212,7 @@ export async function runSwitchingMatrixGate({
 } = {}) {
   const nexusBin = resolveNexusBinary(binary);
   if (!nexusBin) throw new Error("Could not locate executable nexus binary");
-  const modelHttpPath = proxyModelHttp
-    ? (fs.existsSync(proxyModelHttp) ? proxyModelHttp : null)
-    : resolveProxyModelHttp(null);
+  const modelHttpPath = resolveExplicitProxyModelHttp(proxyModelHttp, process.env);
   if (!modelHttpPath) {
     throw new Error(
       "switching-matrix requires an explicit real nexus-proxy src/model-http.mjs (fail-closed; pass NEXUS_PROXY_REPO_DIR or proxyModelHttp)",
