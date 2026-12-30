@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,11 +57,12 @@ pub struct AgentHookEvent<T = Value> {
 }
 
 #[derive(Clone)]
-pub(crate) struct GatewayAgentHook {
+pub struct GatewayAgentHook {
     lane: Arc<Mutex<Lane>>,
     budget: Arc<Budget>,
     waiting_budget: Arc<Budget>,
     core_events: Arc<Mutex<Option<Arc<crate::daemon::core_events::CoreEventHub>>>>,
+    superseded_by_daemon: Arc<AtomicBool>,
 }
 
 struct Lane {
@@ -80,6 +82,7 @@ impl Default for GatewayAgentHook {
             budget: Arc::new(Budget::new(MAX_OBSERVATIONS)),
             waiting_budget: Arc::new(Budget::new(MAX_WAITING_OBSERVATIONS)),
             core_events: Arc::new(Mutex::new(None)),
+            superseded_by_daemon: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -186,6 +189,23 @@ impl GatewayAgentHook {
         }
     }
 
+    /// Mark legacy Gateway agent-hook intake as superseded by the daemon-owned PACT recorder.
+    /// While active, legacy Gateway hook attachments are refused and any existing legacy owner
+    /// is disconnected so two writers never overlap.
+    pub fn set_superseded_by_daemon(&self, active: bool) {
+        self.superseded_by_daemon.store(active, Ordering::Release);
+        if active {
+            if let Ok(mut lane) = self.lane.lock() {
+                lane.owner = None;
+                lane.waiting.clear();
+            }
+        }
+    }
+
+    pub fn is_superseded_by_daemon(&self) -> bool {
+        self.superseded_by_daemon.load(Ordering::Acquire)
+    }
+
     /// A tool observer alone cannot acknowledge recording.
     pub(crate) fn has_recorder(&self) -> bool {
         self.lane
@@ -198,11 +218,22 @@ impl GatewayAgentHook {
             .unwrap_or(false)
     }
 
-    /// Refuse a second observer; never displace the existing authenticated socket.
+    /// Return true while an authenticated Gateway agent-hook observer socket is actively attached.
+    pub fn has_owner(&self) -> bool {
+        self.lane
+            .lock()
+            .map(|lane| lane.owner.as_ref().is_some_and(|o| !o.sender.is_closed()))
+            .unwrap_or(false)
+    }
+
+    /// Refuse a second observer or any legacy Gateway observer once daemon recording owns the root.
     pub(crate) fn connect(
         &self,
         observer_only: bool,
     ) -> Option<(AgentHookOwner, mpsc::Receiver<AgentHookFrame>)> {
+        if self.superseded_by_daemon.load(Ordering::Acquire) {
+            return None;
+        }
         let mut lane = self.lane.lock().expect("agent hook owner poisoned");
         if lane.owner.is_some() {
             return None;
@@ -237,6 +268,9 @@ impl GatewayAgentHook {
         data: &Value,
         plain: bool,
     ) {
+        if self.superseded_by_daemon.load(Ordering::Acquire) {
+            return;
+        }
         let incoming_turn_id = extract_str(data, &["turnId", "turn_id"]);
         let incoming_helper_id = extract_str(data, &["helperId", "helper_id"]);
         let incoming_agent_id = extract_str(data, &["agentId", "agent_id"]);
@@ -337,20 +371,10 @@ fn send(sender: &mpsc::Sender<AgentHookFrame>, frame: AgentHookFrame) -> Result<
     })
 }
 
-async fn encode(
-    budget: &Budget,
+pub(crate) async fn resolve_verified_agent_binding(
     store: &Store,
     session_id: &SessionId,
-    kind: AgentUpdateKind,
-    data: &Value,
-) -> Result<AgentHookFrame, &'static str> {
-    // Never wait for transport capacity. This global lease also covers Store validation and
-    // old-owner work still in progress after a successor connects.
-    let observation = budget
-        .observations
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| "observation_budget_exhausted")?;
+) -> Result<AgentHookBinding, &'static str> {
     let session = Sessions::new(store)
         .find_by_session_id(session_id)
         .await
@@ -376,17 +400,35 @@ async fn encode(
     {
         return Err("invalid_binding");
     }
-    let frame_agent_id = Some(agent_id.clone());
+    Ok(AgentHookBinding {
+        agent_id,
+        runtime_id: runtime.runtime_id,
+        session_id: session_id.0.clone(),
+    })
+}
+
+async fn encode(
+    budget: &Budget,
+    store: &Store,
+    session_id: &SessionId,
+    kind: AgentUpdateKind,
+    data: &Value,
+) -> Result<AgentHookFrame, &'static str> {
+    // Never wait for transport capacity. This global lease also covers Store validation and
+    // old-owner work still in progress after a successor connects.
+    let observation = budget
+        .observations
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "observation_budget_exhausted")?;
+    let binding = resolve_verified_agent_binding(store, session_id).await?;
+    let frame_agent_id = Some(binding.agent_id.clone());
     let frame_helper_id = extract_str(data, &["helperId", "helper_id"]);
     let frame_turn_id = extract_str(data, &["turnId", "turn_id"]);
     let event = AgentHookEvent {
         protocol: PROTOCOL.into(),
         invocation_id: Uuid::new_v4().to_string(),
-        binding: AgentHookBinding {
-            agent_id,
-            runtime_id: runtime.runtime_id,
-            session_id: session_id.0.clone(),
-        },
+        binding,
         document: AgentHookDocument { kind, data },
     };
     #[derive(Serialize)]
@@ -445,5 +487,29 @@ impl Write for BoundedFrameCount {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superseded_by_daemon_disconnects_legacy_owner_and_refuses_new_attach() {
+        let hook = GatewayAgentHook::default();
+        let (_owner, mut rx) = hook.connect(false).expect("initial legacy attach succeeds");
+        assert!(hook.has_owner());
+
+        hook.set_superseded_by_daemon(true);
+        assert!(hook.is_superseded_by_daemon());
+        assert!(!hook.has_owner());
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+            "existing legacy receiver must disconnect when daemon takes ownership"
+        );
+        assert!(
+            hook.connect(false).is_none(),
+            "subsequent legacy Gateway attach must be refused while superseded"
+        );
     }
 }

@@ -484,6 +484,23 @@ async fn duplicate_owner_is_rejected_without_displacing_the_live_owner() {
 }
 
 #[tokio::test]
+async fn daemon_owned_recorder_refuses_legacy_gateway_agent_hook_with_distinct_code() {
+    let fixture = Fixture::new().await;
+    fixture.publisher.set_agent_hook_superseded_by_daemon(true);
+
+    let mut legacy = fixture
+        .connect(output_hook(), "private-token", vec![], 16 * 1024)
+        .await;
+    let denied = legacy.frame().await;
+    assert_eq!(denied["t"], "error");
+    assert_eq!(denied["code"], "agent_hook_owned_by_daemon");
+
+    // Ordinary stream emission continues normally even though legacy Gateway hook is refused.
+    fixture.emit(json!({"text": "daemon owns recording"})).await;
+    assert_eq!(fixture.row_count().await, 1);
+}
+
+#[tokio::test]
 async fn missing_and_mismatched_runtime_ownership_refuse_hooks_but_keep_ordinary_rows() {
     for mutation in [
         "DELETE FROM agent_runtimes",

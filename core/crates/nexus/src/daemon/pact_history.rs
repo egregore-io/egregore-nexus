@@ -375,7 +375,7 @@ pub(crate) fn decode_pact_block_id(block_id: &str) -> Option<PactBlockPointer> {
     Some(ptr)
 }
 
-fn check_executable_binary(path: &Path) -> bool {
+pub(crate) fn check_executable_binary(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
@@ -427,7 +427,7 @@ pub(super) fn configured_root(home: &Path) -> Result<Option<PathBuf>, RpcError> 
     Ok(Some(path))
 }
 
-fn resolve_gateway_origin(hooks_root: &Path) -> String {
+pub(crate) fn resolve_gateway_origin(hooks_root: &Path) -> String {
     if let Ok(raw) = std::env::var("NEXUS_RECORDING_GATEWAY_URL") {
         let trimmed = raw.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
@@ -457,7 +457,7 @@ fn resolve_gateway_origin(hooks_root: &Path) -> String {
     DEFAULT_GATEWAY_ORIGIN.to_string()
 }
 
-fn discover_plugin_recorder_binary(
+pub(crate) fn discover_plugin_recorder_binary(
     nexus_home: &Path,
     registry: &crate::cli::plugin_registry::PluginRegistryFile,
 ) -> Option<PathBuf> {

@@ -345,6 +345,50 @@ async fn run_daemon(
             config.gateway_projection,
             boot_epoch.clone(),
         );
+    let pact_recorder_feeder = if nexus::daemon::pact_recorder::daemon_recorder_cutover_enabled() {
+        match nexus::daemon::pact_recorder::resolve_pact_writer_config(&lifecycle_paths.home) {
+            Ok(Some(writer_cfg)) => {
+                match nexus::daemon::pact_recorder::PactRecorderFeeder::start_or_reacquire(
+                    writer_cfg,
+                )
+                .await
+                {
+                    Ok(feeder) => {
+                        tracing::info!(
+                            root = %feeder.config().root.display(),
+                            acquired = feeder.is_healthy(),
+                            "daemon-owned PACT recorder feeder attached"
+                        );
+                        // Marks agent_hook superseded by daemon so any outgoing/incoming Gateway
+                        // yields and releases `.gateway-owner.fence` for bounded reacquisition.
+                        gateway_stream.attach_daemon_pact_recorder(feeder.clone());
+                        Some(feeder)
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            "daemon-owned PACT recorder startup failed; leaving legacy agent_hook unsuperseded"
+                        );
+                        None
+                    }
+                }
+            }
+            Ok(None) => {
+                // Recording explicitly disabled or unconfigured; block legacy Gateway writer attach.
+                gateway_stream.set_agent_hook_superseded_by_daemon(true);
+                None
+            }
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "daemon-owned PACT recorder configuration invalid; leaving legacy agent_hook unsuperseded"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let projection_state_resync = gateway_stream.state_resync_notifier();
     let gateway_stream_socket = nexus::daemon::gateway_stream_socket::spawn_gateway_stream_socket(
         store.clone(),
@@ -714,6 +758,9 @@ async fn run_daemon(
         .saturating_sub(Duration::from_millis(400))
         .min(Duration::from_millis(350));
     let model_result = state.drain_model_reporting_for_shutdown(model_budget).await;
+    if let Some(feeder) = pact_recorder_feeder {
+        feeder.shutdown().await;
+    }
     finalize_shutdown(
         model_result,
         nexus::daemon::lifecycle::reap_claimed_command_intents(&store),
