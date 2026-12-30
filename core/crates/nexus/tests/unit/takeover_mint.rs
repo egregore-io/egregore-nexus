@@ -206,3 +206,73 @@ async fn takeover_and_revive_session_mints_takeover_reason() {
         "takeover fallback must fail closed when enforce_session_mint is enabled"
     );
 }
+
+#[tokio::test]
+async fn prepare_revive_mcp_hub_emits_unreachable_warning_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let mut state = AppState::wire(store.clone(), &nexus_common::Config::default());
+    state.nexus_home = tmp.path().to_string_lossy().into_owned();
+    state
+        .wait_for_runtime_identity_ready()
+        .await
+        .expect("runtime identity ready");
+
+    let sid = SessionId("s_hub_warn_once".into());
+    let aid = "a_hub_warn_once";
+    nexus_store::repos::Agents::new(&store)
+        .create(nexus_store::repos::NewAgent {
+            agent_id: aid.into(),
+            project: "default".into(),
+            name: Some("hub-warn-once".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    let sessions = Sessions::new(&store);
+    sessions
+        .create(nexus_store::repos::NewSession {
+            session_id: sid.clone(),
+            name: Some("hub-warn-once".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: Some("ck_hub_warn_once".into()),
+            cwd: Some(tmp.path().to_string_lossy().into_owned()),
+            project: "default".into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+    sessions.set_agent_id(&sid, aid).await.unwrap();
+    let row = sessions.find_by_session_id(&sid).await.unwrap().expect("session row");
+
+    let mut rx = state.ws.subscribe();
+    let mut plan = RevivePlan::HeadedPty(
+        PlanMeta::new(
+            row,
+            HarnessId::new("claude").expect("claude is a valid HarnessId"),
+            tmp.path().to_string_lossy().into_owned(),
+            None,
+        ),
+        Vec::new(),
+        None,
+    );
+
+    assert!(state.prepare_revive_mcp_hub(&mut plan).await.unwrap().is_none());
+    assert!(state.prepare_revive_mcp_hub(&mut plan).await.unwrap().is_none());
+
+    let mut warnings = 0usize;
+    while let Ok(notif) = rx.try_recv() {
+        if format!("{notif:?}").contains("mcp_tools_unavailable") {
+            warnings += 1;
+        }
+    }
+    assert_eq!(warnings, 1, "expected exactly one mcp_tools_unavailable warning per revive");
+}
