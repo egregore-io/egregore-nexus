@@ -1,3 +1,15 @@
 [advisories]
 yanked = "warn"
-ignore = []
+ignore = [
+  # Pinned by zbus 4.4 (linux_tray.rs) and keyring 3 (secret-service); requires major zbus/keyring upgrade.
+  { id = "RUSTSEC-2026-0724", reason = "Local session D-Bus only via zbus 4.4 / keyring 3; major upgrade tracked separately." },
+  { id = "RUSTSEC-2026-0740", reason = "Local session D-Bus only via zbus 4.4 / keyring 3; major upgrade tracked separately." },
+  { id = "RUSTSEC-2026-0741", reason = "Local session D-Bus only via zbus 4.4 / keyring 3; major upgrade tracked separately." },
+  # Unmaintained status notices (no vulnerability advisory).
+  { id = "RUSTSEC-2026-0543", reason = "Unmaintained notice only; no vulnerability advisory." },
+  { id = "RUSTSEC-2026-0555", reason = "Unmaintained notice only; no vulnerability advisory." },
+  { id = "RUSTSEC-2024-0449", reason = "Unmaintained notice only via serde_yaml; no vulnerability advisory." },
+  { id = "RUSTSEC-2026-0370", reason = "Unmaintained notice only via zbus 4.4 / keyring 3." },
+  { id = "RUSTSEC-2026-0371", reason = "Unmaintained notice only via zbus 4.4 / keyring 3." },
+  { id = "RUSTSEC-2026-0372", reason = "Unmaintained notice only via zbus 4.4 / keyring 3." },
+]
