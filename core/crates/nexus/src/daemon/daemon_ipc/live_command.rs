@@ -869,8 +869,49 @@ pub(super) async fn handle_live_command(
     response
 }
 
-/// `live.command.status`: signed lookup of an in-flight or completed `callId` recorded during the
-/// current daemon boot (returns `found: false` if unknown or from a prior boot).
+/// The worker settles guarded renames in the durable command journal. A live event
+/// can be lost, so read that receipt without issuing another mutation.
+async fn guarded_rename_status(state: &AppState, call_id: &str) -> Result<Option<Value>, &'static str> {
+    let _guard = state.store.lock_identity_write().await;
+    let Some(row) = nexus_store::repos::CommandIntents::new(&state.store)
+        .get(&format!("object:{call_id}"))
+        .await
+        .map_err(|_| "cannot read command receipt")?
+    else {
+        return Ok(None);
+    };
+    if row.kind != nexus_store::command_kinds::thread::RENAME
+        || !crate::daemon::command_worker::is_local_operator(&row)
+    {
+        return Ok(None);
+    }
+    let Some(boot) = row.caller_validated_boot_epoch else { return Ok(None) };
+    let params: Value = serde_json::from_str(&row.request_json).map_err(|_| "invalid rename receipt")?;
+    let Some(target) = params["expectedThreadId"].as_str().filter(|id| !id.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let mut outcome = json!({"callId":call_id, "target":target, "generation":boot});
+    let status = match row.status.as_str() {
+        "pending" | "claimed" => "running",
+        "done" => {
+            outcome["result"] = Value::Null;
+            "done"
+        }
+        "error" => {
+            let error: Value = serde_json::from_str(row.error_json.as_deref().unwrap_or_default())
+                .map_err(|_| "invalid rename refusal")?;
+            outcome["message"] = error["message"].clone();
+            outcome["error"] = error;
+            "refused"
+        }
+        _ => return Err("unknown rename status"),
+    };
+    outcome["ok"] = json!(status != "refused");
+    outcome["status"] = json!(status);
+    Ok(Some(outcome))
+}
+
+/// Signed lookup of a live or durable command, including receipts from prior boots.
 pub(super) async fn handle_live_command_status(
     state: &AppState,
     request_id: String,
@@ -964,15 +1005,13 @@ pub(super) async fn handle_live_command_status(
         );
     }
 
-    DaemonIpcResponse::success(
-        request_id,
-        json!({
-            "ok": true,
-            "callId": call_id,
-            "found": false,
-            "outcome": Value::Null,
-        }),
-    )
+    match guarded_rename_status(state, &call_id).await {
+        Ok(outcome) => DaemonIpcResponse::success(
+            request_id,
+            json!({"ok":true, "callId":call_id, "found":outcome.is_some(), "outcome":outcome}),
+        ),
+        Err(reason) => failure(request_id, codes::INTERNAL_ERROR, reason),
+    }
 }
 
 /// `questions.pending`: operator-only snapshot of open permission and elicitation requests

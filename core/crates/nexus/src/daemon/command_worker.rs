@@ -3131,7 +3131,7 @@ async fn resolve_device_authority_command_caller(
     Ok((verified.caller, Some(Kind::Human)))
 }
 
-fn is_local_operator(row: &CommandIntentRow) -> bool {
+pub(super) fn is_local_operator(row: &CommandIntentRow) -> bool {
     row.caller_device_authority_json.is_none()
         && row.caller_session_id.as_deref() == Some(LOCAL_OPERATOR_SESSION_ID)
         && matches!(

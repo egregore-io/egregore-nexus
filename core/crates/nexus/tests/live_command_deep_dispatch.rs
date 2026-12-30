@@ -1395,6 +1395,37 @@ async fn guarded_rename_survives_restart_before_worker_and_refuses_reused_name()
     use nexus_contracts::ids::ThreadId;
     use nexus_store::repos::CommandIntents;
 
+    async fn status(endpoint: &daemon_ipc::DaemonIpcEndpoint, call: &str) -> Value {
+        let key = generate_signing_key();
+        let register = send_ipc_query(
+            &endpoint.path, &endpoint.token, Some(local_operator_caller()),
+            "local.operator.proof.register",
+            json!({"pubkey": B64_STD.encode(key.verifying_key().to_bytes())}),
+        ).await;
+        let mut proof = SignedOperatorProof {
+            daemon_boot_id: endpoint.daemon_boot_id.clone(),
+            action: "live.command.status".into(),
+            target_digest: canonical_target_digest(&json!({"callId":call})),
+            nonce: uuid::Uuid::new_v4().to_string(),
+            issued_at_ms: now(),
+            attestation: serde_json::from_value(register.result.unwrap()["attestation"].clone()).unwrap(),
+            sig: String::new(),
+        };
+        proof.sig = B64_STD.encode(key.sign(&proof.signing_bytes()).to_bytes());
+        let response = send_ipc_query(
+            &endpoint.path, &endpoint.token, Some(local_operator_caller()),
+            "live.command.status", json!({"callId":call, "operatorProof":proof}),
+        ).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["found"], true, "{result}");
+        let outcome = &result["outcome"];
+        assert_eq!(outcome["callId"], call);
+        assert_eq!(outcome["target"], "original");
+        assert_eq!(outcome["generation"], "first");
+        outcome.clone()
+    }
+
     async fn frame(socket: &mut UnixStream) -> Value {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut buf = vec![0; socket.read_u32().await.unwrap() as usize];
@@ -1469,6 +1500,7 @@ async fn guarded_rename_survives_restart_before_worker_and_refuses_reused_name()
             threads.create(&replacement, "before", "default", "operator").await.unwrap();
         }
         let row = CommandIntents::new(&store).get(&format!("object:{call}")).await.unwrap().unwrap();
+        assert_eq!(status(ipc.endpoint(), call).await["status"], "running");
         assert_eq!(row.status, "pending");
         assert!(command_worker::process_next(&state).await.unwrap());
         if event == "command.done" {
@@ -1491,6 +1523,27 @@ async fn guarded_rename_survives_restart_before_worker_and_refuses_reused_name()
     assert_eq!(routes.find_by_name("before").await.unwrap().unwrap().thread_id, replacement);
     assert!(routes.find_by_name("wrong").await.unwrap().is_none());
     drop(socket);
+    ipc.shutdown().await;
+    drop(state);
+    drop(store);
+
+    // A fresh client missed both terminal events. Resolve only by the original
+    // call IDs after restarting, without submitting a second write.
+    let store = Arc::new(nexus_store::daemon_store::DaemonStore::open(&db).await.unwrap().compatibility_store());
+    let state = AppState::wire(store.clone(), &config)
+        .with_nexus_home(home.path().to_string_lossy().into_owned());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), "third".into(), home.path()).unwrap();
+    let done = status(ipc.endpoint(), &calls[0]).await;
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["ok"], true);
+    assert_eq!(done.get("result"), Some(&Value::Null));
+    let refused = status(ipc.endpoint(), &calls[1]).await;
+    assert_eq!(refused["status"], "refused");
+    assert_eq!(refused["ok"], false);
+    assert!(refused["message"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(!command_worker::process_next(&state).await.unwrap());
+    assert_eq!(Threads::new(&store).find_any_by_name("before").await.unwrap().unwrap().thread_id, replacement);
     ipc.shutdown().await;
 }
 
