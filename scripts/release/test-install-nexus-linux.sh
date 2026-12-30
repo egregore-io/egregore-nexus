@@ -57,30 +57,50 @@ make_fixture() {
 # Check fixture inputs synchronously before migration, service stop or backup.
 # No traversal of a configured recording directory happens during this check.
 check_recording_inputs() {
-  python3 -I - "$base" "$NEXUS_HOME" "$XDG_CONFIG_HOME" <<'PY'
+  python3 -I - "$base" "$NEXUS_HOME" "$XDG_CONFIG_HOME" "$HOME" <<'PY'
 from pathlib import Path
 import sys, shlex
 try:
     import tomllib
 except ModuleNotFoundError:
     import tomli as tomllib
-base, home, config = map(Path, sys.argv[1:])
+base, home, config, user = map(Path, sys.argv[1:])
 def check(path):
     if not Path(path).resolve().is_relative_to(base.resolve()):
         raise SystemExit(f"Recording path outside disposable fixture: {path}")
+def expand(value):
+    value = value.replace("%%", "\x00").replace("%h", str(user))
+    if "%" in value:
+        raise SystemExit("Unsupported unit specifier in fixture")
+    return value.replace("\x00", "%")
+
+def unquote(value):
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    if "'" in value or '"' in value:
+        raise SystemExit("Unsupported quoting in fixture")
+    return value
+
 def check_unit(line):
     key, _, value = line.strip().partition("=")
-    if key == "EnvironmentFile":
-        for name in shlex.split(value):
-            path = Path(name.lstrip("-"))
-            check(path)
-            if path.is_file():
-                for entry in path.read_text().splitlines():
-                    check_unit("Environment=" + entry)
+    key, value = key.strip(), value.strip()
+    if line.endswith(chr(92)):
+        raise SystemExit("Unsupported unit continuation in fixture")
+    if key == "EnvironmentFile" and value:
+        name = expand(unquote(value.removeprefix("-")).strip())
+        path = Path(name)
+        if not path.is_absolute():
+            raise SystemExit("Expected absolute fixture EnvironmentFile")
+        check(path)
+        if path.is_file():
+            for entry in path.read_text().splitlines():
+                var, _, raw = entry.partition("=")
+                if var.strip() == "NEXUS_RECORDING_ROOT":
+                    check(unquote(raw.strip()).strip())
     elif key == "Environment":
         for assignment in shlex.split(value):
             if assignment.startswith("NEXUS_RECORDING_ROOT="):
-                check(assignment.split("=", 1)[1])
+                check(expand(assignment.split("=", 1)[1]).strip())
 for unit in (config / "systemd/user").glob("nexus-gateway.service*"):
     for path in (unit.glob("*.conf") if unit.is_dir() else [unit]):
         for line in path.read_text().splitlines():
@@ -164,6 +184,15 @@ mkdir -p "$outside/archive"
 printf '[recording]\nroot = "%s/archive"\n' "$outside" > "$guarded/home/nexus.toml"
 if (run_harness outside "$guarded" 'touch "$base/entered"; do_install'); then
   echo "FAIL accepted a recording root in another home"; exit 1
+else
+  [[ "$?" == 97 && ! -e "$guarded/entered" && ! -e "$guarded/systemctl.log" ]]
+fi
+guarded="$(make_fixture guarded_unit)"
+mkdir -p "$guarded/xdg/systemd/user"
+printf '[Service]\nEnvironmentFile = %%h/../../external_home/outside.env\n' > "$guarded/xdg/systemd/user/nexus-gateway.service"
+printf 'NEXUS_RECORDING_ROOT = %s/archive\n' "$outside" > "$outside/outside.env"
+if (run_harness outside_unit "$guarded" 'touch "$base/entered"; do_install'); then
+  echo "FAIL accepted external Gateway EnvironmentFile"; exit 1
 else
   [[ "$?" == 97 && ! -e "$guarded/entered" && ! -e "$guarded/systemctl.log" ]]
 fi
