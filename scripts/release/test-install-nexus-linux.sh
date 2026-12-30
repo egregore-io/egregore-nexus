@@ -822,7 +822,7 @@ trial_setup="$health_setup"'
     local version=new
     if [[ "$3" == 1 ]]; then version=old; fi
     echo "$version" > "$NEXUS_HOME/plugins/pact/version"
-    echo "$version" > "$NEXUS_HOME/plugins/registry.json"
+    echo "{\"version\":\"$version\"}" > "$NEXUS_HOME/plugins/registry.json"
   }
   sync_gateway_plugin_registration() { :; }
 '
@@ -835,7 +835,7 @@ trial_fixture() {
   echo secret > "$grant/control.key"
   ln "$grant/control.key" "$base/original-key"
   echo old > "$base/home/plugins/pact/version"
-  echo old > "$base/home/plugins/registry.json"
+  echo '{"version":"old"}' > "$base/home/plugins/registry.json"
   echo old > "$base/state/rel-old/runtime/value"
   echo new > "$base/stage/value"
   (cd "$base/stage" && sha256sum value >> SHA256SUMS)
@@ -848,7 +848,7 @@ assert_selected() {
      "$(readlink "$base/state/current")" == "$base/state/rel-$value" &&
      "$(cat "$base/state/current/runtime/value")" == "$value" &&
      "$(cat "$base/home/plugins/pact/version")" == "$value" &&
-     "$(cat "$base/home/plugins/registry.json")" == "$value" ]] || {
+     "$(cat "$base/home/plugins/registry.json")" == "{\"version\":\"$value\"}" ]] || {
     cat "$base/output.log"; echo "FAIL mixed selection: $base ($value)"; exit 1
   }
 }
@@ -876,7 +876,7 @@ assert_selected "$b" old
 grep -q RESTARTING "$b/state/rel-new/switch-journal.json"
 rc="$(run_harness interrupted_restart "$b" "$trial_setup"'
   start_and_wait_stack() {
-    echo changed > "$NEXUS_HOME/plugins/registry.json"
+    echo "{\"version\":\"changed\"}" > "$NEXUS_HOME/plugins/registry.json"
     kill -KILL "$BASHPID"
   }
   do_rollback
@@ -904,6 +904,29 @@ rc="$(run_harness alias "$b" "$trial_setup"'
 assert_selected "$b" old
 grep -q "START rel-old" "$b/output.log"
 echo "PASS restore original directory and active grant before restarting prior daemon"
+
+b="$(make_fixture registered)"
+mkdir -p "$b/home/plugins/pact" "$b/stage/plugins/pact"
+echo program > "$b/stage/plugins/pact/worker"
+digest="$(sha256sum "$b/stage/plugins/pact/worker" | cut -d" " -f1)"
+cat > "$b/stage/plugins/pact/nexus-plugin.json" <<EOF
+{"id":"pact","version":"new","binary":"worker","files":{"worker":"$digest"}}
+EOF
+cat > "$b/home/plugins/registry.json" <<EOF
+{"plugins":{"pact":{"id":"pact","state":"enabled","installDir":"$b/home/plugins/pact"}}}
+EOF
+rc="$(run_harness registered "$b" "$health_setup do_install")"
+[[ "$rc" == 0 ]] || { cat "$b/output.log"; exit 1; }
+mv "$b/home/plugins/pact" "$b/held"
+rc="$(run_harness retry "$b" "$health_setup do_install")"
+[[ "$rc" == 0 ]] || { cat "$b/output.log"; exit 1; }
+cmp "$b/held/worker" "$b/home/plugins/pact/worker"
+grep -q "START rel-new" "$b/output.log"
+mv "$b/home/plugins/pact" "$b/recovered"
+echo '{"plugins":{}}' > "$b/home/plugins/registry.json"
+rc="$(run_harness removed "$b" "$health_setup do_install")"
+[[ "$rc" == 0 && ! -e "$b/home/plugins/pact" ]]
+echo "PASS retry restores only a missing registered package"
 
 b="$(trial_fixture terminal)"
 rc="$(run_harness terminal "$b" "$trial_setup do_install")"

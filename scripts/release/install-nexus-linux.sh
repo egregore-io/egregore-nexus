@@ -2564,6 +2564,61 @@ check_selected_generation() {
   fi
 }
 
+# Only fill a missing, still-registered package. Never undo an uninstall or
+# replace an existing folder on retry. Repeat the check after stopping services.
+missing_programs() {
+  plugin_python "$1/installed/plugins" "$NEXUS_HOME_DIR/plugins" "${program_entries[@]}" <<'PY'
+snapshot, live = map(Path, sys.argv[1:3])
+reg = live / "registry.json"
+if reg.is_symlink() or live.is_symlink():
+    raise SystemExit("unexpected plugin link")
+if not reg.exists():
+    sys.exit(0)
+for name, record in json.loads(reg.read_text()).get("plugins", {}).items():
+    if name not in sys.argv[3:-1] or record.get("state") != "enabled":
+        continue
+    dst = live / name
+    if Path(record.get("installDir") or dst) != dst:
+        continue
+    if dst.is_symlink():
+        raise SystemExit(f"unexpected plugin link: {dst}")
+    if dst.is_dir():
+        continue
+    src = snapshot / name
+    if dst.exists() or snapshot.parent.is_symlink() or snapshot.is_symlink() or src.is_symlink():
+        raise SystemExit(f"invalid restore path for {name}")
+    manifest = json.loads((src / "nexus-plugin.json").read_text())
+    registered = record.get("manifest") or {}
+    files = manifest.get("files") or {}
+    if (record.get("id") != name or manifest.get("id") != name or
+            registered.get("id") != name or not files or
+            any(registered.get(k) != manifest.get(k) for k in ("binary", "version", "files")) or
+            manifest.get("binary") not in files):
+        raise SystemExit(f"snapshot does not match live registration for {name}")
+    for rel, digest in files.items():
+        path = src / rel
+        if (not path.resolve().is_relative_to(src.resolve()) or path.is_symlink() or
+                hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+            raise SystemExit(f"snapshot file mismatch for {name}")
+    print(name)
+PY
+}
+
+restore_missing_programs() {
+  local selected="$1" names name tmp live="$NEXUS_HOME_DIR/plugins"
+  names="$(missing_programs "$selected")" || return 1
+  [[ -n "$names" ]] || return 0
+  while IFS= read -r name; do
+    tmp="$(mktemp -d "$live/.restore.XXXXXXXX")" || return 1
+    cp -a "$selected/installed/plugins/$name/." "$tmp/" || return 1
+    sync -f "$tmp" || return 1
+    mv -nT "$tmp" "$live/$name" || return 1
+    [[ ! -d "$tmp" ]] || return 1
+    echo "Restored missing registered package $name from $selected"
+  done <<< "$names"
+  sync -f "$live"
+}
+
 # A crash during any program rename replays the complete prior snapshot
 # before starting services. RESTARTING never overwrites post-start changes.
 recover_interrupted_journal_if_any() {
@@ -2590,7 +2645,7 @@ prev, target = j["prevCurrentTarget"], j["targetDir"]
 expected = {"install": (rollback, release), "rollback": (release, rollback)}
 if expected.get(mode) != (prev, target):
     raise SystemExit("invalid switch targets")
-if j["phase"] not in ("PREPARING", "SWAPPING", "RESTARTING", "COMMITTED", "ROLLED_BACK"):
+if j["phase"] not in ("PREPARING", "SWAPPING", "RESTARTING", "REPAIRING", "COMMITTED", "ROLLED_BACK"):
     raise SystemExit("unknown switch journal phase")
 print(j["phase"], mode, int(j.get("restartHub", False)), j.get("previousDigest", ""))
 PY
@@ -2658,7 +2713,12 @@ PY
   check_selected_generation "$previous" "$digest" || return 1
   # Once the old daemon starts it may legitimately change the registry. Retry
   # its health check without comparing against a pre-start registry checksum.
-  write_switch_journal RESTARTING "$mode" "$previous" "$target" "$digest" || return 1
+  if [[ "$phase" == REPAIRING ]]; then
+    [[ -n "$digest" && "$(generation_digest "$previous")" == "$digest" ]] || return 1
+    restore_missing_programs "$previous" || return 1
+  else
+    write_switch_journal RESTARTING "$mode" "$previous" "$target" "$digest" || return 1
+  fi
   echo "RESTARTING: $previous selected"
   systemctl --user daemon-reload || return 1
   local label="${previous##*/}" start=$SECONDS deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
@@ -2668,6 +2728,13 @@ PY
     return 1
   fi
   check_selected_generation "$previous" "$digest" || return 1
+  if [[ "$phase" == REPAIRING ]]; then
+    local direction=install
+    [[ "$previous" != "$ROLLBACK_DIR" ]] || direction=rollback
+    write_switch_journal COMMITTED "$direction" "$target" "$previous" "$digest" || return 1
+    echo "COMMITTED: repaired healthy $label"
+    return 0
+  fi
   write_switch_journal ROLLED_BACK "$mode" "$previous" "$target" "$digest" || return 1
   log_step interrupted_journal_recovered 0 "$previous"
   echo "ROLLED_BACK: restored healthy $label"
@@ -2721,6 +2788,22 @@ switch_release() {
     echo "ERROR: no complete current runtime" >&2; exit 1
   }
   if [[ "$actual" == "$target" ]]; then
+    local missing active sub pid reverse=rollback
+    missing="$(missing_programs "$target")" || exit 1
+    if [[ -n "$missing" ]]; then
+      [[ "$mode" != rollback ]] || reverse=install
+      IFS=$'\t' read -r active sub pid < <(read_service_state nexus-mcp-hub.service)
+      case "$active" in
+        active|activating|reloading) MCP_HUB_WAS_ACTIVE=1 ;;
+        inactive|failed|deactivating) MCP_HUB_WAS_ACTIVE=0 ;;
+        *) exit 1 ;;
+      esac
+      confirm_warning "restore missing packages in $label"
+      local fingerprint
+      fingerprint="$(generation_digest "$target")" || exit 1
+      write_switch_journal REPAIRING "$reverse" "$target" "$previous" "$fingerprint"
+      recover_interrupted_journal_if_any || exit 1
+    fi
     echo "Already selected $label; refusing in-place replacement"
     report_preserved_plugins "$target"
     return 0
