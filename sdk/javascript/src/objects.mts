@@ -42,12 +42,15 @@ export class Agent extends NexusObject {
   }
   static list(binding: ObjectBinding): Promise<Answer<Data & { agents: AgentSnapshot[] }>> {
     const collection = new Agent(binding, { agentId: binding.daemonBootId, name: '' });
-    return collection.call(Agent.roster, {}, value => {
-      if (!record(value) || value.daemonBootId !== binding.daemonBootId || !Array.isArray(value.agents) ||
-          !value.agents.every(row => record(row) && text(row.agentId) && typeof row.name === 'string' &&
-            (row.sessionId == null || text(row.sessionId)))) throw new TypeError('Invalid roster');
-      return { ...value, agents: value.agents };
-    }, { query: true });
+    return collection.call(Agent.roster, {}, Agent.decodeRoster, { query: true });
+  }
+  static decodeRoster(value: unknown): Data & { agents: AgentSnapshot[] } {
+    // The live stream has its own epoch. The transport independently fences the IPC boot.
+    if (!record(value) || !text(value.daemonBootId) || !record(value.livePosition) ||
+        value.livePosition.bootId !== value.daemonBootId || !Array.isArray(value.agents) ||
+        !value.agents.every(row => record(row) && text(row.agentId) && typeof row.name === 'string' &&
+          (row.sessionId == null || text(row.sessionId)))) throw new TypeError('Invalid roster');
+    return { ...value, agents: value.agents };
   }
   send(message: string, clientMessageId: string = crypto.randomUUID()): Promise<Answer<Data>> {
     return this.call(Agent.prompt, { name: this.name, agentId: this.id, expectedSessionId: this.sessionId,

@@ -523,7 +523,7 @@ test('one-shot daemon returns a final rename and accepts only signed, bound agen
     if (call.method === 'local.operator.session.status') return result({ enforceOperatorLoginProof: enforced });
     if (call.method === 'agents.roster') {
       assert.equal(caller?.sessionId, 'local-operator');
-      return result({ daemonBootId: boot, agents: [agent] });
+      return result({ daemonBootId: 'live', livePosition: { bootId: 'live', liveSeq: 0 }, agents: [agent] });
     }
     if (call.method === 'local.operator.proof.register') return result({ ok: true, daemonBootId: boot,
       attestation: { daemonBootId: boot, pubkey: call.params.pubkey, expiresAtMs: Date.now()+60000, pid: process.pid } });
