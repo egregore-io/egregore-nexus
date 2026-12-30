@@ -1702,9 +1702,13 @@ async fn verify_request_process_identity(
                 if let Some(feeder) = state.ws.gateway_stream_publisher()
                     .and_then(|gateway| gateway.daemon_pact_feeder())
                 {
-                    if feeder.is_healthy() && feeder.supervisor()
-                        .is_some_and(|recorder| recorder.owns_receipt_peer(pid, probe))
-                    {
+                    let owns_peer = match feeder.supervisor() {
+                        Some(recorder) if feeder.is_healthy() => {
+                            recorder.owns_receipt_peer(pid, probe).await
+                        }
+                        _ => false,
+                    };
+                    if owns_peer {
                         verify_operator_provenance_with_probe(provenance, probe)
                             .map_err(|reason| (codes::UNAUTHORIZED, reason.message()))?;
                         let receipt = recorder_receipt(params)

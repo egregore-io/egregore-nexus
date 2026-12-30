@@ -1055,6 +1055,35 @@ impl ReadGrantIssuer {
     }
 }
 
+// Concurrent receipts share this lock while checking the executable. Leave
+// room within the recorder's 500 ms reply timeout for the remaining checks.
+async fn lock_receipt_child(
+    slot: &AsyncMutex<Option<Child>>,
+    pid: u32,
+) -> Option<tokio::sync::MutexGuard<'_, Option<Child>>> {
+    let mut guard = tokio::time::timeout(Duration::from_millis(250), slot.lock()).await.ok()?;
+    let child = guard.as_mut()?;
+    if child.id() != Some(pid) || !matches!(child.try_wait(), Ok(None)) {
+        return None;
+    }
+    Some(guard)
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn concurrent_receipt_waits_for_the_same_live_child() {
+    let child = Command::new("cat").stdin(std::process::Stdio::piped())
+        .kill_on_drop(true).spawn().unwrap();
+    let pid = child.id().unwrap();
+    let slot = AsyncMutex::new(Some(child));
+    let busy = slot.lock().await;
+    let (verified, ()) = tokio::join!(biased; lock_receipt_child(&slot, pid), async { drop(busy) });
+    let mut verified = verified.expect("receipt should wait for previous verification");
+    verified.as_mut().unwrap().kill().await.unwrap();
+    drop(verified);
+    assert!(lock_receipt_child(&slot, pid).await.is_none());
+}
+
 /// Persistent `nexus-pact-recorder hook-runner` child process with strict stdout RPC correlation
 /// and out-of-band `compact.finished` demultiplexing.
 pub struct HookRunnerProcess {
@@ -2013,7 +2042,7 @@ impl PactRecorderSupervisor {
 
     /// The dedicated recorder is not a worker-pool plugin. Bind its receipts to
     /// the live, unreaped hook-runner child, never the fence or a second copy.
-    pub(crate) fn owns_receipt_peer(
+    pub(crate) async fn owns_receipt_peer(
         &self,
         pid: u32,
         probe: &dyn crate::operator_provenance::ProcessProvenanceProbe,
@@ -2021,11 +2050,10 @@ impl PactRecorderSupervisor {
         let Some(runner) = self.runner.lock().ok().and_then(|slot| slot.clone()) else {
             return false;
         };
-        let Ok(mut child) = runner.child.try_lock() else { return false };
-        let Some(child) = child.as_mut() else { return false };
-        if child.id() != Some(pid) || !matches!(child.try_wait(), Ok(None)) {
+        let Some(mut guard) = lock_receipt_child(&runner.child, pid).await else {
             return false;
-        }
+        };
+        let Some(child) = guard.as_mut() else { return false };
         let Some(start) = probe.process_start_ticks(pid).filter(|ticks| *ticks > 0) else {
             return false;
         };
