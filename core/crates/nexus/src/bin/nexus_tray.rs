@@ -2032,6 +2032,18 @@ mod win_ui {
     }
 }
 
+#[cfg(any(test, not(target_os = "windows")))]
+fn forward_ctrl_c_result(result: io::Result<()>, sig_tx: &mpsc::UnboundedSender<SupervisorCmd>) {
+    match result {
+        Ok(()) => {
+            let _ = sig_tx.send(SupervisorCmd::StopAndExit);
+        }
+        Err(err) => {
+            eprintln!("nexus-tray: failed to listen for ctrl-c signal: {err}");
+        }
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn run_non_windows(config: TrayConfig) -> ExitCode {
     match config.mode {
@@ -2075,8 +2087,7 @@ fn run_non_windows(config: TrayConfig) -> ExitCode {
                 ));
                 let sig_tx = cmd_tx.clone();
                 tokio::spawn(async move {
-                    let _ = tokio::signal::ctrl_c().await;
-                    let _ = sig_tx.send(SupervisorCmd::StopAndExit);
+                    forward_ctrl_c_result(tokio::signal::ctrl_c().await, &sig_tx);
                 });
                 run_daemon_supervisor(config, shared, daemon_woke, cmd_rx, ui_notify, ui_exit)
                     .await;
@@ -2412,5 +2423,20 @@ mod tests {
         assert_eq!(calls[0]["call"]["params"]["userInitiated"], json!(true));
 
         server.abort();
+    }
+
+    #[test]
+    fn forward_ctrl_c_result_stops_only_on_ok_signal() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        forward_ctrl_c_result(
+            Err(io::Error::new(io::ErrorKind::Other, "listener failed")),
+            &tx,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "ctrl_c listener error must not send StopAndExit"
+        );
+        forward_ctrl_c_result(Ok(()), &tx);
+        assert!(matches!(rx.try_recv(), Ok(SupervisorCmd::StopAndExit)));
     }
 }
