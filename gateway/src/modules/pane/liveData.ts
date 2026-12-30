@@ -1079,11 +1079,24 @@ export function useApproveEnrollment() {
       confirmationCode,
       role,
       ownerName,
+      scopes,
+      resources,
+      operateTtlMs,
     }: {
       enrollmentId: string;
       confirmationCode: string;
       role?: "device" | "owner";
       ownerName?: string;
+      scopes?: string[];
+      resources?: {
+        agentIds?: string[];
+        threadIds?: string[];
+        projectIds?: string[];
+        operateActions?: string[];
+        denyAgentIds?: string[];
+        denyThreadIds?: string[];
+      };
+      operateTtlMs?: number;
     }) => {
       const res = await gatewayFetch(
         `/api/v1/devices/enrollments/${encodeURIComponent(enrollmentId)}/approve`,
@@ -1094,6 +1107,9 @@ export function useApproveEnrollment() {
             confirmationCode,
             ...(role ? { role } : {}),
             ...(ownerName ? { ownerName } : {}),
+            ...(scopes !== undefined ? { scopes } : {}),
+            ...(resources !== undefined ? { resources } : {}),
+            ...(operateTtlMs !== undefined ? { operateTtlMs } : {}),
           }),
         },
       );

@@ -1,3 +1,4 @@
+// @vitest-environment node
 // TDD for POST /api/login.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -757,7 +758,7 @@ describe("GET /api/login — session check", () => {
           keyEpoch,
           policyRevision: session.policyRevision,
           grantRevision: 1,
-          scopes: ["read"],
+          scopes: [],
           resources: {
             agentIds: [],
             threadIds: [],

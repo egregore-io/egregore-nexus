@@ -22,7 +22,7 @@ import type { DeviceAuthoritySync } from "./coreSync";
 import { DeviceSessionHub } from "./sessionHub";
 import { emptyDeviceResources } from "./crypto";
 
-import { updateRemoteAccessPolicy } from "./store";
+import { approveDeviceEnrollment, updateRemoteAccessPolicy } from "./store";
 
 const tempDirs: string[] = [];
 const openDbs: Client[] = [];
@@ -666,7 +666,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       status: "active",
       keyEpoch: signing.keyEpoch,
       grantRevision: 1,
-      scopes: ["read"],
+      scopes: [],
       resources: emptyDeviceResources(),
       operateExpiresAt: null,
       updatedAt: clock,
@@ -1025,6 +1025,242 @@ describe("Device Web-UI auth & enrollment status routes", () => {
         relayBlind: false,
         ready: false,
       },
+    });
+  });
+
+  it("stores chosen rights atomically during approval and leaves no device behind on invalid rights or batch failure", async () => {
+    const env = await createRoutesTestEnv();
+    await seedSignedUpOwner(env.db);
+    await updateRemoteAccessPolicy(env.db, {
+      enabled: true,
+      carrierMode: "direct",
+      publicUrl: "https://node.remote.egregorelabs.io",
+      now: env.getClock(),
+    });
+
+    const syncedDevices: Array<Record<string, unknown>> = [];
+    const sync: DeviceAuthoritySync = {
+      syncPolicy: async () => undefined,
+      syncDevice: async (input) => {
+        syncedDevices.push(input as unknown as Record<string, unknown>);
+      },
+    };
+    const rawSyncDispatch = makeDispatch({
+      db: async () => env.db,
+      canonicalDb: () => env.db,
+      authMode: "local-operator",
+      now: env.getClock,
+      nodeSigningIdentity: () => env.signing,
+      allowedWebAuthnOrigins: () => ["https://node.remote.egregorelabs.io"],
+      deviceSessionHub: new DeviceSessionHub(),
+      syncDeviceAuthority: sync,
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+      verifyLocalOperatorToken: async (tok) => tok === "nx_op_atomic_test",
+    });
+    const dispatch = (req: Request) => {
+      const url = new URL(req.url);
+      if (url.hostname === "127.0.0.1" && url.pathname.startsWith("/api/v1/devices")) {
+        const headers = new Headers(req.headers);
+        headers.set("x-nexus-operator-token", "nx_op_atomic_test");
+        return rawSyncDispatch(new Request(req, { headers }));
+      }
+      return rawSyncDispatch(req);
+    };
+
+    const issueAndClaim = async (label: string) => {
+      const issueRes = await dispatch(
+        new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({}),
+        }),
+      );
+      expect(issueRes.status).toBe(201);
+      const issued = (await issueRes.json()) as {
+        enrollmentId: string;
+        pairingCode: string;
+        confirmationCode: string;
+      };
+      const key = generateEd25519Key();
+      const claimRes = await dispatch(
+        new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/enroll/claim", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            pairingCode: issued.pairingCode,
+            label,
+            deviceKind: "desktop",
+            authKind: "ed25519",
+            publicKeySpkiB64: key.spkiB64,
+            proofSignatureB64: key.sign(
+              canonicalEnrollmentProofPayload({
+                nodeId: env.signing.nodeId,
+                enrollmentCode: issued.pairingCode,
+                publicKeyFingerprint: key.fingerprint,
+              }),
+            ),
+          }),
+        }),
+      );
+      expect(claimRes.status).toBe(202);
+      return issued;
+    };
+
+    const countDevicesAndGrants = async () => {
+      const devices = await env.db.execute(
+        "SELECT COUNT(*) AS cnt FROM gateway_owner_devices WHERE COALESCE(role, 'device') = 'device'",
+      );
+      const grants = await env.db.execute("SELECT COUNT(*) AS cnt FROM gateway_device_grants");
+      return {
+        devices: Number(devices.rows[0]?.cnt ?? 0),
+        grants: Number(grants.rows[0]?.cnt ?? 0),
+      };
+    };
+
+    // 1. Invalid rights (bad scope, bad operate action, out-of-range operate TTL, or custom grants on owner)
+    //    must fail 400 and leave zero device/grant rows behind with enrollment still claimed.
+    const claimed = await issueAndClaim("Atomic Rights Desktop");
+    for (const badBody of [
+      { confirmationCode: claimed.confirmationCode, scopes: ["read", "admin:*"] },
+      {
+        confirmationCode: claimed.confirmationCode,
+        scopes: ["read", "operate"],
+        resources: { agentIds: ["a_triage"], operateActions: ["restart"] },
+      },
+      {
+        confirmationCode: claimed.confirmationCode,
+        scopes: ["read", "operate"],
+        operateTtlMs: 25 * 60 * 60 * 1000,
+      },
+      {
+        confirmationCode: claimed.confirmationCode,
+        scopes: ["read"],
+        operateTtlMs: 0,
+      },
+      {
+        confirmationCode: claimed.confirmationCode,
+        role: "owner",
+        scopes: ["read"],
+      },
+      {
+        confirmationCode: claimed.confirmationCode,
+        scopes: ["read"],
+        resources: { projectIds: ["   "] },
+      },
+      {
+        confirmationCode: claimed.confirmationCode,
+        scopes: ["read"],
+        resources: { agentIds: [""] },
+      },
+    ]) {
+      const badRes = await dispatch(
+        new Request(`http://127.0.0.1/api/v1/devices/enrollments/${claimed.enrollmentId}/approve`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(badBody),
+        }),
+      );
+      expect(badRes.status).toBe(400);
+      expect(await countDevicesAndGrants()).toEqual({ devices: 0, grants: 0 });
+      expect(syncedDevices).toHaveLength(0);
+    }
+
+    // 2. A failing DB batch during atomic approval leaves zero device/grant rows behind and enrollment claimed.
+    const failingBatchDb = new Proxy(env.db, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async () => {
+            throw new Error("simulated_batch_write_failure");
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await expect(
+      approveDeviceEnrollment(failingBatchDb, {
+        enrollmentId: claimed.enrollmentId,
+        confirmationCode: claimed.confirmationCode,
+        keyEpoch: env.signing.keyEpoch,
+        scopes: ["read", "message"],
+        resources: { agentIds: ["a_triage"], threadIds: ["t_design"] },
+        now: env.getClock(),
+        sync,
+      }),
+    ).rejects.toThrow("simulated_batch_write_failure");
+    expect(await countDevicesAndGrants()).toEqual({ devices: 0, grants: 0 });
+    expect(syncedDevices).toHaveLength(0);
+    const enrollmentAfterFail = await env.db.execute({
+      sql: "SELECT status, approved_device_id FROM gateway_device_enrollments WHERE enrollment_id = ?",
+      args: [claimed.enrollmentId],
+    });
+    expect(enrollmentAfterFail.rows[0]).toMatchObject({
+      status: "claimed",
+      approved_device_id: null,
+    });
+
+    // 3. Approving the same enrollment with valid chosen rights stores device + grants + resources + operateExpiresAt
+    //    together in one call and syncs exact chosen rights at grantRevision 1.
+    const okRes = await dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/enrollments/${claimed.enrollmentId}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          confirmationCode: claimed.confirmationCode,
+          scopes: ["read", "message", "operate"],
+          resources: {
+            agentIds: ["a_triage"],
+            threadIds: ["t_design"],
+            operateActions: ["stop"],
+          },
+          operateTtlMs: 60_000,
+        }),
+      }),
+    );
+    expect(okRes.status).toBe(200);
+    const approved = (await okRes.json()) as {
+      grants: string[];
+      device: {
+        deviceId: string;
+        grantRevision: number;
+        scopes: string[];
+        resources: Record<string, string[]>;
+        operateExpiresAt: number | null;
+      };
+    };
+    expect(approved.grants).toEqual(["read", "message", "operate"]);
+    expect(approved.device).toMatchObject({
+      grantRevision: 1,
+      scopes: ["read", "message", "operate"],
+      resources: {
+        agentIds: ["a_triage"],
+        threadIds: ["t_design"],
+        projectIds: [],
+        operateActions: ["stop"],
+        denyAgentIds: [],
+        denyThreadIds: [],
+      },
+      operateExpiresAt: env.getClock() + 60_000,
+    });
+    expect(syncedDevices).toHaveLength(1);
+    expect(syncedDevices[0]).toEqual({
+      deviceId: approved.device.deviceId,
+      label: "Atomic Rights Desktop",
+      status: "active",
+      keyEpoch: env.signing.keyEpoch,
+      grantRevision: 1,
+      scopes: ["read", "message", "operate"],
+      resources: {
+        agentIds: ["a_triage"],
+        threadIds: ["t_design"],
+        projectIds: [],
+        operateActions: ["stop"],
+        denyAgentIds: [],
+        denyThreadIds: [],
+      },
+      operateExpiresAt: env.getClock() + 60_000,
+      updatedAt: env.getClock(),
     });
   });
 });

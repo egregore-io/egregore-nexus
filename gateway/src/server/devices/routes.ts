@@ -87,28 +87,33 @@ const createEnrollmentSchema = z
   })
   .strict();
 
+const nonBlankIdSchema = z.string().trim().min(1);
+
+const deviceResourcesSchema = z
+  .object({
+    agentIds: z.array(nonBlankIdSchema).optional(),
+    threadIds: z.array(nonBlankIdSchema).optional(),
+    projectIds: z.array(nonBlankIdSchema).optional(),
+    operateActions: z.array(z.enum(ALLOWED_DEVICE_OPERATE_ACTIONS)).optional(),
+    denyAgentIds: z.array(nonBlankIdSchema).optional(),
+    denyThreadIds: z.array(nonBlankIdSchema).optional(),
+  })
+  .strict();
+
 const approveEnrollmentSchema = z
   .object({
     confirmationCode: z.string().min(1),
     role: z.enum(["device", "owner"]).optional(),
     ownerName: z.string().max(80).optional(),
+    scopes: z.array(z.string()).optional(),
+    resources: deviceResourcesSchema.optional(),
+    operateTtlMs: z.number().finite().optional(),
   })
   .strict();
 
 const refuseEnrollmentSchema = z
   .object({
     reason: z.string().max(240).optional(),
-  })
-  .strict();
-
-const deviceResourcesSchema = z
-  .object({
-    agentIds: z.array(z.string()).optional(),
-    threadIds: z.array(z.string()).optional(),
-    projectIds: z.array(z.string()).optional(),
-    operateActions: z.array(z.enum(ALLOWED_DEVICE_OPERATE_ACTIONS)).optional(),
-    denyAgentIds: z.array(z.string()).optional(),
-    denyThreadIds: z.array(z.string()).optional(),
   })
   .strict();
 
@@ -784,6 +789,9 @@ async function dispatchLocalDeviceAdmin(
         role: body.role,
         ownerAgentId: body.role === "owner" ? ((await resolveLocalOwnerAgentId(db)) ?? undefined) : undefined,
         ownerName: body.ownerName,
+        scopes: body.scopes,
+        resources: body.resources,
+        operateTtlMs: body.operateTtlMs,
         actorId,
         now,
         sync: deps.syncDeviceAuthority,

@@ -182,7 +182,10 @@ async function setupNode() {
     },
   };
 
-  const pairAndVerify = async (label = "Owner Desktop") => {
+  const pairAndVerify = async (
+    label = "Owner Desktop",
+    approveRights?: Record<string, unknown>,
+  ) => {
     const key = generateEd25519Key();
     const issueRes = await dispatch(
       new Request("http://127.0.0.1/api/v1/devices/enrollments", {
@@ -221,9 +224,13 @@ async function setupNode() {
       new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ confirmationCode: issued.confirmationCode }),
+        body: JSON.stringify({
+          confirmationCode: issued.confirmationCode,
+          ...(approveRights ?? {}),
+        }),
       }),
     );
+    expect(approveRes.status).toBe(200);
     const { device } = (await approveRes.json()) as { device: { deviceId: string } };
     const chRes = await dispatch(
       new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/challenge", {
@@ -343,7 +350,42 @@ describe("remote_access default-off toggle and device capability/stream enforcem
 
     const { deviceId, sessionId, token } = await env.pairAndVerify();
 
-    // 1. Default scope is ["read"] ONLY with empty resources (deny-by-default).
+    // 1. Without explicit rights on approval, default set is the smallest set ([] + empty resources),
+    //    so zero read/message/operate requests pass before rights are granted.
+    for (const deniedReq of [
+      new Request("https://node.remote.egregorelabs.io/api/v1/whoami", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      new Request("https://node.remote.egregorelabs.io/api/v1/members", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      new Request("https://node.remote.egregorelabs.io/api/v1/agents/a_triage", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      new Request("https://node.remote.egregorelabs.io/api/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ to: { verb: "dm", name: "triage" }, body: "denied before grants" }),
+      }),
+      new Request("https://node.remote.egregorelabs.io/api/v1/lens/store/read", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ table: "threads" }),
+      }),
+    ]) {
+      const deniedRes = await env.dispatch(deniedReq);
+      expect(deniedRes.status).toBe(403);
+    }
+
+    // Grant read with empty resources (deny-by-default).
+    await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scopes: ["read"] }),
+      }),
+    );
+
     const whoamiRes = await env.dispatch(
       new Request("https://node.remote.egregorelabs.io/api/v1/whoami", {
         headers: { authorization: `Bearer ${token}` },
@@ -354,7 +396,7 @@ describe("remote_access default-off toggle and device capability/stream enforcem
       devicePrincipal: {
         deviceId,
         sessionId,
-        grantRevision: 1,
+        grantRevision: 2,
         scopes: ["read"],
         resources: {
           agentIds: [],
@@ -767,8 +809,8 @@ describe("remote_access default-off toggle and device capability/stream enforcem
         body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
       }),
     );
-    const firstDevice = await env.pairAndVerify("Device 1");
-    const secondDevice = await env.pairAndVerify("Device 2");
+    const firstDevice = await env.pairAndVerify("Device 1", { scopes: ["read"] });
+    const secondDevice = await env.pairAndVerify("Device 2", { scopes: ["read"] });
 
     // Open live remote-device WS for D1 and D2, plus a live SSE stream for D1.
     const ws1 = new WebSocket(`ws://127.0.0.1:${deskPort}/api/agui/ws`, {
@@ -1980,5 +2022,144 @@ describe("remote_access default-off toggle and device capability/stream enforcem
     expect(onAgain.status).toBe(200);
     expect(syncedPolicies.some((p) => p.enabled === false)).toBe(true);
     expect(syncedDevices.some((d) => d.deviceId === d1.deviceId && d.status === "revoked")).toBe(true);
+  });
+
+  it("enforces exact chosen rights from single-call approval and refuses every request between bare approval and grants", async () => {
+    const env = await setupNode();
+    await env.dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
+      }),
+    );
+
+    // 1. Single-call atomic approval with chosen rights: only chosen scopes and resources work from request #1.
+    const atomicDev = await env.pairAndVerify("Chosen Rights Device", {
+      scopes: ["read", "message"],
+      resources: {
+        agentIds: ["a_triage"],
+        threadIds: ["t_design"],
+      },
+    });
+
+    const allowedRead = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/agents/a_triage", {
+        headers: { authorization: `Bearer ${atomicDev.token}` },
+      }),
+    );
+    expect(allowedRead.status).toBe(200);
+
+    const unchosenRead = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/agents/a_other", {
+        headers: { authorization: `Bearer ${atomicDev.token}` },
+      }),
+    );
+    expect(unchosenRead.status).toBe(403);
+    expect(await unchosenRead.json()).toMatchObject({ error: { code: "resource_not_granted" } });
+
+    const allowedMessage = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${atomicDev.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ to: { verb: "dm", name: "triage" }, body: "allowed on triage" }),
+      }),
+    );
+    expect(allowedMessage.status).toBe(201);
+
+    const unchosenMessage = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${atomicDev.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ to: { verb: "dm", name: "other" }, body: "blocked on other" }),
+      }),
+    );
+    expect(unchosenMessage.status).toBe(403);
+    expect(await unchosenMessage.json()).toMatchObject({ error: { code: "resource_not_granted" } });
+
+    const unchosenOperate = await handleConversationInterruptPost(
+      new Request("https://node.remote.egregorelabs.io/api/conversation/interrupt", {
+        method: "POST",
+        headers: { authorization: `Bearer ${atomicDev.token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "triage",
+          agentId: "a_triage",
+          expectedSessionId: "s_triage",
+          clientMessageId: "atomic_stop_1",
+        }),
+      }),
+      { getWriteDb: async () => env.db, canonicalDb: () => env.db, commandIngress: env.commandIngress, now: env.getClock },
+    );
+    expect(unchosenOperate.status).toBe(403);
+
+    // 2. Legacy two-step approval (no rights in /approve): between approval and PUT /grants,
+    //    every HTTP, SSE observe, and WS request is refused (403 / 4403).
+    const twoStepDev = await env.pairAndVerify("Two-Step Device");
+
+    const preGrantRead = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/agents/a_triage", {
+        headers: { authorization: `Bearer ${twoStepDev.token}` },
+      }),
+    );
+    expect(preGrantRead.status).toBe(403);
+
+    const preGrantMsg = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${twoStepDev.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ to: { verb: "dm", name: "triage" }, body: "must fail before grants" }),
+      }),
+    );
+    expect(preGrantMsg.status).toBe(403);
+
+    const preGrantObserve = await observeScoped(
+      new Request("https://node.remote.egregorelabs.io/api/agui/observe?dm=triage", {
+        headers: { authorization: `Bearer ${twoStepDev.token}` },
+      }),
+      { canonicalDb: () => env.db, getWriteDb: async () => env.db, deviceSessionHub: env.hub, now: env.getClock },
+    );
+    expect(preGrantObserve.status).toBe(403);
+
+    const ws = new FakeWsSocket();
+    const wsHandle = handleWs(
+      ws as never,
+      new Request("https://node.remote.egregorelabs.io/api/agui/ws", {
+        headers: { authorization: `Bearer ${twoStepDev.token}` },
+      }),
+      {
+        deviceDb: () => env.db,
+        deviceSessionHub: env.hub,
+        now: env.getClock,
+      },
+    );
+    cleanups.push(() => wsHandle.close(1000, "done"));
+    await vi.waitFor(() => expect(ws.closed).toEqual({ code: 4403, reason: "scope_not_granted" }));
+
+    // Step 2: once PUT /grants applies chosen rights, only the chosen resource/scope passes.
+    const grantRes = await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${twoStepDev.deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: ["read"],
+          resources: { agentIds: ["a_triage"] },
+        }),
+      }),
+    );
+    expect(grantRes.status).toBe(200);
+
+    const postGrantAllowed = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/agents/a_triage", {
+        headers: { authorization: `Bearer ${twoStepDev.token}` },
+      }),
+    );
+    expect(postGrantAllowed.status).toBe(200);
+
+    const postGrantDenied = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/agents/a_other", {
+        headers: { authorization: `Bearer ${twoStepDev.token}` },
+      }),
+    );
+    expect(postGrantDenied.status).toBe(403);
   });
 });

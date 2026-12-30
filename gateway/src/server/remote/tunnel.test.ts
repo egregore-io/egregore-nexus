@@ -1279,7 +1279,7 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
         new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ confirmationCode: issued.confirmationCode }),
+          body: JSON.stringify({ confirmationCode: issued.confirmationCode, scopes: ["read"] }),
         }),
       )
     ).json() as { device: { deviceId: string } };

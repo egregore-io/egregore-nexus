@@ -304,6 +304,13 @@ export function handleWs(socket, request, deps = {}) {
               devicePrincipal = stillActive.principal;
             }
           }
+          if (!devicePrincipal.scopes.has("read")) {
+            unregisterDeviceHub?.();
+            unregisterDeviceHub = undefined;
+            sessionLane.fail("scope_not_granted");
+            close(4403, "scope_not_granted");
+            return null;
+          }
           if (initialAgentId && !isDeviceResourceAllowed(devicePrincipal, "agent", initialAgentId)) {
             unregisterDeviceHub?.();
             unregisterDeviceHub = undefined;
