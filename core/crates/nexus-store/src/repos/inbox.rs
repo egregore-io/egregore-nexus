@@ -2193,29 +2193,32 @@ impl<'a> Inbox<'a> {
                     .and_then(|v| v.get("commandId").and_then(|s| s.as_str()).map(str::to_string))
                 {
                     let reset_now = now();
-                    if let Some(authority) = &durable {
-                        authority
-                            .execute(
-                                "UPDATE command_intents \
-                                 SET status = 'pending', attempts = 0, error_json = NULL, \
-                                     request_json = json_remove(request_json, '$.expectedSessionId'), \
-                                     claimed_at = NULL, started_at = NULL, lease_until = NULL, \
-                                     completed_at = NULL, created_at = ?2, revision = revision + 1 \
-                                 WHERE command_id = ?1 AND status = 'error'",
-                                params![cmd_id.clone(), reset_now],
-                            )
-                            .await?;
-                    } else {
-                        txn.execute(
-                            "UPDATE command_intents \
-                             SET status = 'pending', attempts = 0, error_json = NULL, \
-                                 request_json = json_remove(request_json, '$.expectedSessionId'), \
-                                 claimed_at = NULL, started_at = NULL, lease_until = NULL, \
-                                 completed_at = NULL, created_at = ?2, revision = revision + 1 \
-                             WHERE command_id = ?1 AND status = 'error'",
-                            params![cmd_id.clone(), reset_now],
-                        )
-                        .await?;
+                    // Only release the sender's visible failure when the same
+                    // durable command can be retried against a live destination.
+                    let changed = durable.as_ref().unwrap_or(&txn).execute(
+                        "UPDATE command_intents
+                         SET status = 'pending', attempts = 0, error_json = NULL,
+                             request_json = CASE WHEN json_extract(request_json, '$.agentId') IS NULL
+                                 THEN request_json ELSE json_remove(request_json, '$.expectedSessionId') END,
+                             claimed_at = NULL, started_at = NULL, lease_until = NULL,
+                             completed_at = NULL, created_at = ?2, revision = revision + 1
+                         WHERE command_id = ?1 AND status = 'error'
+                           AND kind IN ('harness.prompt', 'harness.steer')
+                           AND started_at IS NULL
+                           AND EXISTS (
+                               SELECT 1 FROM agent_runtimes r
+                               WHERE r.active = 1 AND r.stopped_at IS NULL
+                                 AND CASE WHEN json_extract(request_json, '$.agentId') IS NOT NULL
+                                     THEN r.agent_id = json_extract(request_json, '$.agentId')
+                                     ELSE r.runtime_id = coalesce(json_extract(request_json, '$.expectedSessionId'),
+                                                                  json_extract(request_json, '$.sessionId')) END
+                           )",
+                        params![cmd_id.clone(), reset_now],
+                    ).await?;
+                    if changed != 1 {
+                        return Err(NexusError::Invalid(
+                            "Cannot retry this prompt: the command is no longer retryable or its agent has no active runtime. Start the agent and retry.".into(),
+                        ));
                     }
                     txn.execute(
                         "DELETE FROM in_flight WHERE in_flight_id = ?1 AND state = 'error'",
