@@ -653,3 +653,94 @@ async fn session_turn_saved_verifies_finalized_turns_and_fails_closed() {
     assert_eq!(recorded.step, Some(10));
     assert_eq!(recorded.step_id.as_deref(), Some("step_10"));
 }
+
+#[tokio::test]
+async fn interrupted_plain_turn_never_claims_a_complete_receipt() {
+    use nexus::daemon::core_events::{CoreEventFilter, SubscriberDelivery};
+    use nexus_contracts::{AgentUpdateKind, EventSink, WsEvent};
+    let home = tempfile::tempdir().unwrap();
+    let open = || async {
+        let db = nexus_store::DaemonStore::open(home.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let state = AppState::wire(Arc::new(db.compatibility_store()), &Config::default())
+            .with_nexus_home(home.path().to_string_lossy().into_owned());
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        state
+    };
+    let mut ids = vec![];
+    {
+        let state = open().await;
+        let (sub, _) = state.core_events.subscribe(CoreEventFilter {
+            events: ["live.piece".into()].into(),
+            ..Default::default()
+        });
+        for helper in [None, Some("helper")] {
+            for (kind, data) in [
+                (
+                    AgentUpdateKind::Text,
+                    json!({"helperId":helper,"text":"partial"}),
+                ),
+                (
+                    AgentUpdateKind::TurnEnd,
+                    json!({"helperId":helper,"incompleteContinuation":true,"status":"interrupted"}),
+                ),
+            ] {
+                state
+                    .ws
+                    .emit(WsEvent::AgentUpdate {
+                        session_id: SessionId("s_partial".into()),
+                        kind,
+                        data,
+                    })
+                    .await;
+            }
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                        if frame.data["pieceKind"] == "turn_recorded" {
+                            break frame;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(frame.data["complete"], false);
+            ids.push((helper, frame.data["turnId"].clone()));
+        }
+    }
+    let state = open().await;
+    let ipc = daemon_ipc::spawn_daemon_ipc(state, "boot-partial".into(), home.path()).unwrap();
+    let sock = PathBuf::from(&ipc.endpoint().path);
+    let token = ipc.endpoint().token.as_str();
+    for (helper, id) in ids {
+        let result = send_query(
+            &sock,
+            token,
+            local_operator(),
+            "session.turn_saved",
+            json!({"sessionId":"s_partial","turnId":id,"helperId":helper}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(result["saved"], false);
+        assert_eq!(result["status"], "incomplete");
+        assert_eq!(result["source"], "sqlite");
+    }
+    let page = send_query(
+        &sock,
+        token,
+        local_operator(),
+        "session.history",
+        json!({"sessionId":"s_partial"}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(page["turns"].as_array().unwrap().len(), 2);
+    for turn in page["turns"].as_array().unwrap() {
+        assert_eq!(turn["incomplete"], true);
+    }
+}

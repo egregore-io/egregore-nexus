@@ -39,6 +39,10 @@ impl Fixture {
             "hook fixture requires anonymous stream storage"
         );
         store.migrate().await.unwrap();
+        Self::with_store(store).await
+    }
+
+    async fn with_store(store: Arc<Store>) -> Self {
         Agents::new(&store)
             .create(NewAgent {
                 agent_id: AGENT.into(),
@@ -1511,4 +1515,178 @@ async fn gateway_hook_fixture() {
     let _ = serving.await;
     marker("stopped");
     // Endpoint and socket files remain inside the parent-owned temporary root for inspection.
+}
+
+#[tokio::test]
+async fn tool_observer_receives_plain_turn_and_returning_recorder_never_gets_late_result() {
+    let home = tempfile::tempdir().unwrap();
+    let db = nexus_store::DaemonStore::open(home.path().join("nexus.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let fixture = Fixture::with_store(Arc::new(db.compatibility_store())).await;
+    let mut tool = fixture
+        .connect(
+            Some(capabilities(
+                1,
+                &["agent.output", "agent.output.observeOnly"],
+            )),
+            "private-token",
+            vec![],
+            16384,
+        )
+        .await;
+    tool.ready().await;
+    for key in ["absent", "disabled"] {
+        if key == "disabled" {
+            std::fs::write(
+                home.path().join("nexus.toml"),
+                "[recording]\nenabled=false\n",
+            )
+            .unwrap();
+        }
+        fixture
+            .emit_kind(
+                AgentUpdateKind::ToolCall,
+                json!({"id":key,"tool":"read","status":"running"}),
+            )
+            .await;
+        assert_eq!(tool.frame().await["event"]["document"]["data"]["id"], key);
+        fixture
+            .emit_kind(AgentUpdateKind::TurnEnd, json!({"ok":true}))
+            .await;
+        assert_eq!(tool.frame().await["event"]["document"]["kind"], "turn_end");
+    }
+    drop(tool);
+    std::fs::write(
+        home.path().join("nexus.toml"),
+        "[recording]\nenabled=true\n",
+    )
+    .unwrap();
+    let publisher = GatewayStreamPublisher::new(16);
+    drop(fixture);
+    drop(db);
+    let restarted = nexus_store::DaemonStore::open(home.path().join("nexus.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(restarted.compatibility_store());
+    let sink = WsSink::new(16, Some(store.clone())).with_gateway_stream(publisher.clone());
+    let attached = Fixture {
+        store,
+        sink,
+        publisher,
+    };
+    let mut pact = attached
+        .connect(output_hook(), "private-token", vec![], 16384)
+        .await;
+    pact.ready().await;
+    attached
+        .emit_kind(
+            AgentUpdateKind::ToolCall,
+            json!({"id":"disabled","status":"completed","output":"late result"}),
+        )
+        .await;
+    pact.ping().await;
+    assert_eq!(pact.frame().await["t"], "pong");
+    let row=attached.store.identity_conn().query("SELECT COUNT(DISTINCT turn_position), COUNT(*), MAX(data LIKE '%late result%') FROM chat_plain_pieces",()).await.unwrap().next().await.unwrap().unwrap();
+    assert_eq!(
+        (
+            row.get::<i64>(0).unwrap(),
+            row.get::<i64>(1).unwrap(),
+            row.get::<i64>(2).unwrap()
+        ),
+        (2, 5, 1)
+    );
+}
+
+#[tokio::test]
+async fn tool_observer_never_consumes_waiting_or_continuing_recorder_frames() {
+    let fixture = Fixture::new().await;
+    fixture.emit(json!({"text":"waiting"})).await;
+    let mut observer = fixture
+        .connect(
+            Some(capabilities(
+                1,
+                &["agent.output", "agent.output.observeOnly"],
+            )),
+            "private-token",
+            vec![],
+            16384,
+        )
+        .await;
+    observer.ready().await;
+    fixture.emit(json!({"text":"continuing"})).await;
+    observer.ping().await;
+    assert_eq!(observer.frame().await["t"], "pong");
+    observer.task.abort();
+    let _ = (&mut observer.task).await;
+    let mut recorder = fixture
+        .connect(output_hook(), "private-token", vec![], 16384)
+        .await;
+    recorder.ready().await;
+    for expected in ["waiting", "continuing"] {
+        assert_eq!(
+            recorder.frame().await["event"]["document"]["data"]["text"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_observer_frame_cannot_downgrade_a_committed_plain_turn() {
+    use nexus::daemon::core_events::{CoreEventFilter, CoreEventHub, SubscriberDelivery};
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("nexus.toml"),
+        "[recording]\nenabled=false\n",
+    )
+    .unwrap();
+    let db = nexus_store::DaemonStore::open(home.path().join("nexus.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let fixture = Fixture::with_store(Arc::new(db.compatibility_store())).await;
+    let hub = Arc::new(CoreEventHub::new());
+    fixture.sink.attach_core_events(hub.clone());
+    let mut observer = fixture
+        .connect(
+            Some(capabilities(
+                1,
+                &["agent.output", "agent.output.observeOnly"],
+            )),
+            "private-token",
+            vec![],
+            16384,
+        )
+        .await;
+    observer.ready().await;
+    fixture
+        .sink
+        .emit(WsEvent::AgentUpdate {
+            session_id: SessionId(SESSION.into()),
+            kind: AgentUpdateKind::ToolCall,
+            data: json!({"id":"large","status":"completed","output":"x".repeat(8*1024*1024+1)}),
+        })
+        .await;
+    let (sub, _) = hub.subscribe(CoreEventFilter {
+        events: ["live.piece".into()].into(),
+        ..Default::default()
+    });
+    fixture
+        .emit_kind(AgentUpdateKind::TurnEnd, json!({"ok":true}))
+        .await;
+    assert_eq!(
+        observer.frame().await["event"]["document"]["kind"],
+        "turn_end"
+    );
+    let frame = timeout(Duration::from_secs(3), async {
+        loop {
+            if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                if frame.data["pieceKind"] == "turn_recorded" {
+                    break frame;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(frame.data["complete"], true, "{:?}", frame.data);
 }

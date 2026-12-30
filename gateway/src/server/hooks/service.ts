@@ -65,7 +65,7 @@ import {
   type ToolCallAgentMeta,
 } from "./toolCalls";
 import type { PersistentProcessRunnerOptions } from "./persistentProcessRunner";
-import { recordingRootSetting } from "../recording/config";
+import { recorderOwnsAgentHook } from "../recording/config";
 import type { HotCacheStore } from "../recording/hotCacheSqlite";
 import { getGatewayHotCache } from "../recording/hotCacheRuntime";
 import type { BlockingOutboundGate } from "./blockingOutboundGate";
@@ -575,8 +575,7 @@ export async function createGatewayHookService(
     toolCallsDispatcher,
     options.db,
     options.ownerLockPath,
-    Boolean(process.env.NEXUS_RECORDING_PYTHON || process.env.NEXUS_RECORDING_BINARY ||
-      (process.env.NEXUS_RECORDING_ENABLED !== "0" && await recordingRootSetting(options.nexusHome))),
+    await recorderOwnsAgentHook(options.nexusHome),
   );
   try {
     await service.start();

@@ -127,6 +127,7 @@ impl AgentHookFrame {
 }
 
 struct Owner {
+    observer_only: bool,
     id: Uuid,
     sender: mpsc::Sender<AgentHookFrame>,
 }
@@ -140,8 +141,9 @@ impl Drop for AgentHookOwner {
     fn drop(&mut self) {
         let mut lane = self.hook.lane.lock().expect("agent hook owner poisoned");
         if lane.owner.as_ref().is_some_and(|owner| owner.id == self.id) {
-            lane.owner = None;
-            lane.absent_since = Instant::now();
+            if !lane.owner.take().unwrap().observer_only {
+                lane.absent_since = Instant::now();
+            }
         }
     }
 }
@@ -184,27 +186,40 @@ impl GatewayAgentHook {
         }
     }
 
-    /// Return true while an authenticated Gateway agent-hook observer socket is actively attached.
-    pub(crate) fn has_owner(&self) -> bool {
+    /// A tool observer alone cannot acknowledge recording.
+    pub(crate) fn has_recorder(&self) -> bool {
         self.lane
             .lock()
-            .map(|lane| lane.owner.is_some())
+            .map(|lane| {
+                lane.owner
+                    .as_ref()
+                    .is_some_and(|o| !o.observer_only && !o.sender.is_closed())
+            })
             .unwrap_or(false)
     }
 
     /// Refuse a second observer; never displace the existing authenticated socket.
-    pub(crate) fn connect(&self) -> Option<(AgentHookOwner, mpsc::Receiver<AgentHookFrame>)> {
+    pub(crate) fn connect(
+        &self,
+        observer_only: bool,
+    ) -> Option<(AgentHookOwner, mpsc::Receiver<AgentHookFrame>)> {
         let mut lane = self.lane.lock().expect("agent hook owner poisoned");
         if lane.owner.is_some() {
             return None;
         }
         let (sender, receiver) = mpsc::channel(MAX_OBSERVATIONS + MAX_WAITING_OBSERVATIONS);
-        for frame in lane.waiting.drain(..) {
-            // The budgets keep the number of frames within the channel's capacity.
-            let _ = sender.try_send(frame);
+        if !observer_only {
+            for frame in lane.waiting.drain(..) {
+                // The budgets keep the number of frames within the channel's capacity.
+                let _ = sender.try_send(frame);
+            }
         }
         let id = Uuid::new_v4();
-        lane.owner = Some(Owner { id, sender });
+        lane.owner = Some(Owner {
+            id,
+            sender,
+            observer_only,
+        });
         Some((
             AgentHookOwner {
                 hook: self.clone(),
@@ -220,6 +235,7 @@ impl GatewayAgentHook {
         session_id: &SessionId,
         kind: AgentUpdateKind,
         data: &Value,
+        plain: bool,
     ) {
         let incoming_turn_id = extract_str(data, &["turnId", "turn_id"]);
         let incoming_helper_id = extract_str(data, &["helperId", "helper_id"]);
@@ -230,7 +246,17 @@ impl GatewayAgentHook {
         // and every turn whose pieces were dropped is explicitly marked incomplete/dropped.
         let (sender, timed_out_drops) = {
             let mut lane = self.lane.lock().expect("agent hook owner poisoned");
-            if lane.owner.is_none() && lane.absent_since.elapsed() >= OWNER_ABSENCE {
+            // Never buffer plain-owned input for a later recorder. A tool observer
+            // may still consume it on this exact connection.
+            if plain && !lane.owner.as_ref().is_some_and(|o| o.observer_only) {
+                return;
+            }
+            let target = lane
+                .owner
+                .as_ref()
+                .filter(|o| o.observer_only == plain)
+                .map(|o| o.sender.clone());
+            if target.is_none() && lane.absent_since.elapsed() >= OWNER_ABSENCE {
                 let drained = std::mem::take(&mut lane.waiting);
                 let mut dropped: Vec<(Option<String>, String, Option<String>, String)> = Vec::new();
                 for frame in drained {
@@ -252,7 +278,7 @@ impl GatewayAgentHook {
                 }
                 (None, Some(dropped))
             } else {
-                (lane.owner.as_ref().map(|owner| owner.sender.clone()), None)
+                (target, None)
             }
         };
         if let Some(dropped_turns) = timed_out_drops {
@@ -277,7 +303,7 @@ impl GatewayAgentHook {
                 Some(sender) => send(&sender, frame),
                 None => {
                     let mut lane = self.lane.lock().expect("agent hook owner poisoned");
-                    match &lane.owner {
+                    match lane.owner.as_ref().filter(|o| !o.observer_only) {
                         Some(owner) => send(&owner.sender, frame),
                         None => {
                             lane.waiting.push_back(frame);
@@ -289,13 +315,15 @@ impl GatewayAgentHook {
             Err(reason) => Err(reason),
         };
         if let Err(reason) = sent {
-            self.notify_turn_dropped(
-                incoming_agent_id,
-                &session_id.0,
-                incoming_helper_id,
-                incoming_turn_id,
-                reason,
-            );
+            if !plain {
+                self.notify_turn_dropped(
+                    incoming_agent_id,
+                    &session_id.0,
+                    incoming_helper_id,
+                    incoming_turn_id,
+                    reason,
+                );
+            }
             tracing::warn!(target: "nexus::agent_hook", session = %session_id, reason,
                            "optional agent hook observation dropped; ordinary emission continues");
         }

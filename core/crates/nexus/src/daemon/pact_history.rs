@@ -408,7 +408,7 @@ fn recording_error(reason: &str) -> RpcError {
     }
 }
 
-fn configured_root(home: &Path) -> Result<Option<PathBuf>, RpcError> {
+pub(super) fn configured_root(home: &Path) -> Result<Option<PathBuf>, RpcError> {
     let file = home.join("nexus.toml");
     let invalid = || recording_error("check [recording] root in nexus.toml");
     let text = match std::fs::read_to_string(file) {
@@ -954,6 +954,16 @@ struct UserInputLineage {
     supersedes: Vec<String>,
 }
 
+// Cursor lineage uses the original foreground IDs for backwards compatibility.
+// A helper can independently reuse a client ID or fork from the same parent.
+pub(super) fn lineage_key(helper: Option<&str>, id: String) -> String {
+    match helper {
+        Some(lane) => format!("\0{}:{lane}{id}", lane.len()),
+        None if id.starts_with('\0') => format!("\x000:{id}"),
+        None => id,
+    }
+}
+
 fn extract_user_input_lineage(row: &Value) -> Option<UserInputLineage> {
     let doc = extract_hook_document(row)?;
     if doc.get("kind").and_then(Value::as_str) != Some("user_input") {
@@ -979,10 +989,12 @@ fn extract_user_input_lineage(row: &Value) -> Option<UserInputLineage> {
     if client_message_id.is_none() && parent_uuid.is_none() && supersedes.is_empty() {
         return None;
     }
+    let helper = row_helper_id(data);
+    let scoped = |id| lineage_key(helper.as_deref(), id);
     Some(UserInputLineage {
-        client_message_id,
-        parent_uuid,
-        supersedes,
+        client_message_id: client_message_id.map(scoped),
+        parent_uuid: parent_uuid.map(scoped),
+        supersedes: supersedes.into_iter().map(scoped).collect(),
     })
 }
 
@@ -1692,7 +1704,7 @@ fn group_pact_rows_into_turns(
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 if let Some(ref c) = cid {
-                    client_message_ids.push(c.clone());
+                    client_message_ids.push(lineage_key(row_helper_id(data).as_deref(), c.clone()));
                 }
                 let block_id = build_block_pointer_for_row(
                     raw_rows,

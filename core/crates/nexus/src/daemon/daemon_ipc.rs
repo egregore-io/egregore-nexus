@@ -4958,6 +4958,26 @@ async fn handle_session_turn_saved(
         step_id: req.step_id,
         client_message_id: req.client_message_id,
     };
+    if state.store.has_split_authority() {
+        if let Some(turn) = query.turn_id.as_deref() {
+            match crate::daemon::chat_history::receipt(
+                &state.store,
+                &session_id,
+                helper_id.as_deref().unwrap_or(""),
+                turn,
+            )
+            .await
+            {
+                Ok(Some(mut result)) => {
+                    result["agentId"] = json!(agent_id);
+                    result["step"] = json!(query.step);
+                    return DaemonIpcResponse::success(request_id, result);
+                }
+                Ok(None) => (),
+                Err(e) => return DaemonIpcResponse::failure(request_id, e),
+            }
+        }
+    }
     let Some(resolved_agent_id) = agent_id else {
         let missing_turn_id = query
             .turn_id
