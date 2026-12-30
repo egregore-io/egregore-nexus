@@ -216,32 +216,42 @@ test gamma_bad ... FAILED
         except ValueError as exc:
             assert "too many unsteady entries" in str(exc), exc
 
-    # Verify timeout diagnostics extract still-running tests and keep trailing 40 lines.
+    # Verify timeout diagnostics extract still-running tests and keep trailing 40 lines,
+    # including multiword doctest names and `- should panic` completion annotations.
     hang_log = "\n".join(
         [f"line-{i}" for i in range(60)]
         + [
-            "test slow_finished ... has been running for over 60 seconds",
             "test slow_finished has been running for over 60 seconds",
             "test slow_finished ... ok",
+            "test panic_case has been running for over 60 seconds",
+            "test panic_case - should panic ... ok",
+            "test src/lib.rs - done_demo (line 10) has been running for over 60 seconds",
+            "test src/lib.rs - done_demo (line 10) ... ok",
+            "test src/lib.rs - demo (line 23) has been running for over 60 seconds",
             "test daemon::pty::hung_repaint has been running for over 60 seconds",
             "test daemon::pty::started_only ... ",
         ]
     )
     running, last_done = mod.extract_running_tests(hang_log)
     assert running == [
+        "src/lib.rs - demo (line 23)",
         "daemon::pty::hung_repaint",
         "daemon::pty::started_only",
     ], (running, last_done)
-    assert last_done == "slow_finished", last_done
+    assert last_done == "src/lib.rs - done_demo (line 10)", last_done
     diag = mod.format_timeout_diagnostics("--lib nexus", hang_log)
-    assert "daemon::pty::hung_repaint, daemon::pty::started_only" in diag, diag
+    assert (
+        "src/lib.rs - demo (line 23), daemon::pty::hung_repaint, daemon::pty::started_only"
+        in diag
+    ), diag
     assert "line-59" in diag and "line-0" not in diag, diag
 
-    # Fallback reports last completed test when no >60s notice appeared yet.
+    # Fallback reports last completed test when no >60s notice appeared yet (including doctests).
     diag_fallback = mod.format_timeout_diagnostics(
-        "--lib nexus", "test alpha ... ok\ntest beta ... ok\n"
+        "--doc",
+        "test src/lib.rs - alpha (line 5) ... ok\ntest src/lib.rs - beta (line 12) ... ok\n",
     )
-    assert "last completed test: beta" in diag_fallback, diag_fallback
+    assert "last completed test: src/lib.rs - beta (line 12)" in diag_fallback, diag_fallback
 
     # Compiler error extraction surfaces rendered errors from cargo JSON stdout.
     comp_json = "\n".join(

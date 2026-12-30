@@ -41,9 +41,15 @@ import time
 
 BASELINE_REL = ".github/ci-known-failures.json"
 FAILED_TEST_RE = re.compile(r"^test (\S+) \.\.\. FAILED$")
-RUNNING_TEST_RE = re.compile(r"^test (\S+) has been running for over \d+ seconds$")
-COMPLETED_TEST_RE = re.compile(r"^test (\S+) \.\.\. (?:ok|FAILED|ignored)\b")
-STARTED_TEST_RE = re.compile(r"^test (\S+) \.\.\.\s*$")
+RUNNING_TEST_RE = re.compile(
+    r"^test (.+?)(?: - (?:should panic|compile fail))? has been running for over \d+ seconds$"
+)
+COMPLETED_TEST_RE = re.compile(
+    r"^test (.+?)(?: - (?:should panic|compile fail))? \.\.\. (?:ok|FAILED|ignored)\b"
+)
+STARTED_TEST_RE = re.compile(
+    r"^test (.+?)(?: - (?:should panic|compile fail))? \.\.\.\s*$"
+)
 LIBTEST_SUMMARY_RE = re.compile(
     r"^test result: (ok|FAILED)\. \d+ passed; (\d+) failed; \d+ ignored; \d+ measured; \d+ filtered out;"
 )
