@@ -1,0 +1,92 @@
+name: dependency-advisories
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  push:
+    branches: [nightly, main]
+    paths:
+      - "**/Cargo.lock"
+      - "**/package-lock.json"
+      - "**/pnpm-lock.yaml"
+      - "deny.toml"
+      - ".github/workflows/dependency-advisories.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-advisories-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  advisories:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: taiki-e/install-action@cargo-deny
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check Rust and JS lockfiles for advisories
+        run: |
+          set +e
+          mkdir -p advisory-reports
+          failed=0
+
+          for manifest in \
+            core/Cargo.toml \
+            core/crates/nexus-mcp-hub/Cargo.toml; do
+            name=$(echo "$manifest" | tr '/' '_')
+            echo "::group::cargo-deny $manifest"
+            cargo deny --manifest-path "$manifest" --locked check --config deny.toml advisories > "advisory-reports/cargo-deny-${name}.txt" 2>&1
+            rc=$?
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::cargo-deny reported advisories for $manifest (exit $rc)"
+              failed=1
+            fi
+          done
+
+          echo "::group::pnpm audit gateway"
+          pnpm --dir gateway audit --audit-level=moderate --json > advisory-reports/pnpm-gateway.json 2> advisory-reports/pnpm-gateway.err
+          rc=$?
+          echo "::endgroup::"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::pnpm audit reported advisories for gateway (exit $rc)"
+            failed=1
+          fi
+
+          for dir in \
+            scripts/acp \
+            sdk/javascript; do
+            name=$(echo "$dir" | tr '/' '_')
+            echo "::group::npm audit $dir"
+            npm --prefix "$dir" audit --package-lock-only --audit-level=moderate --json > "advisory-reports/npm-${name}.json" 2> "advisory-reports/npm-${name}.err"
+            rc=$?
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::npm audit reported advisories for $dir (exit $rc)"
+              failed=1
+            fi
+          done
+
+          exit "$failed"
+
+      - name: Upload advisory reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-advisory-reports
+          path: advisory-reports/
+          retention-days: 14
