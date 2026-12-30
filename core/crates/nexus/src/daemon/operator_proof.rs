@@ -354,6 +354,43 @@ impl OperatorProofService {
         Ok(att)
     }
 
+    /// Keep one exit notification per enrolled process generation. On exit,
+    /// also retire backend keys whose direct parent was that process.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn enroll_desktop(
+        self: &Arc<Self>,
+        key: &str,
+        binding: DesktopBinding,
+        probe: &dyn crate::operator_provenance::ProcessProvenanceProbe,
+        time: i64,
+    ) -> Result<OperatorKeyAttestation, OperatorProofError> {
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        use tokio::io::unix::AsyncFd;
+        let pid = i32::try_from(binding.0).ok().and_then(Pid::from_raw)
+            .ok_or(OperatorProofError::UntrustedAttestation)?;
+        let handle = pidfd_open(pid, PidfdFlags::empty())
+            .map_err(|_| OperatorProofError::UntrustedAttestation)?;
+        let exit = AsyncFd::new(handle).map_err(|_| OperatorProofError::UntrustedAttestation)?;
+        if probe.process_start_ticks(binding.0) != Some(binding.1) {
+            return Err(OperatorProofError::UntrustedAttestation);
+        }
+        let watching = lock(&self.state).desktop.get(&binding.0)
+            .is_some_and(|(old, _)| *old == binding);
+        let att = self.register_desktop(key, binding, time)?;
+        if !watching {
+            let service = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let _ = exit.readable().await;
+                if let Some(service) = service.upgrade() {
+                    lock(&service.state).desktop.retain(|_, (peer, _)| {
+                        *peer != binding && peer.2 != Some((binding.0, binding.1))
+                    });
+                }
+            });
+        }
+        Ok(att)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn register_desktop(
         &self,
@@ -586,6 +623,28 @@ mod tests {
         let sig = client_key.sign(&proof.signing_bytes());
         proof.sig = B64_STD.encode(sig.to_bytes());
         proof
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_exit_retires_child_and_parent_keys() {
+        use crate::operator_provenance::{OsProcessProvenanceProbe, ProcessProvenanceProbe};
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true).spawn().unwrap();
+        let pid = child.id().unwrap();
+        let birth = OsProcessProvenanceProbe.process_start_ticks(pid).unwrap();
+        let service = Arc::new(OperatorProofService::new("boot".into()));
+        let key = || B64_STD.encode(generate_signing_key().verifying_key().as_bytes());
+        service.enroll_desktop(&key(), (pid, birth, None), &OsProcessProvenanceProbe, 1).unwrap();
+        service.register_desktop(&key(), (pid + 1, 21, Some((pid, birth))), 2).unwrap();
+        drop(child.stdin.take());
+        child.wait().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !lock(&service.state).desktop.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("process exit must revoke both keys");
     }
 
     #[cfg(target_os = "linux")]
