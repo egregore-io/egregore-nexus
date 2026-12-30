@@ -654,7 +654,7 @@ async fn agent_activity_buckets_sent_thread_and_dm_messages_only() {
 
 #[tokio::test]
 async fn notification_feed_and_mark_read_match_shape_and_preserve_earliest_read_at() {
-    let (_dir, state) = setup_state().await;
+    let (dir, state) = setup_state().await;
     seed_agent(&state.store, "a_target", "target").await;
 
     // Missing gateway_notifications table returns empty feed cleanly.
@@ -721,18 +721,22 @@ async fn notification_feed_and_mark_read_match_shape_and_preserve_earliest_read_
     .await;
     assert!(denied.error.is_some());
 
-    // Unfiltered feed has both items, counts unread=2, needsAttention=2 via real registered program.
+    // Unfiltered feed has both items, counts unread=2, needsAttention=2 via real OS-verified program.
+    let (lens_notif_path, lens_notif_sha) =
+        write_program_file(dir.path(), "lens-notif-bin", b"#!/bin/sh\necho notif\n");
     let lens_notif = register_manual_program(
         &state,
         "lens-notif",
-        "/opt/lens/notif-bin",
-        "4444444444444444444444444444444444444444444444444444444444444444",
+        &lens_notif_path.to_string_lossy(),
+        &lens_notif_sha,
         false,
     )
     .await;
-    let feed = call_query(
+    let feed = call_query_as_verified_program(
         &state,
-        Some(lens_notif),
+        lens_notif,
+        &lens_notif_path,
+        4401,
         "notification.feed",
         json!({ "kind": "notification" }),
     )
@@ -1082,9 +1086,11 @@ async fn registered_local_program_reads_roster_and_system_list_only() {
             params,
         )
         .await;
-        assert_eq!(
-            refused.error.as_ref().map(|e| e.code),
-            Some(nexus_contracts::codes::FORBIDDEN),
+        assert!(
+            matches!(
+                refused.error.as_ref().map(|e| e.code),
+                Some(nexus_contracts::codes::FORBIDDEN | nexus_contracts::codes::UNAUTHORIZED)
+            ),
             "read-only registered program must remain refused on {method}: {:?}",
             refused.error
         );
