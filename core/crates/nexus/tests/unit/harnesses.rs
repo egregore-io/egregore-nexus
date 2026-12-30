@@ -2485,6 +2485,189 @@ fn in_flight_receipt_wait_excludes_pre_enter_holds_and_retained_queue() {
 }
 
 #[tokio::test]
+async fn antigravity_enter_boundary_refreshes_transcript_eof_blocking_pre_enter_same_ms_row() {
+    use nexus_harness_antigravity::native::forwarder::file_identity;
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript_path = tmp.path().join("transcript_full.jsonl");
+    std::fs::write(&transcript_path, "{\"seed\":1}\n").unwrap();
+    let meta0 = std::fs::symlink_metadata(&transcript_path).unwrap();
+    let fid = file_identity(&meta0);
+    let initial_len = meta0.len();
+
+    let agy = Arc::new(AntigravityTurnCompletion::new(Some(CONV.into()), None));
+    AntigravityHookObservationSink::observe_transcript_source(
+        &*agy,
+        &transcript_path,
+        Some(&fid),
+        initial_len,
+    );
+
+    let prompt = "antigravity same-ms pre-enter fence";
+    let reg = agy.register_accepted_input(prompt, Arc::new(CountAcceptance::default()));
+    agy.hold_receipts_until_enter(prompt, Arc::new(|| false));
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(f, "{{\"pre_enter\":\"{prompt}\"}}").unwrap();
+        f.flush().unwrap();
+    }
+    let pre_enter_eof = std::fs::symlink_metadata(&transcript_path).unwrap().len();
+    assert!(pre_enter_eof > initial_len);
+
+    agy.release_receipts_after_enter(prompt);
+    let enter_ms = u64::try_from(nexus_common::time::now_ns().div_euclid(1_000_000)).unwrap();
+
+    agy.credit_transcript_user_input_rows_with_offsets(&[(
+        prompt.to_string(),
+        Some(enter_ms),
+        pre_enter_eof,
+    )]);
+    agy.accept_drained_inputs().await;
+    assert!(
+        !reg.was_accepted(),
+        "pre-Enter same-ms Antigravity transcript row must be rejected after Enter EOF refresh"
+    );
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(f, "{{\"post_enter\":\"{prompt}\"}}").unwrap();
+        f.flush().unwrap();
+    }
+    let post_enter_eof = std::fs::symlink_metadata(&transcript_path).unwrap().len();
+    assert!(post_enter_eof > pre_enter_eof);
+
+    agy.credit_transcript_user_input_rows_with_offsets(&[(
+        prompt.to_string(),
+        Some(enter_ms),
+        post_enter_eof,
+    )]);
+    agy.accept_drained_inputs().await;
+    assert!(
+        reg.was_accepted(),
+        "post-Enter same-ms Antigravity same-file append must be accepted"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_receipt_attribution_is_invariant_to_timestamps_across_same_file_repeats_and_rotation()
+{
+    use nexus_harness_antigravity::native::forwarder::file_identity;
+    use std::io::Write as _;
+
+    for delta_ms in [-60_000_i64, 0_i64, 60_000_i64] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("transcript_full.jsonl");
+        std::fs::write(&path, "{\"seed\":1}\n").unwrap();
+        let meta0 = std::fs::symlink_metadata(&path).unwrap();
+        let fid1 = file_identity(&meta0);
+
+        let agy = Arc::new(AntigravityTurnCompletion::new(Some(CONV.into()), None));
+        AntigravityHookObservationSink::observe_transcript_source(
+            &*agy,
+            &path,
+            Some(&fid1),
+            meta0.len(),
+        );
+
+        let reg1 = agy.register_accepted_input("ok", Arc::new(CountAcceptance::default()));
+        agy.hold_receipts_until_enter("ok", Arc::new(|| false));
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "{{\"pre\":\"ok\"}}").unwrap();
+            f.flush().unwrap();
+        }
+        let pre_eof = std::fs::symlink_metadata(&path).unwrap().len();
+        agy.release_receipts_after_enter("ok");
+
+        let reg2 = agy.register_accepted_input("ok", Arc::new(CountAcceptance::default()));
+        agy.hold_receipts_until_enter("ok", Arc::new(|| false));
+        agy.release_receipts_after_enter("ok");
+
+        let base_ms = nexus_common::now();
+        let stamped_ms = u64::try_from((base_ms + delta_ms).max(1)).unwrap();
+
+        agy.credit_transcript_user_input_rows_with_offsets(&[("ok".into(), Some(stamped_ms), pre_eof)]);
+        agy.accept_drained_inputs().await;
+        assert!(!reg1.was_accepted() && !reg2.was_accepted());
+
+        let post1 = pre_eof + 64;
+        agy.credit_transcript_user_input_rows_with_offsets(&[("ok".into(), Some(stamped_ms), post1)]);
+        agy.accept_drained_inputs().await;
+        assert!(reg1.was_accepted(), "delta={delta_ms}: first post-Enter row credits send 1");
+        assert!(!reg2.was_accepted(), "delta={delta_ms}: first post-Enter row must not credit send 2");
+
+        let post2 = post1 + 64;
+        agy.credit_transcript_user_input_rows_with_offsets(&[("ok".into(), Some(stamped_ms), post2)]);
+        agy.accept_drained_inputs().await;
+        assert!(reg2.was_accepted(), "delta={delta_ms}: second post-Enter row credits send 2");
+
+        // Rotation: plain text without continuity stays unknown regardless of timestamp; embedded
+        // bus ID is admitted regardless of timestamp and replay is fenced.
+        let reg_rot_plain =
+            agy.register_accepted_input("copied on rotate", Arc::new(CountAcceptance::default()));
+        let bus_text = "<nexus-batch>  <nexus id=\"m_99999999999999999999999999999999\" from=\"sender\" kind=\"agent\" scope=\"dm\" target=\"dm:s_peer\" receiver=\"s_peer\">rotated agy bus</nexus>\n</nexus-batch>\n";
+        let reg_rot_bus =
+            agy.register_bus_accepted_input(bus_text, Arc::new(CountAcceptance::default()));
+
+        let rot_path = tmp.path().join("transcript_full.rot.jsonl");
+        std::fs::write(&rot_path, "{\"rotated\":true}\n").unwrap();
+        std::fs::rename(&rot_path, &path).unwrap();
+        let meta_rot = std::fs::symlink_metadata(&path).unwrap();
+        let fid2 = file_identity(&meta_rot);
+        assert_ne!(fid1, fid2);
+        AntigravityHookObservationSink::observe_transcript_source(
+            &*agy,
+            &path,
+            Some(&fid2),
+            meta_rot.len(),
+        );
+
+        agy.credit_transcript_user_input_rows_with_offsets(&[(
+            "copied on rotate".into(),
+            Some(stamped_ms),
+            512,
+        )]);
+        agy.accept_drained_inputs().await;
+        assert!(
+            !reg_rot_plain.was_accepted(),
+            "delta={delta_ms}: plain-text rotated AGY row must stay unknown"
+        );
+
+        agy.credit_transcript_user_input_rows_with_offsets(&[(
+            bus_text.into(),
+            Some(stamped_ms),
+            768,
+        )]);
+        agy.accept_drained_inputs().await;
+        assert!(
+            reg_rot_bus.was_accepted(),
+            "delta={delta_ms}: embedded bus ID on rotated AGY file must be admitted"
+        );
+
+        let reg_rot_bus_dup =
+            agy.register_bus_accepted_input(bus_text, Arc::new(CountAcceptance::default()));
+        agy.credit_transcript_user_input_rows_with_offsets(&[(
+            bus_text.into(),
+            Some(stamped_ms),
+            768,
+        )]);
+        agy.accept_drained_inputs().await;
+        assert!(
+            !reg_rot_bus_dup.was_accepted(),
+            "delta={delta_ms}: replayed rotated AGY bus row must remain fenced"
+        );
+    }
+}
+
+#[tokio::test]
 async fn agy_declares_its_native_composer_queue_without_bus_interrupt_authority() {
     let rig = agy_rig(true, &[]).await;
     assert!(rig.completion.has_open_turn());

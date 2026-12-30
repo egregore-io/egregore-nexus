@@ -204,11 +204,14 @@ pub fn matches_input_with_kind(kind: &InputReceiptKind, expected: &str, observed
     }
 }
 
-/// Parsed native row timestamp preserving whether sub-second resolution was present.
+/// Parsed native row timestamp preserving its sub-second resolution quantum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowTimestamp {
     pub unix_ns: i128,
     pub has_subsecond: bool,
+    /// Resolution quantum in nanoseconds (`1_000_000_000` for whole seconds, `1_000_000` for
+    /// 3-digit milliseconds, `1_000` for microseconds, `1` for nanoseconds).
+    pub precision_ns: i128,
 }
 
 impl RowTimestamp {
@@ -216,6 +219,7 @@ impl RowTimestamp {
         Self {
             unix_ns: i128::from(at_ms) * 1_000_000,
             has_subsecond: true,
+            precision_ns: 1_000_000,
         }
     }
 
@@ -223,33 +227,38 @@ impl RowTimestamp {
         Self {
             unix_ns,
             has_subsecond,
+            precision_ns: if has_subsecond { 1 } else { 1_000_000_000 },
         }
     }
 
     /// True only when this timestamp is provably strictly newer than `baseline_ns`.
-    /// Coarse whole-second timestamps (`!has_subsecond`) must fall in a strictly later second
-    /// so same-second copied historical rows are never promoted into fresh proof when no
-    /// same-inode byte-offset fence exists (for example across file rotation).
+    /// Truncated timestamps (`precision_ns > 1`, such as whole-second `"…Z"` or millisecond
+    /// `"….717Z"`) must fall in a strictly later quantum so copied historical rows from the same
+    /// truncated bucket are never promoted into fresh proof when no same-inode byte-offset fence
+    /// exists (for example across file rotation).
     pub fn is_strictly_after(&self, baseline_ns: i128) -> bool {
-        if self.has_subsecond {
-            self.unix_ns > baseline_ns
+        let quantum = self.precision_ns.max(1);
+        if quantum > 1 {
+            self.unix_ns.div_euclid(quantum) > baseline_ns.div_euclid(quantum)
         } else {
-            self.unix_ns.div_euclid(1_000_000_000) > baseline_ns.div_euclid(1_000_000_000)
+            self.unix_ns > baseline_ns
         }
     }
 
     /// Freshness check for same-file monotonic appends (`row_end_offset > after_offset`).
     ///
     /// Because the byte-offset fence already proves the row was appended past the pre-paste EOF
-    /// of the same file, coarse whole-second timestamps (`!has_subsecond`, such as
-    /// `"2026-11-30T17:26:18Z"`) are accepted in the same second or later (`row_sec >= baseline_sec`)
-    /// while strictly older seconds are still rejected. Sub-second timestamps still require
-    /// `unix_ns > baseline_ns`.
+    /// of the same file, truncated timestamps (`precision_ns > 1`, including whole-second
+    /// `"2026-01-15T12:00:00Z"` and millisecond `"2026-01-15T12:00:00.717Z"` stamps from
+    /// `Date.prototype.toISOString()`) are accepted in the same truncated bucket or later
+    /// (`row_bucket >= baseline_bucket`), while strictly older buckets are still rejected.
+    /// Nanosecond-precision timestamps (`precision_ns == 1`) require `unix_ns > baseline_ns`.
     pub fn is_not_before_for_same_file_append(&self, baseline_ns: i128) -> bool {
-        if self.has_subsecond {
-            self.unix_ns > baseline_ns
+        let quantum = self.precision_ns.max(1);
+        if quantum > 1 {
+            self.unix_ns.div_euclid(quantum) >= baseline_ns.div_euclid(quantum)
         } else {
-            self.unix_ns.div_euclid(1_000_000_000) >= baseline_ns.div_euclid(1_000_000_000)
+            self.unix_ns > baseline_ns
         }
     }
 }
@@ -284,6 +293,7 @@ pub fn parse_rfc3339_timestamp(raw: &str) -> Option<RowTimestamp> {
     let mut pos = 19usize;
     let mut nanos: u32 = 0;
     let mut has_subsecond = false;
+    let mut precision_ns: i128 = 1_000_000_000;
     if bytes.get(pos) == Some(&b'.') {
         pos += 1;
         let frac_start = pos;
@@ -294,6 +304,7 @@ pub fn parse_rfc3339_timestamp(raw: &str) -> Option<RowTimestamp> {
             }
             if scale > 0 {
                 nanos += u32::from(b - b'0') * scale;
+                precision_ns = i128::from(scale);
                 scale /= 10;
             }
             pos += 1;
@@ -333,6 +344,7 @@ pub fn parse_rfc3339_timestamp(raw: &str) -> Option<RowTimestamp> {
     Some(RowTimestamp {
         unix_ns,
         has_subsecond,
+        precision_ns,
     })
 }
 
@@ -365,31 +377,77 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Shared native-record post-paste freshness check across same-file appends, file rotations, and
-/// synthetic timestamps.
+/// Shared native-record continuity check based strictly on file identity and monotonic byte
+/// append sequence — never on wall-clock timestamps.
+///
+/// - Same file identity (`Some(before) == Some(actual)` or synthetic `(None, None)`): admits
+///   strictly post-fence appends (`row_end_offset > after_offset`, `row_end_offset > 0`),
+///   invariant to earlier, equal, or later row timestamps.
+/// - File rotation, missing baseline identity, or missing byte offset (`row_end_offset == 0`):
+///   returns `false` so callers require explicit embedded IDs or independent structural continuity
+///   instead of admitting copied/replayed rows from timestamps.
 pub fn row_is_fresh_for_pending(
     before_file_id: Option<&str>,
     after_offset: u64,
-    registered_at_ns: i128,
+    _registered_at_ns: i128,
     row_file_id: Option<&str>,
     row_end_offset: u64,
-    row_timestamp: Option<RowTimestamp>,
+    _row_timestamp: Option<RowTimestamp>,
 ) -> bool {
-    if row_end_offset == 0 {
-        return row_timestamp.is_some_and(|ts| ts.is_strictly_after(registered_at_ns));
+    if row_end_offset == 0 || row_end_offset <= after_offset {
+        return false;
     }
     match (before_file_id, row_file_id) {
-        (Some(before), Some(actual)) if before == actual => {
-            row_end_offset > after_offset
-                && row_timestamp
-                    .is_none_or(|ts| ts.is_not_before_for_same_file_append(registered_at_ns))
+        (Some(before), Some(actual)) => before == actual,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// True when a row lies at or before the Enter byte fence on the same file identity.
+/// Such rows were already present before Enter and must never credit a pending input,
+/// even when they carry matching text or embedded IDs.
+pub fn row_is_pre_fence_on_same_file(
+    before_file_id: Option<&str>,
+    after_offset: u64,
+    row_file_id: Option<&str>,
+    row_end_offset: u64,
+) -> bool {
+    row_end_offset > 0
+        && row_end_offset <= after_offset
+        && match (before_file_id, row_file_id) {
+            (Some(before), Some(actual)) => before == actual,
+            (None, None) => true,
+            _ => false,
         }
-        (None, None) => {
-            row_end_offset > after_offset
-                && row_timestamp
-                    .is_none_or(|ts| ts.is_not_before_for_same_file_append(registered_at_ns))
+}
+
+/// Advance a pending input's transcript file identity and byte EOF fence at the Enter boundary
+/// right before releasing receipts:
+/// - Same file identity: advance `pending_after_offset` monotonically (`max`) so any matching row
+///   appended during paste (even in the same millisecond as Enter) is excluded by byte offset.
+/// - New or rotated file identity: pin the new file identity and its pre-Enter EOF, preserving
+///   strict rotation checks if the file rotates again after Enter.
+/// - Missing or unobserved file (`None`): clear any stale file identity and offset so a post-Enter
+///   file must satisfy strict `>` timestamp freshness.
+pub fn refresh_transcript_fence_at_enter(
+    pending_file_id: &mut Option<String>,
+    pending_after_offset: &mut u64,
+    current_file_id: Option<&str>,
+    current_eof: u64,
+) {
+    match (pending_file_id.as_deref(), current_file_id) {
+        (Some(prev_id), Some(curr_id)) if prev_id == curr_id => {
+            *pending_after_offset = (*pending_after_offset).max(current_eof);
         }
-        _ => row_timestamp.is_some_and(|ts| ts.is_strictly_after(registered_at_ns)),
+        (_, Some(curr_id)) => {
+            *pending_file_id = Some(curr_id.to_owned());
+            *pending_after_offset = current_eof;
+        }
+        (_, None) => {
+            *pending_file_id = None;
+            *pending_after_offset = 0;
+        }
     }
 }
 

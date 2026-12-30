@@ -1,8 +1,8 @@
 use nexus_common::input_receipt::{
     exact_normalized_match, exact_normalized_with_optional_trailing_lf, matches_input_with_kind,
     normalize_line_endings, parse_rfc3339_timestamp, queue_carries_expected_ids,
-    queue_preview_prefix, record_ids, row_is_fresh_for_pending, unique_queue_prefix, InputId,
-    InputReceiptKind, RowIdentityFence, RowTimestamp,
+    queue_preview_prefix, record_ids, refresh_transcript_fence_at_enter, row_is_fresh_for_pending,
+    unique_queue_prefix, InputId, InputReceiptKind, RowIdentityFence, RowTimestamp,
 };
 
 #[test]
@@ -194,8 +194,9 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
     assert!(next_sec_coarse.is_strictly_after(base_ns));
     assert!(next_sec_coarse.is_not_before_for_same_file_append(base_ns));
 
-    // Rotated file, missing baseline file_id, and offset-0 rows remain strict: reject missing,
-    // older, and same-second coarse timestamps.
+    // Rotated file, missing baseline file_id, and offset-0 rows are rejected regardless of
+    // timestamp (earlier, equal, or later): callers require embedded IDs or independent
+    // structural continuity rather than trusting clocks.
     assert!(!row_is_fresh_for_pending(
         Some("fid-1"),
         100,
@@ -228,7 +229,7 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
         0,
         Some(same_sec_coarse)
     ));
-    assert!(row_is_fresh_for_pending(
+    assert!(!row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,
@@ -236,7 +237,7 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
         200,
         Some(same_sec_later_ms)
     ));
-    assert!(row_is_fresh_for_pending(
+    assert!(!row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,
@@ -244,11 +245,10 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
         200,
         Some(next_sec_coarse)
     ));
-    // Unchanged same file requires monotonic byte offset strictly beyond snapshot AND rejects
-    // strictly older coarse seconds or earlier sub-second timestamps, while admitting same-second
-    // coarse whole-second timestamps (e.g. Antigravity RFC 3339 `...Z`), fresh sub-second, or
-    // timestamp-less appends strictly past the offset fence.
-    assert!(!row_is_fresh_for_pending(
+    // Unchanged same file relies strictly on monotonic byte offset strictly beyond the Enter
+    // fence (`row_end_offset > after_offset`) and is 100% invariant to earlier, equal, later, or
+    // missing timestamps.
+    assert!(row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,
@@ -256,7 +256,7 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
         150,
         Some(RowTimestamp::from_unix_ns(base_ns - 5_000_000_000, false))
     ));
-    assert!(!row_is_fresh_for_pending(
+    assert!(row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,
@@ -264,7 +264,7 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
         150,
         Some(prev_sec_coarse)
     ));
-    assert!(!row_is_fresh_for_pending(
+    assert!(row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,
@@ -330,4 +330,162 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
     assert!(!fence.is_consumed(&bus, "row-1"));
     fence.record(&bus, "row-1".into());
     assert!(fence.is_consumed(&bus, "row-1"));
+}
+
+#[test]
+fn millisecond_rfc3339_timestamp_truncation_admits_same_ms_same_file_append() {
+    // Baseline captured at nanosecond resolution while a harness writes a 3-digit millisecond
+    // RFC 3339 timestamp (`Date.prototype.toISOString()`) in the same millisecond.
+    let base_ns = parse_rfc3339_timestamp("2026-11-29T12:00:00.717450000Z")
+        .unwrap()
+        .unix_ns;
+
+    let same_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.717Z").unwrap();
+    assert!(same_ms.has_subsecond);
+    assert_eq!(same_ms.precision_ns, 1_000_000);
+    // Same-file monotonic append past EOF admits the same truncated millisecond bucket.
+    assert!(same_ms.is_not_before_for_same_file_append(base_ns));
+    assert!(row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        200,
+        Some(same_ms),
+    ));
+    // Across file rotation or without a byte-offset fence, same-ms stays strictly rejected.
+    assert!(!same_ms.is_strictly_after(base_ns));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-2"),
+        200,
+        Some(same_ms),
+    ));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        0,
+        Some(same_ms),
+    ));
+    // `RowTimestamp::from_millis` carries the same 1ms quantum.
+    let same_ms_from_millis = RowTimestamp::from_millis((base_ns / 1_000_000) as u64);
+    assert_eq!(same_ms_from_millis.precision_ns, 1_000_000);
+    assert!(same_ms_from_millis.is_not_before_for_same_file_append(base_ns));
+    assert!(!same_ms_from_millis.is_strictly_after(base_ns));
+
+    // Earlier millisecond on a same-file append strictly past the byte fence is STILL admitted
+    // by `row_is_fresh_for_pending` (no clock rejection), while `is_not_before_for_same_file_append`
+    // still reflects raw timestamp ordering.
+    let earlier_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.716Z").unwrap();
+    assert!(!earlier_ms.is_not_before_for_same_file_append(base_ns));
+    assert!(row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        200,
+        Some(earlier_ms),
+    ));
+
+    // Next millisecond on a rotated file is still rejected by `row_is_fresh_for_pending` without
+    // independent continuity or embedded IDs.
+    let next_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.718Z").unwrap();
+    assert!(next_ms.is_not_before_for_same_file_append(base_ns));
+    assert!(next_ms.is_strictly_after(base_ns));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-2"),
+        200,
+        Some(next_ms),
+    ));
+
+    // Microsecond (6 digits) and nanosecond (9 digits) quanta behave symmetrically.
+    let same_us = parse_rfc3339_timestamp("2026-11-29T12:00:00.717450Z").unwrap();
+    assert_eq!(same_us.precision_ns, 1_000);
+    assert!(same_us.is_not_before_for_same_file_append(base_ns + 500));
+    assert!(!same_us.is_strictly_after(base_ns + 500));
+
+    let same_ns = parse_rfc3339_timestamp("2026-11-29T12:00:00.717450000Z").unwrap();
+    assert_eq!(same_ns.precision_ns, 1);
+    assert!(!same_ns.is_not_before_for_same_file_append(base_ns));
+    assert!(same_ns.is_not_before_for_same_file_append(base_ns - 1));
+}
+
+#[test]
+fn enter_fence_refresh_blocks_pre_enter_same_ms_append_and_preserves_rotation() {
+    let base_ns = parse_rfc3339_timestamp("2026-11-29T12:00:00.717450000Z")
+        .unwrap()
+        .unix_ns;
+    let same_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.717Z").unwrap();
+
+    // Registration saw fid-1 at offset 100; a matching row appended during paste moved EOF to 220
+    // before Enter. Refreshing at Enter advances the monotonic offset to 220 so the pre-Enter
+    // same-ms row at offset 220 is rejected while a post-Enter same-ms row at 340 is accepted.
+    let mut file_id = Some("fid-1".to_string());
+    let mut after_offset = 100u64;
+    refresh_transcript_fence_at_enter(&mut file_id, &mut after_offset, Some("fid-1"), 220);
+    assert_eq!(file_id.as_deref(), Some("fid-1"));
+    assert_eq!(after_offset, 220);
+    assert!(!row_is_fresh_for_pending(
+        file_id.as_deref(),
+        after_offset,
+        base_ns,
+        Some("fid-1"),
+        220,
+        Some(same_ms),
+    ));
+    assert!(row_is_fresh_for_pending(
+        file_id.as_deref(),
+        after_offset,
+        base_ns,
+        Some("fid-1"),
+        340,
+        Some(same_ms),
+    ));
+
+    // Same-file truncation must never move the fence backwards.
+    refresh_transcript_fence_at_enter(&mut file_id, &mut after_offset, Some("fid-1"), 150);
+    assert_eq!(after_offset, 220);
+
+    // Rotation before Enter pins the new file identity and its pre-Enter EOF, while a subsequent
+    // post-Enter rotation to fid-3 still requires strict `>` timestamp freshness.
+    refresh_transcript_fence_at_enter(&mut file_id, &mut after_offset, Some("fid-2"), 90);
+    assert_eq!(file_id.as_deref(), Some("fid-2"));
+    assert_eq!(after_offset, 90);
+    assert!(!row_is_fresh_for_pending(
+        file_id.as_deref(),
+        after_offset,
+        base_ns,
+        Some("fid-2"),
+        90,
+        Some(same_ms),
+    ));
+    assert!(!row_is_fresh_for_pending(
+        file_id.as_deref(),
+        after_offset,
+        base_ns,
+        Some("fid-3"),
+        120,
+        Some(same_ms),
+    ));
+
+    // Missing file at Enter clears stale identity/offset so any newly created post-Enter file
+    // enforces strict `>` timestamp freshness.
+    refresh_transcript_fence_at_enter(&mut file_id, &mut after_offset, None, 0);
+    assert_eq!(file_id, None);
+    assert_eq!(after_offset, 0);
+    assert!(!row_is_fresh_for_pending(
+        file_id.as_deref(),
+        after_offset,
+        base_ns,
+        Some("fid-4"),
+        50,
+        Some(same_ms),
+    ));
 }
