@@ -50,8 +50,7 @@ def parse_rustfmt_overlapping_hunks(
     """Return formatted rustfmt diff blocks that overlap any line in `changed_lines`.
 
     When `target_path` is provided, diffs reported for other files (for example when
-    `rustfmt` follows `mod` declarations from a changed `mod.rs`) are ignored so one
-    file's changed line numbers are never compared against a child file's line numbers.
+    `rustfmt` follows `mod` declarations from a file path) are ignored.
     """
     resolved_target = target_path.resolve() if target_path is not None else None
     blocks: list[tuple[str, int, list[str]]] = []
@@ -120,6 +119,8 @@ def git_changed_lines(repo_root: pathlib.Path, base_ref: str) -> dict[str, set[i
     proc = subprocess.run(
         [
             "git",
+            "-c",
+            "core.quotepath=false",
             "-C",
             str(repo_root),
             "diff",
@@ -128,11 +129,12 @@ def git_changed_lines(repo_root: pathlib.Path, base_ref: str) -> dict[str, set[i
             "--diff-filter=ACMR",
             f"{base_ref}...HEAD",
             "--",
-            "core/**/*.rs",
-            ":!core/vendor/**",
+            ":(glob)core/**/*.rs",
+            ":(exclude)core/vendor/**",
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     if proc.returncode != 0:
@@ -146,24 +148,48 @@ def git_changed_lines(repo_root: pathlib.Path, base_ref: str) -> dict[str, set[i
     }
 
 
-def check_file(repo_root: pathlib.Path, rel_path: str, changed_lines: set[int]) -> list[str]:
-    abs_path = repo_root / rel_path
-    if not abs_path.is_file():
-        return []
+def read_head_blob(repo_root: pathlib.Path, rel_path: str) -> str:
     proc = subprocess.run(
-        ["rustfmt", "--edition", "2021", "--check", str(abs_path)],
+        ["git", "-C", str(repo_root), "show", f"HEAD:{rel_path}"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
-    if proc.returncode == 0:
-        return []
-    if proc.returncode != 1:
+    if proc.returncode != 0:
         raise RuntimeError(
-            f"rustfmt failed on {rel_path} (rc={proc.returncode}): {proc.stderr.strip()}"
+            f"git show HEAD:{rel_path} failed (rc={proc.returncode}): {proc.stderr.strip()}"
         )
-    combined = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
-    return parse_rustfmt_overlapping_hunks(combined, changed_lines, target_path=abs_path)
+    return proc.stdout
+
+
+def check_file(repo_root: pathlib.Path, rel_path: str, changed_lines: set[int]) -> list[str]:
+    source = read_head_blob(repo_root, rel_path)
+    # Feed committed HEAD bytes on stdin so line numbers always match the diff
+    # and rustfmt never recurses into child `mod` declarations.
+    proc = subprocess.run(
+        ["rustfmt", "--edition", "2021", "--check"],
+        input=source,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if proc.stderr.strip():
+        raise RuntimeError(
+            f"rustfmt error on {rel_path} (rc={proc.returncode}): {proc.stderr.strip()}"
+        )
+    # Note: rustfmt exits 0 on --check with stdin even when emitting `Diff in <stdin>:`.
+    has_diff = any(RUSTFMT_DIFF_RE.match(ln) for ln in proc.stdout.splitlines())
+    if proc.returncode == 0 and not has_diff:
+        return []
+    if proc.returncode not in (0, 1) or not has_diff:
+        detail = (proc.stdout or "").strip() or "unrecognized rustfmt failure"
+        raise RuntimeError(
+            f"rustfmt failed on {rel_path} (rc={proc.returncode}): {detail}"
+        )
+    hits = parse_rustfmt_overlapping_hunks(proc.stdout, changed_lines)
+    return [block.replace("<stdin>", rel_path) for block in hits]
 
 
 def main() -> int:
