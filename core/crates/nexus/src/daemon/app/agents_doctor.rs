@@ -80,6 +80,45 @@ pub struct AgentDoctorEntry {
     pub healthy: bool,
 }
 
+impl AgentDoctorEntry {
+    // Only these codes cross the roster/live boundary. Doctor diagnostics may
+    // contain command lines, account names, paths and arbitrary terminal text.
+    fn public_health(&self) -> serde_json::Value {
+        let mut reasons = Vec::new();
+        for detail in &self.discrepancies {
+            let code = match detail.split(':').next().unwrap_or_default() {
+                "delivery_stalled" | "orphaned_initial_prompts" | "stale_queued_commands" => "delivery_stalled",
+                "quota_exhausted" => "quota_exhausted",
+                "active_with_dead_os_pid" => "process_dead",
+                "active_with_dead_backend" => "backend_unavailable",
+                "active_with_unbound_backend" | "unadopted_live_mux_owner" => "backend_unavailable",
+                "input_unresponsive" => "input_unresponsive",
+                "prompt_not_ready" => "prompt_not_ready",
+                "mux_host_build_mismatch" => continue,
+                key if key.starts_with("conversation_held_by_pid_") => "external_holder",
+                _ => "inconsistent_state",
+            };
+            if !reasons.contains(&code) {
+                reasons.push(code);
+            }
+        }
+        let mut health = serde_json::json!({
+            "state": if reasons.is_empty() { "healthy" } else { "unhealthy" },
+            "reasons": reasons,
+        });
+        if reasons.contains(&"delivery_stalled") {
+            let count = self.pending_deliveries.saturating_add(self.injecting_deliveries);
+            if count > 0 {
+                health["pendingDeliveries"] = count.into();
+            }
+        }
+        if self.mux_build_matches_daemon == Some(false) {
+            health["previousBuild"] = true.into();
+        }
+        health
+    }
+}
+
 /// Top-level response for `nexus agents doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,6 +176,14 @@ impl AppState {
         &self,
         req: AgentsDoctorRequest,
     ) -> Result<AgentsDoctorResponse, ContractError> {
+        self.inspect_agents(req, false).await
+    }
+
+    async fn inspect_agents(
+        &self,
+        req: AgentsDoctorRequest,
+        include_held: bool,
+    ) -> Result<AgentsDoctorResponse, ContractError> {
         let now_ms = now();
         let daemon_exe = current_daemon_exe();
         let daemon_version = env!("CARGO_PKG_VERSION").to_string();
@@ -170,7 +217,12 @@ impl AppState {
                 .await
                 .map_err(|e| e.to_contract_error())?;
             let registry_active = rt.as_ref().map(|r| r.active).unwrap_or(false);
-            if !req.include_stopped && !registry_active && name_filter.is_none() {
+            // An external process can block a stopped session from resuming.
+            let external_holder = crate::daemon::external_holder::active_for_session(sid)
+                .map(|record| record.holder);
+            if !req.include_stopped && !registry_active && name_filter.is_none()
+                && !(include_held && external_holder.is_some())
+            {
                 continue;
             }
 
@@ -471,8 +523,6 @@ impl AppState {
                 discrepancies.push("stopped_but_live_mux_owner_exists".into());
             }
 
-            let external_holder = crate::daemon::external_holder::active_for_session(sid)
-                .map(|rec| rec.holder);
             if let Some(ref holder) = external_holder {
                 discrepancies.push(format!("conversation_held_by_pid_{}", holder.pid));
             }
@@ -711,14 +761,19 @@ impl AppState {
     /// Evaluate agent health and emit `live.agent_health` frames only for sessions whose health
     /// state changed since the last publication.
     pub async fn publish_agent_health_snapshot(&self, name: Option<String>) {
+        // A slow initial scan must never overwrite a more recent change.
+        let _scan = self.core_events.health_scan.lock().await;
         let full_scan = name.is_none();
         let Ok(resp) = self
-            .agents_doctor(AgentsDoctorRequest {
-                name,
-                include_stopped: false,
-            })
+            .inspect_agents(
+                AgentsDoctorRequest { name, include_stopped: false },
+                true,
+            )
             .await
         else {
+            if full_scan {
+                self.core_events.retain_agent_health_sessions(&HashSet::new(), now());
+            }
             return;
         };
         let mut active_sessions = std::collections::HashSet::with_capacity(resp.agents.len());
@@ -726,13 +781,18 @@ impl AppState {
             let aid = (!entry.agent_id.is_empty()).then(|| entry.agent_id.clone());
             let sid = entry.session_id.clone();
             active_sessions.insert(sid.clone());
-            if let Ok(mut payload) = serde_json::to_value(&entry) {
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("checkedAtMs".to_string(), serde_json::json!(resp.checked_at_ms));
-                }
-                self.core_events
-                    .publish_agent_health(aid, &sid, resp.checked_at_ms, payload);
-            }
+            let health = entry.public_health();
+            let payload = serde_json::json!({
+                "agentId": aid,
+                "sessionId": sid,
+                "checkedAtMs": resp.checked_at_ms,
+                "registryActive": entry.registry_active,
+                "healthy": health["state"] == "healthy",
+                "discrepancies": health["reasons"],
+                "health": health,
+            });
+            self.core_events
+                .publish_agent_health(aid, &sid, resp.checked_at_ms, payload);
         }
         if full_scan {
             self.core_events
@@ -753,7 +813,7 @@ impl AppState {
                 notify.notified().await;
                 // Coalesce bursts of status/queue events into one doctor pass.
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                if state.core_events.subscriber_count() == 0 {
+                if !state.core_events.has_health_subscriber() {
                     continue;
                 }
                 state.publish_agent_health_snapshot(None).await;

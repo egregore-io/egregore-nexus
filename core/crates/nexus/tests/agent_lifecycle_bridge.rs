@@ -586,6 +586,46 @@ async fn live_agent_health_delivers_snapshot_and_deduplicates_unchanged_updates(
     let token = ipc.endpoint().token.clone();
     seed_agent(&state, "a_health", "s_health", "health-agent").await;
 
+    state.store.conn.execute(
+        "UPDATE agent_runtimes SET os_pid = 2147483647, presence = 'quota_exhausted' WHERE runtime_id = 's_health'",
+        (),
+    ).await.unwrap();
+    let sid = SessionId("s_health".into());
+    use nexus::daemon::external_holder::*;
+    record_active_holder(ActiveExternalHolderRecord {
+        session_id: sid.0.clone(),
+        agent_id: Some("a_health".into()),
+        agent_name: None,
+        detected_at_ms: now(),
+        holder: ExternalHolderInfo {
+            pid: 4321,
+            harness: "other".into(),
+            command: "/private/path --token=secret".into(),
+            terminal: None,
+            interactive: true,
+            stale_or_idle: false,
+            native_session_id: "private-binding".into(),
+            proof: HolderProofKind::CodexExactRolloutFd,
+            fence: ProcessIdentityFence {
+                pid: 4321,
+                starttime_ticks: 10,
+                cmdline_digest: "private-digest".into(),
+                exe_path: None,
+            },
+        },
+    });
+    let roster = send_ipc_query(
+        &sock, &token, Some(local_operator_caller()), "agents.roster", json!({}),
+    ).await.result.unwrap();
+    let row = roster["agents"].as_array().unwrap().iter()
+        .find(|row| row["agentId"] == "a_health").unwrap();
+    let health = &row["health"];
+    assert_eq!(health["state"], "unhealthy");
+    for code in ["process_dead", "quota_exhausted", "external_holder"] {
+        assert!(health["reasons"].as_array().unwrap().contains(&json!(code)), "{health}");
+    }
+    assert_eq!(health.as_object().unwrap().len(), 2);
+
     // Open a live.subscribe stream requesting live.agent_health over the real Unix socket.
     let mut stream = UnixStream::connect(&sock)
         .await
@@ -620,6 +660,10 @@ async fn live_agent_health_delivers_snapshot_and_deduplicates_unchanged_updates(
     // Verify fingerprint deduplication: identical health with newer checkedAtMs AND volatile
     // millisecond age counters emits 0 frames.
     let initial = health_list[0].clone();
+    assert_eq!(initial["health"], *health);
+    for private in ["private", "secret", "4321", "2147483647", "muxHostExe", "quotaAccountRef"] {
+        assert!(!initial.to_string().contains(private), "unsafe health event: {initial}");
+    }
     let mut same_health_newer_ts = initial.clone();
     same_health_newer_ts["checkedAtMs"] = json!(now() + 9999);
     same_health_newer_ts["oldestPendingAgeMs"] = json!(12_345);
@@ -635,24 +679,19 @@ async fn live_agent_health_delivers_snapshot_and_deduplicates_unchanged_updates(
         "unchanged health with only volatile ms age changes must not emit a frame"
     );
 
-    // Mutate a real health field -> emits exactly one live.agent_health frame.
-    let mut degraded = initial.clone();
-    degraded["healthy"] = json!(false);
-    degraded["discrepancies"] = json!(["delivery_stalled"]);
-    let emitted_changed = state.core_events.publish_agent_health(
-        Some("a_health".into()),
-        "s_health",
-        now() + 10_000,
-        degraded,
-    );
-    assert!(emitted_changed, "changed health must emit a frame");
-
-    let frame = read_ipc_frame(&mut stream).await;
+    // A real holder change wakes the shared scan without a second roster request.
+    assert!(clear_for_session(&sid));
+    state.core_events.request_health_refresh();
+    let frame = tokio::time::timeout(Duration::from_secs(5), read_ipc_frame(&mut stream))
+        .await.expect("health change");
     assert_eq!(frame["event"], "live.agent_health");
     assert_eq!(frame["agentId"], "a_health");
     assert_eq!(frame["sessionId"], "s_health");
-    assert_eq!(frame["data"]["healthy"], false);
-    assert_eq!(frame["data"]["discrepancies"], json!(["delivery_stalled"]));
+    let changed = &frame["data"]["health"];
+    assert_eq!(changed["state"], "unhealthy");
+    let reasons = changed["reasons"].as_array().unwrap();
+    assert!(!reasons.contains(&json!("external_holder")));
+    assert!(reasons.contains(&json!("quota_exhausted")));
 
     // Pruning a stopped/deleted session emits a clearing live.agent_health frame so subscribed
     // clients drop stale unhealthy badges immediately.
@@ -664,6 +703,7 @@ async fn live_agent_health_delivers_snapshot_and_deduplicates_unchanged_updates(
     assert_eq!(cleared["agentId"], "a_health");
     assert_eq!(cleared["sessionId"], "s_health");
     assert_eq!(cleared["data"]["removed"], true);
+    assert_eq!(cleared["data"]["health"], json!({"state":"unknown","reasons":[]}));
     assert_eq!(cleared["data"]["registryActive"], false);
     assert_eq!(cleared["data"]["healthy"], true);
     assert_eq!(cleared["data"]["discrepancies"], json!([]));

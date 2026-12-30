@@ -897,6 +897,7 @@ impl LiveSnapshotState {
         let agent_health = self
             .agent_health
             .values()
+            .filter(|_| filter.wants_event(EVENT_LIVE_AGENT_HEALTH))
             .filter(|item| filter.matches_target(Some(&item.session_id), item.agent_id.as_deref()))
             .cloned()
             .collect();
@@ -1166,6 +1167,7 @@ pub struct CoreEventHub {
     max_queue_bytes: usize,
     live_state: Mutex<LiveSnapshotState>,
     subscribers: Mutex<HashMap<u64, Arc<SubscriberSlot>>>,
+    pub(super) health_scan: tokio::sync::Mutex<()>,
     health_refresh_notify: Arc<Notify>,
     health_watcher_started: AtomicBool,
 }
@@ -1192,9 +1194,25 @@ impl CoreEventHub {
             max_queue_bytes: max_queue_bytes.max(1024),
             live_state: Mutex::new(LiveSnapshotState::default()),
             subscribers: Mutex::new(HashMap::new()),
+            health_scan: tokio::sync::Mutex::new(()),
             health_refresh_notify: Arc::new(Notify::new()),
             health_watcher_started: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn has_health_subscriber(&self) -> bool {
+        lock(&self.subscribers)
+            .values()
+            .any(|slot| lock(&slot.queue).filter.wants_event(EVENT_LIVE_AGENT_HEALTH))
+    }
+
+    pub(super) fn health_for(&self, agent_id: &str, session_id: &str) -> Option<Value> {
+        let state = lock(&self.live_state);
+        let item = state.agent_health.get(session_id)?;
+        if item.agent_id.as_deref() != Some(agent_id) {
+            return None;
+        }
+        item.data.get("health").cloned()
     }
 
     /// Wake the event-driven health refresh task when at least one live subscriber is attached.
@@ -2018,6 +2036,7 @@ impl CoreEventHub {
             data,
             approx_bytes,
         });
+        self.request_health_refresh();
     }
 
     /// Publish a live runtime metadata update (e.g. observed model report or login handle)
@@ -2235,6 +2254,7 @@ impl CoreEventHub {
                 "agentId": agent_id,
                 "sessionId": session_id,
                 "removed": true,
+                "health": { "state": "unknown", "reasons": [] },
                 "registryActive": false,
                 "healthy": true,
                 "discrepancies": [],
@@ -2782,6 +2802,7 @@ impl CoreEventSubscription {
         queue.frames.clear();
         queue.queued_bytes = 0;
         queue.coalesced_status.clear();
+        queue.coalesced_health.clear();
         queue.coalesced_queue.clear();
         queue.gap_pending = None;
         let snap = state.snapshot_for(&self.hub.boot_id, queue.filter_epoch, &queue.filter);

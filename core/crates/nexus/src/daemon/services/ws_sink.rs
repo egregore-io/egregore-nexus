@@ -2119,6 +2119,12 @@ fn lifecycle_effect(
 
 #[async_trait]
 impl EventSink for WsSink {
+    fn delivery_health_changed(&self) {
+        if let Some(hub) = self.core_events_hub() {
+            hub.request_health_refresh();
+        }
+    }
+
     async fn bind_producer_turn_id_for_client_message(
         &self,
         session: &nexus_contracts::SessionId,

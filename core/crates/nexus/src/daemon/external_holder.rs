@@ -1661,6 +1661,7 @@ async fn emit_holder_update(
     agent_id: Option<&str>,
     holder: Option<&ExternalHolderInfo>,
 ) {
+    state.core_events.request_health_refresh();
     let Some(wiring) = state.loop_wiring.as_ref() else {
         return;
     };
@@ -1709,7 +1710,9 @@ pub async fn emit_runtime_revived_cleanup(
     session_id: &SessionId,
     agent_id: Option<&str>,
 ) {
-    let _ = clear_for_session(session_id);
+    if clear_for_session(session_id) {
+        state.core_events.request_health_refresh();
+    }
     let ts = nexus_common::now();
     state.activity_liveness.record_turn_ended(&session_id.0, ts);
     let Some(wiring) = state.loop_wiring.as_ref() else {

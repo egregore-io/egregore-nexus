@@ -1390,6 +1390,9 @@ pub trait AdminPort: Send + Sync {
 pub trait EventSink: Send + Sync {
     async fn emit(&self, event: WsEvent);
 
+    /// A delivery stalled or settled. Wake the shared health reader after commit.
+    fn delivery_health_changed(&self) {}
+
     /// Record a missing delivery receipt privately. A presentation sink may ignore it.
     async fn input_delivery_unknown(&self, _reason: &str) {}
 

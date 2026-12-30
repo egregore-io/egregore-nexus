@@ -980,6 +980,7 @@ pub async fn report_quota_exhausted(state: &AppState, mut info: QuotaExhaustedIn
     if !changed {
         return false;
     }
+    state.core_events.request_health_refresh();
 
     let reset_at_ms = compute_reset_at_ms(
         info.reset_at.as_deref(),
@@ -1118,6 +1119,7 @@ pub async fn clear_quota_exhausted_if_active(
     if removed.is_none() && !removed_persisted && !cleared_presence {
         return false;
     }
+    state.core_events.request_health_refresh();
 
     let harness = removed
         .as_ref()

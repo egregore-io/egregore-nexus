@@ -156,6 +156,35 @@ async fn delivery_stalled_clears_once_stalled_message_is_delivered() {
         "expected deliveryStalled=true while stalled message is still pending"
     );
 
+    // A verified read-only local program can see the warning, without admin
+    // authority or access to doctor details.
+    let reader = nexus_contracts::Caller {
+        agent_id: Some("a_reader".into()),
+        session: SessionId("s_reader".into()),
+        name: "reader".into(),
+        project: PROJECT.into(),
+        tier: nexus_contracts::Tier::System,
+        locality: nexus_contracts::Locality::Local,
+        access: Some("system:local_program_read".into()),
+        principal_id: None,
+    };
+    let roster = || nexus::daemon::routing::route_request(
+        &state, Some(reader.clone()), nexus_contracts::Request {
+            jsonrpc: nexus_contracts::JSONRPC_VERSION.into(),
+            id: None,
+            method: "agents.roster".into(),
+            params: None,
+        },
+    );
+    let read_health = |result: serde_json::Value| {
+        result["agents"].as_array().unwrap().iter()
+            .find(|r| r["sessionId"] == sid.0).unwrap()["health"].clone()
+    };
+    let health = read_health(roster().await.result.unwrap());
+    assert_eq!(health["state"], "unhealthy");
+    assert_eq!(health["pendingDeliveries"], 1);
+    assert!(health["reasons"].as_array().unwrap().contains(&serde_json::json!("delivery_stalled")));
+
     // Once the message is delivered, the recent stall row must no longer hold deliveryStalled=true.
     store
         .conn
@@ -177,6 +206,10 @@ async fn delivery_stalled_clears_once_stalled_message_is_delivered() {
         !after_delivery.agents[0].delivery_stalled,
         "expected deliveryStalled=false after stalled message was delivered"
     );
+
+    let recovered = read_health(roster().await.result.unwrap());
+    assert!(recovered.get("pendingDeliveries").is_none());
+    assert!(!recovered["reasons"].as_array().unwrap().contains(&serde_json::json!("delivery_stalled")));
 
     // Also verify acked state remains cleared.
     store
