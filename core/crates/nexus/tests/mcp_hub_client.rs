@@ -306,15 +306,33 @@ async fn sync_agent_auth_required_and_archive_revoke_fail_while_offline_then_rec
         .await
         .is_err());
 
-    // 2. Hub recovers: identical retry reconciles authoritative tier and full revoked key set.
+    // 2. Hub recovers with grantsReset: false -> requested reset still fails closed!
     let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = Arc::clone(&seen);
+    let fail_reset = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_reset_clone = Arc::clone(&fail_reset);
     let srv = spawn_fake_hub_ipc_socket(sock_path, move |method, params| {
         seen_clone.lock().unwrap().push((method.to_string(), params));
-        Ok(json!({ "ok": true }))
+        let reset_ok = !fail_reset_clone.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(json!({ "ok": true, "grantsReset": reset_ok }))
     })
     .await;
 
+    assert!(
+        sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
+            .await
+            .is_err(),
+        "tokens.update_tier returning grantsReset=false must fail closed"
+    );
+
+    // 3. Ordinary sync (revokeExcessGrants: false) succeeds even when grantsReset is false.
+    sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, false)
+        .await
+        .expect("ordinary sync without reset must succeed");
+
+    // 4. Retry after reset succeeds: reconciles authoritative tier, reset, and full revoked set.
+    fail_reset.store(false, std::sync::atomic::Ordering::Relaxed);
+    seen.lock().unwrap().clear();
     sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
         .await
         .expect("retry after hub recovery must succeed");

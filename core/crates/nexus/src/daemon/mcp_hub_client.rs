@@ -1255,7 +1255,7 @@ pub async fn sync_agent_auth_required(
         "tierVersion": tier_version,
         "revokeExcessGrants": revoke_excess_grants,
     });
-    call_hub_socket_raw(
+    let tier_reply = call_hub_socket_raw(
         &discovery.ipc_socket,
         "tokens.update_tier",
         payload,
@@ -1263,6 +1263,11 @@ pub async fn sync_agent_auth_required(
     )
     .await
     .map_err(|err| format!("tokens.update_tier failed: {}", format_socket_call_error(err)))?;
+    if revoke_excess_grants
+        && tier_reply.get("grantsReset").and_then(Value::as_bool) != Some(true)
+    {
+        return Err("tokens.update_tier did not confirm requested grants reset".to_string());
+    }
     for key_id in revoked_key_ids {
         let rev_payload = json!({
             "agentId": agent_id,

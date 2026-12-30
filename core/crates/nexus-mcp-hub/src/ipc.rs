@@ -293,18 +293,14 @@ pub async fn dispatch_live_hub_ipc(
                 .update_agent_tier(&req.agent_id, &tier, req.tier_version)?;
             let mut grants_reset = false;
             if req.revoke_excess_grants {
-                if hub
-                    .grants()
+                hub.grants()
                     .reset_grants(ResetGrantsRequest {
                         agent_id: req.agent_id.clone(),
                         target: None,
                         actor: "daemon:tier-downgrade".to_string(),
                         expected_revision: None,
-                    })
-                    .is_ok()
-                {
-                    grants_reset = true;
-                }
+                    })?;
+                grants_reset = true;
             }
             let notified = if updated > 0 || grants_reset {
                 hub.sessions().notify_tools_list_changed_for_agent(&req.agent_id)
