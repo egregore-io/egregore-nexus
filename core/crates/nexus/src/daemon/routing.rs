@@ -2186,6 +2186,9 @@ async fn route_prompt(
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("nexus_prompt_{}", uuid::Uuid::new_v4().simple()));
+    state
+        .delivery_confirmation
+        .note_delivered_prompt(&session.0, &prompt_client_message_id, &r.text);
     let accepted_event = WsEvent::AgentUpdate {
         session_id: session.clone(),
         kind: AgentUpdateKind::UserInput,
@@ -2707,6 +2710,9 @@ async fn route_steer(
         steer_watch_harness_sid.as_deref(),
     );
     let steer_watch_text = r.text.clone();
+    state
+        .delivery_confirmation
+        .note_delivered_prompt(&session.0, &steer_client_message_id, &r.text);
     let mut response = match state
         .prompt_entry_before_shutdown(
             attempt,

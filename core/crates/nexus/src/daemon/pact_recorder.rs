@@ -2064,12 +2064,10 @@ impl PactRecorderFeeder {
 
     /// Observe one normalized proxy-originated piece (`source = "seen"`, carrying `exchange_id`
     /// and optional `step_number`) through the exact same durable way-station spool and certifying
-    /// receipt path as reported pieces. One source owns each turn; duplicates are ignored.
-    ///
-    /// Pre-wired production intake seam for the upcoming Core proxy-feed adapter (`harness/core::wire`
-    /// + per-program `ModelExchangeAdapter`), which consumes the proxy's disk-spooled feed and
-    /// feeds normalized `"seen"` pieces here while hooks stay the `"reported"` fallback.
-    pub async fn observe_seen(
+    /// receipt path as reported pieces. Returns `Ok(true)` once durably persisted (or cleanly
+    /// ignored as a duplicate / secondary-source piece) and `Err(reason)` if durable persistence
+    /// failed so the proxy feed client withholds `{ "ack": spoolSeq }`.
+    pub async fn observe_seen_durable(
         &self,
         store: &Store,
         session_id: &SessionId,
@@ -2077,7 +2075,7 @@ impl PactRecorderFeeder {
         data: &Value,
         exchange_id: &str,
         step_number: Option<u64>,
-    ) {
+    ) -> Result<bool, &'static str> {
         let trimmed = exchange_id.trim();
         let exchange_id = if trimmed.is_empty() {
             None
@@ -2093,7 +2091,21 @@ impl PactRecorderFeeder {
             exchange_id,
             step_number,
         )
-        .await;
+        .await
+    }
+
+    pub async fn observe_seen(
+        &self,
+        store: &Store,
+        session_id: &SessionId,
+        kind: AgentUpdateKind,
+        data: &Value,
+        exchange_id: &str,
+        step_number: Option<u64>,
+    ) {
+        let _ = self
+            .observe_seen_durable(store, session_id, kind, data, exchange_id, step_number)
+            .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2106,7 +2118,7 @@ impl PactRecorderFeeder {
         source: RecorderPieceSource,
         exchange_id: Option<String>,
         step_number: Option<u64>,
-    ) {
+    ) -> Result<bool, &'static str> {
         let turn_id = extract_trimmed_str(data, &["turnId", "turn_id"]);
         let helper_id = extract_trimmed_str(data, &["helperId", "helper_id"]);
         let client_message_id =
@@ -2125,7 +2137,7 @@ impl PactRecorderFeeder {
                 turn_id,
                 "feeder_shutting_down",
             );
-            return;
+            return Err("feeder_shutting_down");
         }
 
         let binding = match resolve_verified_agent_binding(store, session_id).await {
@@ -2138,7 +2150,7 @@ impl PactRecorderFeeder {
                     turn_id,
                     reason,
                 );
-                return;
+                return Err(reason);
             }
         };
         let agent_id = binding.agent_id.clone();
@@ -2164,7 +2176,7 @@ impl PactRecorderFeeder {
                 limit = MAX_SINGLE_EVENT_BYTES,
                 "daemon PACT feeder rejected oversized event exceeding singleton frame limit"
             );
-            return;
+            return Ok(false);
         }
 
         let piece = SpoolPieceInput {
@@ -2187,6 +2199,7 @@ impl PactRecorderFeeder {
         match self.spool.enqueue(piece).await {
             Ok(SpoolEnqueueOutcome::Enqueued { .. }) => {
                 self.wake.notify_one();
+                Ok(true)
             }
             Ok(SpoolEnqueueOutcome::DuplicateSourceRejected { existing_source }) => {
                 tracing::debug!(
@@ -2197,6 +2210,7 @@ impl PactRecorderFeeder {
                     owner = existing_source.as_str(),
                     "ignoring piece from secondary source; turn is already owned by another source"
                 );
+                Ok(true)
             }
             Ok(SpoolEnqueueOutcome::DuplicatePieceRejected) => {
                 tracing::debug!(
@@ -2206,6 +2220,7 @@ impl PactRecorderFeeder {
                     piece_seq = ?piece_seq,
                     "ignoring duplicate piece already persisted in PACT way-station spool"
                 );
+                Ok(true)
             }
             Err(err) => {
                 let reason = match &err {
@@ -2260,6 +2275,7 @@ impl PactRecorderFeeder {
                         "daemon PACT feeder could not spool finished piece"
                     );
                 }
+                Err(reason)
             }
         }
     }

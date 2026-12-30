@@ -13,6 +13,7 @@ pub mod hmac_signing;
 pub mod lifecycle;
 pub mod policy;
 pub mod raw_stream;
+pub mod recorder_feed;
 pub mod registration;
 pub mod route_recovery;
 pub mod supervisor;

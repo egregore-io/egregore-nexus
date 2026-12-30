@@ -640,6 +640,18 @@ mod typed;
 pub(crate) use typed::{SharedTracker, TypedInputs};
 pub(crate) use correlation::Correlation;
 
+const MAX_RECENT_PROMPT_REFS_PER_SESSION: usize = 32;
+
+/// Compact correlation entry associating a Nexus-delivered prompt's normalized SHA-256
+/// digest with its canonical `clientMessageId` (`cmsg_...`, `bus:...`, etc.), forwarded to
+/// the direct proxy recorder without buffering request bodies or leaking prompt text.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveredPromptRef {
+    pub client_message_id: String,
+    pub text_sha256: String,
+}
+
 /// Shared daemon-owned tracker for per-session proxy routing, compaction-safe proxy position
 /// assignment, explicit transcript path hints, confirmation deduplication, and bounded
 /// direct-session transcript confirmation watches.
@@ -654,6 +666,7 @@ pub struct DeliveryConfirmationTracker {
     pact_recorded_keys: Mutex<HashSet<String>>,
     accepting: Mutex<HashMap<String, tokio::sync::watch::Receiver<()>>>,
     dispatches: Mutex<std::collections::VecDeque<correlation::Dispatch>>,
+    recent_prompts: Mutex<HashMap<String, std::collections::VecDeque<DeliveredPromptRef>>>,
     proxy_positions: Mutex<HashMap<String, SessionProxySequenceState>>,
     transcript_line_counts: Mutex<HashMap<PathBuf, TranscriptLineCountCacheEntry>>,
 }
@@ -693,6 +706,47 @@ impl DeliveryConfirmationTracker {
             .lock()
             .ok()
             .and_then(|map| map.get(session_id).cloned())
+    }
+
+    /// Record a Nexus-admitted prompt's normalized SHA-256 and `clientMessageId` for
+    /// body-free proxy-recorder correlation (`promptRefs` in `ProxyRequestDecision`).
+    pub fn note_delivered_prompt(&self, session_id: &str, client_message_id: &str, text: &str) {
+        let sid = session_id.trim();
+        let cid = client_message_id.trim();
+        if sid.is_empty() || cid.is_empty() {
+            return;
+        }
+        let Some(digest) = correlation::fingerprint(text) else {
+            return;
+        };
+        let Ok(mut sessions) = self.recent_prompts.lock() else {
+            return;
+        };
+        if sessions.len() >= MAX_TRACKED_SESSIONS && !sessions.contains_key(sid) {
+            sessions.clear();
+        }
+        let ring = sessions.entry(sid.to_string()).or_default();
+        ring.retain(|entry| entry.client_message_id != cid);
+        while ring.len() >= MAX_RECENT_PROMPT_REFS_PER_SESSION {
+            ring.pop_front();
+        }
+        ring.push_back(DeliveredPromptRef {
+            client_message_id: cid.to_string(),
+            text_sha256: digest,
+        });
+    }
+
+    /// Return recent Nexus-admitted prompt correlation refs (newest last) for `session_id`.
+    pub fn recent_prompt_refs(&self, session_id: &str) -> Vec<DeliveredPromptRef> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Vec::new();
+        }
+        self.recent_prompts
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(sid).map(|ring| ring.iter().cloned().collect()))
+            .unwrap_or_default()
     }
 
     /// Normalize and lock in a proxy-observed position for `(session_id, client_message_id)`

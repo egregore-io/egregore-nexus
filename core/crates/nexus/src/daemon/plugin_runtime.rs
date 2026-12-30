@@ -1368,6 +1368,8 @@ pub struct ProxyRequestDecision {
     pub hook_changes: Vec<ProxyHookChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<StepStamp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_refs: Vec<crate::daemon::delivery_confirmation::DeliveredPromptRef>,
 }
 
 fn default_allow_true() -> bool {
@@ -1413,6 +1415,7 @@ impl Default for ProxyRequestDecision {
             clear_content_encoding: false,
             hook_changes: Vec::new(),
             step: None,
+            prompt_refs: Vec::new(),
         }
     }
 }
