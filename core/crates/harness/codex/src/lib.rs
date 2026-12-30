@@ -6,6 +6,7 @@
 //! ([`register`]). Behavior is identical to the former `nexus-agent::adapter::codex`.
 
 pub mod app_server;
+pub mod exchange_adapter;
 pub mod exec_worker;
 pub mod executable;
 pub mod harness;
