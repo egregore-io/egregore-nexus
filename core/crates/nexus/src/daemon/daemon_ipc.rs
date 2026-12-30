@@ -3588,7 +3588,7 @@ async fn handle_query(
         return peer_visibility_group::handle_query(state, request_id, caller, params).await;
     }
     if session_bindings::is_session_binding_method(&method) {
-        return session_bindings::handle_query(state, request_id, caller, &method, params).await;
+        return boxed_dispatch(|| session_bindings::handle_query(state, request_id, caller, &method, params)).await;
     }
     if account_bindings::is_account_binding_method(&method) {
         return account_bindings::handle_query(state, request_id, caller, &method, params).await;

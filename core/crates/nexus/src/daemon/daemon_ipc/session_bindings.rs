@@ -271,7 +271,7 @@ pub(super) async fn handle_query(
             let operator = super::live_command::operator_caller(state);
             let mut stopped_session_ids = Vec::new();
             for row in sessions {
-                match Box::pin(state.stop_agent_session(&operator, &row.session_id)).await {
+                match super::boxed_dispatch(|| state.stop_agent_session(&operator, &row.session_id)).await {
                     Ok(_) => stopped_session_ids.push(row.session_id.0),
                     Err(e) => errors.push(e.message),
                 }
@@ -333,12 +333,12 @@ pub(super) async fn handle_query(
             };
             if let Some(row) = resume {
                 let sid = row.session_id.clone();
-                if let Err(e) = Box::pin(state.explicit_resume_row(row, None)).await {
+                if let Err(e) = super::boxed_dispatch(|| state.explicit_resume_row(row, None)).await {
                     // Keep both aliases fenced until the plugin can safely restore its archived row.
                     state.session_key_proofs.revoke_session_with_home(Path::new(state.nexus_home()), &sid.0);
                     let rollback = repo.archive_core(&req.agent_id, core.as_deref(), now()).await;
                     let operator = super::live_command::operator_caller(state);
-                    let _ = Box::pin(state.stop_agent_session(&operator, &sid)).await;
+                    let _ = super::boxed_dispatch(|| state.stop_agent_session(&operator, &sid)).await;
                     if let Err(error) = rollback {
                         return store_failure(request_id, error.to_contract_error());
                     }
