@@ -2050,19 +2050,32 @@ pub async fn spawn_proxy_supervisor(
                 }
             }
             Err(error) => {
+                // Signal and join every slot task already spawned (e.g. Legacy) before
+                // returning so no task detaches or spins on a closed watch channel.
+                let _ = shutdown_tx.send(true);
+                for task in tasks {
+                    let _ = task.await;
+                }
                 if slot == ProxySlot::Legacy {
                     return Err(error);
                 }
-                tracing::warn!(
+                tracing::error!(
                     target: "nexus::proxy",
                     event = "proxy.supervisor.generic_provision_failed",
+                    proxy_slot = slot.as_str(),
                     %error,
-                    "failed to provision side-by-side generic proxy; continuing with legacy proxy"
+                    "failed to provision generic proxy slot; refusing silent fallback to legacy proxy slot (agents pinned to generic will fail closed or report unavailable until restarted)"
                 );
                 let lifecycle = state.proxy_lifecycle_for(slot);
                 if lifecycle.is_global_enabled() {
-                    lifecycle.set_global_enabled(false, Some("managed_proxy_unavailable".into()));
+                    lifecycle.set_global_enabled(
+                        false,
+                        Some(format!("proxy_provision_failed: {error}")),
+                    );
                 }
+                return Err(format!(
+                    "generic proxy slot unavailable (no silent fallback to legacy proxy slot): {error}"
+                ));
             }
         }
     }
@@ -2130,8 +2143,8 @@ async fn run_deferred_supervisor_loop(
                     }
                     continue;
                 }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         return;
                     }
                     continue;
@@ -2311,8 +2324,8 @@ async fn run_supervisor_loop(
                     }
                     continue;
                 }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         return;
                     }
                     continue;
@@ -2441,8 +2454,8 @@ async fn run_supervisor_loop(
                 tokio::select! {
                     _ = proxy_token_rx.changed() => {}
                     _ = boot_migrations_rx.changed() => {}
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
                             return;
                         }
                     }
@@ -2920,8 +2933,8 @@ async fn run_supervisor_loop(
                     }
                     pending_token_recycle = false;
                 }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         state
                             .plugin_runtime
                             .set_proxy_routing_endpoint_for(slot, None);
@@ -2979,7 +2992,7 @@ async fn sleep_or_shutdown_or_disabled(
 ) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(delay) => !*shutdown_rx.borrow(),
-        _ = shutdown_rx.changed() => !*shutdown_rx.borrow(),
+        changed = shutdown_rx.changed() => changed.is_ok() && !*shutdown_rx.borrow(),
         changed = global_enabled_rx.changed() => {
             if changed.is_err() {
                 false
@@ -3175,7 +3188,7 @@ pub async fn rebind_active_routes_after_proxy_restart_with_control(
     let Some(supervisor) = state.pty_supervisor() else {
         return 0;
     };
-    let owns = |sid: &SessionId| state.session_proxy_slot(sid).unwrap_or(ProxySlot::Legacy) == slot;
+    let owns = |sid: &SessionId| state.session_proxy_slot(sid).unwrap_or(ProxySlot::Generic) == slot;
     let mut set: JoinSet<bool> = JoinSet::new();
 
     for sid in supervisor.active_claude_proxy_sessions() {
@@ -4559,5 +4572,75 @@ mod proxy_supervisor_tests {
         );
 
         handle.shutdown_with_budget(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn generic_provision_failure_shuts_down_legacy_slot_without_fallback() {
+        let temp_home = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                temp_home.path(),
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
+        let generic_pkg = temp_home
+            .path()
+            .join("plugins/egregore.proxy.generic/package");
+        std::fs::create_dir_all(generic_pkg.join("bin")).unwrap();
+        std::fs::write(
+            generic_pkg.join("package.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": GENERIC_PACKAGE_NAME,
+                "version": "0.2.0",
+                "bin": { "nexus-proxy": "bin/nexus-proxy" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            generic_pkg.join("bin/nexus-proxy"),
+            b"\x7fELF native proxy stub",
+        )
+        .unwrap();
+        // Trigger a deterministic post-discovery provisioning error (`depth > 8`).
+        let mut nested = generic_pkg.join("bin");
+        for i in 0..10 {
+            nested = nested.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let store = std::sync::Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store, &nexus_common::Config::default())
+            .with_nexus_home(temp_home.path().to_string_lossy().to_string());
+        // Legacy slot enters the deferred supervisor loop before Generic fails provisioning.
+        state
+            .proxy_lifecycle_for(ProxySlot::Legacy)
+            .set_global_enabled(false, Some("test_deferred_legacy".into()));
+
+        let err = tokio::time::timeout(Duration::from_secs(5), spawn_proxy_supervisor(state.clone()))
+            .await
+            .expect("spawn_proxy_supervisor must stop and join Legacy instead of hanging")
+            .err()
+            .expect("Generic provision failure must return Err loudly");
+        assert!(
+            err.contains("generic proxy slot unavailable")
+                && err.contains("no silent fallback to legacy proxy slot")
+                && err.contains("proxy package directory nesting exceeds limit"),
+            "unexpected error wording: {err}"
+        );
+        let generic_lc = state.proxy_lifecycle_for(ProxySlot::Generic);
+        assert!(!generic_lc.is_global_enabled());
+        assert!(
+            generic_lc
+                .last_reason()
+                .as_deref()
+                .is_some_and(|r| r.contains("proxy_provision_failed:")
+                    && r.contains("proxy package directory nesting exceeds limit")),
+            "expected proxy_provision_failed nesting reason, got {:?}",
+            generic_lc.last_reason()
+        );
     }
 }

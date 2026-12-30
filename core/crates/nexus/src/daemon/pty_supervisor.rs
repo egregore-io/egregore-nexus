@@ -12662,7 +12662,7 @@ impl PtySupervisor {
         agent_id: &str,
     ) -> (crate::daemon::proxy_control::lifecycle::ProxySlot, bool) {
         let Some(store) = self.runtime_store.as_ref() else {
-            return (crate::daemon::proxy_control::lifecycle::ProxySlot::Legacy, true);
+            return (crate::daemon::proxy_control::lifecycle::ProxySlot::Generic, true);
         };
         let lifecycles = self.proxy_lifecycles.read().ok().and_then(|g| g.clone());
         if let Some((legacy, generic)) = lifecycles {

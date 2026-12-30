@@ -1208,7 +1208,7 @@ pub fn compute_session_recording_state(
 
     let configured_slot =
         ProxySlot::parse(nexus_store::repos::resolve_agent_proxy_choice(agent_metadata_json))
-            .unwrap_or(ProxySlot::Legacy);
+            .unwrap_or(ProxySlot::Generic);
     let live_slot = if is_active {
         session_id.and_then(|sid| state.session_proxy_slot(&SessionId(sid.to_string())))
     } else {
