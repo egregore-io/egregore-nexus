@@ -318,6 +318,9 @@ pub struct GatewayStreamPublisher {
     projection_backlog: GatewayProjectionBacklog,
     hook_bridge: crate::daemon::gateway_hook_bridge::GatewayHookBridge,
     agent_hook: GatewayAgentHook,
+    daemon_pact_feeder:
+        Arc<std::sync::Mutex<Option<crate::daemon::pact_recorder::PactRecorderFeeder>>>,
+    core_events: Arc<std::sync::Mutex<Option<Arc<crate::daemon::core_events::CoreEventHub>>>>,
     /// Wakes the durable state republisher after the Gateway accepts a loss boundary (T-1004).
     state_resync: Arc<tokio::sync::Notify>,
 }
@@ -392,6 +395,8 @@ impl GatewayStreamPublisher {
             projection_backlog,
             hook_bridge: crate::daemon::gateway_hook_bridge::GatewayHookBridge::default(),
             agent_hook: GatewayAgentHook::default(),
+            daemon_pact_feeder: Arc::new(std::sync::Mutex::new(None)),
+            core_events: Arc::new(std::sync::Mutex::new(None)),
             state_resync: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -405,17 +410,64 @@ impl GatewayStreamPublisher {
     }
 
     pub(crate) fn has_recording_hook(&self) -> bool {
+        if self
+            .daemon_pact_feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return true;
+        }
         self.agent_hook.has_recorder()
     }
 
-    pub(crate) fn attach_core_events(
+    pub fn set_agent_hook_superseded_by_daemon(&self, active: bool) {
+        self.agent_hook.set_superseded_by_daemon(active);
+    }
+
+    pub fn attach_daemon_pact_recorder(
+        &self,
+        feeder: crate::daemon::pact_recorder::PactRecorderFeeder,
+    ) {
+        self.agent_hook.set_superseded_by_daemon(true);
+        if let Some(hub) = self
+            .core_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            feeder.attach_core_events(hub);
+        }
+        *self
+            .daemon_pact_feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(feeder);
+    }
+
+    pub(crate) fn has_agent_hook_owner(&self) -> bool {
+        self.agent_hook.has_owner()
+    }
+
+    pub fn attach_core_events(
         &self,
         hub: Arc<crate::daemon::core_events::CoreEventHub>,
     ) {
-        self.agent_hook.attach_core_events(hub);
+        *self
+            .core_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hub.clone());
+        self.agent_hook.attach_core_events(hub.clone());
+        if let Some(feeder) = self
+            .daemon_pact_feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            feeder.attach_core_events(hub);
+        }
     }
 
-    pub(crate) async fn observe_agent_output(
+    pub async fn observe_agent_output(
         &self,
         store: &Store,
         session_id: &SessionId,
@@ -423,6 +475,17 @@ impl GatewayStreamPublisher {
         data: &Value,
         plain: bool,
     ) {
+        let feeder = self
+            .daemon_pact_feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(feeder) = feeder {
+            if !plain {
+                feeder.observe(store, session_id, kind, data).await;
+            }
+            return;
+        }
         self.agent_hook
             .observe(store, session_id, kind, data, plain)
             .await;
@@ -934,11 +997,22 @@ where
         match publisher.agent_hook.connect(observer_only) {
             Some((owner, observations)) => (Some(owner), Some(observations)),
             None => {
+                let (code, message) = if publisher.agent_hook.is_superseded_by_daemon() {
+                    (
+                        "agent_hook_owned_by_daemon",
+                        "agent hook recording is owned by nexus daemon",
+                    )
+                } else {
+                    (
+                        "agent_hook_owned",
+                        "an agent hook observer is already connected",
+                    )
+                };
                 write_gateway_stream_frame(
                     &mut writer,
                     &GatewayStreamFrame::Error {
-                        code: "agent_hook_owned".into(),
-                        message: "an agent hook observer is already connected".into(),
+                        code: code.into(),
+                        message: message.into(),
                     },
                 )
                 .await
