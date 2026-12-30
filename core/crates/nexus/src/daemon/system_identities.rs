@@ -561,6 +561,24 @@ async fn write_record(
     agent_id: &str,
     record: &SystemRecord,
 ) -> Result<(), NexusError> {
+    write_record_maybe_at_revision(store, agent_id, record, None).await
+}
+
+async fn write_record_at_revision(
+    store: &Store,
+    agent_id: &str,
+    record: &SystemRecord,
+    expected_revision: i64,
+) -> Result<(), NexusError> {
+    write_record_maybe_at_revision(store, agent_id, record, Some(expected_revision)).await
+}
+
+async fn write_record_maybe_at_revision(
+    store: &Store,
+    agent_id: &str,
+    record: &SystemRecord,
+    expected_revision: Option<i64>,
+) -> Result<(), NexusError> {
     let encoded = serde_json::to_value(record)
         .map_err(|error| NexusError::Internal(format!("encode system identity record: {error}")))?;
     Metadata::new(store)
@@ -572,7 +590,7 @@ async fn write_record(
                 AGENT_ROLE_METADATA_KEY: AGENT_SYSTEM_ROLE,
                 AGENT_SYSTEM_IDENTITY_METADATA_KEY: encoded,
             }),
-            None,
+            expected_revision,
         )
         .await?;
     Ok(())
@@ -3152,26 +3170,53 @@ pub(crate) async fn verify_peer_for_registered_system_agent(
     agent_id: &str,
     peer: &PeerCredentialsSummary,
     probe: &dyn ProcessProvenanceProbe,
-) -> Option<SystemFingerprintVerification> {
-    let row = Agents::new(store).find_by_id(agent_id).await.ok().flatten()?;
-    let record = owned_record(&row).ok().flatten()?;
-    if record.revoked() {
-        return None;
+    persist_on_mismatch: bool,
+) -> Result<Option<SystemFingerprintVerification>, NexusError> {
+    let meta_row = match Metadata::new(store)
+        .get("", MetadataEntity::Agent, agent_id)
+        .await
+    {
+        Ok(row) => row,
+        Err(NexusError::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if meta_row.agent_id.as_deref() != Some(agent_id) {
+        return Ok(None);
     }
+    if meta_row
+        .metadata
+        .get(AGENT_ROLE_METADATA_KEY)
+        .and_then(Value::as_str)
+        != Some(AGENT_SYSTEM_ROLE)
+    {
+        return Ok(None);
+    }
+    let Some(raw_record) = meta_row.metadata.get(AGENT_SYSTEM_IDENTITY_METADATA_KEY) else {
+        return Ok(None);
+    };
+    if !raw_record.is_object() {
+        return Ok(None);
+    }
+    let record: SystemRecord = serde_json::from_value(raw_record.clone())
+        .map_err(|error| NexusError::Store(format!("corrupt system identity record: {error}")))?;
+    if record.owner != LOCAL_OPERATOR_SESSION_ID || record.revoked() {
+        return Ok(None);
+    }
+    let expected_revision = meta_row.revision;
     if let Some(expected_unit) = record.systemd_unit.as_deref() {
         if peer.systemd_unit.as_deref() != Some(expected_unit) {
-            return Some(SystemFingerprintVerification::Mismatch {
+            return Ok(Some(SystemFingerprintVerification::Mismatch {
                 reason: "peer_systemd_unit_mismatch",
-            });
+            }));
         }
     }
     let Some(matched_file) = resolve_peer_entrypoint_for_record(&record, peer, probe) else {
-        return Some(SystemFingerprintVerification::Mismatch {
+        return Ok(Some(SystemFingerprintVerification::Mismatch {
             reason: "peer_path_mismatch",
-        });
+        }));
     };
     let Some(observed_sha) = compute_file_sha256(&matched_file) else {
-        if !record.content_changed {
+        if persist_on_mismatch && !record.content_changed {
             let mut updated = record;
             updated.content_changed = true;
             updated.delegation_drop_reason = Some("content_changed".into());
@@ -3184,45 +3229,47 @@ pub(crate) async fn verify_peer_for_registered_system_agent(
                     "reason": "peer_file_unreadable",
                 }),
             );
-            let _ = write_record(store, agent_id, &updated).await;
+            write_record_at_revision(store, agent_id, &updated, expected_revision).await?;
         }
-        return Some(SystemFingerprintVerification::Mismatch {
+        return Ok(Some(SystemFingerprintVerification::Mismatch {
             reason: "peer_file_unreadable",
-        });
+        }));
     };
     if let Some(pending) = record.pending_fingerprint.as_ref() {
         if now() <= pending.expires_at_ms
             && std::fs::canonicalize(&pending.path).ok().as_ref() == Some(&matched_file)
             && observed_sha == pending.sha256
         {
-            return Some(SystemFingerprintVerification::Matched);
+            return Ok(Some(SystemFingerprintVerification::Matched));
         }
     }
     if record.content_changed {
-        return Some(SystemFingerprintVerification::Mismatch {
+        return Ok(Some(SystemFingerprintVerification::Mismatch {
             reason: "content_changed",
-        });
+        }));
     }
     if record.fingerprint.sha256 == SYNTHETIC_NO_FILE_SHA256
         || observed_sha == record.fingerprint.sha256
     {
-        Some(SystemFingerprintVerification::Matched)
+        Ok(Some(SystemFingerprintVerification::Matched))
     } else {
-        let mut updated = record;
-        updated.content_changed = true;
-        updated.delegation_drop_reason = Some("content_changed".into());
-        updated.record(
-            "content_changed_detected",
-            json!({
-                "registeredSha256": updated.fingerprint.sha256,
-                "observedSha256": observed_sha,
-                "path": matched_file.to_string_lossy(),
-            }),
-        );
-        let _ = write_record(store, agent_id, &updated).await;
-        Some(SystemFingerprintVerification::Mismatch {
+        if persist_on_mismatch {
+            let mut updated = record;
+            updated.content_changed = true;
+            updated.delegation_drop_reason = Some("content_changed".into());
+            updated.record(
+                "content_changed_detected",
+                json!({
+                    "registeredSha256": updated.fingerprint.sha256,
+                    "observedSha256": observed_sha,
+                    "path": matched_file.to_string_lossy(),
+                }),
+            );
+            write_record_at_revision(store, agent_id, &updated, expected_revision).await?;
+        }
+        Ok(Some(SystemFingerprintVerification::Mismatch {
             reason: "peer_sha256_mismatch",
-        })
+        }))
     }
 }
 

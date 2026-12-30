@@ -1982,11 +1982,12 @@ async fn verify_request_process_identity(
                                 agent_id,
                                 &peer_creds,
                                 probe,
+                                policy.enforce_script_identity,
                             )
                             .await
                             {
-                                Some(v) => Some(v),
-                                None => registered_system_fingerprint.as_ref().map(
+                                Ok(Some(v)) => Some(v),
+                                Ok(None) => registered_system_fingerprint.as_ref().map(
                                     |(expected_path, expected_sha256)| {
                                         super::process_identity::verify_peer_system_fingerprint(
                                             expected_path,
@@ -1996,6 +1997,14 @@ async fn verify_request_process_identity(
                                         )
                                     },
                                 ),
+                                Err(err) => {
+                                    return Err((
+                                        codes::INTERNAL_ERROR,
+                                        format!(
+                                            "failed to verify or persist registered script identity: {err}"
+                                        ),
+                                    ));
+                                }
                             }
                         }
                         None => None,
@@ -2036,11 +2045,12 @@ async fn verify_request_process_identity(
                                             | "peer_file_unreadable"
                                     )
                                 {
-                                    return Err((
-                                        codes::FORBIDDEN,
+                                    let message = if reason == "peer_file_unreadable" {
+                                        "registered script could not be read for verification (peer_file_unreadable); re-approve it before calling Nexus"
+                                    } else {
                                         "registered script content changed; re-approve it before calling Nexus"
-                                            .to_string(),
-                                    ));
+                                    };
+                                    return Err((codes::FORBIDDEN, message.to_string()));
                                 }
                             }
                         }
