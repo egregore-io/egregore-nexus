@@ -811,7 +811,8 @@ For a remote native ACP prompt, send `agentId`, `expectedSessionId`, `text` and 
 `admission: "written"` confirms that Nexus flushed the prompt to the program.
 The answer follows separately.
 
-If the receipt is lost, repeat the same request with the same ID. Nexus checks
+If the receipt is lost, repeat the HTTP request with the same ID. Each request
+opens a fresh ACP channel. A raw ACP channel still allows only one active prompt. Nexus checks
 authorization again and shares the original write outcome for that caller, agent,
 session, runtime and conversation. Changing the prompt under that ID is refused.
 The daemon remembers up to 16,384 IDs and can discard settled entries after one

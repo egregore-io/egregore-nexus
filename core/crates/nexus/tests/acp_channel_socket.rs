@@ -1812,7 +1812,7 @@ async fn held_connection() -> (
 }
 #[tokio::test]
 async fn keyed_native_prompt_confirms_write_before_output_and_replays_without_resending() {
-    let (state, held, incoming, mut observed) = held_connection().await;
+    let (mut state, held, _incoming, mut observed) = held_connection().await;
     let (mut client, task) = held_open(&state).await;
     let request = |id: &str, text: &str| {
         json!({
@@ -1823,30 +1823,41 @@ async fn keyed_native_prompt_confirms_write_before_output_and_replays_without_re
         .to_string()
     };
     write_raw(&mut client, &request("original", "hello")).await;
-    let prompt = dependent_native(&mut observed).await;
+    let _prompt = dependent_native(&mut observed).await;
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(50), read_raw(&mut client))
             .await
             .is_err()
     );
+    // The native driver has the prompt, but its completion is still held. Retire
+    // the public socket and wait until its dispatcher has revoked the driver.
+    drop(client);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !held.driver.revoked.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     held.release.add_permits(1);
-    let receipt = dependent_frame(&mut client).await;
-    assert_eq!(receipt.method(), Some("_nexus/session/reception"));
-    assert_eq!(
-        receipt.value()["params"],
-        json!({"sessionId":"primary","requestId":"original","stage":"terminal_received","admission":"written"})
-    );
-    test_result(&incoming, &prompt, json!({"stopReason":"end_turn"})).await;
-    assert_eq!(
-        dependent_frame(&mut client).await.id(),
-        Some(&json!("original"))
-    );
+    task.await.unwrap().unwrap();
+    let (fresh, _driver, _incoming_again, mut retry_writes) = held_connection().await;
+    state.acp_sessions = fresh.acp_sessions;
+    let (mut client, task) = held_open(&state).await;
     write_raw(&mut client, &request("retry", "hello")).await;
     let replay = dependent_frame(&mut client).await;
+    assert_eq!(replay.method(), Some("_nexus/session/reception"));
+    assert_eq!(replay.value()["params"]["stage"], "terminal_received");
     assert_eq!(replay.value()["params"]["requestId"], "retry");
     assert_eq!(replay.value()["params"]["admission"], "written");
+    write_raw(
+        &mut client,
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"primary"}}"#,
+    )
+    .await;
     write_raw(&mut client, &request("changed", "different")).await;
     assert!(dependent_frame(&mut client).await.value()["error"].is_object());
+    assert!(retry_writes.try_recv().is_err());
     assert!(observed.try_recv().is_err());
     drop(client);
     task.await.unwrap().unwrap();
