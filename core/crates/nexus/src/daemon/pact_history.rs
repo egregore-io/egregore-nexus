@@ -4901,7 +4901,7 @@ mod tests {
                 })
                 .collect(),
         );
-        let encode_test_cursor = |row: &Value| -> String {
+        let encode_test_cursor = move |row: &Value| -> String {
             let payload = json!({
                 "cursor": {
                     "ordinal": row["ordinal"],
