@@ -45,26 +45,38 @@ def parse_changed_lines(diff_text: str) -> dict[str, set[int]]:
 def parse_rustfmt_overlapping_hunks(
     rustfmt_output: str,
     changed_lines: set[int],
+    target_path: pathlib.Path | None = None,
 ) -> list[str]:
-    """Return formatted rustfmt diff blocks that overlap any line in `changed_lines`."""
-    blocks: list[tuple[int, list[str]]] = []
+    """Return formatted rustfmt diff blocks that overlap any line in `changed_lines`.
+
+    When `target_path` is provided, diffs reported for other files (for example when
+    `rustfmt` follows `mod` declarations from a changed `mod.rs`) are ignored so one
+    file's changed line numbers are never compared against a child file's line numbers.
+    """
+    resolved_target = target_path.resolve() if target_path is not None else None
+    blocks: list[tuple[str, int, list[str]]] = []
+    cur_file: str | None = None
     cur_start: int | None = None
     cur_lines: list[str] = []
 
     for line in rustfmt_output.splitlines():
         m = RUSTFMT_DIFF_RE.match(line)
         if m:
-            if cur_start is not None:
-                blocks.append((cur_start, cur_lines))
+            if cur_start is not None and cur_file is not None:
+                blocks.append((cur_file, cur_start, cur_lines))
+            cur_file = m.group(1)
             cur_start = int(m.group(2))
             cur_lines = [line]
         elif cur_start is not None:
             cur_lines.append(line)
-    if cur_start is not None:
-        blocks.append((cur_start, cur_lines))
+    if cur_start is not None and cur_file is not None:
+        blocks.append((cur_file, cur_start, cur_lines))
 
     overlapping: list[str] = []
-    for start_line, block_lines in blocks:
+    for block_file, start_line, block_lines in blocks:
+        if resolved_target is not None:
+            if pathlib.Path(block_file).resolve() != resolved_target:
+                continue
         orig_line = start_line
         hit = False
         body = block_lines[1:]
@@ -151,7 +163,7 @@ def check_file(repo_root: pathlib.Path, rel_path: str, changed_lines: set[int]) 
             f"rustfmt failed on {rel_path} (rc={proc.returncode}): {proc.stderr.strip()}"
         )
     combined = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
-    return parse_rustfmt_overlapping_hunks(combined, changed_lines)
+    return parse_rustfmt_overlapping_hunks(combined, changed_lines, target_path=abs_path)
 
 
 def main() -> int:

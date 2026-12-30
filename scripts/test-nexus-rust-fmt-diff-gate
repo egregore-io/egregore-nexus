@@ -68,6 +68,33 @@ Diff in /repo/core/crates/nexus/src/demo.rs:11:
     # Pure insertion between untouched lines is ignored.
     assert mod.parse_rustfmt_overlapping_hunks(pure_insert_hit, {50}) == []
 
+    # Diff emitted for a child module while checking mod.rs must be ignored.
+    child_mod_diff = """\
+Diff in /repo/core/crates/nexus/src/other_child.rs:10:
+ fn child() {
+-let x=1;
++    let x = 1;
+ }
+"""
+    assert (
+        mod.parse_rustfmt_overlapping_hunks(
+            child_mod_diff,
+            {11},
+            target_path=pathlib.Path("/repo/core/crates/nexus/src/mod.rs"),
+        )
+        == []
+    )
+    assert (
+        len(
+            mod.parse_rustfmt_overlapping_hunks(
+                child_mod_diff,
+                {11},
+                target_path=pathlib.Path("/repo/core/crates/nexus/src/other_child.rs"),
+            )
+        )
+        == 1
+    )
+
     print("test-nexus-rust-fmt-diff-gate: PASS")
     return 0
 
