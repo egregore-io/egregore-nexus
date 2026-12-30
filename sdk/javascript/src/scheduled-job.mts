@@ -729,13 +729,17 @@ export class ScheduledJob extends NexusObject {
     );
   }
 
-  static decodeNotificationPage(value: unknown): JobNotificationPage {
+  static decodeNotificationPage(
+    value: unknown,
+    expected?: { source?: string; before?: number; beforeId?: string },
+  ): JobNotificationPage {
     if (!record(value) || !Array.isArray(value.items) || typeof value.hasMore !== 'boolean') {
       throw new TypeError('Invalid notification.feed payload');
     }
     if (value.incomplete !== undefined && typeof value.incomplete !== 'boolean') {
       throw new TypeError('Invalid incomplete flag in notification.feed payload');
     }
+    const incomplete = value.incomplete === true;
     let nextBefore: number | null = null;
     if (value.nextBefore !== undefined && value.nextBefore !== null) {
       if (
@@ -748,7 +752,11 @@ export class ScheduledJob extends NexusObject {
       nextBefore = value.nextBefore;
     }
     const nextBeforeId = nullableText(value.nextBeforeId, 512);
-    const items = value.items.map(raw => {
+    const expectedSource = expected?.source;
+    const cursorBefore = expected?.before;
+    const cursorBeforeId = expected?.beforeId;
+    const items: JobNotificationEntry[] = [];
+    for (const raw of value.items) {
       if (
         !record(raw) ||
         !text(raw.id, 512) ||
@@ -762,7 +770,7 @@ export class ScheduledJob extends NexusObject {
       ) {
         throw new TypeError('Invalid notification.feed item');
       }
-      return Object.freeze({
+      const entry: JobNotificationEntry = Object.freeze({
         id: raw.id.trim(),
         kind: 'notification' as const,
         source: nullableText(raw.source, 256),
@@ -776,13 +784,43 @@ export class ScheduledJob extends NexusObject {
         threadId: nullableText(raw.threadId, 256),
         seen: raw.seen,
       });
-    });
+      if (expectedSource !== undefined && entry.source !== expectedSource) {
+        throw new TypeError('notification.feed item source mismatch');
+      }
+      if (cursorBefore !== undefined) {
+        const strictlyBefore =
+          cursorBeforeId !== undefined
+            ? entry.when < cursorBefore || (entry.when === cursorBefore && entry.id < cursorBeforeId)
+            : entry.when < cursorBefore;
+        if (!strictlyBefore) {
+          throw new TypeError('notification.feed item not strictly before cursor');
+        }
+      }
+      const prev = items[items.length - 1];
+      if (prev) {
+        const strictlyDescending =
+          entry.when < prev.when || (entry.when === prev.when && entry.id < prev.id);
+        if (!strictlyDescending) {
+          throw new TypeError('notification.feed items not in strict descending order');
+        }
+      }
+      items.push(entry);
+    }
+    if (!incomplete && value.hasMore) {
+      if (items.length === 0) {
+        throw new TypeError('Empty nonterminal notification.feed page');
+      }
+      const last = items[items.length - 1]!;
+      if (nextBefore !== last.when || nextBeforeId !== last.id) {
+        throw new TypeError('notification.feed cursor does not match last item');
+      }
+    }
     return Object.freeze({
       items: Object.freeze(items),
       nextBefore,
       nextBeforeId,
       hasMore: value.hasMore,
-      incomplete: value.incomplete === true,
+      incomplete,
     });
   }
 
@@ -795,6 +833,9 @@ export class ScheduledJob extends NexusObject {
     options?: JobNotificationFeedOptions,
   ): Promise<Answer<JobNotificationPage>> {
     const params: Record<string, unknown> = { kind: 'notification' };
+    let expectedBefore: number | undefined;
+    let expectedBeforeId: string | undefined;
+    let expectedSource: string | undefined;
     if (options?.limit !== undefined) {
       if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 200) {
         throw new TypeError('Notification feed limit must be an integer between 1 and 200');
@@ -809,28 +850,36 @@ export class ScheduledJob extends NexusObject {
       ) {
         throw new TypeError('Notification feed before cursor must be a safe integer');
       }
+      expectedBefore = options.before;
       params.before = options.before;
     }
     if (options?.beforeId !== undefined) {
-      if (options.before === undefined) {
+      if (expectedBefore === undefined) {
         throw new TypeError('Notification feed beforeId requires before');
       }
       if (!text(options.beforeId, 512)) {
         throw new TypeError('Invalid notification feed beforeId');
       }
-      params.beforeId = options.beforeId.trim();
+      expectedBeforeId = options.beforeId.trim();
+      params.beforeId = expectedBeforeId;
     }
     if (options?.source !== undefined) {
       if (!text(options.source, 256)) {
         throw new TypeError('Invalid notification feed source filter');
       }
-      params.source = options.source.trim();
+      expectedSource = options.source.trim();
+      params.source = expectedSource;
     }
     const root = new ScheduledJob(binding, { id: binding.daemonBootId });
     return root.call(
       ScheduledJob.notificationFeedMethod,
       params,
-      ScheduledJob.decodeNotificationPage,
+      value =>
+        ScheduledJob.decodeNotificationPage(value, {
+          ...(expectedSource !== undefined ? { source: expectedSource } : {}),
+          ...(expectedBefore !== undefined ? { before: expectedBefore } : {}),
+          ...(expectedBeforeId !== undefined ? { beforeId: expectedBeforeId } : {}),
+        }),
       { query: true },
     );
   }
@@ -838,7 +887,7 @@ export class ScheduledJob extends NexusObject {
   /**
    * Page `notification.feed` (`kind: "notification"`) across the recent window
    * (default last 24h), deduplicating by notification ID and failing closed
-   * (`unknown`) if the window is incomplete or paging stalls.
+   * (`unknown`) if the window is incomplete, unsorted, mismatched, or stalls.
    */
   static async recentNotifications(
     binding: ObjectBinding,
@@ -860,6 +909,13 @@ export class ScheduledJob extends NexusObject {
     if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) {
       throw new TypeError('Invalid pageSize');
     }
+    let pinnedSource: string | undefined;
+    if (options?.source !== undefined) {
+      if (!text(options.source, 256)) {
+        throw new TypeError('Invalid notification feed source filter');
+      }
+      pinnedSource = options.source.trim();
+    }
     const seen = new Map<string, JobNotificationEntry>();
     let before: number | undefined;
     let beforeId: string | undefined;
@@ -869,7 +925,7 @@ export class ScheduledJob extends NexusObject {
         limit: pageSize,
         ...(before !== undefined ? { before } : {}),
         ...(beforeId !== undefined ? { beforeId } : {}),
-        ...(options?.source !== undefined ? { source: options.source } : {}),
+        ...(pinnedSource !== undefined ? { source: pinnedSource } : {}),
       });
       lastCallId = answer.callId;
       if (answer.state === 'refused' || answer.state === 'not_reached') {
@@ -888,20 +944,19 @@ export class ScheduledJob extends NexusObject {
         if (!seen.has(item.id)) seen.set(item.id, item);
         if (oldest === null || item.when < oldest) oldest = item.when;
       }
-      if (!page.hasMore || page.items.length === 0 || (oldest !== null && oldest < sinceMs)) {
+      if (!page.hasMore || (oldest !== null && oldest < sinceMs)) {
         const filtered = [...seen.values()].filter(item => item.when >= sinceMs);
         return { state: 'done', callId: answer.callId, value: Object.freeze(filtered) };
       }
-      if (seen.size === known || page.nextBefore === null) {
+      if (seen.size === known || page.nextBefore === null || page.nextBeforeId === null) {
         return { state: 'unknown', callId: answer.callId };
       }
       const nextBefore = page.nextBefore;
-      const nextBeforeId = page.nextBeforeId ?? undefined;
+      const nextBeforeId = page.nextBeforeId;
       if (
         before !== undefined &&
         (nextBefore > before ||
-          (nextBefore === before &&
-            (nextBeforeId === undefined || (beforeId !== undefined && nextBeforeId >= beforeId))))
+          (nextBefore === before && (beforeId === undefined || nextBeforeId >= beforeId)))
       ) {
         return { state: 'unknown', callId: answer.callId };
       }

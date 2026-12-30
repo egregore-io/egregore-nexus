@@ -484,6 +484,118 @@ describe('ScheduledJob SDK object', () => {
     }));
     assert.equal((await ScheduledJob.recentNotifications(incomplete.binding, { nowMs: NOW })).state, 'unknown');
 
+    // Empty nonterminal page (hasMore=true, incomplete=false, items=[]) fails closed with unknown.
+    const emptyNonterminal = makeBinding(() => ({
+      items: [],
+      nextBefore: NOW - 1000,
+      nextBeforeId: 'n_1',
+      hasMore: true,
+      incomplete: false,
+    }));
+    assert.equal((await ScheduledJob.notificationFeed(emptyNonterminal.binding)).state, 'unknown');
+    assert.equal((await ScheduledJob.recentNotifications(emptyNonterminal.binding, { nowMs: NOW })).state, 'unknown');
+
+    // Missing or mismatched cursor parts on non-incomplete hasMore page fail closed without dispatching timestamp-only paging.
+    const missingCursorId = makeBinding(() => ({
+      items: [makeItem('n_2', NOW - 1000)],
+      nextBefore: NOW - 1000,
+      nextBeforeId: null,
+      hasMore: true,
+      incomplete: false,
+    }));
+    assert.equal((await ScheduledJob.recentNotifications(missingCursorId.binding, { nowMs: NOW })).state, 'unknown');
+    assert.equal(missingCursorId.seen.length, 1);
+
+    const wrongCursorId = makeBinding(() => ({
+      items: [makeItem('n_2', NOW - 1000)],
+      nextBefore: NOW - 1000,
+      nextBeforeId: 'n_other',
+      hasMore: true,
+      incomplete: false,
+    }));
+    assert.equal((await ScheduledJob.notificationFeed(wrongCursorId.binding)).state, 'unknown');
+
+    // Non-descending page order and rows not strictly below prior cursor fail closed with unknown.
+    const unsorted = makeBinding(() => ({
+      items: [makeItem('n_1', NOW - 2000), makeItem('n_2', NOW - 1000)],
+      nextBefore: null,
+      nextBeforeId: null,
+      hasMore: false,
+      incomplete: false,
+    }));
+    assert.equal((await ScheduledJob.notificationFeed(unsorted.binding)).state, 'unknown');
+
+    const badTieOrder = makeBinding(() => ({
+      items: [makeItem('n_1', NOW - 1000), makeItem('n_2', NOW - 1000)],
+      nextBefore: null,
+      nextBeforeId: null,
+      hasMore: false,
+      incomplete: false,
+    }));
+    assert.equal((await ScheduledJob.notificationFeed(badTieOrder.binding)).state, 'unknown');
+
+    let badPageIdx = 0;
+    const aboveCursor = makeBinding(() => {
+      if (badPageIdx++ === 0) {
+        return {
+          items: [makeItem('n_2', NOW - 1000)],
+          nextBefore: NOW - 1000,
+          nextBeforeId: 'n_2',
+          hasMore: true,
+          incomplete: false,
+        };
+      }
+      return {
+        items: [makeItem('n_2', NOW - 1000)],
+        nextBefore: null,
+        nextBeforeId: null,
+        hasMore: false,
+        incomplete: false,
+      };
+    });
+    assert.equal((await ScheduledJob.recentNotifications(aboveCursor.binding, { nowMs: NOW })).state, 'unknown');
+
+    // Source filter is snapshotted once before paging and enforced on every decoded item.
+    const wrongSource = makeBinding(() => ({
+      items: [makeItem('n_b', NOW - 1000, { source: 'source-b' })],
+      nextBefore: null,
+      nextBeforeId: null,
+      hasMore: false,
+      incomplete: false,
+    }));
+    assert.equal(
+      (await ScheduledJob.notificationFeed(wrongSource.binding, { source: 'source-a' })).state,
+      'unknown',
+    );
+
+    let mutIdx = 0;
+    const mutableOpts = { nowMs: NOW, source: 'source-a', pageSize: 1 };
+    const snapSource = makeBinding((call) => {
+      assert.equal(call.params.source, 'source-a');
+      if (mutIdx++ === 0) {
+        return {
+          items: [makeItem('n_2', NOW - 1000, { source: 'source-a' })],
+          nextBefore: NOW - 1000,
+          nextBeforeId: 'n_2',
+          hasMore: true,
+          incomplete: false,
+        };
+      }
+      return {
+        items: [makeItem('n_1', NOW - 2000, { source: 'source-a' })],
+        nextBefore: null,
+        nextBeforeId: null,
+        hasMore: false,
+        incomplete: false,
+      };
+    });
+    const pendingSnap = ScheduledJob.recentNotifications(snapSource.binding, mutableOpts);
+    mutableOpts.source = 'source-b';
+    const snapRes = await pendingSnap;
+    assert.equal(snapRes.state, 'done');
+    assert.deepEqual(snapRes.value.map(i => i.source), ['source-a', 'source-a']);
+    assert.deepEqual(snapSource.seen.map(s => s.call.params.source), ['source-a', 'source-a']);
+
     // Non-notification item kind is rejected as invalid payload (unknown).
     const wrongKind = makeBinding(() => ({
       items: [makeItem('df:1:a', NOW - 1000, { kind: 'delivery_failure' })],
