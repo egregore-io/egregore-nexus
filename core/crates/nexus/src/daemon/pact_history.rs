@@ -4938,10 +4938,13 @@ mod tests {
         let rows_srv = std::sync::Arc::clone(&rows);
         let query_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let query_count_srv = std::sync::Arc::clone(&query_count);
+        let server_dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_dead_srv = std::sync::Arc::clone(&server_dead);
         let server_task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let rows_c = std::sync::Arc::clone(&rows_srv);
                 let qc = std::sync::Arc::clone(&query_count_srv);
+                let dead_c = std::sync::Arc::clone(&server_dead_srv);
                 tokio::spawn(async move {
                     let (r, mut w) = tokio::io::split(stream);
                     let mut reader = BufReader::new(r);
@@ -4951,7 +4954,7 @@ mod tests {
                         let Ok(n) = reader.read_line(&mut line).await else {
                             break;
                         };
-                        if n == 0 {
+                        if n == 0 || dead_c.load(std::sync::atomic::Ordering::Acquire) {
                             break;
                         }
                         let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
@@ -5100,6 +5103,7 @@ mod tests {
 
         // Killing the recorder server causes subsequent reads to fail fast with recorderUnavailable
         // (well under 100ms, never waiting 15s).
+        server_dead.store(true, std::sync::atomic::Ordering::Release);
         server_task.abort();
         let _ = std::fs::remove_file(&sock_path);
         let t_kill = std::time::Instant::now();
