@@ -553,6 +553,21 @@ async fn run_daemon(
             "pre-proxy plugin reconcile encountered an error"
         );
     }
+    let mut mcp_hub_supervisor =
+        nexus::daemon::mcp_hub_supervisor::spawn_mcp_hub_supervisor(lifecycle_paths.home.clone());
+    if let Some(hub) = mcp_hub_supervisor.as_ref() {
+        match hub.wait_initial_ready(Duration::from_secs(10)).await {
+            Ok(()) => tracing::info!(
+                target: "nexus::mcp_hub",
+                "daemon-supervised MCP Hub ready"
+            ),
+            Err(error) => tracing::warn!(
+                target: "nexus::mcp_hub",
+                %error,
+                "daemon-supervised MCP Hub not ready within boot budget"
+            ),
+        }
+    }
     // Reconcile the daemon-owned PACT recorder AFTER bundled plugins are registered on a fresh
     // home (and before Gateway or agents start) so the very first agent turn records into PACT
     // without requiring a daemon restart.
@@ -649,6 +664,20 @@ async fn run_daemon(
     state.reconcile_daemon_pact_recorder().await;
     if proxy_recorder_feed_task.is_none() {
         proxy_recorder_feed_task = gateway_stream.daemon_pact_feeder().map(spawn_proxy_feed);
+    }
+    if mcp_hub_supervisor.is_none() {
+        mcp_hub_supervisor = nexus::daemon::mcp_hub_supervisor::spawn_mcp_hub_supervisor(
+            lifecycle_paths.home.clone(),
+        );
+        if let Some(hub) = mcp_hub_supervisor.as_ref() {
+            if let Err(error) = hub.wait_initial_ready(Duration::from_secs(10)).await {
+                tracing::warn!(
+                    target: "nexus::mcp_hub",
+                    %error,
+                    "daemon-supervised MCP Hub not ready after plugin boot reconcile"
+                );
+            }
+        }
     }
     let gateway_supervisor = nexus::daemon::gateway_supervisor::spawn_gateway_supervisor(
         lifecycle_paths.home.clone(),
@@ -757,6 +786,12 @@ async fn run_daemon(
             .saturating_sub(Duration::from_millis(450))
             .min(Duration::from_millis(500));
         proxy_supervisor.shutdown_with_budget(proxy_budget).await;
+    }
+    if let Some(mcp_hub_supervisor) = mcp_hub_supervisor {
+        let hub_budget = remaining_until(shutdown_deadline)
+            .saturating_sub(Duration::from_millis(425))
+            .min(Duration::from_millis(500));
+        mcp_hub_supervisor.shutdown_with_budget(hub_budget).await;
     }
     // Terminate supervised plugin workers (and abort their stderr drain tasks) before runtime
     // shutdown so Windows child pipe readers never deadlock `Runtime::drop`.

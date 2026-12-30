@@ -241,7 +241,7 @@ pub fn gateway_pid(nexus_home: &std::path::Path) -> Option<u32> {
 }
 
 /// Returns `true` when `<nexus_home>/mcp-hub/hub.lock` is actively held by a live exclusive flock.
-fn is_mcp_hub_lock_held(hub_dir: &std::path::Path) -> bool {
+pub(crate) fn is_mcp_hub_lock_held(hub_dir: &std::path::Path) -> bool {
     let lock_path = hub_dir.join("hub.lock");
     let Ok(file) = std::fs::File::open(&lock_path) else {
         return false;

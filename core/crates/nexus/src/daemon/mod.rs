@@ -53,6 +53,7 @@ pub mod launch_config;
 pub mod lifecycle;
 pub mod local_gaps;
 pub mod mcp_hub_client;
+pub mod mcp_hub_supervisor;
 pub mod memory;
 pub mod peer_delivery_failure;
 mod model_reporting;
