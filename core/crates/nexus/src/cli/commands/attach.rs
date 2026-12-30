@@ -113,10 +113,9 @@ pub async fn record_attach_event(
 /// in the current terminal/pane — working seamlessly inside tmux, screen, or any terminal emulator
 /// with zero nested-tmux workaround and no hijacked detach key.
 ///
-/// For the built-in `mux` `terminal-client` viewer, always resolve the program to the currently
-/// running executable (`/proc/self/exe` on Linux so there is no TOCTOU window if the binary is
-/// replaced in place; `current_exe()` elsewhere) so attaching works with an empty `PATH` and never
-/// launches a different version.
+/// For the built-in `mux` `terminal-client` viewer, resolve the program to `/proc/self/exe` on
+/// Linux (no TOCTOU window if the binary is replaced in place, and works with an empty `PATH`);
+/// elsewhere use `std::env::current_exe()` (returns a pathname, falling back to `bin` on error).
 pub fn exec_pty_attach(descriptor: &PtyAttachDescriptor) -> ExitCode {
     let backend = descriptor.backend.as_str();
     let argv = descriptor.argv.as_slice();
