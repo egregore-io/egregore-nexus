@@ -25,20 +25,24 @@ export async function invoke(object, method, params) {
   const { transport, capabilities, signal, current } = binding;
   const callId = method.callId ?? crypto.randomUUID();
   if (signal?.aborted || !current()) return notReached(callId);
+  const direct = method.query || method.command;
+  if (method.command && (method.query || method.capability)) throw new TypeError("Conflicting command modes");
   const deferred = !!method.capability && capabilities.has(method.capability);
   if (!callId.trim() || Object.values(params).some(v => typeof v === 'string' && !v.trim()))
     return { state: 'refused', callId, reason: 'Invalid command input' };
-  const bytes = encoder.encode(JSON.stringify(method.query
+  const bytes = encoder.encode(JSON.stringify(method.command
+    ? { mode: 'command', kind: method.wire, commandId: callId, idempotencyKey: callId, params }
+    : method.query
     ? { mode: 'query', method: method.wire, params }
     : { mode: 'query', method: 'live.command', params: { callId, method: method.wire, params } }));
   if (!deferred) {
     try {
-      const reply = await transport.write(bytes, { signal, current, operator: !!method.query,
+      const reply = await transport.write(bytes, { signal, current, operator: !!direct,
         authorize: (_, advertised) => !method.capability || !advertised.includes(method.capability) });
       const outcome = JSON.parse(decoder.decode(reply));
-      if (!object.isCurrent() || (!method.query &&
+      if (!object.isCurrent() || (!direct &&
           (outcome?.callId !== callId || outcome.ok !== true || outcome.status !== 'done'))) return unknown(callId);
-      return { state: 'done', callId, value: method.decode(method.query ? outcome : outcome.result) };
+      return { state: 'done', callId, value: method.decode(direct ? outcome : outcome.result) };
     } catch (error) {
       if (error?.state === 'not_reached') return notReached(callId);
       if (object.isCurrent() && error?.state === 'refused') return { state: 'refused', callId, reason: error.message };

@@ -549,3 +549,27 @@ test('one-shot daemon returns a final rename and accepts only signed, bound agen
   assert.equal((await Agent.list(binding)).state, 'refused');
   assert.deepEqual(seen, ['thread.rename', 'chat.prompt', 'agent.stop']);
 });
+
+test('durable commands use the supplied delivery key and require verified local policy', async t => {
+  const { Nexus } = await import('../src/connection.mjs');
+  const { NexusObject } = await import('../src/object.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-command-'));
+  let policy = false;
+  const seen = [];
+  const daemon = await startFakeDaemon(dir, ({ requestId, call, caller }) => {
+    const result = value => ({ version: 1, requestId, result: value });
+    if (call.method === 'local.operator.session.status') return result({ enforceOperatorLoginProof: policy });
+    assert.equal(caller.sessionId, 'local-operator');
+    seen.push(call);
+    return result({ delivered: true });
+  });
+  t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const nexus = await Nexus.connect({ nexusHome: daemon.home });
+  const target = new NexusObject({ ...nexus, current: () => true, signal: new AbortController().signal }, 'agent');
+  const send = () => target.call('notification.send', { message: 'test' }, row => row.delivered,
+    { command: true, callId: 'delivery-key' });
+  assert.deepEqual(await send(), { state: 'done', value: true, callId: 'delivery-key' });
+  for (policy of [true, undefined]) assert.equal((await send()).state, 'refused');
+  assert.deepEqual(seen, [{ mode: 'command', kind: 'notification.send', params: { message: 'test' },
+    commandId: 'delivery-key', idempotencyKey: 'delivery-key' }]);
+});

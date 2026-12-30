@@ -52,6 +52,8 @@ export class Nexus {
       try {
         if (signal?.aborted || bytes.length > MAX_IPC_FRAME_BYTES) throw new Error();
         const unsigned = decode(bytes), command = unsigned.method === 'live.command';
+        const durable = unsigned.mode === 'command';
+        if (durable && (!optionsOperator || !authorize || command)) throw new Error();
         const persistent = endpoint.commandEvents === true && (command || unsigned.method === 'local.operator.proof.register');
         const permitted = () => (!authorize && !command) || authorize?.(unsigned, capabilities) === true;
         if ((current && !current()) || !permitted()) throw new Error();
@@ -63,7 +65,7 @@ export class Nexus {
         const envelope = { version: 1, token, requestId, call };
         if (persistent) envelope.persistent = true;
         if (optionsOperator) {
-          if (command || !authorize || unsigned.mode !== 'query') throw new Error();
+          if (command || !authorize || (!durable && unsigned.mode !== 'query')) throw new Error();
           const status = decode(await write(Buffer.from(JSON.stringify({
             mode: 'query', method: 'local.operator.session.status', params: {},
           })), { current, signal }));
