@@ -1,0 +1,1576 @@
+//! Claude model-exchange adapter translating raw Anthropic proxy HTTP/SSE exchanges into
+//! normalized one-shape events and recorder-ready `"seen"` pieces.
+
+use std::collections::BTreeSet;
+
+use nexus_contracts::AgentUpdateKind;
+use nexus_harness_core::wire::{
+    anthropic_limits_from_headers, build_proxy_error_piece_data, derive_tool_role,
+    detect_wire_format, error_kind_from_status, header_value, parse_anthropic_response_chunks,
+    parse_retry_after_ms, stamp_event, status_error_event, summarize_anthropic_request,
+    AdapterLaneState, AnthropicRequestSummary, ModelExchangeAdapter, NormalizedEvent,
+    NormalizedExchange, PromptOriginRef, RawProxyExchange, RequestKind, SeenRecorderPiece,
+    WireFormat,
+};
+use serde_json::{json, Map, Value};
+
+/// Claude-specific [`ModelExchangeAdapter`] running in-process inside Core.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ClaudeExchangeAdapter;
+
+impl ClaudeExchangeAdapter {
+    /// Create a Claude exchange adapter instance.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExchangeClassification {
+    kind: RequestKind,
+    reason: &'static str,
+}
+
+fn classify_claude_exchange(
+    exchange: &RawProxyExchange,
+    format: WireFormat,
+    summary: Option<&AnthropicRequestSummary>,
+    matched_prompt: Option<&PromptOriginRef>,
+    state: &AdapterLaneState,
+) -> ExchangeClassification {
+    let clean_path = exchange.path.split('?').next().unwrap_or(&exchange.path);
+    let lower_path = clean_path.to_ascii_lowercase();
+
+    if lower_path.contains("/responses/compact") {
+        return ExchangeClassification {
+            kind: RequestKind::Compaction,
+            reason: "compact_endpoint",
+        };
+    }
+    if !exchange.method.eq_ignore_ascii_case("POST") {
+        return ExchangeClassification {
+            kind: RequestKind::Helper,
+            reason: "non_post_method",
+        };
+    }
+    if lower_path.contains("count_tokens")
+        || lower_path.contains("/oauth/")
+        || lower_path.contains("/usage")
+        || lower_path.ends_with("/models")
+        || lower_path.contains("/batches")
+        || lower_path.contains("/event_logging")
+        || lower_path.contains("/telemetry")
+    {
+        return ExchangeClassification {
+            kind: RequestKind::Helper,
+            reason: "auxiliary_endpoint",
+        };
+    }
+    if format != WireFormat::Anthropic {
+        return ExchangeClassification {
+            kind: RequestKind::Unknown,
+            reason: "unsupported_wire_format",
+        };
+    }
+
+    let Some(summary) = summary else {
+        return ExchangeClassification {
+            kind: RequestKind::Unknown,
+            reason: "unparseable_request_body",
+        };
+    };
+
+    if let Some(purpose) = header_value(&exchange.request_headers, "x-nexus-purpose") {
+        match purpose.to_ascii_lowercase().as_str() {
+            "compaction" => {
+                return ExchangeClassification {
+                    kind: RequestKind::Compaction,
+                    reason: "header_purpose_compaction",
+                };
+            }
+            "suggestion" => {
+                return ExchangeClassification {
+                    kind: RequestKind::Suggestion,
+                    reason: "header_purpose_suggestion",
+                };
+            }
+            "probe" | "check" => {
+                return ExchangeClassification {
+                    kind: RequestKind::Check,
+                    reason: "header_purpose_check",
+                };
+            }
+            "title" | "summary" | "subagent" | "helper" | "internal" => {
+                return ExchangeClassification {
+                    kind: RequestKind::Helper,
+                    reason: "header_purpose_helper",
+                };
+            }
+            _ => {}
+        }
+    }
+
+    if header_value(&exchange.request_headers, "x-claude-code-subagent")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    {
+        return ExchangeClassification {
+            kind: RequestKind::Helper,
+            reason: "header_subagent",
+        };
+    }
+
+    if let Some(ref meta) = summary.metadata {
+        if meta.get("subagent").and_then(Value::as_bool) == Some(true)
+            || meta.get("is_subagent").and_then(Value::as_bool) == Some(true)
+            || meta.get("isSubagent").and_then(Value::as_bool) == Some(true)
+        {
+            return ExchangeClassification {
+                kind: RequestKind::Helper,
+                reason: "metadata_subagent",
+            };
+        }
+        if let Some(purpose) = meta.get("purpose").and_then(Value::as_str) {
+            match purpose.trim().to_ascii_lowercase().as_str() {
+                "compaction" => {
+                    return ExchangeClassification {
+                        kind: RequestKind::Compaction,
+                        reason: "metadata_purpose_compaction",
+                    };
+                }
+                "suggestion" => {
+                    return ExchangeClassification {
+                        kind: RequestKind::Suggestion,
+                        reason: "metadata_purpose_suggestion",
+                    };
+                }
+                "probe" | "quota" | "check" => {
+                    return ExchangeClassification {
+                        kind: RequestKind::Check,
+                        reason: "metadata_purpose_check",
+                    };
+                }
+                "title" | "summary" | "subagent" | "helper" | "internal" => {
+                    return ExchangeClassification {
+                        kind: RequestKind::Helper,
+                        reason: "metadata_purpose_helper",
+                    };
+                }
+                _ => {}
+            }
+        }
+        if let Some(qs) = meta
+            .get("querySource")
+            .or_else(|| meta.get("query_source"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let qsl = qs.to_ascii_lowercase();
+            if qsl != "repl_main_thread" && qsl != "main" {
+                let kind = if qsl.contains("compact") {
+                    RequestKind::Compaction
+                } else if qsl.contains("suggest") {
+                    RequestKind::Suggestion
+                } else if qsl.contains("probe") || qsl.contains("check") {
+                    RequestKind::Check
+                } else {
+                    RequestKind::Helper
+                };
+                return ExchangeClassification {
+                    kind,
+                    reason: "metadata_query_source",
+                };
+            }
+        }
+    }
+
+    let sys_lower = summary.system_text.to_ascii_lowercase();
+    if sys_lower.contains("generate a title")
+        || sys_lower.contains("short title")
+        || sys_lower.contains("conversation title")
+        || sys_lower.contains("title for this")
+        || sys_lower.contains("write a brief title")
+        || sys_lower.contains("write a concise title")
+    {
+        return ExchangeClassification {
+            kind: RequestKind::Helper,
+            reason: "system_title",
+        };
+    }
+    if sys_lower.contains("compact the conversation")
+        || sys_lower.contains("conversation compaction")
+        || sys_lower.contains("compaction summary")
+        || sys_lower.contains("context compaction")
+        || sys_lower.contains("summarize this conversation for compaction")
+    {
+        return ExchangeClassification {
+            kind: RequestKind::Compaction,
+            reason: "system_compaction",
+        };
+    }
+    if sys_lower.contains("summarize the conversation")
+        || sys_lower.contains("summary of the conversation")
+    {
+        return ExchangeClassification {
+            kind: RequestKind::Helper,
+            reason: "system_summary",
+        };
+    }
+
+    if !summary.has_any_messages {
+        return ExchangeClassification {
+            kind: RequestKind::Unknown,
+            reason: "empty_conversation_body",
+        };
+    }
+
+    // Authoritative Core prompt correlation always wins over structural heuristics.
+    if matched_prompt.is_some() {
+        return ExchangeClassification {
+            kind: RequestKind::Chat,
+            reason: "matched_nexus_prompt",
+        };
+    }
+
+    // Structural startup / capability / quota check: tiny max_tokens, zero tools, <= 1 user turn.
+    if summary.max_tokens.is_some_and(|n| n <= 16)
+        && summary.tool_count == 0
+        && summary.user_texts.len() <= 1
+    {
+        return ExchangeClassification {
+            kind: RequestKind::Check,
+            reason: "tiny_max_tokens_no_tools",
+        };
+    }
+
+    let is_compaction_continuation = state.saw_recent_compaction
+        || summary.user_texts.first().is_some_and(|t| {
+            t.to_ascii_lowercase()
+                .contains("this session is being continued from a previous conversation")
+        });
+
+    if let Some(ref root_fp) = state.root_first_user_sha256 {
+        if summary.first_user_sha256.as_deref() != Some(root_fp.as_str())
+            && !is_compaction_continuation
+        {
+            if state.main_awaiting_tool_result {
+                return ExchangeClassification {
+                    kind: RequestKind::Helper,
+                    reason: "foreign_root_during_main_tool_wait",
+                };
+            }
+            if let Some(ref main_sys) = state.main_system_head_sha256 {
+                if summary.system_head_sha256.as_deref() != Some(main_sys.as_str()) {
+                    return ExchangeClassification {
+                        kind: RequestKind::Helper,
+                        reason: "foreign_root_and_system",
+                    };
+                }
+            }
+        }
+    }
+
+    if summary
+        .user_texts
+        .last()
+        .is_some_and(|t| t.trim_start().starts_with("[SUGGESTION MODE:"))
+    {
+        return ExchangeClassification {
+            kind: RequestKind::Suggestion,
+            reason: "suggestion_mode_envelope",
+        };
+    }
+
+    if state.main_has_tools && state.main_tool_count >= 2 && summary.tool_count == 0 {
+        let is_forked_post_turn = summary.first_user_sha256 == state.root_first_user_sha256
+            && summary.user_texts.len() > state.completed_turn_count;
+        return ExchangeClassification {
+            kind: if is_forked_post_turn {
+                RequestKind::Suggestion
+            } else {
+                RequestKind::Helper
+            },
+            reason: "dropped_tools_vs_main_lane",
+        };
+    }
+
+    if state.main_uses_streaming && summary.stream == Some(false) && summary.tool_count == 0 {
+        return ExchangeClassification {
+            kind: RequestKind::Helper,
+            reason: "non_streaming_no_tools_vs_main_lane",
+        };
+    }
+
+    if let Some(ref main_sys) = state.main_system_head_sha256 {
+        if summary.system_head_sha256.as_deref() != Some(main_sys.as_str())
+            && summary.tool_count == 0
+        {
+            return ExchangeClassification {
+                kind: RequestKind::Helper,
+                reason: "different_system_no_tools",
+            };
+        }
+    }
+
+    ExchangeClassification {
+        kind: RequestKind::Chat,
+        reason: "main_generation_turn",
+    }
+}
+
+fn attach_exchange_fields(
+    obj: &mut Map<String, Value>,
+    turn_id: &str,
+    exchange: &RawProxyExchange,
+) {
+    obj.insert("turnId".into(), json!(turn_id));
+    if !exchange.exchange_id.trim().is_empty() {
+        obj.insert("exchangeId".into(), json!(exchange.exchange_id));
+    }
+    if let Some(step) = exchange.step_number {
+        obj.insert("step".into(), json!(step));
+    }
+}
+
+fn flush_coalesced_text(
+    buf: &mut String,
+    kind: AgentUpdateKind,
+    turn_id: &str,
+    exchange: &RawProxyExchange,
+    out: &mut Vec<SeenRecorderPiece>,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let text = std::mem::take(buf);
+    let mut obj = Map::new();
+    attach_exchange_fields(&mut obj, turn_id, exchange);
+    obj.insert("text".into(), json!(text));
+    out.push(SeenRecorderPiece {
+        kind,
+        data: Value::Object(obj),
+    });
+}
+
+impl ModelExchangeAdapter for ClaudeExchangeAdapter {
+    fn program(&self) -> &'static str {
+        "claude"
+    }
+
+    fn supports_wire_format(&self, format: WireFormat) -> bool {
+        format == WireFormat::Anthropic
+    }
+
+    fn translate_exchange(
+        &self,
+        exchange: &RawProxyExchange,
+        state: &mut AdapterLaneState,
+    ) -> NormalizedExchange {
+        let format = detect_wire_format(&exchange.path);
+        let mut caller = exchange.caller.normalized();
+        if caller.program == nexus_harness_core::UNKNOWN_FIELD {
+            caller.program = "claude".to_string();
+        }
+
+        let req_json = serde_json::from_slice::<Value>(&exchange.request_body).ok();
+        let req_summary = if format == WireFormat::Anthropic {
+            req_json.as_ref().and_then(summarize_anthropic_request)
+        } else {
+            None
+        };
+        if let Some(ref s) = req_summary {
+            caller = caller.with_resolved_model(s.model.as_deref());
+        }
+
+        let matched_prompt = req_summary
+            .as_ref()
+            .and_then(|s| s.last_user_sha256.as_deref())
+            .and_then(|hash| {
+                exchange
+                    .prompt_refs
+                    .iter()
+                    .find(|r| r.text_sha256 == hash)
+                    .cloned()
+            });
+
+        let classification = classify_claude_exchange(
+            exchange,
+            format,
+            req_summary.as_ref(),
+            matched_prompt.as_ref(),
+            state,
+        );
+
+        let parsed = if format == WireFormat::Anthropic {
+            parse_anthropic_response_chunks(&exchange.response_chunks)
+        } else {
+            Default::default()
+        };
+        caller = caller.with_resolved_model(parsed.model.as_deref());
+
+        let mut events = Vec::new();
+        let mut recorder_pieces = Vec::new();
+
+        // Determine turn attachment for primary Chat exchanges.
+        let mut is_tool_continuation = false;
+        let mut matching_pending_ids = Vec::new();
+        let turn_id = if classification.kind == RequestKind::Chat {
+            if let Some(ref s) = req_summary {
+                for tr in &s.trailing_tool_results {
+                    if state.pending_tool_call_ids.contains(&tr.tool_use_id) {
+                        matching_pending_ids.push(tr.tool_use_id.clone());
+                    }
+                }
+            }
+            // Prioritize exact pending tool_use IDs even if the caller repeated ex1.prompt_refs
+            // in ex2; while tool calls are pending, ignore unrelated tool-only results without
+            // mutating the active turn so the real continuation can still attach.
+            let exact_pending_continuation =
+                state.active_turn_id.is_some() && !matching_pending_ids.is_empty();
+            let unrelated_tool_only_while_pending = state.active_turn_id.is_some()
+                && !state.pending_tool_call_ids.is_empty()
+                && matching_pending_ids.is_empty()
+                && req_summary
+                    .as_ref()
+                    .is_some_and(|s| s.last_message_is_tool_result);
+            if unrelated_tool_only_while_pending {
+                return NormalizedExchange {
+                    exchange_id: exchange.exchange_id.clone(),
+                    attempt: exchange.attempt,
+                    step_number: exchange.step_number,
+                    wire_format: format,
+                    turn_id: None,
+                    request_kind: RequestKind::Unknown,
+                    classification_reason: "unrelated_tool_result_while_pending".to_string(),
+                    caller,
+                    matched_prompt: None,
+                    stop_reason: parsed.stop_reason,
+                    awaiting_tool_result: false,
+                    incomplete: false,
+                    events: Vec::new(),
+                    recorder_pieces: Vec::new(),
+                };
+            }
+            let shape_continuation = state.active_turn_id.is_some()
+                && state.pending_tool_call_ids.is_empty()
+                && matched_prompt.is_none()
+                && req_summary
+                    .as_ref()
+                    .is_some_and(|s| s.last_message_is_tool_result);
+            if exact_pending_continuation || shape_continuation {
+                is_tool_continuation = true;
+                state.active_turn_id.clone()
+            } else {
+                let fresh = state.mint_turn_id(&exchange.exchange_id);
+                state.active_turn_id = Some(fresh.clone());
+                state.pending_tool_call_ids.clear();
+                state.active_turn_piece_seq = 0;
+                state.main_awaiting_tool_result = false;
+                state.active_turn_client_message_id = matched_prompt
+                    .as_ref()
+                    .map(|p| p.client_message_id.clone());
+                state.active_turn_origin = matched_prompt
+                    .as_ref()
+                    .and_then(|p| p.turn_origin.clone());
+                state.active_turn_is_meta = matched_prompt.as_ref().is_some_and(|p| p.is_meta);
+                state.active_turn_wakeup_source = matched_prompt
+                    .as_ref()
+                    .and_then(|p| p.wakeup_source.clone());
+                Some(fresh)
+            }
+        } else {
+            None
+        };
+
+        // Emit rate-limit events from headers (visible across all request kinds for telemetry).
+        for lim in anthropic_limits_from_headers(&exchange.response_headers, exchange.occurred_at_ms)
+        {
+            let num = state.next_number();
+            events.push(stamp_event(
+                lim,
+                &caller,
+                turn_id.as_deref(),
+                num,
+                None,
+                None,
+            ));
+        }
+
+        // Request-side events & recorder pieces for primary Chat exchanges.
+        if classification.kind == RequestKind::Chat {
+            if let (Some(ref tid), Some(ref summary)) = (&turn_id, &req_summary) {
+                if is_tool_continuation {
+                    for tr in &summary.trailing_tool_results {
+                        if !matching_pending_ids.is_empty() {
+                            if !state.pending_tool_call_ids.remove(&tr.tool_use_id) {
+                                continue;
+                            }
+                        } else {
+                            state.pending_tool_call_ids.remove(&tr.tool_use_id);
+                        }
+                        let num = state.next_number();
+                        events.push(stamp_event(
+                            NormalizedEvent::ToolResult {
+                                id: tr.tool_use_id.clone(),
+                                content: tr.content.clone(),
+                                is_error: tr.is_error,
+                            },
+                            &caller,
+                            Some(tid),
+                            num,
+                            None,
+                            exchange.request_blob_ref.as_deref(),
+                        ));
+                        let mut obj = Map::new();
+                        attach_exchange_fields(&mut obj, tid, exchange);
+                        obj.insert("id".into(), json!(tr.tool_use_id));
+                        obj.insert(
+                            "status".into(),
+                            json!(if tr.is_error { "failed" } else { "completed" }),
+                        );
+                        obj.insert("result".into(), json!(tr.content));
+                        obj.insert("isError".into(), json!(tr.is_error));
+                        recorder_pieces.push(SeenRecorderPiece {
+                            kind: AgentUpdateKind::ToolCall,
+                            data: Value::Object(obj),
+                        });
+                    }
+                } else if let Some(ref user_text) = summary.last_user_text {
+                    let num = state.next_number();
+                    events.push(stamp_event(
+                        NormalizedEvent::Message {
+                            role: "user".to_string(),
+                            text: user_text.clone(),
+                            id: None,
+                            model: Some(caller.model.clone()),
+                        },
+                        &caller,
+                        Some(tid),
+                        num,
+                        None,
+                        exchange.request_blob_ref.as_deref(),
+                    ));
+                    let mut obj = Map::new();
+                    attach_exchange_fields(&mut obj, tid, exchange);
+                    obj.insert("text".into(), json!(user_text));
+                    if let Some(ref cid) = state.active_turn_client_message_id {
+                        obj.insert("clientMessageId".into(), json!(cid));
+                    }
+                    if let Some(ref origin) = state.active_turn_origin {
+                        obj.insert("turnOrigin".into(), json!(origin));
+                    }
+                    if state.active_turn_is_meta {
+                        obj.insert("isMeta".into(), json!(true));
+                    }
+                    if let Some(ref wakeup) = state.active_turn_wakeup_source {
+                        obj.insert("wakeupSource".into(), json!(wakeup));
+                    }
+                    recorder_pieces.push(SeenRecorderPiece {
+                        kind: AgentUpdateKind::UserInput,
+                        data: Value::Object(obj),
+                    });
+                }
+            }
+        }
+
+        // Response-side events (and coalesced finished recorder pieces for primary Chat turns).
+        let mut emitted_tool_ids: BTreeSet<String> = BTreeSet::new();
+        let mut saw_error_event = false;
+        let mut pending_text = String::new();
+        let mut pending_thinking = String::new();
+
+        for (mut ev, orig) in parsed.events {
+            if let NormalizedEvent::ToolCall { tool, role, .. } = &mut ev {
+                *role = derive_tool_role(&caller.program, tool);
+            }
+            if matches!(ev, NormalizedEvent::Error { .. }) {
+                saw_error_event = true;
+            }
+
+            if classification.kind == RequestKind::Chat {
+                if let Some(ref tid) = turn_id {
+                    match &ev {
+                        NormalizedEvent::Thinking { value } => {
+                            flush_coalesced_text(
+                                &mut pending_text,
+                                AgentUpdateKind::Text,
+                                tid,
+                                exchange,
+                                &mut recorder_pieces,
+                            );
+                            pending_thinking.push_str(value);
+                        }
+                        NormalizedEvent::Text { value } => {
+                            flush_coalesced_text(
+                                &mut pending_thinking,
+                                AgentUpdateKind::Thinking,
+                                tid,
+                                exchange,
+                                &mut recorder_pieces,
+                            );
+                            pending_text.push_str(value);
+                        }
+                        NormalizedEvent::ToolCall {
+                            id,
+                            tool,
+                            role,
+                            input,
+                        } => {
+                            flush_coalesced_text(
+                                &mut pending_thinking,
+                                AgentUpdateKind::Thinking,
+                                tid,
+                                exchange,
+                                &mut recorder_pieces,
+                            );
+                            flush_coalesced_text(
+                                &mut pending_text,
+                                AgentUpdateKind::Text,
+                                tid,
+                                exchange,
+                                &mut recorder_pieces,
+                            );
+                            if !id.is_empty() {
+                                emitted_tool_ids.insert(id.clone());
+                                state.pending_tool_call_ids.insert(id.clone());
+                            }
+                            let mut obj = Map::new();
+                            attach_exchange_fields(&mut obj, tid, exchange);
+                            obj.insert("id".into(), json!(id));
+                            obj.insert("tool".into(), json!(tool));
+                            if let Some(r) = role {
+                                obj.insert("role".into(), json!(r));
+                            }
+                            obj.insert("input".into(), input.clone());
+                            obj.insert("status".into(), json!("running"));
+                            recorder_pieces.push(SeenRecorderPiece {
+                                kind: AgentUpdateKind::ToolCall,
+                                data: Value::Object(obj),
+                            });
+                        }
+                        NormalizedEvent::Error {
+                            reason,
+                            error_kind,
+                            status,
+                        } => {
+                            flush_coalesced_text(
+                                &mut pending_thinking,
+                                AgentUpdateKind::Thinking,
+                                tid,
+                                exchange,
+                                &mut recorder_pieces,
+                            );
+                            flush_coalesced_text(
+                                &mut pending_text,
+                                AgentUpdateKind::Text,
+                                tid,
+                                exchange,
+                                &mut recorder_pieces,
+                            );
+                            let retry_after_ms = parse_retry_after_ms(
+                                &exchange.response_headers,
+                                exchange.occurred_at_ms,
+                            );
+                            recorder_pieces.push(SeenRecorderPiece {
+                                kind: AgentUpdateKind::DeliveryStatus,
+                                data: build_proxy_error_piece_data(
+                                    &caller.session,
+                                    Some(tid),
+                                    state.active_turn_client_message_id.as_deref(),
+                                    status.or(exchange.status),
+                                    error_kind.as_deref(),
+                                    retry_after_ms,
+                                    reason,
+                                    exchange.occurred_at_ms,
+                                ),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let num = state.next_number();
+            events.push(stamp_event(
+                ev,
+                &caller,
+                turn_id.as_deref(),
+                num,
+                orig,
+                exchange.response_blob_ref.as_deref(),
+            ));
+        }
+
+        if classification.kind == RequestKind::Chat {
+            if let Some(ref tid) = turn_id {
+                flush_coalesced_text(
+                    &mut pending_thinking,
+                    AgentUpdateKind::Thinking,
+                    tid,
+                    exchange,
+                    &mut recorder_pieces,
+                );
+                flush_coalesced_text(
+                    &mut pending_text,
+                    AgentUpdateKind::Text,
+                    tid,
+                    exchange,
+                    &mut recorder_pieces,
+                );
+            }
+        }
+
+        let http_error = exchange.status.is_some_and(|s| s >= 400);
+        if http_error && !saw_error_event {
+            let status = exchange.status.unwrap_or(500);
+            let err_ev = status_error_event(status, &exchange.response_headers);
+            let retry_after_ms =
+                parse_retry_after_ms(&exchange.response_headers, exchange.occurred_at_ms);
+            if classification.kind == RequestKind::Chat {
+                if let Some(ref tid) = turn_id {
+                    recorder_pieces.push(SeenRecorderPiece {
+                        kind: AgentUpdateKind::DeliveryStatus,
+                        data: build_proxy_error_piece_data(
+                            &caller.session,
+                            Some(tid),
+                            state.active_turn_client_message_id.as_deref(),
+                            Some(status),
+                            error_kind_from_status(status),
+                            retry_after_ms,
+                            &format!("upstream HTTP error {status}"),
+                            exchange.occurred_at_ms,
+                        ),
+                    });
+                }
+            }
+            let num = state.next_number();
+            events.push(stamp_event(
+                err_ev,
+                &caller,
+                turn_id.as_deref(),
+                num,
+                None,
+                exchange.response_blob_ref.as_deref(),
+            ));
+            saw_error_event = true;
+        }
+
+        let mut awaiting_tool_result = false;
+        let incomplete = exchange.truncated
+            || http_error
+            || saw_error_event
+            || parsed.had_malformed_data
+            || (classification.kind == RequestKind::Chat && parsed.stop_reason.is_none());
+
+        match classification.kind {
+            RequestKind::Chat => {
+                awaiting_tool_result = !incomplete
+                    && (parsed.stop_reason.as_deref() == Some("tool_use")
+                        || (!emitted_tool_ids.is_empty()
+                            && parsed.stop_reason.as_deref() != Some("end_turn")));
+
+                if let Some(ref summary) = req_summary {
+                    if !http_error {
+                        if let Some(ref first_fp) = summary.first_user_sha256 {
+                            state.root_first_user_sha256 = Some(first_fp.clone());
+                        }
+                        if let Some(ref sys_fp) = summary.system_head_sha256 {
+                            state.main_system_head_sha256 = Some(sys_fp.clone());
+                        }
+                        if summary.tool_count > 0 {
+                            state.main_has_tools = true;
+                            state.main_tool_count = state.main_tool_count.max(summary.tool_count);
+                        }
+                        if summary.stream == Some(true) {
+                            state.main_uses_streaming = true;
+                        }
+                        state.saw_recent_compaction = false;
+                    }
+                }
+
+                if awaiting_tool_result {
+                    for piece in &mut recorder_pieces {
+                        if let Some(obj) = piece.data.as_object_mut() {
+                            obj.insert("pieceSeq".into(), json!(state.next_turn_piece_seq()));
+                        }
+                    }
+                    state.main_awaiting_tool_result = true;
+                } else if let Some(ref tid) = turn_id {
+                    for piece in &mut recorder_pieces {
+                        if let Some(obj) = piece.data.as_object_mut() {
+                            obj.insert("pieceSeq".into(), json!(state.next_turn_piece_seq()));
+                        }
+                    }
+                    let end_seq = state.next_turn_piece_seq();
+                    let mut obj = Map::new();
+                    attach_exchange_fields(&mut obj, tid, exchange);
+                    obj.insert("pieceSeq".into(), json!(end_seq));
+                    obj.insert("pieceCount".into(), json!(end_seq));
+                    if let Some(ref sr) = parsed.stop_reason {
+                        obj.insert("stopReason".into(), json!(sr));
+                    }
+                    if incomplete {
+                        obj.insert("incomplete".into(), json!(true));
+                    }
+                    recorder_pieces.push(SeenRecorderPiece {
+                        kind: AgentUpdateKind::TurnEnd,
+                        data: Value::Object(obj),
+                    });
+                    state.finish_active_turn();
+                }
+            }
+            RequestKind::Compaction => {
+                state.saw_recent_compaction = true;
+                recorder_pieces.push(SeenRecorderPiece {
+                    kind: AgentUpdateKind::Compaction,
+                    data: json!({
+                        "operationId": exchange.exchange_id,
+                        "phase": "ended",
+                        "source": "proxy",
+                        "endedAt": exchange.occurred_at_ms,
+                    }),
+                });
+            }
+            RequestKind::Check
+            | RequestKind::Suggestion
+            | RequestKind::Helper
+            | RequestKind::Unknown => {}
+        }
+
+        NormalizedExchange {
+            exchange_id: exchange.exchange_id.clone(),
+            attempt: exchange.attempt,
+            step_number: exchange.step_number,
+            wire_format: format,
+            turn_id,
+            request_kind: classification.kind,
+            classification_reason: classification.reason.to_string(),
+            caller,
+            matched_prompt,
+            stop_reason: parsed.stop_reason,
+            awaiting_tool_result,
+            incomplete,
+            events,
+            recorder_pieces,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_harness_core::wire::{prompt_text_sha256, ExchangeCaller, ToolRole};
+
+    fn claude_caller() -> ExchangeCaller {
+        ExchangeCaller {
+            agent: "operator-agent".into(),
+            session: "s_claude_1".into(),
+            program: "claude".into(),
+            model: "unknown".into(),
+            login: "acct-1".into(),
+            labels: Default::default(),
+        }
+    }
+
+    fn make_messages_req(
+        system: &str,
+        messages: Value,
+        tools: Value,
+        max_tokens: u64,
+        stream: bool,
+    ) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "system": system,
+            "max_tokens": max_tokens,
+            "stream": stream,
+            "tools": tools,
+            "messages": messages,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn multi_exchange_tool_turn_stitches_under_single_turn_id_without_premature_turn_end() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+
+        let prompt_text = "List the repository root and summarize.";
+        let prompt_ref = PromptOriginRef {
+            client_message_id: "cm_turn_1".into(),
+            text_sha256: prompt_text_sha256(prompt_text),
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+
+        // Exchange 1: user prompt -> thinking + Bash tool_use (stop_reason: tool_use).
+        let req1 = make_messages_req(
+            "You are Claude Code.",
+            json!([
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "<system-reminder>cwd=/repo</system-reminder>" },
+                        { "type": "text", "text": prompt_text }
+                    ]
+                }
+            ]),
+            json!([
+                { "name": "Bash", "input_schema": {} },
+                { "name": "Edit", "input_schema": {} }
+            ]),
+            8192,
+            true,
+        );
+        let sse1 = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_a\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":500}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Need to run ls.\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_bash_1\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":40}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let ex1 = RawProxyExchange {
+            exchange_id: "ex-1".into(),
+            attempt: 1,
+            step_number: Some(1),
+            method: "POST".into(),
+            path: "/v1/messages?beta=true".into(),
+            status: Some(200),
+            request_body: req1,
+            response_chunks: sse1.as_bytes().chunks(23).map(|c| c.to_vec()).collect(),
+            prompt_refs: vec![prompt_ref],
+            caller: claude_caller(),
+            occurred_at_ms: 1_798_600_000_000,
+            ..Default::default()
+        };
+
+        let out1 = adapter.translate_exchange(&ex1, &mut state);
+        assert_eq!(out1.request_kind, RequestKind::Chat);
+        assert_eq!(out1.classification_reason, "matched_nexus_prompt");
+        assert!(out1.awaiting_tool_result);
+        assert!(!out1.incomplete);
+        let tid = out1.turn_id.clone().expect("turn id must be assigned");
+        assert!(
+            out1.recorder_pieces
+                .iter()
+                .all(|p| p.kind != AgentUpdateKind::TurnEnd),
+            "tool_use exchange must not emit premature TurnEnd"
+        );
+        assert_eq!(out1.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(out1.recorder_pieces[0].data["pieceSeq"], 1);
+        assert_eq!(out1.recorder_pieces[0].data["text"], prompt_text);
+        assert_eq!(out1.recorder_pieces[0].data["clientMessageId"], "cm_turn_1");
+        assert_eq!(out1.recorder_pieces[1].kind, AgentUpdateKind::Thinking);
+        assert_eq!(out1.recorder_pieces[1].data["pieceSeq"], 2);
+        assert_eq!(out1.recorder_pieces[2].kind, AgentUpdateKind::ToolCall);
+        assert_eq!(out1.recorder_pieces[2].data["pieceSeq"], 3);
+        assert_eq!(out1.recorder_pieces[2].data["role"], "shell");
+        assert!(out1.events.iter().any(|e| matches!(
+            &e.event,
+            NormalizedEvent::ToolCall { id, tool, role, .. }
+            if id == "toolu_bash_1" && tool == "Bash" && *role == Some(ToolRole::Shell)
+        )));
+
+        // Interleaved subagent/helper request while main lane awaits tool_result must NOT hijack
+        // the active turn or emit primary recorder pieces.
+        let helper_req = make_messages_req(
+            "You are a helper subagent.",
+            json!([{ "role": "user", "content": "Inspect git status separately." }]),
+            json!([{ "name": "Read", "input_schema": {} }]),
+            2048,
+            true,
+        );
+        let helper_ex = RawProxyExchange {
+            exchange_id: "ex-helper".into(),
+            attempt: 1,
+            step_number: Some(2),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            status: Some(200),
+            request_body: helper_req,
+            response_chunks: vec![br#"{"type":"message","id":"msg_h","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}"#.to_vec()],
+            caller: claude_caller(),
+            occurred_at_ms: 1_798_600_001_000,
+            ..Default::default()
+        };
+        let helper_out = adapter.translate_exchange(&helper_ex, &mut state);
+        assert_eq!(helper_out.request_kind, RequestKind::Helper);
+        assert!(helper_out.recorder_pieces.is_empty());
+        assert!(helper_out
+            .events
+            .iter()
+            .any(|e| matches!(e.event, NormalizedEvent::Usage { .. })));
+
+        // Exchange 2: tool_result continuation -> final assistant text (stop_reason: end_turn).
+        let req2 = make_messages_req(
+            "You are Claude Code.",
+            json!([
+                { "role": "user", "content": prompt_text },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_bash_1", "name": "Bash", "input": { "command": "ls" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "Cargo.toml\nREADME.md" }] }
+            ]),
+            json!([
+                { "name": "Bash", "input_schema": {} },
+                { "name": "Edit", "input_schema": {} }
+            ]),
+            8192,
+            true,
+        );
+        let sse2 = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_b\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":600}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Found \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Cargo.toml and README.md.\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let ex2 = RawProxyExchange {
+            exchange_id: "ex-2".into(),
+            attempt: 1,
+            step_number: Some(3),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            status: Some(200),
+            request_body: req2,
+            response_chunks: vec![sse2.as_bytes().to_vec()],
+            caller: claude_caller(),
+            occurred_at_ms: 1_798_600_002_000,
+            ..Default::default()
+        };
+
+        let out2 = adapter.translate_exchange(&ex2, &mut state);
+        assert_eq!(out2.request_kind, RequestKind::Chat);
+        assert_eq!(out2.turn_id.as_deref(), Some(tid.as_str()));
+        assert!(!out2.awaiting_tool_result);
+        assert!(!out2.incomplete);
+        let kinds: Vec<AgentUpdateKind> = out2.recorder_pieces.iter().map(|p| p.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                AgentUpdateKind::ToolCall,
+                AgentUpdateKind::Text,
+                AgentUpdateKind::TurnEnd
+            ]
+        );
+        assert_eq!(out2.recorder_pieces[0].data["id"], "toolu_bash_1");
+        assert_eq!(out2.recorder_pieces[0].data["pieceSeq"], 4);
+        assert_eq!(out2.recorder_pieces[0].data["status"], "completed");
+        assert_eq!(out2.recorder_pieces[0].data["result"], "Cargo.toml\nREADME.md");
+        assert_eq!(out2.recorder_pieces[1].data["pieceSeq"], 5);
+        assert_eq!(
+            out2.recorder_pieces[1].data["text"],
+            "Found Cargo.toml and README.md."
+        );
+        assert_eq!(out2.recorder_pieces[2].data["pieceSeq"], 6);
+        assert_eq!(out2.recorder_pieces[2].data["pieceCount"], 6);
+        assert_eq!(out2.recorder_pieces[2].data["stopReason"], "end_turn");
+        assert!(state.active_turn_id.is_none());
+        assert_eq!(state.completed_turn_count, 1);
+
+        // Post-turn suggestion call (zero tools, forked post-turn) stays out of primary history.
+        let suggest_req = make_messages_req(
+            "You are Claude Code.",
+            json!([
+                { "role": "user", "content": prompt_text },
+                { "role": "assistant", "content": "Found Cargo.toml and README.md." },
+                { "role": "user", "content": "[SUGGESTION MODE: Suggest what the user might type next]" }
+            ]),
+            json!([]),
+            128,
+            false,
+        );
+        let suggest_ex = RawProxyExchange {
+            exchange_id: "ex-suggest".into(),
+            attempt: 1,
+            step_number: Some(4),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            status: Some(200),
+            request_body: suggest_req,
+            response_chunks: vec![br#"{"type":"message","id":"msg_s","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"Run tests"}],"stop_reason":"end_turn","usage":{"input_tokens":50,"output_tokens":3}}"#.to_vec()],
+            caller: claude_caller(),
+            occurred_at_ms: 1_798_600_003_000,
+            ..Default::default()
+        };
+        let suggest_out = adapter.translate_exchange(&suggest_ex, &mut state);
+        assert_eq!(suggest_out.request_kind, RequestKind::Suggestion);
+        assert!(suggest_out.recorder_pieces.is_empty());
+    }
+
+    #[test]
+    fn quota_check_classified_as_check_unless_matched_by_prompt_ref() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+
+        let probe_req = make_messages_req(
+            "Short probe",
+            json!([{ "role": "user", "content": "quota" }]),
+            json!([]),
+            1,
+            false,
+        );
+        let probe_ex = RawProxyExchange {
+            exchange_id: "ex-probe".into(),
+            attempt: 1,
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            status: Some(200),
+            request_body: probe_req.clone(),
+            response_chunks: vec![br#"{"type":"message","id":"msg_p","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#.to_vec()],
+            caller: claude_caller(),
+            occurred_at_ms: 1_798_600_004_000,
+            ..Default::default()
+        };
+        let out_probe = adapter.translate_exchange(&probe_ex, &mut state);
+        assert_eq!(out_probe.request_kind, RequestKind::Check);
+        assert!(out_probe.recorder_pieces.is_empty());
+
+        // Same tiny body, but delivered by Nexus with a matching prompt ref -> primary Chat!
+        let real_ex = RawProxyExchange {
+            exchange_id: "ex-real-quota".into(),
+            attempt: 1,
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            status: Some(200),
+            request_body: probe_req,
+            response_chunks: vec![br#"{"type":"message","id":"msg_q","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"Your quota is 80%."}],"stop_reason":"end_turn"}"#.to_vec()],
+            prompt_refs: vec![PromptOriginRef {
+                client_message_id: "cm_quota".into(),
+                text_sha256: prompt_text_sha256("quota"),
+                turn_origin: Some("operator".into()),
+                is_meta: false,
+                wakeup_source: None,
+            }],
+            caller: claude_caller(),
+            occurred_at_ms: 1_798_600_005_000,
+            ..Default::default()
+        };
+        let out_real = adapter.translate_exchange(&real_ex, &mut state);
+        assert_eq!(out_real.request_kind, RequestKind::Chat);
+        assert_eq!(out_real.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(out_real.recorder_pieces[0].data["clientMessageId"], "cm_quota");
+    }
+
+    #[test]
+    fn truncated_or_http_error_exchange_marks_turn_end_incomplete_and_emits_proxy_error() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+
+        let req = make_messages_req(
+            "You are Claude Code.",
+            json!([{ "role": "user", "content": "Explain the architecture." }]),
+            json!([{ "name": "Bash", "input_schema": {} }]),
+            4096,
+            true,
+        );
+        let ex = RawProxyExchange {
+            exchange_id: "ex-429".into(),
+            attempt: 1,
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            status: Some(429),
+            response_headers: vec![("retry-after".into(), "30".into())],
+            request_body: req,
+            response_chunks: Vec::new(),
+            caller: claude_caller(),
+            occurred_at_ms: 1_798_600_006_000,
+            ..Default::default()
+        };
+        let out = adapter.translate_exchange(&ex, &mut state);
+        assert_eq!(out.request_kind, RequestKind::Chat);
+        assert!(out.incomplete);
+        assert!(out.recorder_pieces.iter().any(|p| {
+            p.kind == AgentUpdateKind::DeliveryStatus
+                && p.data["kind"] == "proxy_error"
+                && p.data["errorKind"] == "rate_limit"
+                && p.data["retryAfterMs"] == 30_000
+        }));
+        assert!(out.recorder_pieces.iter().any(|p| {
+            p.kind == AgentUpdateKind::TurnEnd && p.data["incomplete"] == true
+        }));
+    }
+
+    #[test]
+    fn new_turn_after_unclosed_tool_use_resets_piece_seq() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let req1 = make_messages_req(
+            "You are Claude Code.",
+            json!([{ "role": "user", "content": "Run a tool." }]),
+            json!([{ "name": "Bash", "input_schema": {} }]),
+            4096,
+            true,
+        );
+        let resp1 = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_a\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_a\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let out1 = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-a".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req1,
+                response_chunks: vec![resp1.as_bytes().to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![PromptOriginRef {
+                    text_sha256: prompt_text_sha256("Run a tool."),
+                    client_message_id: "cm_1".into(),
+                    turn_origin: Some("operator".into()),
+                    is_meta: false,
+                    wakeup_source: None,
+                }],
+                occurred_at_ms: 1_798_600_007_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert!(state.main_awaiting_tool_result);
+        assert_eq!(out1.recorder_pieces.last().unwrap().data["pieceSeq"], 2);
+
+        // New user prompt arrives before any tool_result -> must start fresh at pieceSeq 1.
+        let req2 = make_messages_req(
+            "You are Claude Code.",
+            json!([{ "role": "user", "content": "Never mind, say hi." }]),
+            json!([{ "name": "Bash", "input_schema": {} }]),
+            4096,
+            true,
+        );
+        let resp2 = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_b\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi!\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let out2 = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-b".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req2,
+                response_chunks: vec![resp2.as_bytes().to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![PromptOriginRef {
+                    text_sha256: prompt_text_sha256("Never mind, say hi."),
+                    client_message_id: "cm_2".into(),
+                    turn_origin: Some("operator".into()),
+                    is_meta: false,
+                    wakeup_source: None,
+                }],
+                occurred_at_ms: 1_798_600_008_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(out2.recorder_pieces.len(), 3);
+        assert_eq!(out2.recorder_pieces[0].data["pieceSeq"], 1);
+        assert_eq!(out2.recorder_pieces[1].data["pieceSeq"], 2);
+        assert_eq!(out2.recorder_pieces[2].data["pieceSeq"], 3);
+        assert_eq!(out2.recorder_pieces[2].data["pieceCount"], 3);
+        assert!(!state.main_awaiting_tool_result);
+    }
+
+    #[test]
+    fn repeated_prompt_refs_still_continue_exact_pending_tool_and_reject_unrelated_id() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let shared_ref = PromptOriginRef {
+            text_sha256: prompt_text_sha256("Run a tool."),
+            client_message_id: "cm_repeat".into(),
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+        let req1 = make_messages_req(
+            "You are Claude Code.",
+            json!([{ "role": "user", "content": "Run a tool." }]),
+            json!([{ "name": "Bash", "input_schema": {} }]),
+            4096,
+            true,
+        );
+        let resp1 = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_r1\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_expected\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let out1 = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-r1".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req1,
+                response_chunks: vec![resp1.as_bytes().to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![shared_ref.clone()],
+                occurred_at_ms: 1_798_600_009_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        let turn1 = out1.recorder_pieces[0].data["turnId"].as_str().unwrap().to_string();
+        assert_eq!(turn1, "seen-turn-ex-r1");
+
+        // Unrelated tool_result ID while toolu_expected is pending must NOT stitch onto turn1.
+        let req_unrelated = make_messages_req(
+            "You are Claude Code.",
+            json!([
+                { "role": "user", "content": "Run a tool." },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_other", "name": "Bash", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_other", "content": "oops" }] }
+            ]),
+            json!([{ "name": "Bash", "input_schema": {} }]),
+            4096,
+            true,
+        );
+        let resp_done = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_r2\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done.\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        // Run ex-r1 -> ex-unrel -> ex-r2 on the SAME state without cloning:
+        // unrelated tool-only result while toolu_expected is pending must be ignored
+        // with zero state mutation so ex-r2 still attaches cleanly to turn1.
+        let out_unrelated = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-unrel".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req_unrelated,
+                response_chunks: vec![resp_done.as_bytes().to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![shared_ref.clone()],
+                occurred_at_ms: 1_798_600_009_500,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(out_unrelated.request_kind, RequestKind::Unknown);
+        assert_eq!(
+            out_unrelated.classification_reason,
+            "unrelated_tool_result_while_pending"
+        );
+        assert!(out_unrelated.events.is_empty());
+        assert!(out_unrelated.recorder_pieces.is_empty());
+        assert_eq!(state.active_turn_id.as_deref(), Some(turn1.as_str()));
+        assert!(state.pending_tool_call_ids.contains("toolu_expected"));
+
+        // Repeating ex1.prompt_refs (and duplicating toolu_expected in trailing results)
+        // on exact pending tool_use continuation MUST keep turn1, emit exactly ONE
+        // ToolCall result (no duplicate UserInput or duplicate ToolCall), and finish cleanly.
+        let req2 = make_messages_req(
+            "You are Claude Code.",
+            json!([
+                { "role": "user", "content": "Run a tool." },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_expected", "name": "Bash", "input": {} }] },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "toolu_expected", "content": "/repo" },
+                        { "type": "tool_result", "tool_use_id": "toolu_expected", "content": "/repo" }
+                    ]
+                }
+            ]),
+            json!([{ "name": "Bash", "input_schema": {} }]),
+            4096,
+            true,
+        );
+        let out2 = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-r2".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req2,
+                response_chunks: vec![resp_done.as_bytes().to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![shared_ref],
+                occurred_at_ms: 1_798_600_010_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(out2.recorder_pieces[0].kind, AgentUpdateKind::ToolCall);
+        assert_eq!(out2.recorder_pieces[0].data["turnId"], turn1);
+        assert_eq!(out2.recorder_pieces[0].data["id"], "toolu_expected");
+        assert_eq!(
+            out2.recorder_pieces
+                .iter()
+                .filter(|p| p.kind == AgentUpdateKind::ToolCall)
+                .count(),
+            1
+        );
+        assert!(!out2
+            .recorder_pieces
+            .iter()
+            .any(|p| p.kind == AgentUpdateKind::UserInput));
+    }
+
+    #[test]
+    fn compressed_gzip_exchange_decodes_cleanly_into_adapter() {
+        use nexus_harness_core::wire::{
+            content_encoding_from_headers, decompress_body, DEFAULT_MAX_DECOMPRESSED_BYTES,
+        };
+        let b64 = "H4sIAAAAAAAAA4WRO27DMBBEe55CmFoKUhgpWKdzkSMQtHYhGJGXgrgy/IHubtCfWIRlpSLIGe6bwfKeRW2x4xh9wy6q79WQV2+LM/TYMSwyEeXjDnvGlpIeG9eckhCIW1jUrR+IqxhEWKtV9YVxNIZvqDqIsqjbtKH+nQfOWFBiK8QH2M8y11OM+z/lQzJeD4v3UOJW/TL0asmgt5cc9me7I7+5DsRU/Kw/liqH7r/GoZuwn4Mem5gtkImYBE7jXM8+BoEFCzkdepkGfG74NdpUw2jMBdaakxUyAgAA";
+        let mut gz = Vec::new();
+        let (mut buf, mut bits): (u32, u8) = (0, 0);
+        for b in b64.bytes() {
+            let v = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => continue,
+                _ => panic!("bad b64"),
+            };
+            buf = (buf << 6) | u32::from(v);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                gz.push(((buf >> bits) & 0xff) as u8);
+            }
+        }
+        let headers = vec![("Content-Encoding".to_string(), "gzip".to_string())];
+        let decoded = decompress_body(
+            &gz,
+            content_encoding_from_headers(&headers),
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+        )
+        .expect("gzip fixture must decode");
+
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let out = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-gz".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: make_messages_req(
+                    "You are Claude Code.",
+                    json!([{ "role": "user", "content": "Say ok" }]),
+                    json!([]),
+                    64,
+                    true,
+                ),
+                response_headers: headers,
+                response_chunks: vec![decoded],
+                caller: claude_caller(),
+                occurred_at_ms: 1_798_600_012_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert!(!out.incomplete);
+        assert!(out
+            .recorder_pieces
+            .iter()
+            .any(|p| p.kind == AgentUpdateKind::Text && p.data["text"] == "Decoded OK."));
+        assert!(out.recorder_pieces.iter().any(|p| {
+            p.kind == AgentUpdateKind::TurnEnd
+                && p.data["pieceSeq"] == p.data["pieceCount"]
+        }));
+    }
+
+    #[test]
+    fn malformed_sse_data_followed_by_end_turn_marks_incomplete() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let req = make_messages_req(
+            "You are Claude Code.",
+            json!([{ "role": "user", "content": "Hi" }]),
+            json!([]),
+            128,
+            true,
+        );
+        let resp = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_bad\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {broken json\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let out = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-bad-sse".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: req,
+                response_chunks: vec![resp.as_bytes().to_vec()],
+                caller: claude_caller(),
+                occurred_at_ms: 1_798_600_011_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert!(out.incomplete);
+        assert!(out.recorder_pieces.iter().any(|p| {
+            p.kind == AgentUpdateKind::TurnEnd && p.data["incomplete"] == true
+        }));
+    }
+}

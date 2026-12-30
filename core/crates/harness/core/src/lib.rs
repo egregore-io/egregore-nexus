@@ -14,6 +14,15 @@ pub mod hooks;
 pub mod native_executable;
 pub mod native_resume;
 pub mod stop_queue;
+pub mod wire;
+
+pub use wire::{
+    detect_wire_format, derive_tool_role, error_kind_from_status, normalize_prompt_text,
+    prompt_text_sha256, strip_system_reminders, AdapterLaneState, ExchangeCaller,
+    FallbackExchangeAdapter, ModelExchangeAdapter, NormalizedEvent, NormalizedExchange,
+    PromptOriginRef, RateLimitWindow, RawProxyExchange, RequestKind, SeenRecorderPiece,
+    StampedNormalizedEvent, ToolRole, WireFormat, MAX_INLINE_ORIGINAL_BYTES, UNKNOWN_FIELD,
+};
 
 pub use hooks::{
     AcpMapping, CapabilitySupport, DecisionAuditRecord, DecisionCancelReason,
