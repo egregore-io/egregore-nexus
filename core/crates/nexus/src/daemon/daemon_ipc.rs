@@ -2781,6 +2781,20 @@ async fn verify_request_process_identity(
                         ));
                     }
                 }
+                if let Some(agent_id) = sess.agent_id.as_deref() {
+                    if let Ok(Some(binding)) =
+                        nexus_store::repos::SessionBindings::new(&state.store)
+                            .get(agent_id)
+                            .await
+                    {
+                        if binding.status == nexus_store::repos::SessionBindingStatus::Archived {
+                            return Err((
+                                codes::UNAUTHORIZED,
+                                format!("anonymous whoami refused: agent identity '{agent_id}' is archived"),
+                            ));
+                        }
+                    }
+                }
                 if let Err(denied) = state.session_key_proofs.verify_proof_by_session(
                     &session_id,
                     &request.request_id,
@@ -7239,7 +7253,14 @@ async fn command_row_for_acceptance(
         ));
     }
 
-    let (caller, session) = resolve_registered_query_caller_with_session(state, &evidence).await?;
+    let (mut caller, session) = resolve_registered_query_caller_with_session(state, &evidence).await?;
+    let checked_method = super::command_worker::command_method(&kind).unwrap_or(kind.as_str());
+    super::routing::enforce_live_caller_binding(state, &mut caller, checked_method)
+        .await
+        .map_err(|e| ContractError {
+            code: e.code,
+            message: e.message,
+        })?;
     // The registered session's kind and tier, never the client's assertion (T-1234).
     let (_, session_kind) = session
         .entity_kind()

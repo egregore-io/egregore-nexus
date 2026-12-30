@@ -1453,9 +1453,118 @@ pub(crate) async fn route_request_with_sender_kind(
     .await
 }
 
+/// Exact read-only RPC methods permitted for an `IdentityTierLevel::Restricted` caller
+/// (`effective_scopes() == ["agent:read", "message:read", "search:read"]`). Everything else —
+/// including sending messages, mutating threads/metadata, consuming/acking inboxes, launching or
+/// stopping agents, and any unknown method — fails closed.
+fn restricted_method_allowed(method: &str) -> bool {
+    matches!(
+        method,
+        // agent:read
+        "whoami"
+            | "members"
+            | "identities.list"
+            | "identities.resolve"
+            | "agent.list"
+            | "agent.show"
+            | "agents.roster"
+            | "agent.runtime.list"
+            | "agent.doctor"
+            | "agent.acp.state"
+            | "agent.child_streams"
+            | "session.idle_status"
+            | "harness.availability"
+            | "harness.models"
+            | "jobs.list"
+            | "jobs.get"
+            | "jobs.runs"
+            | "jobs.for_agent"
+            | "jobs.recent_messages"
+            | "metadata.get"
+            | "thread.members"
+            | "threads"
+            | "channels.list"
+            | "topics"
+            | "source.list"
+            | "source.show"
+            | "session.history"
+            | "session.history.block"
+            | "plugin.status"
+            | "owner.profile.get"
+            | "owner.profile.sharedEmail"
+            // message:read
+            | "dm.history"
+            | "dm.recency"
+            | "thread.history"
+            | "thread.metadata.get"
+            | "messages.read"
+            | "history"
+            | "read"
+            // search:read
+            | "messages.search"
+            | "search"
+    )
+}
+
+/// Authoritative per-call identity check against the live `session_bindings` row (never the
+/// launch-time snapshot). Refuses archived identities and revoked keys for every method, applies
+/// the current operator-signed rank immediately, and restricts `IdentityTierLevel::Restricted`
+/// callers strictly to read-only `agent:read` / `message:read` / `search:read` methods.
+pub(crate) async fn enforce_live_caller_binding(
+    state: &AppState,
+    caller: &mut Caller,
+    method: &str,
+) -> Result<(), RpcError> {
+    let Some(agent_id) = caller.agent_id.as_ref() else {
+        return Ok(());
+    };
+    let Some(binding) = nexus_store::repos::SessionBindings::new(&state.store)
+        .get(&agent_id.0)
+        .await
+        .map_err(|e| contract_to_rpc(&e.to_contract_error()))?
+    else {
+        return Ok(());
+    };
+    if binding.status == nexus_store::repos::SessionBindingStatus::Archived {
+        return Err(RpcError {
+            code: codes::UNAUTHORIZED,
+            message: format!("agent identity '{}' is archived", agent_id.0),
+            data: None,
+        });
+    }
+    if let Some(ref presented_key) = caller.principal_id {
+        if binding.is_key_revoked(presented_key) {
+            return Err(RpcError {
+                code: codes::UNAUTHORIZED,
+                message: format!(
+                    "agent credential key '{presented_key}' for '{}' has been revoked",
+                    agent_id.0
+                ),
+                data: None,
+            });
+        }
+    }
+    if binding.tier_version > 0 {
+        caller.tier = binding.effective_tier();
+        if binding.tier == nexus_store::repos::IdentityTierLevel::Restricted
+            && !restricted_method_allowed(method)
+        {
+            return Err(RpcError {
+                code: codes::FORBIDDEN,
+                message: format!(
+                    "restricted agent identity '{}' cannot invoke '{method}' (read-only: agent:read, message:read, search:read)",
+                    agent_id.0
+                ),
+                data: None,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn route_request_with_provenance(
     state: &AppState,
-    caller: Option<Caller>,
+    mut caller: Option<Caller>,
     mut req: Request,
     attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
     provenance: nexus_contracts::VerifiedMessageProvenance,
@@ -1463,6 +1572,11 @@ pub(crate) async fn route_request_with_provenance(
     let id = req.id.clone();
     // Strip envelope tracing IDs once at the router entry before any command parses its own fields.
     let explicit_action_id = req.params.as_mut().and_then(take_envelope_action_trace_ids);
+    if let Some(ref mut c) = caller {
+        if let Err(e) = enforce_live_caller_binding(state, c, req.method.as_str()).await {
+            return err(id, e);
+        }
+    }
     // Launch can descend through cold revival into native process setup. Do not stack
     // that path beneath the large general registry's poll frame. Both handlers remain
     // one awaited operation with the same borrowed owner/attempt and cancellation lifetime.

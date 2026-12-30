@@ -653,6 +653,48 @@ impl<'a> SessionBindings<'a> {
             .await
     }
 
+    /// Restore an `archived` identity back to `offline`, preserving its tier, active key, and
+    /// monotonically revoked key list so a new session can be bound and launched again.
+    pub async fn unarchive(
+        &self,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<SessionBindingRow, NexusError> {
+        let agent_id = validate_binding_agent_id(agent_id)?;
+        let tx = self
+            .store
+            .begin_identity_write_txn("session_binding_unarchive")
+            .await?;
+        let result: Result<SessionBindingRow, NexusError> = async {
+            let existing = query_binding_tx(&tx, &agent_id)
+                .await?
+                .ok_or_else(|| NexusError::NotFound(format!("session binding '{agent_id}'")))?;
+            if existing.status == SessionBindingStatus::Archived {
+                tx.execute(
+                    "UPDATE session_bindings \
+                     SET status = 'offline', active_session_id = NULL, updated_at = ?2 \
+                     WHERE agent_id = ?1 AND status = 'archived'",
+                    params![agent_id.clone(), now_ms],
+                )
+                .await?;
+            }
+            query_binding_tx(&tx, &agent_id)
+                .await?
+                .ok_or_else(|| NexusError::Store("session_binding vanished after unarchive".into()))
+        }
+        .await;
+        match result {
+            Ok(row) => {
+                tx.commit().await?;
+                Ok(row)
+            }
+            Err(error) => match tx.rollback(&error).await {
+                Ok(()) => Err(error),
+                Err(rollback_err) => Err(rollback_err),
+            },
+        }
+    }
+
     /// Permanently mark `agent_id` `archived` and clear any active session binding.
     pub async fn archive(
         &self,

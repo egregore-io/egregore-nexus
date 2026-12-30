@@ -423,6 +423,26 @@ impl SessionKeyProofRegistry {
             .len()
     }
 
+    /// Atomically replace the session's ephemeral Ed25519 keypair (invalidating the previous
+    /// verifying key, replay window, and on-disk `.key` file immediately) while preserving
+    /// recorded `root_processes` and `auxiliary_roots` so a live running session keeps its
+    /// verified process ancestry without restarting.
+    pub fn rotate_session_key_preserving_roots(
+        &self,
+        nexus_home: &Path,
+        session_id: &str,
+        stored_client_key: &str,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let old_path = {
+            let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+            guard.remove(session_id).and_then(|r| r.key_file_path)
+        };
+        if let Some(path) = old_path {
+            let _ = std::fs::remove_file(path);
+        }
+        self.mint_session_key_from_stored_handle(nexus_home, session_id, stored_client_key)
+    }
+
     /// Revoke the session's verifying key, clear its root process records, and unlink its
     /// ephemeral private key file on stop/reap.
     pub fn revoke_session(&self, session_id: &str) {

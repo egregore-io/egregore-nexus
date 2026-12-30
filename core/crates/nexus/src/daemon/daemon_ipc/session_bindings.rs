@@ -29,6 +29,8 @@ pub(super) fn is_session_binding_method(method: &str) -> bool {
             | "local.sessionBinding.detach"
             | "session_binding.archive"
             | "local.sessionBinding.archive"
+            | "session_binding.unarchive"
+            | "local.sessionBinding.unarchive"
             | "session_binding.update_auth"
             | "local.sessionBinding.updateAuth"
             | "session_binding.get"
@@ -197,6 +199,31 @@ pub(super) async fn handle_query(
                 }
             };
             let ts = now();
+            // Collect bound and active runtime sessions BEFORE archiving clears active_session_id.
+            let mut sessions_to_end: Vec<String> = Vec::new();
+            if let Ok(Some(prev)) = SessionBindings::new(&state.store).get(&req.agent_id).await {
+                if let Some(sid) = prev.active_session_id {
+                    if !sid.is_empty() {
+                        sessions_to_end.push(sid);
+                    }
+                }
+            }
+            if let Ok(Some(srow)) = Sessions::new(&state.store).find_by_agent_id(&req.agent_id).await {
+                if !sessions_to_end.iter().any(|s| s == &srow.session_id.0) {
+                    sessions_to_end.push(srow.session_id.0);
+                }
+            }
+            if let Ok(runtimes) = nexus_store::repos::AgentRuntimes::new(&state.store)
+                .list_for_agent(&req.agent_id)
+                .await
+            {
+                for rt in runtimes {
+                    if rt.active && !sessions_to_end.iter().any(|s| s == &rt.runtime_id) {
+                        sessions_to_end.push(rt.runtime_id);
+                    }
+                }
+            }
+
             let binding = match SessionBindings::new(&state.store)
                 .archive(&req.agent_id, ts)
                 .await
@@ -204,6 +231,30 @@ pub(super) async fn handle_query(
                 Ok(binding) => binding,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
+
+            // Immediately revoke every ephemeral session key proof and stop any running session.
+            let operator = super::live_command::operator_caller(state);
+            let mut stopped_session_ids: Vec<String> = Vec::new();
+            for sid in &sessions_to_end {
+                state
+                    .session_key_proofs
+                    .revoke_session_with_home(Path::new(state.nexus_home()), sid);
+                match state
+                    .stop_agent_session(&operator, &SessionId(sid.clone()))
+                    .await
+                {
+                    Ok(_) => stopped_session_ids.push(sid.clone()),
+                    Err(err) => {
+                        tracing::debug!(
+                            target: "nexus::auth",
+                            agent_id = %binding.agent_id,
+                            session_id = %sid,
+                            error = %err.message,
+                            "archive: runtime session already stopped or unavailable"
+                        );
+                    }
+                }
+            }
             let durable_dead = DeliveryObligations::new(&state.store)
                 .dead_letter_for_archived_agent(&binding.agent_id, ts)
                 .await
@@ -234,8 +285,37 @@ pub(super) async fn handle_query(
                 json!({
                     "binding": enriched,
                     "deadLetteredCount": durable_dead.max(volatile_dead),
+                    "stoppedSessionIds": stopped_session_ids,
                 }),
             )
+        }
+        "session_binding.unarchive" | "local.sessionBinding.unarchive" => {
+            if !is_strict_local_operator(caller.as_ref()) {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    format!("{method} requires strict local operator authority"),
+                );
+            }
+            let req: AgentIdRequest = match serde_json::from_value(params) {
+                Ok(req) => req,
+                Err(error) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid {method} params: {error}"),
+                    );
+                }
+            };
+            let binding = match SessionBindings::new(&state.store)
+                .unarchive(&req.agent_id, now())
+                .await
+            {
+                Ok(binding) => binding,
+                Err(error) => return store_failure(request_id, error.to_contract_error()),
+            };
+            let enriched = enrich_binding_snapshot(state, binding).await;
+            DaemonIpcResponse::success(request_id, json!({ "binding": enriched }))
         }
         "session_binding.update_auth" | "local.sessionBinding.updateAuth" => {
             if !is_strict_local_operator(caller.as_ref()) {
@@ -329,6 +409,52 @@ pub(super) async fn handle_query(
                     }
                 }
             }
+            // Immediately invalidate the old ephemeral session key proof whenever a key is
+            // revoked/rotated. For any active session with a stored handle, replace the on-disk
+            // seed atomically with a fresh keypair so copied old key bytes stop working at once
+            // while the running agent picks up the new key without a restart.
+            let mut rotated_session_proofs = 0usize;
+            if !outcome.newly_revoked_keys.is_empty() {
+                let mut target_sids: Vec<String> = Vec::new();
+                if let Some(ref sid) = outcome.binding.active_session_id {
+                    if !sid.is_empty() {
+                        target_sids.push(sid.clone());
+                    }
+                }
+                if let Ok(Some(srow)) = Sessions::new(&state.store)
+                    .find_by_agent_id(&outcome.binding.agent_id)
+                    .await
+                {
+                    if !target_sids.iter().any(|s| s == &srow.session_id.0) {
+                        target_sids.push(srow.session_id.0);
+                    }
+                }
+                let nexus_home_path = Path::new(state.nexus_home());
+                for sid in target_sids {
+                    if let Ok(Some(srow)) = Sessions::new(&state.store)
+                        .find_by_session_id(&SessionId(sid.clone()))
+                        .await
+                    {
+                        if let Some(ref stored_key) = srow.client_key {
+                            if state
+                                .session_key_proofs
+                                .rotate_session_key_preserving_roots(
+                                    nexus_home_path,
+                                    &sid,
+                                    stored_key,
+                                )
+                                .is_ok_and(|p| p.is_some())
+                            {
+                                rotated_session_proofs += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    state
+                        .session_key_proofs
+                        .revoke_session_with_home(nexus_home_path, &sid);
+                }
+            }
             let enriched = enrich_binding_snapshot(state, outcome.binding).await;
             DaemonIpcResponse::success(
                 request_id,
@@ -336,6 +462,7 @@ pub(super) async fn handle_query(
                     "binding": enriched,
                     "tierDowngraded": outcome.tier_downgraded,
                     "newlyRevokedKeys": outcome.newly_revoked_keys,
+                    "rotatedSessionProofs": rotated_session_proofs,
                 }),
             )
         }

@@ -601,3 +601,196 @@ async fn seam3_live_tier_downgrade_key_revocation_and_seam4_lifecycle_cursor() {
     assert_eq!(ended["agentId"], agent_id);
     assert_eq!(ended["sessionId"], "s_b1");
 }
+
+#[tokio::test]
+async fn live_session_enforces_archive_unarchive_rank_and_key_rotation() {
+    let (temp, _ds, state, _ipc) = setup_isolated_daemon().await;
+    let op_sk = SigningKey::from_bytes(&[77u8; 32]);
+    let pk1 = URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[11u8; 32]).verifying_key().to_bytes());
+    let pk2 = URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[22u8; 32]).verifying_key().to_bytes());
+    write_operator_pub(temp.path(), &op_sk);
+
+    let sender_id = "agt_01JFX9K2M4N6P8Q0R2S4T6V8Z1";
+    let peer_id = "agt_01JFX9K2M4N6P8Q0R2S4T6V8Z2";
+    seed_agent_session(&state, sender_id, "sender_live", "s_live_1", "ck_live_1", "agent").await;
+    seed_agent_session(&state, peer_id, "peer_live", "s_peer_1", "ck_peer_1", "agent").await;
+
+    // Bind live session + mint real ephemeral Ed25519 key proof + record root PID.
+    let set_res = ipc_query(
+        temp.path(),
+        local_operator_caller(),
+        "session_binding.set",
+        json!({ "agentId": sender_id, "sessionId": "s_live_1" }),
+    )
+    .await;
+    assert!(set_res.error.is_none(), "{:?}", set_res.error);
+    let key_path = state
+        .session_key_proofs
+        .mint_session_key(temp.path(), "s_live_1", "ck_live_1")
+        .expect("mint ephemeral key");
+    let old_seed_bytes = std::fs::read(&key_path).expect("read initial key seed");
+    state
+        .session_key_proofs
+        .record_root_process("s_live_1", 4242, Some(999));
+
+    // Set initial privileged rank with key_1.
+    let up1 = ipc_query(
+        temp.path(),
+        local_operator_caller(),
+        "session_binding.update_auth",
+        json!({
+            "agentId": sender_id,
+            "keyId": "key_1",
+            "publicKey": pk1,
+            "revokedKeyIds": [],
+            "signedTier": make_signed_tier(&op_sk, sender_id, "privileged", 1, "2026-12-14T10:00:00Z"),
+        }),
+    )
+    .await;
+    assert!(up1.error.is_none(), "{:?}", up1.error);
+
+    let send_params = json!({
+        "to": { "dm": { "name": "peer_live", "agentId": peer_id } },
+        "body": "hello before restrictions",
+    });
+
+    // 1. Live agent with active key_1 can send while privileged.
+    let live_k1 = agent_ipc_caller(sender_id, "s_live_1", "ck_live_1", Tier::Admin, Some("key_1"));
+    let ok_send = ipc_query(temp.path(), live_k1.clone(), "send", send_params.clone()).await;
+    assert!(ok_send.error.is_none(), "expected send ok while privileged: {:?}", ok_send.error);
+
+    // 2. Downgrade live session to `restricted` -> reads allowed, sends/writes refused immediately.
+    let up2 = ipc_query(
+        temp.path(),
+        local_operator_caller(),
+        "session_binding.update_auth",
+        json!({
+            "agentId": sender_id,
+            "keyId": "key_1",
+            "publicKey": pk1,
+            "revokedKeyIds": [],
+            "signedTier": make_signed_tier(&op_sk, sender_id, "restricted", 2, "2026-12-14T10:01:00Z"),
+        }),
+    )
+    .await;
+    assert!(up2.error.is_none(), "{:?}", up2.error);
+
+    let restricted_whoami = ipc_query(temp.path(), live_k1.clone(), "whoami", json!({})).await;
+    assert!(restricted_whoami.error.is_none(), "restricted must keep agent:read: {:?}", restricted_whoami.error);
+    let restricted_members = ipc_query(temp.path(), live_k1.clone(), "members", json!({})).await;
+    assert!(restricted_members.error.is_none(), "restricted must keep members read: {:?}", restricted_members.error);
+
+    for denied_method in ["send", "thread.new", "rename", "status"] {
+        let denied = ipc_query(
+            temp.path(),
+            live_k1.clone(),
+            denied_method,
+            if denied_method == "send" { send_params.clone() } else { json!({ "name": "x", "state": "idle" }) },
+        )
+        .await;
+        assert_eq!(
+            denied.error.as_ref().map(|e| e.code),
+            Some(codes::FORBIDDEN),
+            "restricted must be refused for '{denied_method}': {denied:?}"
+        );
+    }
+
+    // 3. Upgrade back to `agent` + rotate key_1 -> key_2:
+    //    - old key_1 principal_id refused immediately
+    //    - old ephemeral key seed bytes rotated out immediately (root_processes preserved)
+    //    - new key_2 sends immediately without restart
+    let up3 = ipc_query(
+        temp.path(),
+        local_operator_caller(),
+        "session_binding.update_auth",
+        json!({
+            "agentId": sender_id,
+            "keyId": "key_2",
+            "publicKey": pk2,
+            "revokedKeyIds": ["key_1"],
+            "signedTier": make_signed_tier(&op_sk, sender_id, "agent", 3, "2026-12-14T10:02:00Z"),
+        }),
+    )
+    .await;
+    assert!(up3.error.is_none(), "{:?}", up3.error);
+    assert_eq!(up3.result.as_ref().unwrap()["rotatedSessionProofs"], 1);
+    let new_seed_bytes = std::fs::read(&key_path).expect("read rotated key seed");
+    assert_ne!(old_seed_bytes, new_seed_bytes, "ephemeral session key must rotate immediately");
+    assert_eq!(
+        state.session_key_proofs.root_process("s_live_1"),
+        Some((4242, Some(999))),
+        "root process ancestry must remain intact across in-place key rotation"
+    );
+
+    let revoked_send = ipc_query(temp.path(), live_k1.clone(), "send", send_params.clone()).await;
+    assert_eq!(
+        revoked_send.error.as_ref().map(|e| e.code),
+        Some(codes::UNAUTHORIZED),
+        "revoked key_1 must be refused immediately: {revoked_send:?}"
+    );
+
+    let live_k2 = agent_ipc_caller(sender_id, "s_live_1", "ck_live_1", Tier::Agent, Some("key_2"));
+    let restored_send = ipc_query(temp.path(), live_k2.clone(), "send", send_params.clone()).await;
+    assert!(restored_send.error.is_none(), "upgraded agent with key_2 must send: {:?}", restored_send.error);
+
+    // 4. Archive live session -> ephemeral proof revoked immediately; ALL calls refused (even whoami);
+    //    waiting delivery stays dead-lettered (not delivered); unarchive allows re-binding again.
+    let arch = ipc_query(
+        temp.path(),
+        local_operator_caller(),
+        "session_binding.archive",
+        json!({ "agentId": sender_id }),
+    )
+    .await;
+    assert!(arch.error.is_none(), "{:?}", arch.error);
+    assert!(
+        !state.session_key_proofs.has_registered_key("s_live_1"),
+        "archive must immediately revoke the live session proof"
+    );
+    assert!(!key_path.exists(), "archive must unlink the ephemeral session key file");
+
+    for method in ["whoami", "members", "send"] {
+        let denied = ipc_query(
+            temp.path(),
+            live_k2.clone(),
+            method,
+            if method == "send" { send_params.clone() } else { json!({}) },
+        )
+        .await;
+        assert_eq!(
+            denied.error.as_ref().map(|e| e.code),
+            Some(codes::UNAUTHORIZED),
+            "archived identity must be refused on '{method}': {denied:?}"
+        );
+    }
+
+    // Re-bind while still archived must fail; unarchive restores offline state so re-bind works.
+    let rebind_while_archived = ipc_query(
+        temp.path(),
+        local_operator_caller(),
+        "session_binding.set",
+        json!({ "agentId": sender_id, "sessionId": "s_live_2" }),
+    )
+    .await;
+    assert!(rebind_while_archived.error.is_some());
+
+    let unarch = ipc_query(
+        temp.path(),
+        local_operator_caller(),
+        "session_binding.unarchive",
+        json!({ "agentId": sender_id }),
+    )
+    .await;
+    assert!(unarch.error.is_none(), "{:?}", unarch.error);
+    assert_eq!(unarch.result.as_ref().unwrap()["binding"]["status"], "offline");
+
+    let rebind_after = ipc_query(
+        temp.path(),
+        local_operator_caller(),
+        "session_binding.set",
+        json!({ "agentId": sender_id, "sessionId": "s_live_2" }),
+    )
+    .await;
+    assert!(rebind_after.error.is_none(), "{:?}", rebind_after.error);
+    assert_eq!(rebind_after.result.as_ref().unwrap()["binding"]["status"], "active");
+}
