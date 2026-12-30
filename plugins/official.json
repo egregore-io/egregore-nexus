@@ -4,6 +4,6 @@
   { "name": "accounts", "repo": "egregore-io/nexus-accounts", "package": "@egregore/nexus-accounts", "distribution": "optional", "commit": "0032167bf9465ba37b2227fcb580701f0e467962" },
   { "name": "identities", "repo": "egregore-io/agent-identities", "package": "@egregore/nexus-identities", "distribution": "bundled", "commit": "ec4e1cd83c7836792960748730698d49284f0fa6" },
   { "name": "mcp-hub", "repo": "egregore-io/egregore-nexus", "path": "core/crates/nexus-mcp-hub", "package": "@egregore/nexus-mcp-hub", "distribution": "bundled", "commit": "same as this build" },
-  { "name": "proxy", "repo": "egregore-io/nexus-proxy", "package": "@egregore/nexus-proxy", "distribution": "bundled", "commit": "ec26f98928efb12a922e977e20fd730666da79de" },
+  { "name": "proxy", "repo": "egregore-io/nexus-proxy", "package": "@egregore/nexus-proxy", "distribution": "bundled", "commit": "2b0cf7e7b4eb53c6022f6e0d8a22b686286b299e" },
   { "name": "pact-memory", "repo": "egregore-io/pact-vector-search", "package": "pact-memory-mcp", "distribution": "optional", "commit": null }
 ]
