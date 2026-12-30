@@ -506,7 +506,7 @@ describe("Domain 2 — Device Approval & Initial Core Sync Contract (D1–D9)", 
       grant_revision: 1,
       core_sync_pending: 1,
       last_synced_grant_revision: 0,
-      grant_count: 1,
+      grant_count: 0,
       audit_count: 1,
     });
     expect(sentPayload).toMatchObject({
@@ -514,7 +514,7 @@ describe("Domain 2 — Device Approval & Initial Core Sync Contract (D1–D9)", 
       status: "active",
       keyEpoch: 1,
       grantRevision: 1,
-      scopes: ["read"],
+      scopes: [],
     });
   });
 

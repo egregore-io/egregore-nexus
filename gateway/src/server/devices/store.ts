@@ -1306,6 +1306,9 @@ export async function approveDeviceEnrollment(
     role?: DeviceRole;
     ownerAgentId?: string | null;
     ownerName?: string;
+    scopes?: unknown;
+    resources?: unknown;
+    operateTtlMs?: number;
     actorId?: string;
     now?: number;
     sync?: DeviceAuthoritySync;
@@ -1319,6 +1322,65 @@ export async function approveDeviceEnrollment(
   const confirmationCode = params.confirmationCode.trim();
   if (!confirmationCode) {
     throw new DeviceStoreError(400, "confirmation_code_required", "confirmationCode is required");
+  }
+
+  const hasExplicitGrantParams =
+    params.scopes !== undefined ||
+    params.resources !== undefined ||
+    params.operateTtlMs !== undefined;
+  if (role === "owner" && hasExplicitGrantParams) {
+    throw new DeviceStoreError(
+      400,
+      "owner_grants_immutable",
+      "cannot specify or restrict grants when approving an owner passkey",
+    );
+  }
+
+  let initialGrants: DeviceScope[];
+  let initialResources: DeviceResourceSelection;
+  let initialOperateExpiresAt: number | null;
+  if (role === "owner") {
+    initialGrants = ["read", "message", "operate"];
+    initialResources = emptyDeviceResources();
+    initialOperateExpiresAt = null;
+  } else {
+    initialGrants =
+      params.scopes !== undefined ? validateRequestedDeviceScopes(params.scopes) : [];
+    if (params.resources !== undefined) {
+      try {
+        initialResources = normalizeDeviceResources(params.resources);
+      } catch (error) {
+        if (error instanceof DeviceCryptoError) {
+          throw new DeviceStoreError(400, error.code, error.message);
+        }
+        throw new DeviceStoreError(400, "invalid_device_resources", "invalid device resources");
+      }
+    } else {
+      initialResources = emptyDeviceResources();
+    }
+    initialOperateExpiresAt = null;
+    if (initialGrants.includes("operate")) {
+      const ttl = params.operateTtlMs ?? MAX_OPERATE_GRANT_TTL_MS;
+      if (!Number.isFinite(ttl) || ttl <= 0 || ttl > MAX_OPERATE_GRANT_TTL_MS) {
+        throw new DeviceStoreError(
+          400,
+          "invalid_operate_ttl",
+          `operateTtlMs must be between 1ms and ${MAX_OPERATE_GRANT_TTL_MS}ms (24h)`,
+        );
+      }
+      initialOperateExpiresAt = now + Math.floor(ttl);
+    } else if (
+      params.operateTtlMs !== undefined &&
+      (!Number.isFinite(params.operateTtlMs) ||
+        params.operateTtlMs <= 0 ||
+        params.operateTtlMs > MAX_OPERATE_GRANT_TTL_MS)
+    ) {
+      throw new DeviceStoreError(
+        400,
+        "invalid_operate_ttl",
+        `operateTtlMs must be between 1ms and ${MAX_OPERATE_GRANT_TTL_MS}ms (24h)`,
+      );
+    }
   }
   const res = await db.execute({
     sql: `SELECT enrollment_id, confirmation_code, label, device_kind, auth_kind,
@@ -1384,8 +1446,6 @@ export async function approveDeviceEnrollment(
   const fingerprint = normalizeAndValidateDevicePublicKey(authKind, publicKeySpkiB64).fingerprint;
 
   const deviceId = `dev_${randomUUID()}`;
-  const initialResources = emptyDeviceResources();
-  const initialGrants: DeviceScope[] = role === "owner" ? ["read", "message", "operate"] : ["read"];
   const needsInitialCoreSync = Boolean(params.sync && role === "device");
 
   // Atomic dependent batch FIRST (before Core sync): every child INSERT (device, grants, audit)
@@ -1400,7 +1460,7 @@ export async function approveDeviceEnrollment(
             (device_id, label, role, owner_agent_id, owner_name, device_kind, auth_kind, public_key_spki_b64, credential_id,
              key_epoch, status, grant_revision, resources_json, operate_expires_at, created_at, approved_at,
              core_sync_pending, last_synced_grant_revision)
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, NULL, ?, ?, ?, ?
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?
           WHERE ${approvalGuardSql}`,
     args: [
       deviceId,
@@ -1414,6 +1474,7 @@ export async function approveDeviceEnrollment(
       credentialId,
       params.keyEpoch,
       JSON.stringify(initialResources),
+      initialOperateExpiresAt,
       now,
       now,
       needsInitialCoreSync ? 1 : 0,
@@ -1526,7 +1587,7 @@ export async function approveDeviceEnrollment(
           grantRevision: 1,
           scopes: initialGrants,
           resources: initialResources,
-          operateExpiresAt: null,
+          operateExpiresAt: initialOperateExpiresAt,
           updatedAt: now,
         });
         return acknowledgeConfirmedDeviceSync(db, {
@@ -1576,7 +1637,7 @@ export async function approveDeviceEnrollment(
     status: "active",
     scopes: initialGrants,
     resources: initialResources,
-    operateExpiresAt: null,
+    operateExpiresAt: initialOperateExpiresAt,
     createdAt: now,
     approvedAt: now,
     lastSeenAt: null,
@@ -1584,7 +1645,7 @@ export async function approveDeviceEnrollment(
     revokedReason: null,
   };
 
-  return { device: createdDevice, grants: role === "owner" ? ["read", "message", "operate"] : ["read"] };
+  return { device: createdDevice, grants: [...initialGrants] };
 }
 
 export async function refuseDeviceEnrollment(

@@ -183,6 +183,7 @@ async function createTestEnv() {
 async function pairEd25519Device(
   env: Awaited<ReturnType<typeof createTestEnv>>,
   label = "Owner Phone",
+  approveRights: Record<string, unknown> = { scopes: ["read"] },
 ) {
   const key = generateEd25519Device();
   const issueRes = await env.dispatch(
@@ -230,7 +231,7 @@ async function pairEd25519Device(
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ confirmationCode: issued.confirmationCode }),
+        body: JSON.stringify({ confirmationCode: issued.confirmationCode, ...approveRights }),
       },
     ),
   );
@@ -351,7 +352,7 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
     );
     expect(wrongCodeRes.status).toBe(403);
 
-    // 6. Correct confirmationCode approves device with STRICTLY ["read"] default scope.
+    // 6. Correct confirmationCode without explicit rights approves device with the smallest set ([]).
     const approveRes = await env.dispatch(
       new Request(
         `http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`,
@@ -367,8 +368,8 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
       grants: string[];
       device: { deviceId: string; status: string; scopes: string[] };
     };
-    expect(approved.grants).toEqual(["read"]);
-    expect(approved.device.scopes).toEqual(["read"]);
+    expect(approved.grants).toEqual([]);
+    expect(approved.device.scopes).toEqual([]);
     expect(approved.device.status).toBe("active");
 
     // 7. Expired pairing code is rejected (410).
@@ -593,7 +594,7 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
       new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ confirmationCode: issued.confirmationCode }),
+        body: JSON.stringify({ confirmationCode: issued.confirmationCode, scopes: ["read"] }),
       }),
     );
     expect(approveRes.status).toBe(200);
@@ -975,7 +976,7 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
         new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ confirmationCode: issued.confirmationCode }),
+          body: JSON.stringify({ confirmationCode: issued.confirmationCode, scopes: ["read"] }),
         }),
       );
       expect(approveRes.status).toBe(200);

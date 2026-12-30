@@ -356,7 +356,9 @@ export function DevicesRemoteAccessSection() {
       await approveEnrollment.mutateAsync({
         enrollmentId: enrollment.enrollmentId,
         confirmationCode: enrollment.confirmationCode,
-        ...(role ? { role, ownerName: overview?.ownerName ?? "Owner" } : {}),
+        ...(role === "owner"
+          ? { role, ownerName: overview?.ownerName ?? "Owner" }
+          : { scopes: ["read"] }),
       });
     } catch (err) {
       setActionError(errorMessageOf(err, "Failed to approve device."));

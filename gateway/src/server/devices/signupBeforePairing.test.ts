@@ -1,3 +1,4 @@
+// @vitest-environment node
 // T-1108 Part B r3 H1 (Owner, 12-09): "Sign-up before pairing should be enforced in the Gateway.
 // How can we know if it's his device?" With no owner, no device can be approved or paired. The
 // phone-QR first passkey is the owner sign-up itself, so approving an enrollment as role "owner"
