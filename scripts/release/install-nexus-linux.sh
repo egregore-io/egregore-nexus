@@ -1979,55 +1979,16 @@ drain_recordings() {
   return 1
 }
 
-backup_pre_switch_state() {
-  local prefix="${1:-pre-switch-backup}"
-  local stamp
-  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  local bdir="${RELEASE_DIR}/${prefix}-${stamp}"
-  if [[ -e "${bdir}" ]]; then
-    bdir="${bdir}.$$"
-  fi
-  mkdir -p "${bdir}" || return $?
-  chmod 700 "${bdir}" || return $?
-
-  local start_ns end_ns elapsed_s
-  start_ns="$(date +%s%N 2>/dev/null || echo 0)"
-  local copied=0
-  local total_bytes=0
-  local rel=""
-  local dst_dir=""
-  local fsize=0
-  for rel in \
+# Inspect the same sources before shutdown and again once writers have stopped.
+backup_inventory() {
+  local copies="$1"
+  backup_files=(\
     "nexus.db" "nexus.db-wal" "nexus.db-shm" \
     "transport.db" "transport.db-wal" "transport.db-shm" \
     "gateway.db" "gateway.db-wal" "gateway.db-shm" \
     "accounts/registry.sqlite3" "accounts/registry.sqlite3-wal" "accounts/registry.sqlite3-shm" \
     "lens-bridge/lens.db" "lens-bridge/lens.db-wal" "lens-bridge/lens.db-shm" \
-    "plugins/registry.json"; do
-    if [[ -f "${NEXUS_HOME_DIR}/${rel}" ]]; then
-      dst_dir="$(dirname -- "${bdir}/${rel}")"
-      mkdir -p "${dst_dir}" || return $?
-      chmod 700 "${dst_dir}" || return $?
-      cp -p -- "${NEXUS_HOME_DIR}/${rel}" "${bdir}/${rel}" || return $?
-      chmod 600 "${bdir}/${rel}" || return $?
-      fsize="$(stat -c '%s' -- "${bdir}/${rel}" 2>/dev/null || echo 0)"
-      total_bytes=$((total_bytes + fsize))
-      copied=$((copied + 1))
-    fi
-  done
-
-  local cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
-  if [[ -e "$cache" || -L "$cache" ]]; then
-    [[ -d "$cache" && ! -L "$cache" ]] || return 1
-    mkdir -m700 "$bdir/gateway" || return 1
-    cp -a -- "$cache" "$bdir/gateway/hotcache" || return 1
-    while IFS= read -r -d '' fsize; do
-      total_bytes=$((total_bytes + fsize))
-      copied=$((copied + 1))
-    done < <(find "$bdir/gateway/hotcache" -type f -printf '%s\0')
-    sync -f "$bdir" || return 1
-  fi
-
+    "plugins/registry.json")
   # Also copy .pact files from default recordings, configured [recording].root, pact/, and top-level home.
   local custom_rec_root=""
   if [[ -f "${NEXUS_HOME_DIR}/nexus.toml" ]]; then
@@ -2051,7 +2012,7 @@ PY
 )"
   fi
 
-  local -a pact_roots=("${NEXUS_HOME_DIR}/recordings" "${NEXUS_HOME_DIR}/pact")
+  pact_roots=("${NEXUS_HOME_DIR}/recordings" "${NEXUS_HOME_DIR}/pact")
   if [[ -n "${custom_rec_root}" && -d "${custom_rec_root}" ]]; then
     local norm_custom norm_def
     norm_custom="$(readlink -f -- "${custom_rec_root}" 2>/dev/null || echo "${custom_rec_root}")"
@@ -2061,6 +2022,105 @@ PY
     fi
   fi
 
+  local rel root totals
+  totals="$({
+    for rel in "${backup_files[@]}"; do
+      if [[ -f "$NEXUS_HOME_DIR/$rel" ]]; then
+        stat -Lc 'data %s' -- "$NEXUS_HOME_DIR/$rel" || exit 1
+      fi
+    done
+    if [[ -d "$cache" ]]; then
+      find "$cache" -type f -printf 'data %s\n' || exit 1
+    fi
+    for root in "${pact_roots[@]}"; do
+      [[ -d "$root" ]] || continue
+      find "$root" -type f -name '*.pact' -printf 'chat %s\n' || exit 1
+    done
+    find "$NEXUS_HOME_DIR" -maxdepth 1 -type f -name '*.pact' -printf 'chat %s\n'
+  } | python3 -c '
+import os, sys
+fs = os.statvfs(sys.argv[1])
+block = fs.f_frsize
+free = fs.f_bavail * block
+needed = chats = count = 0
+for line in sys.stdin:
+    kind, size = line.split()
+    size = int(size)
+    needed += ((size + block - 1) // block) * block
+    if kind == "chat":
+        count += 1
+        chats += size
+def label(n):
+    return f"{n / 1e9:.1f} GB" if n >= 100000000 else f"{n:,} bytes"
+needed *= int(sys.argv[2])
+if needed > free:
+    sys.exit(f"ERROR: Backup needs {needed:,} bytes but only {free:,} bytes are available in {sys.argv[1]}.")
+print(count, label(chats))
+' "$RELEASE_DIR" "$copies")" || return 1
+  read -r chat_count chat_size <<< "$totals"
+}
+
+check_backup_space() {
+  local -a backup_files pact_roots
+  local chat_count chat_size cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
+  backup_inventory "$1"
+}
+
+backup_pre_switch_state() {
+  local -a backup_files pact_roots
+  local chat_count chat_size cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
+  local prefix="${1:-pre-switch-backup}" copies=2
+  if [[ "$prefix" == pre-recovery-backup ]]; then copies=1; fi
+  backup_inventory "$copies" || return 1
+  local stamp
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  local bdir="${RELEASE_DIR}/${prefix}-${stamp}"
+  if [[ -e "${bdir}" ]]; then
+    bdir="${bdir}.$$"
+  fi
+  mkdir -p "${bdir}" || return $?
+  chmod 700 "${bdir}" || return $?
+
+  local start_ns end_ns elapsed_s
+  start_ns="$(date +%s%N 2>/dev/null || echo 0)"
+  local copied=0
+  local total_bytes=0
+  local rel=""
+  local dst_dir=""
+  local fsize=0
+  for rel in "${backup_files[@]}"; do
+    if [[ -f "${NEXUS_HOME_DIR}/${rel}" ]]; then
+      dst_dir="$(dirname -- "${bdir}/${rel}")"
+      mkdir -p "${dst_dir}" || return $?
+      chmod 700 "${dst_dir}" || return $?
+      cp -p -- "${NEXUS_HOME_DIR}/${rel}" "${bdir}/${rel}" || return $?
+      chmod 600 "${bdir}/${rel}" || return $?
+      fsize="$(stat -c '%s' -- "${bdir}/${rel}" 2>/dev/null || echo 0)"
+      total_bytes=$((total_bytes + fsize))
+      copied=$((copied + 1))
+    fi
+  done
+
+
+  # Check each producer before consuming its NUL-delimited list. Process
+  # substitution would hide a failed scan even after it emitted every file.
+  local listing="$bdir/.backup-list"
+  if [[ -e "$cache" || -L "$cache" ]]; then
+    [[ -d "$cache" && ! -L "$cache" ]] || return 1
+    mkdir -m700 "$bdir/gateway" || return 1
+    cp -a -- "$cache" "$bdir/gateway/hotcache" || return 1
+    find "$bdir/gateway/hotcache" -type f -printf '%s\0' > "$listing" || return 1
+    while IFS= read -r -d '' fsize; do
+      total_bytes=$((total_bytes + fsize))
+      copied=$((copied + 1))
+    done < "$listing"
+    sync -f "$bdir" || return 1
+  fi
+
+  local chat_start=$SECONDS chat_done=0
+  if (( chat_count )); then
+    echo "Backing up $chat_size of chats ($chat_count files)"
+  fi
   local pfile="" pbase="" pact_rel="" sub_label=""
   for pbase in "${pact_roots[@]}"; do
     [[ -d "${pbase}" ]] || continue
@@ -2071,6 +2131,7 @@ PY
     else
       sub_label="recording-root"
     fi
+    find "$pbase" -type f -name '*.pact' -print0 > "$listing" || return 1
     while IFS= read -r -d '' pfile; do
       pact_rel="${pfile#${pbase}/}"
       dst_dir="$(dirname -- "${bdir}/${sub_label}/${pact_rel}")"
@@ -2081,18 +2142,32 @@ PY
       fsize="$(stat -c '%s' -- "${bdir}/${sub_label}/${pact_rel}" 2>/dev/null || echo 0)"
       total_bytes=$((total_bytes + fsize))
       copied=$((copied + 1))
-    done < <(find "${pbase}" -type f -name '*.pact' -print0 2>/dev/null)
+      chat_done=$((chat_done + 1))
+      echo "  Chat files copied: $chat_done/$chat_count"
+    done < "$listing"
   done
 
+  find "$NEXUS_HOME_DIR" -maxdepth 1 -type f -name '*.pact' -print0 > "$listing" || return 1
   while IFS= read -r -d '' pfile; do
-    pact_rel="$(basename -- "${pfile}")"
+    pact_rel="${pfile##*/}"
     cp -p -- "${pfile}" "${bdir}/${pact_rel}" || return $?
     chmod 600 "${bdir}/${pact_rel}" || return $?
     fsize="$(stat -c '%s' -- "${bdir}/${pact_rel}" 2>/dev/null || echo 0)"
     total_bytes=$((total_bytes + fsize))
     copied=$((copied + 1))
-  done < <(find "${NEXUS_HOME_DIR}" -maxdepth 1 -type f -name '*.pact' -print0 2>/dev/null)
+    chat_done=$((chat_done + 1))
+    echo "  Chat files copied: $chat_done/$chat_count"
+  done < "$listing"
+  rm -- "$listing" || return 1
 
+  if (( chat_done != chat_count )); then
+    echo "ERROR: Copied $chat_done chat files, expected $chat_count. Backup incomplete." >&2
+    return 1
+  fi
+
+  if (( chat_done )); then
+    echo "Chat backup copied in $((SECONDS - chat_start))s. Writing checksums..."
+  fi
   if [[ -f "${NEXUS_HOME_DIR}/nexus.db" && ! -f "${bdir}/nexus.db" ]]; then
     echo "ERROR: failed to back up ${NEXUS_HOME_DIR}/nexus.db" >&2
     return 1
@@ -2853,6 +2928,11 @@ PY
   esac
   echo "Recovering interrupted $mode ($phase) to $previous" >&2
   MCP_HUB_WAS_ACTIVE="$hub"
+  if [[ "$phase" == SWAPPING && "$actual" == "$target" && ! -L "$NEXUS_HOME_DIR/plugins" &&
+        ( -d "${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}" ||
+          -e "$JOURNAL_FILE.recording" || -L "$JOURNAL_FILE.recording" ) ]]; then
+    check_backup_space 1 || return 1
+  fi
   stop_services_and_confirm_stopped 0 interrupted_journal_stop || return 1
   [[ -d "$previous/runtime" && ( "$actual" == "$previous" || "$actual" == "$target" ) ]] || {
     echo "ERROR: cannot restore prior runtime $previous; refusing restart" >&2
@@ -3013,6 +3093,9 @@ switch_release() {
     chmod 600 "$target/rollback-baseline"
   fi
 
+  # In either direction a failed start can produce new chats. Keep room
+  # for a fresh snapshot before recovery switches the runtime back.
+  check_backup_space 2 || exit 1
   local active sub pid digest
   IFS=$'\t' read -r active sub pid < <(read_service_state nexus-mcp-hub.service)
   case "$active" in
