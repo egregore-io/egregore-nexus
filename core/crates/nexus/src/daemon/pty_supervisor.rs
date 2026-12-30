@@ -4544,33 +4544,6 @@ impl ClaudeNativeHarness {
                             Ok(crate::daemon::interrupted_prompt::OperatorAcceptance::Accepted) => {
                                 return Ok(ObservedAdmission::Submitted);
                             }
-                            Ok(crate::daemon::interrupted_prompt::OperatorAcceptance::Queued) => {
-                                match crate::daemon::interrupted_prompt::try_retain_operator_queued(
-                                    accepted,
-                                    observer.clone(),
-                                ) {
-                                    Ok(
-                                        crate::daemon::interrupted_prompt::OperatorQueueRetain::Retained,
-                                    ) => return Ok(ObservedAdmission::Retained),
-                                    Ok(
-                                        crate::daemon::interrupted_prompt::OperatorQueueRetain::Accepted,
-                                    ) => return Ok(ObservedAdmission::Submitted),
-                                    Ok(
-                                        crate::daemon::interrupted_prompt::OperatorQueueRetain::Interrupted(
-                                            accepted,
-                                        ),
-                                    ) => {
-                                        return self
-                                            .settle_interrupted_operator_submission(accepted)
-                                            .await;
-                                    }
-                                    Err(err) => {
-                                        return Err(nexus_pty::headed_delivery_uncertain_error(
-                                            err,
-                                        ));
-                                    }
-                                }
-                            }
                             Ok(
                                 crate::daemon::interrupted_prompt::OperatorAcceptance::Interrupted,
                             ) => {
@@ -4584,72 +4557,67 @@ impl ClaudeNativeHarness {
             };
             write.written();
             accepted.mark_delivered_to_tui(
-                admission == nexus_contracts::OperatorPromptAdmission::NativeQueued
-                    || accepted.is_queued_in_active_turn(),
+                admission == nexus_contracts::OperatorPromptAdmission::NativeQueued,
             );
             // The lane is held through the receipt (hook, transcript or native queue row).
             drop(lane);
             use crate::daemon::interrupted_prompt::{
-                try_retain_operator_queued, OperatorQueueRetain,
+                try_retain_operator_queued, OperatorAcceptance, OperatorQueueRetain,
             };
             use nexus_contracts::OperatorPromptAdmission as Admission;
-            return match kind {
-                ObservedInput::Operator => {
+            return match (admission, kind) {
+                (Admission::NativeQueued, ObservedInput::Operator) => {
+                    match try_retain_operator_queued(accepted, observer.clone())? {
+                        OperatorQueueRetain::Retained => Ok(ObservedAdmission::Retained),
+                        OperatorQueueRetain::Accepted => Ok(ObservedAdmission::Submitted),
+                        OperatorQueueRetain::Interrupted(accepted) => {
+                            self.settle_interrupted_operator_submission(accepted).await
+                        }
+                    }
+                }
+                (Admission::NativeQueued, _) => {
+                    // Queued natively: never replayed, still pending until its hook.
+                    accepted.wait_accepted(NATIVE_QUEUE_HOOK_WAIT).await?;
+                    Ok(ObservedAdmission::Submitted)
+                }
+                (Admission::Submitted, ObservedInput::Operator) => {
+                    // The receipt is bound; let its acceptance callback finish, but never past
+                    // the report deadline (or past Stop + grace): then either settle immediately
+                    // as interrupted or report natively queued if the wait itself timed out.
                     let wait = report_by
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_secs(30));
-                    match resolve_claude_admission(
-                        admission,
-                        accepted,
-                        ClaudeAdmissionWait::Operator {
-                            wait,
-                            interrupt_grace: STOP_INTERRUPT_ACCEPTANCE_GRACE,
-                            retain_on_timeout: true,
-                        },
-                    )
-                    .await
+                    match accepted
+                        .wait_operator_accepted(wait, STOP_INTERRUPT_ACCEPTANCE_GRACE)
+                        .await
                     {
-                        Ok(ClaudeAdmissionResolution::Written) => Ok(ObservedAdmission::Written),
-                        Ok(ClaudeAdmissionResolution::Accepted) => Ok(ObservedAdmission::Submitted),
-                        Ok(ClaudeAdmissionResolution::NativeQueued(accepted)) => {
-                            match try_retain_operator_queued(accepted, observer.clone()) {
-                                Ok(OperatorQueueRetain::Retained) => {
-                                    Ok(ObservedAdmission::Retained)
-                                }
-                                Ok(OperatorQueueRetain::Accepted) => {
-                                    Ok(ObservedAdmission::Submitted)
-                                }
-                                Ok(OperatorQueueRetain::Interrupted(accepted)) => {
-                                    self.settle_interrupted_operator_submission(accepted).await
-                                }
-                                Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(
-                                    error,
-                                )),
-                            }
+                        Ok(OperatorAcceptance::Accepted) => {
+                            return Ok(ObservedAdmission::Submitted);
                         }
-                        Ok(ClaudeAdmissionResolution::Interrupted(accepted)) => {
+                        Ok(OperatorAcceptance::Interrupted) => {
+                            return self.settle_interrupted_operator_submission(accepted).await;
+                        }
+                        Err(_) => {}
+                    }
+                    match try_retain_operator_queued(accepted, observer.clone()) {
+                        Ok(OperatorQueueRetain::Retained) => Ok(ObservedAdmission::Retained),
+                        Ok(OperatorQueueRetain::Accepted) => Ok(ObservedAdmission::Submitted),
+                        Ok(OperatorQueueRetain::Interrupted(accepted)) => {
                             self.settle_interrupted_operator_submission(accepted).await
                         }
-                        Err(error) => Err(error),
+                        Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(error)),
                     }
                 }
-                _ => match admission {
-                    Admission::NativeQueued => {
-                        // Queued natively: never replayed, still pending until its hook.
-                        accepted.wait_accepted(NATIVE_QUEUE_HOOK_WAIT).await?;
-                        Ok(ObservedAdmission::Submitted)
-                    }
-                    Admission::Written => Ok(ObservedAdmission::Written),
-                    Admission::Submitted => {
-                        // The receipt is bound; let its acceptance callback finish. Written and
-                        // receipted, so a late callback is an unknown outcome, never a failure.
-                        accepted
-                            .wait_accepted(Duration::from_secs(30))
-                            .await
-                            .map_err(nexus_pty::headed_delivery_uncertain_error)?;
-                        Ok(ObservedAdmission::Submitted)
-                    }
-                },
+                (Admission::Written, _) => Ok(ObservedAdmission::Written),
+                (Admission::Submitted, _) => {
+                    // The receipt is bound; let its acceptance callback finish. Written and
+                    // receipted, so a late callback is an unknown outcome, never a failure.
+                    accepted
+                        .wait_accepted(Duration::from_secs(30))
+                        .await
+                        .map_err(nexus_pty::headed_delivery_uncertain_error)?;
+                    Ok(ObservedAdmission::Submitted)
+                }
             };
         }
     }
@@ -4687,8 +4655,7 @@ impl ClaudeNativeHarness {
                 let admission = admission?;
                 write.written();
                 accepted.mark_delivered_to_tui(
-                    admission == nexus_contracts::OperatorPromptAdmission::NativeQueued
-                        || accepted.is_queued_in_active_turn(),
+                    admission == nexus_contracts::OperatorPromptAdmission::NativeQueued,
                 );
                 settle_claude_bus_admission(admission, accepted).await.map(
                     |settled| match settled {
@@ -4703,8 +4670,7 @@ impl ClaudeNativeHarness {
                     Box::pin(async move {
                         let admission = delivery.finish().await?;
                         accepted.mark_delivered_to_tui(
-                            admission == nexus_contracts::OperatorPromptAdmission::NativeQueued
-                                || accepted.is_queued_in_active_turn(),
+                            admission == nexus_contracts::OperatorPromptAdmission::NativeQueued,
                         );
                         match settle_claude_bus_admission(admission, accepted).await? {
                             None => Ok(()),
@@ -5088,39 +5054,11 @@ async fn finish_held_claude_operator_prompt(
     };
     use nexus_contracts::OperatorPromptAdmission as Admission;
     match delivery.finish().await {
-        Ok(admission) => {
-            accepted.mark_delivered_to_tui(
-                admission == Admission::NativeQueued || accepted.is_queued_in_active_turn(),
-            );
-            match resolve_claude_admission(
-                admission,
-                accepted,
-                ClaudeAdmissionWait::Operator {
-                    wait: Duration::from_secs(30),
-                    interrupt_grace: STOP_INTERRUPT_ACCEPTANCE_GRACE,
-                    retain_on_timeout: false,
-                },
-            )
-            .await
-            {
-                Ok(ClaudeAdmissionResolution::Written | ClaudeAdmissionResolution::Accepted) => {}
-                Ok(ClaudeAdmissionResolution::NativeQueued(accepted)) => {
-                    match try_retain_operator_queued(accepted, observer.clone()) {
-                        Ok(OperatorQueueRetain::Retained | OperatorQueueRetain::Accepted) => {}
-                        Ok(OperatorQueueRetain::Interrupted(accepted)) => {
-                            if let Some(handle) = accepted.settle_in_flight_interrupted(
-                                "prompt interrupted before reply",
-                                false,
-                            ) {
-                                let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-                            }
-                        }
-                        Err(error) => {
-                            observer.delivery_unknown(&error).await;
-                        }
-                    }
-                }
-                Ok(ClaudeAdmissionResolution::Interrupted(accepted)) => {
+        Ok(Admission::NativeQueued) => {
+            accepted.mark_delivered_to_tui(true);
+            match try_retain_operator_queued(accepted, observer.clone()) {
+                Ok(OperatorQueueRetain::Retained | OperatorQueueRetain::Accepted) => {}
+                Ok(OperatorQueueRetain::Interrupted(accepted)) => {
                     if let Some(handle) = accepted
                         .settle_in_flight_interrupted("prompt interrupted before reply", false)
                     {
@@ -5131,6 +5069,28 @@ async fn finish_held_claude_operator_prompt(
                     observer.delivery_unknown(&error).await;
                 }
             }
+        }
+        Ok(Admission::Submitted) => {
+            accepted.mark_delivered_to_tui(false);
+            match accepted
+                .wait_operator_accepted(Duration::from_secs(30), STOP_INTERRUPT_ACCEPTANCE_GRACE)
+                .await
+            {
+                Ok(OperatorAcceptance::Accepted) => {}
+                Ok(OperatorAcceptance::Interrupted) => {
+                    if let Some(handle) = accepted
+                        .settle_in_flight_interrupted("prompt interrupted before reply", false)
+                    {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                    }
+                }
+                Err(error) => {
+                    observer.delivery_unknown(&error).await;
+                }
+            }
+        }
+        Ok(Admission::Written) => {
+            accepted.mark_delivered_to_tui(false);
         }
         Err(error) if error == crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR => {
             accepted.abandon_prompt_write(marked);
@@ -5176,27 +5136,6 @@ async fn finish_held_claude_operator_prompt(
                     .await
                 {
                     Ok(OperatorAcceptance::Accepted) => return,
-                    Ok(OperatorAcceptance::Queued) => {
-                        match try_retain_operator_queued(accepted, observer.clone()) {
-                            Ok(OperatorQueueRetain::Retained | OperatorQueueRetain::Accepted) => {
-                                return;
-                            }
-                            Ok(OperatorQueueRetain::Interrupted(accepted)) => {
-                                if let Some(handle) = accepted.settle_in_flight_interrupted(
-                                    "prompt interrupted before reply",
-                                    false,
-                                ) {
-                                    let _ = tokio::time::timeout(Duration::from_secs(2), handle)
-                                        .await;
-                                }
-                                return;
-                            }
-                            Err(err) => {
-                                observer.delivery_unknown(&err).await;
-                                return;
-                            }
-                        }
-                    }
                     Ok(OperatorAcceptance::Interrupted) => {
                         if let Some(handle) = accepted
                             .settle_in_flight_interrupted("prompt interrupted before reply", false)
@@ -5213,118 +5152,15 @@ async fn finish_held_claude_operator_prompt(
     }
 }
 
-/// Wait policy for the single shared Claude post-driver admission rule.
-enum ClaudeAdmissionWait {
-    /// Operator prompt: bounded by `report_by` / 30s with Stop-interrupt grace.
-    Operator {
-        wait: Duration,
-        interrupt_grace: Duration,
-        retain_on_timeout: bool,
-    },
-    /// Bus input: full 30s bounded wait for idle/foreground submits, failing closed on timeout.
-    Bounded(Duration),
-}
-
-/// Unified outcome of [`resolve_claude_admission`] for both operator and bus paths.
-enum ClaudeAdmissionResolution {
-    Written,
-    Accepted,
-    NativeQueued(crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration),
-    Interrupted(crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration),
-}
-
-/// Single shared Claude post-driver admission rule for both operator (inline + held) and bus
-/// prompts.
-///
-/// Modern headed Claude fires `UserPromptSubmit` immediately on mid-turn native enqueue while
-/// deferring the `.jsonl` `attachment: queued_command` row until Claude absorbs the prompt
-/// between tool calls or at turn end (often >30s). When native evidence proves the prompt entered
-/// Claude's queue during an active turn (`Admission::NativeQueued` or
-/// `accepted.is_queued_in_active_turn()`), both operator and bus retain immediately on the
-/// unbounded native-queue settlement path with no shorter timer. Idle/foreground submits keep the
-/// full 30s wait for `.jsonl` confirmation (and promote immediately if a fresh
-/// `queue-operation: enqueue` arrives while waiting).
-async fn resolve_claude_admission(
-    admission: nexus_contracts::OperatorPromptAdmission,
-    accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
-    wait_mode: ClaudeAdmissionWait,
-) -> Result<ClaudeAdmissionResolution, String> {
-    use crate::daemon::claude_native_forwarder::ClaudeReceiptWaitOutcome;
-    use crate::daemon::interrupted_prompt::OperatorAcceptance;
-    use nexus_contracts::OperatorPromptAdmission as Admission;
-    match admission {
-        Admission::Written => Ok(ClaudeAdmissionResolution::Written),
-        Admission::NativeQueued => {
-            if accepted.was_accepted() {
-                Ok(ClaudeAdmissionResolution::Accepted)
-            } else {
-                Ok(ClaudeAdmissionResolution::NativeQueued(accepted))
-            }
-        }
-        Admission::Submitted => {
-            if accepted.was_accepted() {
-                return Ok(ClaudeAdmissionResolution::Accepted);
-            }
-            if accepted.is_queued_in_active_turn() {
-                return Ok(ClaudeAdmissionResolution::NativeQueued(accepted));
-            }
-            match wait_mode {
-                ClaudeAdmissionWait::Operator {
-                    wait,
-                    interrupt_grace,
-                    retain_on_timeout,
-                } => match accepted.wait_operator_accepted(wait, interrupt_grace).await {
-                    Ok(OperatorAcceptance::Accepted) => Ok(ClaudeAdmissionResolution::Accepted),
-                    Ok(OperatorAcceptance::Queued) => {
-                        Ok(ClaudeAdmissionResolution::NativeQueued(accepted))
-                    }
-                    Ok(OperatorAcceptance::Interrupted) => {
-                        Ok(ClaudeAdmissionResolution::Interrupted(accepted))
-                    }
-                    Err(error) => {
-                        if retain_on_timeout {
-                            Ok(ClaudeAdmissionResolution::NativeQueued(accepted))
-                        } else {
-                            Err(nexus_pty::headed_delivery_uncertain_error(error))
-                        }
-                    }
-                },
-                ClaudeAdmissionWait::Bounded(timeout) => {
-                    match accepted.wait_accepted_or_queued(timeout).await {
-                        Ok(ClaudeReceiptWaitOutcome::Accepted) => {
-                            Ok(ClaudeAdmissionResolution::Accepted)
-                        }
-                        Ok(ClaudeReceiptWaitOutcome::Queued) => {
-                            Ok(ClaudeAdmissionResolution::NativeQueued(accepted))
-                        }
-                        Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(error)),
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// After the composer driver finished a bus input: `None` when it is delivered (its receipt
-/// bound and accepted), or the settlement of a native queue receipt. Uses the shared
-/// [`resolve_claude_admission`] rule.
+/// bound and accepted), or the settlement of a native queue receipt.
 async fn settle_claude_bus_admission(
     admission: nexus_contracts::OperatorPromptAdmission,
     accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
 ) -> Result<Option<nexus_contracts::NativeQueueSettlement>, String> {
     use nexus_contracts::OperatorPromptAdmission as Admission;
-    match resolve_claude_admission(
-        admission,
-        accepted,
-        ClaudeAdmissionWait::Bounded(Duration::from_secs(30)),
-    )
-    .await?
-    {
-        ClaudeAdmissionResolution::Written => {
-            unreachable!("bus writes carry a receipt settlement")
-        }
-        ClaudeAdmissionResolution::Accepted => Ok(None),
-        ClaudeAdmissionResolution::NativeQueued(accepted) => {
+    match admission {
+        Admission::NativeQueued => {
             let settlement = accepted.queued_settlement();
             match accepted.retain_bus_after_queue_admission() {
                 Ok(Admission::NativeQueued) => Ok(Some(settlement)),
@@ -5336,8 +5172,43 @@ async fn settle_claude_bus_admission(
                 ))),
             }
         }
-        ClaudeAdmissionResolution::Interrupted(_) => {
-            unreachable!("bounded bus admission wait does not return Interrupted")
+        Admission::Written => unreachable!("bus writes carry a receipt settlement"),
+        Admission::Submitted => {
+            if accepted.was_accepted() {
+                return Ok(None);
+            }
+            // Modern headed Claude fires `UserPromptSubmit` immediately on mid-turn native enqueue
+            // (`receipt_bound == true`) while deferring the `.jsonl` `attachment: queued_command`
+            // row until the active turn finishes (often >30s). Wait briefly for an immediate idle
+            // transcript flush; if still pending with a bound hook receipt, retain it on the
+            // unbounded bus-queue settlement path instead of timing out at 30s with a false
+            // `delivery_outcome_unknown`.
+            if accepted.has_bound_receipt() {
+                if accepted
+                    .wait_accepted(Duration::from_millis(250))
+                    .await
+                    .is_ok()
+                {
+                    return Ok(None);
+                }
+                let settlement = accepted.queued_settlement();
+                return match accepted.retain_bus_after_queue_admission() {
+                    Ok(Admission::NativeQueued) => Ok(Some(settlement)),
+                    Ok(Admission::Submitted) => Ok(None),
+                    Ok(Admission::Written) => {
+                        unreachable!("retained receipts are queued or submitted")
+                    }
+                    Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(format!(
+                        "{error} after the input receipt bound; delivery outcome unknown"
+                    ))),
+                };
+            }
+            // No hook receipt bound yet; keep the bounded wait and fail closed if it never arrives.
+            accepted
+                .wait_accepted(Duration::from_secs(30))
+                .await
+                .map_err(nexus_pty::headed_delivery_uncertain_error)?;
+            Ok(None)
         }
     }
 }

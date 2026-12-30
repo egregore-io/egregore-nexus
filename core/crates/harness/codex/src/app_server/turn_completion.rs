@@ -10,8 +10,7 @@
 
 use nexus_common::input_receipt::{
     exact_normalized_match, matches_input_with_kind, normalize_line_endings,
-    row_is_fresh_for_pending, row_is_pre_fence_on_same_file, sha256_hex_parts, InputReceiptKind,
-    RowIdentityFence, RowTimestamp,
+    row_is_fresh_for_pending, sha256_hex_parts, InputReceiptKind, RowIdentityFence, RowTimestamp,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -74,10 +73,11 @@ pub(super) struct RolloutUserMessageRow {
 
 impl RolloutUserMessageRow {
     fn row_identity(&self) -> String {
-        if let Some(id) = self.id.as_deref().filter(|s| !s.is_empty()) {
+        if self.id.is_some() || self.raw_timestamp.is_some() {
             sha256_hex_parts(&[
                 "codex-row",
-                id,
+                self.id.as_deref().unwrap_or(""),
+                self.raw_timestamp.as_deref().unwrap_or(""),
                 normalize_line_endings(&self.text).as_ref(),
             ])
         } else {
@@ -1941,31 +1941,17 @@ impl CodexTurnTracker {
                     .turn_id
                     .as_deref()
                     .is_none_or(|row_turn| row_turn == queue[idx].turn_id);
-                let has_explicit_turn_match = row
-                    .turn_id
-                    .as_deref()
-                    .is_some_and(|row_turn| row_turn == queue[idx].turn_id);
-                let pre_fence_same_file = row_is_pre_fence_on_same_file(
-                    queue[idx].rollout_file_id.as_deref(),
-                    queue[idx].rollout_after_offset,
-                    row.file_id.as_deref(),
-                    row.end_offset,
-                );
-                let has_continuity = !pre_fence_same_file
-                    && (entry_is_bus
-                        || has_explicit_turn_match
-                        || row_is_fresh_for_pending(
-                            queue[idx].rollout_file_id.as_deref(),
-                            queue[idx].rollout_after_offset,
-                            queue[idx].registered_at_ns,
-                            row.file_id.as_deref(),
-                            row.end_offset,
-                            row.timestamp,
-                        ));
                 let matches = !queue[idx].rollout_confirmed
                     && !blocked_by_fence
                     && turn_matches
-                    && has_continuity
+                    && row_is_fresh_for_pending(
+                        queue[idx].rollout_file_id.as_deref(),
+                        queue[idx].rollout_after_offset,
+                        queue[idx].registered_at_ns,
+                        row.file_id.as_deref(),
+                        row.end_offset,
+                        row.timestamp,
+                    )
                     && matches_input_with_kind(
                         &queue[idx].receipt_kind,
                         &queue[idx].text,
@@ -2003,25 +1989,16 @@ impl CodexTurnTracker {
                 } else {
                     exact_consumed_before || exact_claimed
                 };
-                let pre_fence_same_file = row_is_pre_fence_on_same_file(
-                    pending.rollout_file_id.as_deref(),
-                    pending.rollout_after_offset,
-                    row.file_id.as_deref(),
-                    row.end_offset,
-                );
-                let has_continuity = !pre_fence_same_file
-                    && (entry_is_bus
-                        || row_is_fresh_for_pending(
-                            pending.rollout_file_id.as_deref(),
-                            pending.rollout_after_offset,
-                            pending.registered_at_ns,
-                            row.file_id.as_deref(),
-                            row.end_offset,
-                            row.timestamp,
-                        ));
                 let matches = !pending.rollout_confirmed
                     && !blocked_by_fence
-                    && has_continuity
+                    && row_is_fresh_for_pending(
+                        pending.rollout_file_id.as_deref(),
+                        pending.rollout_after_offset,
+                        pending.registered_at_ns,
+                        row.file_id.as_deref(),
+                        row.end_offset,
+                        row.timestamp,
+                    )
                     && matches_input_with_kind(&pending.receipt_kind, &pending.text, &row.text);
                 if matches {
                     if let Some(row_turn) = row.turn_id.as_deref() {
