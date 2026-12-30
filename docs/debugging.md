@@ -2,6 +2,12 @@
 
 [← Nexus docs](README.md) · [Architecture](architecture.md) · [CLI](cli.md)
 
+## Local maintenance
+
+Run `nexus proxy status` or `nexus --json proxy status` to read the running daemon’s proxy report. This works even when the proxy plugin is disabled. On Linux, the same user running the daemon executable over SSH or from a service can check daemon and Gateway status. IPC shutdown still requires the operator or the verified tray. The full identity audit remains restricted. The daemon checks the executable and process ancestry. Agent processes and unverified binaries cannot use this route. A noninteractive `nexus whoami` reports a system caller and grants no operator rights. Account changes, sign-ins and permission changes still require operator authorization.
+
+## Troubleshooting
+
 Start by identifying which authority failed. Nexus has three independently installed facets:
 
 - the CLI/daemon owns transport, identity, revival, and unsettled delivery;

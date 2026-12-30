@@ -1512,6 +1512,21 @@ fn ipc_call_audit_label(call: &DaemonIpcCall) -> String {
     }
 }
 
+// This marker is stripped from wire callers before verification. It conveys no operator
+// privileges and is accepted only by the corresponding local health handlers.
+const LOCAL_MAINTENANCE: &str = "system:local_maintenance";
+
+fn is_local_maintenance(caller: &DaemonIpcCaller) -> bool {
+    caller.kind == Kind::System && caller.tier == Tier::System
+        && caller.access.as_deref() == Some(LOCAL_MAINTENANCE)
+}
+
+fn maintenance_query(call: &DaemonIpcCall) -> bool {
+    matches!(call, DaemonIpcCall::Query { method, .. } if matches!(method.as_str(),
+        "local.daemon.storeStatus" | "local.daemon.gatewayStatus"
+        | "proxy.status" | "whoami"))
+}
+
 /// Unified T-1234 + T-1241 + T-1225 + T-940 peer provenance, process-ancestry, session-key-proof,
 /// operator-TTY, script system-identity, and sender-kind provenance verification gate.
 ///
@@ -1710,6 +1725,35 @@ async fn verify_request_process_identity(
 
         let is_raw_local_operator = request.caller.as_ref().is_some_and(is_local_operator);
         if is_raw_local_operator && !is_trusted_forwarder {
+            // A service or SSH command running this very Nexus executable can inspect
+            // health. Never turn its whoami into admin proof for a plugin.
+            if maintenance_query(&request.call) && check_operator_tty_reason(&peer_creds).is_some() {
+                if let PeerProvenance::UnixSocket { pid: Some(pid), uid: Some(uid) } = provenance {
+                    if probe.current_euid() == Some(*uid)
+                        && std::env::current_exe().is_ok_and(|exe| probe.process_exe(*pid).as_ref() == Some(&exe))
+                        && calling_plugin(state, provenance, probe).is_none()
+                    {
+                        Box::pin(check_strict_local_operator_provenance(
+                            state, request.caller.as_ref(), provenance, probe, &method_label,
+                        )).await?;
+                        if !matches!(state.session_key_proofs.find_unique_session_by_peer_ancestry(*pid, probe), Ok(None)) {
+                            return Err((codes::FORBIDDEN, "agent session cannot claim local maintenance".into()));
+                        }
+                        request.caller = Some(DaemonIpcCaller {
+                            name: Some("nexus".into()),
+                            project: state.project.clone(),
+                            session_id: Some("sys:local-maintenance".into()),
+                            kind: Kind::System,
+                            tier: Tier::System,
+                            locality: Locality::Local,
+                            access: Some(LOCAL_MAINTENANCE.into()),
+                            ..anonymous_caller()
+                        });
+                        ctx.daemon_stamped_system_caller = true;
+                        return Ok(ctx);
+                    }
+                }
+            }
             // Resolve verified program/script identity BEFORE applying `operator_tty` refusal so
             // registered services do not emit false `operator_tty` would-deny warnings or fail
             // under enforcement once stamped as `Kind::System`.
@@ -5654,7 +5698,7 @@ async fn handle_local_daemon_status_query(
 ) -> DaemonIpcResponse {
     if !caller
         .as_ref()
-        .is_some_and(is_local_operator_or_gateway_service)
+        .is_some_and(|c| is_local_operator_or_gateway_service(c) || is_local_maintenance(c))
     {
         return failure(
             request_id,

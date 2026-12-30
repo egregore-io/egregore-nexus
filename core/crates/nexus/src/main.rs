@@ -115,8 +115,14 @@ fn main() -> ExitCode {
         return exit_code;
     }
 
-    if let Some(code) = cli::external_subcommand::try_run_external_subcommand(&args) {
-        return code;
+    // Only the exact status command belongs to the daemon. Leave worker flags and
+    // plugin administration on the existing manifest-authorized path.
+    let mut words = args.iter().skip(1).map(String::as_str).filter(|s| *s != "--json");
+    let proxy_status = words.next() == Some("proxy") && words.next() == Some("status") && words.next().is_none();
+    if !proxy_status {
+        if let Some(code) = cli::external_subcommand::try_run_external_subcommand(&args) {
+            return code;
+        }
     }
 
     let runtime = match nexus::daemon::memory::build_tokio_runtime(
@@ -129,6 +135,13 @@ fn main() -> ExitCode {
         }
     };
     runtime.block_on(async move {
+        if proxy_status {
+            let report = match cli::read_client::ReadClient::from_config().await {
+                Ok(client) => client.proxy_health().await,
+                Err(error) => Err(error),
+            };
+            return cli::render::finish(report, args.iter().any(|s| s == "--json"));
+        }
         if args.len() == 1 {
             if let Err(error) = nexus::service_upgrade::repair_npm_services().await {
                 eprintln!("error: npm service upgrade incomplete: {error}");

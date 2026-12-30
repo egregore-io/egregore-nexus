@@ -2056,3 +2056,64 @@ async fn anonymous_whoami_resolves_bound_agent_with_ed25519_proof_and_fails_clos
     .await;
     assert_eq!(diff_uid_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_maintenance_is_scoped_to_the_daemon_cli_and_never_proves_operator_rights() {
+    let state = test_state().await;
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    let exe = std::env::current_exe().unwrap();
+    for (source, parent, tty, unit, uid, same_binary, allowed) in [
+        ("terminal", "bash", true, false, 1000, true, true),
+        ("ssh command", "sshd", false, false, 1000, true, true),
+        ("service", "systemd", false, true, 1000, true, true),
+        ("agent", "codex", false, false, 1000, true, false),
+        ("agent terminal", "codex", true, false, 1000, true, false),
+        ("other uid", "sshd", false, false, 1001, true, false),
+        ("unverified binary", "sshd", false, false, 1000, false, false),
+    ] {
+        let mut probe = SyntheticProbe::new(1000);
+        probe.add_proc(20, Some(1), parent, vec![if parent == "bash" { "-bash" } else { parent }.into()],
+            None, None, Some(10), None);
+        let binary = if same_binary { exe.to_str().unwrap() } else { "/tmp/nexus" };
+        probe.add_proc(21, Some(20), "nexus", vec!["nexus".into()],
+            unit.then(|| "0::/user.slice/user-1000.slice/user@1000.service/app.slice/monitor.service\n".into()),
+            Some(binary), Some(11), Some(ProcessTtyInfo {
+                tty_nr: if tty { 34817 } else { 0 }, pgrp: 21, tpgid: if tty { 21 } else { -1 },
+            }));
+        let peer = PeerProvenance::UnixSocket { pid: Some(21), uid: Some(uid) };
+        for method in ["local.daemon.storeStatus", "local.daemon.gatewayStatus", "proxy.status", "whoami"] {
+            let mut caller = local_operator_caller();
+            caller.access = Some("system:local_maintenance".into());
+            let response = daemon_ipc::handle_request_with_provenance(
+                &state, TEST_IPC_TOKEN, query_req("check", caller, method, json!({})), &peer, &probe,
+            ).await;
+            let code = response.error.as_ref().map(|e| e.code);
+            if !allowed {
+                assert!(matches!(code, Some(codes::UNAUTHORIZED | codes::FORBIDDEN)), "{source} {method}: {code:?}");
+            } else {
+                assert_eq!(code, None, "{source} {method}");
+                if method == "whoami" {
+                    assert_eq!(response.result.unwrap()["tier"], if tty { "admin" } else { "system" });
+                }
+            }
+        }
+        if source != "terminal" {
+            let shutdown = daemon_ipc::handle_request_with_provenance(
+                &state, TEST_IPC_TOKEN,
+                query_req("stop", local_operator_caller(), "local.daemon.shutdown",
+                          json!({"processId": std::process::id(), "userInitiated": true})),
+                &peer, &probe,
+            ).await;
+            assert_eq!(shutdown.error.map(|e| e.code), Some(codes::UNAUTHORIZED), "{source}");
+            for method in ["local.auth.identity_audit", "local.operator.token", "local.auth.identity_policy.set", "local.system.ensure",
+                           "accounts.list", "accounts.login.status", "accounts.rename", "plugin.enable",
+                           "local.deviceAuthority.syncDevice", "agent.setTier", "proxy.status.extra"] {
+                let result = daemon_ipc::handle_request_with_provenance(
+                    &state, TEST_IPC_TOKEN, query_req("deny", local_operator_caller(), method, json!({})), &peer, &probe,
+                ).await;
+                assert_eq!(result.error.map(|e| e.code), Some(codes::UNAUTHORIZED), "{source} {method}");
+            }
+        }
+    }
+}

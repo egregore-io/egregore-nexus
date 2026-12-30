@@ -58,6 +58,8 @@ not a Nexus launch alias. See the [harness compatibility notes](docs/adding-a-ha
 Nexus-managed headless agy sessions get the bundled `nexus-bus` skill in their workspace
 alongside the existing ACP MCP bridge. This does not change tool approval rules.
 
+On Linux, use `nexus proxy status` for the live proxy report. The installed Nexus CLI can also check daemon readiness from SSH or a user service. See [local maintenance](docs/debugging.md#local-maintenance).
+
 On Linux, AGY revival waits for the desktop login keyring to be unlocked before starting
 the vendor process. See [revival diagnostics](docs/debugging.md#linux-agy-waits-for-the-login-keyring).
 Set [`NEXUS_AGY_EXPECTED_ACCOUNT`](docs/cli.md#agy-account-check) on the daemon to require a

@@ -1346,7 +1346,8 @@ pub(super) async fn handle_query(
         }
         "proxy.status" => {
             let authorized =
-                has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await
+                caller.as_ref().is_some_and(is_local_maintenance)
+                    || has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await
                     || is_authenticated_proxy_dependent_plugin(state, &params, caller.as_ref());
             if !authorized {
                 return failure(
