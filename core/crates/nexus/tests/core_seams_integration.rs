@@ -699,6 +699,7 @@ impl SessionPeer {
 
     async fn query(&mut self, caller: DaemonIpcCaller, method: &str, params: Value) -> DaemonIpcResponse {
         use tokio::io::AsyncWriteExt;
+        eprintln!("managed peer {:?} calling {method}", self.child.id());
         let mut line = serde_json::to_vec(&(caller, method, params)).unwrap();
         line.push(b'\n');
         self.child.stdin.as_mut().unwrap().write_all(&line).await.unwrap();
@@ -713,7 +714,8 @@ impl SessionPeer {
     }
 }
 
-#[tokio::test]
+// Keep the test driver and daemon tasks on separate, default-sized stacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_session_enforces_archive_unarchive_rank_and_key_rotation() {
     if let Some(home) = std::env::var_os("SESSION_FIXTURE_HOME") {
         use std::io::{BufRead, Write};
