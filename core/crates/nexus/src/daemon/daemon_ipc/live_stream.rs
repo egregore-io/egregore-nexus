@@ -13,7 +13,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
-use super::{failure, is_delegated_system_ipc_caller, is_local_operator, write_json_frame};
+use super::{
+    failure, is_delegated_system_ipc_caller, is_local_operator,
+    is_verified_tray_service_ipc_caller, write_json_frame, TRAY_SERVICE_LIVE_EVENTS,
+};
 use crate::cli::plugin_registry::ExtensionPointKind;
 use crate::daemon::core_events::{
     CoreEventFilter, SubscriberDelivery, EVENT_LIVE_ACCOUNTS, EVENT_LIVE_AGENT_HEALTH,
@@ -246,7 +249,7 @@ where
     }
 }
 
-fn allowed(
+pub(super) fn allowed(
     state: &AppState,
     caller: Option<&DaemonIpcCaller>,
     plugin: Option<&str>,
@@ -260,6 +263,36 @@ fn allowed(
         let reason = format!("invalid {SUBSCRIBE} params: {error}");
         (codes::INVALID_PARAMS, reason)
     })?;
+    let is_tray = caller.is_some_and(is_verified_tray_service_ipc_caller);
+    if is_tray {
+        let Some(explicit_events) = events else {
+            return Err((
+                codes::FORBIDDEN,
+                "tray service must explicitly request allowed live events".into(),
+            ));
+        };
+        if explicit_events.is_empty() {
+            return Err((
+                codes::INVALID_PARAMS,
+                format!("{SUBSCRIBE} requires at least one live event kind"),
+            ));
+        }
+        for event in &explicit_events {
+            if !TRAY_SERVICE_LIVE_EVENTS.contains(&event.as_str()) {
+                return Err((
+                    codes::FORBIDDEN,
+                    format!("tray service may not subscribe to {event}"),
+                ));
+            }
+        }
+        let filter = CoreEventFilter {
+            events: explicit_events.iter().cloned().collect(),
+            sessions: sessions.map(|v| v.into_iter().collect()),
+            agents: agents.map(|v| v.into_iter().collect()),
+        };
+        return Ok((explicit_events, filter));
+    }
+
     let accounts_allowed = is_accounts_event_allowed_subscriber(state, caller, plugin);
     let events = events.unwrap_or_else(|| default_live_events(accounts_allowed));
     if events.is_empty() {

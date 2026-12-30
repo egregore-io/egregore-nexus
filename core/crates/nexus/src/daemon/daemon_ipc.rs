@@ -1576,9 +1576,49 @@ async fn verify_request_process_identity(
                     request.caller.as_ref(),
                     crate::cli::plugin_registry::ACCOUNTS_PROVIDER_CAPABILITY,
                 ))
+            || (matches!(method.as_str(), "proxy.mode.get" | "proxy.status")
+                && plugin_control::is_authenticated_proxy_dependent_plugin(
+                    state,
+                    params,
+                    request.caller.as_ref(),
+                ))
     ) {
         if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
             return Err((codes::UNAUTHORIZED, denial.message()));
+        }
+        return Ok(VerifiedIpcIdentityContext::default());
+    }
+
+    // Verified sibling `nexus-tray` service principal: never claims `Kind::Human`, never carries
+    // operator/wildcard authority, and is restricted strictly to `agents.roster`, scoped
+    // `live.subscribe`, and user-initiated `local.daemon.shutdown` with exact `processId`.
+    if request.caller.as_ref().is_some_and(is_tray_service_caller) {
+        if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
+            return Err((codes::UNAUTHORIZED, denial.message()));
+        }
+        let expected_tray = expected_sibling_tray_exe();
+        if let Err(msg) = verify_tray_service_peer(provenance, probe, expected_tray.as_deref()) {
+            return Err((codes::UNAUTHORIZED, msg));
+        }
+        let allowed_method = matches!(
+            &request.call,
+            DaemonIpcCall::Query { method, .. }
+                if matches!(
+                    method.as_str(),
+                    "agents.roster" | "live.subscribe" | "local.daemon.shutdown"
+                )
+        );
+        if !allowed_method {
+            return Err((
+                codes::FORBIDDEN,
+                "tray service may only call agents.roster, live.subscribe, or local.daemon.shutdown"
+                    .into(),
+            ));
+        }
+        if let Some(caller) = request.caller.as_mut() {
+            caller.kind = Kind::System;
+            caller.tier = Tier::System;
+            caller.access = Some(TRAY_SERVICE_ACCESS.to_string());
         }
         return Ok(VerifiedIpcIdentityContext::default());
     }
@@ -3625,8 +3665,27 @@ async fn handle_query(
             }),
         );
     }
+    if method == "agents.roster"
+        && caller
+            .as_ref()
+            .is_some_and(is_verified_tray_service_ipc_caller)
+    {
+        return match crate::daemon::session_views::handle_agents_roster_for_verified_tray(
+            state,
+            (!params.is_null()).then_some(&params),
+        )
+        .await
+        {
+            Ok(val) => DaemonIpcResponse::success(request_id, val),
+            Err(err) => DaemonIpcResponse::failure(request_id, err),
+        };
+    }
     if method == "local.daemon.shutdown" {
-        if !caller.as_ref().is_some_and(is_local_operator) {
+        let is_operator = caller.as_ref().is_some_and(is_local_operator);
+        let is_tray = caller
+            .as_ref()
+            .is_some_and(is_verified_tray_service_ipc_caller);
+        if !is_operator && !is_tray {
             return failure(
                 request_id,
                 codes::UNAUTHORIZED,
@@ -3637,6 +3696,8 @@ async fn handle_query(
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct ShutdownRequest {
             process_id: u32,
+            #[serde(default)]
+            user_initiated: bool,
         }
         let Ok(request) = serde_json::from_value::<ShutdownRequest>(params) else {
             return failure(
@@ -3645,6 +3706,13 @@ async fn handle_query(
                 "daemon shutdown requires exact processId",
             );
         };
+        if is_tray && !request.user_initiated {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "tray shutdown requires explicit user action",
+            );
+        }
         if request.process_id != std::process::id() {
             return failure(
                 request_id,
@@ -6295,6 +6363,98 @@ pub(super) fn is_local_program_read_ipc_caller(caller: &DaemonIpcCaller) -> bool
         )
 }
 
+/// Session id of the native tray service principal on daemon IPC.
+pub const TRAY_SERVICE_SESSION_ID: &str = "nexus-tray-service";
+
+/// Server-stamped access marker applied exclusively after verifying the sibling `nexus-tray`
+/// binary via OS peer credentials. Never accepted from wire input (stripped under `system:*`).
+pub const TRAY_SERVICE_ACCESS: &str = "system:tray_service";
+
+/// Exact `live.subscribe` event kinds allowed for the native tray service.
+pub const TRAY_SERVICE_LIVE_EVENTS: &[&str] =
+    &["live.agent_status", "live.question", "live.settled"];
+
+/// Caller identity presented by `nexus-tray` (never `Kind::Human`, never `Tier::Admin`).
+pub fn tray_service_caller() -> DaemonIpcCaller {
+    DaemonIpcCaller {
+        name: Some("nexus-tray".into()),
+        project: "default".into(),
+        session_id: Some(TRAY_SERVICE_SESSION_ID.into()),
+        runtime_id: Some(TRAY_SERVICE_SESSION_ID.into()),
+        agent_id: None,
+        client_key: None,
+        kind: Kind::System,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::System,
+        device_authority: None,
+    }
+}
+
+/// Read the daemon PID recorded in `<nexus_home>/daemon.pid`.
+pub fn read_daemon_pid(nexus_home: &Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(nexus_home.join("daemon.pid")).ok()?;
+    raw.trim().parse::<u32>().ok().filter(|&pid| pid > 0)
+}
+
+pub(crate) fn is_tray_service_caller(caller: &DaemonIpcCaller) -> bool {
+    caller.kind == Kind::System
+        && caller.tier == Tier::System
+        && caller.locality == Locality::Local
+        && caller.device_authority.is_none()
+        && caller.client_key.is_none()
+        && caller.agent_id.is_none()
+        && caller.session_id.as_deref() == Some(TRAY_SERVICE_SESSION_ID)
+        && caller
+            .runtime_id
+            .as_deref()
+            .is_none_or(|runtime| runtime == TRAY_SERVICE_SESSION_ID)
+}
+
+pub(crate) fn is_verified_tray_service_ipc_caller(caller: &DaemonIpcCaller) -> bool {
+    is_tray_service_caller(caller) && caller.access.as_deref() == Some(TRAY_SERVICE_ACCESS)
+}
+
+fn expected_sibling_tray_exe() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let bin_name = if cfg!(windows) {
+        "nexus-tray.exe"
+    } else {
+        "nexus-tray"
+    };
+    Some(current.parent()?.join(bin_name))
+}
+
+pub(crate) fn verify_tray_service_peer(
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+    expected_tray_exe: Option<&Path>,
+) -> Result<(), String> {
+    let peer_pid = match provenance {
+        PeerProvenance::UnixSocket { pid: Some(pid), .. }
+        | PeerProvenance::WindowsNamedPipe { pid: Some(pid), .. } => *pid,
+        _ => return Err("tray service requires OS peer credentials".into()),
+    };
+    let Some(expected) = expected_tray_exe else {
+        return Err("installed nexus-tray binary path unavailable".into());
+    };
+    let expected_canon = std::fs::canonicalize(expected)
+        .map_err(|_| "installed nexus-tray binary is missing".to_string())?;
+    let peer_exe = probe
+        .process_exe(peer_pid)
+        .ok_or_else(|| "tray service peer executable could not be verified".to_string())?;
+    if peer_exe.to_string_lossy().ends_with(" (deleted)") {
+        return Err("tray service peer executable has been replaced or deleted".into());
+    }
+    let peer_canon = std::fs::canonicalize(&peer_exe)
+        .map_err(|_| "tray service peer executable could not be canonicalized".to_string())?;
+    if peer_canon != expected_canon {
+        return Err("tray service caller executable does not match installed nexus-tray".into());
+    }
+    Ok(())
+}
+
 /// T-1234: session id of the Gateway's own service principal on daemon IPC.
 pub const GATEWAY_SERVICE_SESSION_ID: &str = "gateway-service";
 
@@ -8020,5 +8180,217 @@ mod ipc_log_summary_tests {
         let action_id = generated["actionId"].as_str().unwrap();
         assert!(action_id.starts_with("tr_"));
         assert_eq!(generated["traceId"], action_id);
+    }
+
+    #[test]
+    fn tray_service_caller_and_peer_verification_enforce_exact_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_tray = dir.path().join("nexus-tray");
+        let fake_tray = dir.path().join("fake-tray");
+        std::fs::write(&real_tray, b"bin").expect("write real tray");
+        std::fs::write(&fake_tray, b"bin").expect("write fake tray");
+
+        struct ExeProbe {
+            exe: PathBuf,
+        }
+        impl ProcessProvenanceProbe for ExeProbe {
+            fn current_euid(&self) -> Option<u32> {
+                Some(1000)
+            }
+            fn inspect_process(
+                &self,
+                pid: u32,
+            ) -> Result<crate::operator_provenance::ProcessSnapshot, String> {
+                Ok(crate::operator_provenance::ProcessSnapshot {
+                    pid,
+                    ppid: Some(1),
+                    comm: Some("nexus-tray".into()),
+                    cmdline: vec!["nexus-tray".into()],
+                    cgroup_text: None,
+                })
+            }
+            fn process_exe(&self, _pid: u32) -> Option<PathBuf> {
+                Some(self.exe.clone())
+            }
+            fn process_start_ticks(&self, _pid: u32) -> Option<u64> {
+                Some(1)
+            }
+            fn process_tty(
+                &self,
+                _pid: u32,
+            ) -> Option<crate::operator_provenance::ProcessTtyInfo> {
+                None
+            }
+        }
+
+        let caller = tray_service_caller();
+        assert_eq!(caller.kind, Kind::System);
+        assert_eq!(caller.tier, Tier::System);
+        assert!(is_tray_service_caller(&caller));
+        assert!(!is_verified_tray_service_ipc_caller(&caller));
+        assert!(!is_local_operator(&caller));
+
+        let mut stamped = caller.clone();
+        stamped.access = Some(TRAY_SERVICE_ACCESS.to_string());
+        assert!(is_verified_tray_service_ipc_caller(&stamped));
+
+        let mut spoofed_human = caller.clone();
+        spoofed_human.kind = Kind::Human;
+        assert!(!is_tray_service_caller(&spoofed_human));
+
+        let mut spoofed_admin = caller.clone();
+        spoofed_admin.tier = Tier::Admin;
+        assert!(!is_tray_service_caller(&spoofed_admin));
+
+        let prov = PeerProvenance::UnixSocket {
+            pid: Some(4242),
+            uid: Some(1000),
+        };
+        assert!(verify_tray_service_peer(
+            &prov,
+            &ExeProbe {
+                exe: real_tray.clone(),
+            },
+            Some(&real_tray),
+        )
+        .is_ok());
+        assert!(verify_tray_service_peer(
+            &prov,
+            &ExeProbe { exe: fake_tray },
+            Some(&real_tray),
+        )
+        .is_err());
+        assert!(verify_tray_service_peer(
+            &prov,
+            &ExeProbe {
+                exe: PathBuf::from(format!("{} (deleted)", real_tray.display())),
+            },
+            Some(&real_tray),
+        )
+        .is_err());
+        assert!(verify_tray_service_peer(
+            &PeerProvenance::Missing,
+            &ExeProbe {
+                exe: real_tray.clone(),
+            },
+            Some(&real_tray),
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn tray_service_shutdown_requires_user_initiated_and_exact_pid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("nexus.db");
+        let store = Arc::new(
+            nexus_store::Store::open(&db_path.to_string_lossy())
+                .await
+                .expect("open store"),
+        );
+        store.migrate().await.expect("migrate");
+        let mut cfg = nexus_common::Config::default();
+        cfg.db_path = db_path.to_string_lossy().into_owned();
+        let state = AppState::wire(store, &cfg);
+        let mut tray = tray_service_caller();
+        tray.access = Some(TRAY_SERVICE_ACCESS.to_string());
+        let probe = crate::operator_provenance::OsProcessProvenanceProbe;
+        let prov = PeerProvenance::InProcessTest;
+
+        let missing_flag = handle_query(
+            &state,
+            "r1".into(),
+            Some(tray.clone()),
+            false,
+            &prov,
+            &probe,
+            "local.daemon.shutdown".into(),
+            json!({ "processId": std::process::id() }),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            missing_flag.error.as_ref().map(|e| e.code),
+            Some(codes::FORBIDDEN)
+        );
+
+        let wrong_pid = handle_query(
+            &state,
+            "r2".into(),
+            Some(tray.clone()),
+            false,
+            &prov,
+            &probe,
+            "local.daemon.shutdown".into(),
+            json!({ "processId": std::process::id() + 1, "userInitiated": true }),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            wrong_pid.error.as_ref().map(|e| e.code),
+            Some(codes::INVALID_PARAMS)
+        );
+
+        let ok = handle_query(
+            &state,
+            "r3".into(),
+            Some(tray),
+            false,
+            &prov,
+            &probe,
+            "local.daemon.shutdown".into(),
+            json!({ "processId": std::process::id(), "userInitiated": true }),
+            None,
+            None,
+        )
+        .await;
+        assert!(ok.error.is_none(), "expected tray shutdown ok: {ok:?}");
+        assert_eq!(ok.result.expect("result")["accepted"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn tray_service_live_stream_restricts_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("nexus.db");
+        let store = Arc::new(
+            nexus_store::Store::open(&db_path.to_string_lossy())
+                .await
+                .expect("open store"),
+        );
+        store.migrate().await.expect("migrate");
+        let mut cfg = nexus_common::Config::default();
+        cfg.db_path = db_path.to_string_lossy().into_owned();
+        let state = AppState::wire(store, &cfg);
+        let mut tray = tray_service_caller();
+        tray.access = Some(TRAY_SERVICE_ACCESS.to_string());
+
+        assert!(live_stream::allowed(
+            &state,
+            Some(&tray),
+            None,
+            json!({ "events": ["live.agent_status", "live.question", "live.settled"] }),
+        )
+        .is_ok());
+        assert_eq!(
+            live_stream::allowed(&state, Some(&tray), None, json!({}))
+                .err()
+                .map(|(c, _)| c),
+            Some(codes::FORBIDDEN)
+        );
+        for forbidden in ["live.piece", "live.accounts", "live.message", "command.done"] {
+            assert_eq!(
+                live_stream::allowed(
+                    &state,
+                    Some(&tray),
+                    None,
+                    json!({ "events": [forbidden] }),
+                )
+                .err()
+                .map(|(c, _)| c),
+                Some(codes::FORBIDDEN),
+                "expected tray denied for {forbidden}"
+            );
+        }
     }
 }

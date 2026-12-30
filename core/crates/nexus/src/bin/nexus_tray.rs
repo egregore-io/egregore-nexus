@@ -25,7 +25,9 @@ use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nexus::daemon::daemon_ipc::{call_daemon_ipc, read_daemon_ipc_endpoint};
+use nexus::daemon::daemon_ipc::{
+    call_daemon_ipc, read_daemon_ipc_endpoint, read_daemon_pid, tray_service_caller,
+};
 use nexus::tray_model::{
     evaluate_quit_request, parse_roster_snapshot, should_complete_deferred_quit, DaemonRunState,
     QuitDecision, TraySnapshot,
@@ -35,10 +37,7 @@ use nexus::tray_model::{
     build_menu, tray_mutex_name, tray_restart_event_name, tray_stop_event_name, LensOpenTarget,
     TrayAction, TrayIconState, TrayMenuItem,
 };
-use nexus_contracts::{
-    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, Tier,
-    DAEMON_IPC_PROTOCOL_VERSION,
-};
+use nexus_contracts::{DaemonIpcCall, DaemonIpcRequest, DAEMON_IPC_PROTOCOL_VERSION};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -459,23 +458,6 @@ fn open_daemon_log(nexus_home: &Path) -> io::Result<fs::File> {
         .open(nexus_home.join("daemon.log"))
 }
 
-fn local_operator_caller() -> DaemonIpcCaller {
-    DaemonIpcCaller {
-        name: Some("operator".into()),
-        project: "default".into(),
-        session_id: Some("local-operator".into()),
-        runtime_id: Some("local-operator".into()),
-        agent_id: None,
-        client_key: None,
-        kind: Kind::Human,
-        locality: Locality::Local,
-        access: None,
-        principal_id: None,
-        tier: Tier::Admin,
-        device_authority: None,
-    }
-}
-
 #[cfg(target_os = "windows")]
 fn resolve_lens_executable(config: &TrayConfig) -> Option<PathBuf> {
     if let Some(explicit) = config.lens_bin.as_ref() {
@@ -549,7 +531,7 @@ async fn fetch_roster_once(nexus_home: &Path) -> Option<nexus::tray_model::Roste
         version: DAEMON_IPC_PROTOCOL_VERSION,
         token: String::new(),
         request_id: format!("tray-roster-{}", uuid::Uuid::new_v4()),
-        caller: Some(local_operator_caller()),
+        caller: Some(tray_service_caller()),
         call: DaemonIpcCall::Query {
             method: "agents.roster".into(),
             params: json!({}),
@@ -566,18 +548,17 @@ async fn fetch_roster_once(nexus_home: &Path) -> Option<nexus::tray_model::Roste
 }
 
 async fn request_daemon_shutdown(nexus_home: &Path, pid: Option<u32>) -> bool {
-    let params = match pid {
-        Some(p) => json!({ "processId": p }),
-        None => json!({}),
+    let Some(resolved_pid) = pid.or_else(|| read_daemon_pid(nexus_home)) else {
+        return false;
     };
     let req = DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
         token: String::new(),
         request_id: format!("tray-stop-{}", uuid::Uuid::new_v4()),
-        caller: Some(local_operator_caller()),
+        caller: Some(tray_service_caller()),
         call: DaemonIpcCall::Query {
             method: "local.daemon.shutdown".into(),
-            params,
+            params: json!({ "processId": resolved_pid, "userInitiated": true }),
         },
     };
     call_daemon_ipc(nexus_home, req, IPC_CALL_TIMEOUT)
@@ -667,7 +648,7 @@ async fn run_live_event_subscriber(
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: endpoint.token,
             request_id: format!("tray-live-{}", uuid::Uuid::new_v4()),
-            caller: Some(local_operator_caller()),
+            caller: Some(tray_service_caller()),
             call: DaemonIpcCall::Query {
                 method: "live.subscribe".into(),
                 params: json!({

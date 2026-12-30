@@ -103,6 +103,22 @@ pub async fn handle_agents_roster(
     params: Option<&Value>,
 ) -> Result<Value, RpcError> {
     require_operator_or_admin(caller, "agents.roster")?;
+    handle_agents_roster_inner(state, Some(caller.name.as_str()), params).await
+}
+
+/// Server-verified sibling `nexus-tray` service entry point for read-only `agents.roster`.
+pub(crate) async fn handle_agents_roster_for_verified_tray(
+    state: &AppState,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    handle_agents_roster_inner(state, None, params).await
+}
+
+async fn handle_agents_roster_inner(
+    state: &AppState,
+    local_operator_name: Option<&str>,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
     let req: AgentsRosterRequest = match params {
         Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| RpcError {
             code: nexus_contracts::codes::INVALID_PARAMS,
@@ -438,7 +454,7 @@ pub async fn handle_agents_roster(
     Ok(json!({
         "daemonBootId": boot_id,
         "nodeId": node_id,
-        "localOperatorName": caller.name,
+        "localOperatorName": local_operator_name,
         "livePosition": {
             "bootId": boot_id,
             "liveSeq": live_seq,

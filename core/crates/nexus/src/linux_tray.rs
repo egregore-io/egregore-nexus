@@ -18,10 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-use nexus_contracts::{
-    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, Tier,
-    DAEMON_IPC_PROTOCOL_VERSION,
-};
+use nexus_contracts::{DaemonIpcCall, DaemonIpcRequest, DAEMON_IPC_PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -32,7 +29,9 @@ use zbus::object_server::SignalContext;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str, Value as ZValue};
 use zbus::{interface, Connection, MatchRule, MessageStream};
 
-use crate::daemon::daemon_ipc::{call_daemon_ipc, read_daemon_ipc_endpoint};
+use crate::daemon::daemon_ipc::{
+    call_daemon_ipc, read_daemon_ipc_endpoint, read_daemon_pid, tray_service_caller,
+};
 use crate::tray_model::{
     build_menu, embedded_ico_bytes, evaluate_quit_request, parse_roster_snapshot, select_ico_frame,
     should_complete_deferred_quit, DaemonRunState, LensOpenTarget, QuitDecision, QuitPrompt,
@@ -1735,14 +1734,18 @@ fn build_idle_restart_prompt() -> QuitPrompt {
 }
 
 async fn request_daemon_shutdown(nexus_home: &Path) -> bool {
+    let Some(resolved_pid) = read_daemon_pid(nexus_home) else {
+        eprintln!("nexus-tray: local.daemon.shutdown skipped (daemon.pid unavailable)");
+        return false;
+    };
     let req = DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
         token: String::new(),
         request_id: format!("tray-stop-{}", uuid::Uuid::new_v4()),
-        caller: Some(local_operator_caller()),
+        caller: Some(tray_service_caller()),
         call: DaemonIpcCall::Query {
             method: "local.daemon.shutdown".into(),
-            params: json!({}),
+            params: json!({ "processId": resolved_pid, "userInitiated": true }),
         },
     };
     match call_daemon_ipc(nexus_home, req, IPC_CALL_TIMEOUT).await {
@@ -1757,23 +1760,6 @@ async fn request_daemon_shutdown(nexus_home: &Path) -> bool {
             eprintln!("nexus-tray: local.daemon.shutdown IPC failed: {err}");
             false
         }
-    }
-}
-
-fn local_operator_caller() -> DaemonIpcCaller {
-    DaemonIpcCaller {
-        name: Some("operator".into()),
-        project: "default".into(),
-        session_id: Some("local-operator".into()),
-        runtime_id: Some("local-operator".into()),
-        agent_id: None,
-        client_key: None,
-        kind: Kind::Human,
-        locality: Locality::Local,
-        access: None,
-        principal_id: None,
-        tier: Tier::Admin,
-        device_authority: None,
     }
 }
 
@@ -1844,7 +1830,7 @@ async fn fetch_roster_once_checked(nexus_home: &Path) -> Option<(RosterSnapshot,
         version: DAEMON_IPC_PROTOCOL_VERSION,
         token: String::new(),
         request_id: format!("tray-roster-{}", uuid::Uuid::new_v4()),
-        caller: Some(local_operator_caller()),
+        caller: Some(tray_service_caller()),
         call: DaemonIpcCall::Query {
             method: "agents.roster".into(),
             params: json!({}),
@@ -2323,7 +2309,7 @@ async fn run_live_subscriber(
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: endpoint.token,
             request_id: format!("tray-live-{}", uuid::Uuid::new_v4()),
-            caller: Some(local_operator_caller()),
+            caller: Some(tray_service_caller()),
             call: DaemonIpcCall::Query {
                 method: "live.subscribe".into(),
                 params: json!({
