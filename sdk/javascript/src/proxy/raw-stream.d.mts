@@ -70,6 +70,7 @@ export type RawProxyRecord =
 
 export interface RawStreamConsumerOptions {
   after?: number;
+  maxOutputLength?: number;
   resolveCaller?: (info: {
     exchangeId: string;
     bindingId?: string;

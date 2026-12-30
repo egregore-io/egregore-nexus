@@ -112,3 +112,23 @@ test('raw stream consumer decodes zstd request and zstd Codex response while pie
 
   assert.deepEqual(events, ['text:4:Codex zstd 🚀', 'usage:20+5']);
 });
+
+test('streaming gzip decoder enforces cumulative maxOutputLength before emitting', async () => {
+  const payload = Buffer.alloc(500, 0x61); // 500 bytes of 'a'
+  const gz = zlib.gzipSync(payload);
+  let total = 0;
+  const decoder = createStreamDecoder('gzip', (chunk) => {
+    total += chunk.byteLength;
+  }, { maxOutputLength: 64 });
+
+  // Feed in tiny 4-byte slices to ensure cumulative accounting across multiple chunks.
+  for (let i = 0; i < gz.length; i += 4) {
+    await decoder.push(gz.subarray(i, i + 4), i);
+  }
+  await decoder.end(gz.length);
+
+  assert.ok(total <= 64, `expected decoded bytes <= 64, got ${total}`);
+
+  // Also verify one-shot decodeBody respects maxOutputLength.
+  assert.deepEqual(decodeBody(gz, 'gzip', { maxOutputLength: 64 }), gz);
+});

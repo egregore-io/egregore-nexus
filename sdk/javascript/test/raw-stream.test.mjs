@@ -1,8 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
-import { Nexus } from '../src/proxy/listen.mjs';
-import { createRawStreamConsumer } from '../src/proxy/raw-stream.mjs';
+import { Nexus, UnsupportedStopError } from '../src/proxy/listen.mjs';
+import {
+  connectNexusRawStream,
+  connectProxyRawStream,
+  createRawStreamConsumer,
+} from '../src/proxy/raw-stream.mjs';
 
 test('raw stream consumer reads 5-kind NDJSON with base64 chunks, gzip/br decoding, caller resolution, and gap markers', async () => {
   const nexus = new Nexus();
@@ -80,4 +85,189 @@ test('raw stream consumer reads 5-kind NDJSON with base64 chunks, gzip/br decodi
 
   assert.equal(consumer.lastNumber, 19);
   assert.ok(seen.includes('text:hermes:Brotli ok'));
+});
+
+test('UnsupportedStopError propagates through raw consumer for identity and gzip while normal listener faults stay isolated', async () => {
+  for (const encoding of ['identity', 'gzip']) {
+    const nexus = new Nexus();
+    let ordinaryRan = 0;
+    nexus.on('subagentStart', () => {
+      ordinaryRan += 1;
+      throw new Error('ordinary listener bug');
+    });
+    nexus.on('subagentStart', (call) => {
+      call.stop('blocked without hook');
+    });
+
+    const consumer = createRawStreamConsumer(nexus);
+    const sse = `data: ${JSON.stringify({
+      candidates: [{ content: { parts: [{ functionCall: { id: 'fc_1', name: 'invoke_subagent', args: {} } }] } }],
+    })}\n\n`;
+    const body = encoding === 'gzip' ? gzipSync(Buffer.from(sse, 'utf8')) : Buffer.from(sse, 'utf8');
+
+    await consumer.feedRecord({
+      kind: 'start',
+      number: 1,
+      exchangeId: `ex_${encoding}`,
+      path: '/v1internal:streamGenerateContent',
+      caller: { agent: 'a1', session: 's1', program: 'antigravity' },
+    });
+    await consumer.feedRecord({
+      kind: 'response_head',
+      number: 2,
+      exchangeId: `ex_${encoding}`,
+      status: 200,
+      headers: encoding === 'gzip' ? [['content-encoding', 'gzip']] : [],
+    });
+
+    await assert.rejects(
+      async () => {
+        await consumer.feedRecord({
+          kind: 'response_piece',
+          number: 3,
+          exchangeId: `ex_${encoding}`,
+          data: body.toString('base64'),
+        });
+        await consumer.feedRecord({ kind: 'end', number: 4, exchangeId: `ex_${encoding}`, ok: true, status: 200 });
+      },
+      (err) => err instanceof UnsupportedStopError,
+      `expected UnsupportedStopError for encoding=${encoding}`,
+    );
+    assert.equal(ordinaryRan, 1, `ordinary listener must still run for encoding=${encoding}`);
+  }
+});
+
+test('connectNexusRawStream and connectProxyRawStream surface UnsupportedStopError without replay', async () => {
+  const sse = `data: ${JSON.stringify({
+    candidates: [{ content: { parts: [{ functionCall: { id: 'fc_2', name: 'invoke_subagent', args: {} } }] } }],
+  })}\n\n`;
+  const recs = [
+    { kind: 'start', number: 1, exchangeId: 'rpc_1', path: '/v1internal:streamGenerateContent', caller: { program: 'antigravity' } },
+    { kind: 'response_head', number: 2, exchangeId: 'rpc_1', status: 200, headers: [] },
+    { kind: 'response_piece', number: 3, exchangeId: 'rpc_1', data: Buffer.from(sse, 'utf8').toString('base64') },
+    { kind: 'end', number: 4, exchangeId: 'rpc_1', ok: true, status: 200 },
+  ];
+
+  // 1. RPC pull connector must reject done and call onError once with no retry/replay.
+  let rpcCalls = 0;
+  const rpcErrors = [];
+  const nexusRpc = new Nexus();
+  nexusRpc.on('subagentStart', (call) => call.stop('nope'));
+  const rpcHandle = connectNexusRawStream(nexusRpc, {
+    retryDelayMs: 5,
+    rpc: async () => {
+      rpcCalls += 1;
+      return { records: recs, lastNumber: 4 };
+    },
+    onError: (err) => rpcErrors.push(err),
+  });
+  await assert.rejects(() => rpcHandle.done, (err) => err instanceof UnsupportedStopError);
+  assert.equal(rpcCalls, 1, 'RPC loop must not replay after UnsupportedStopError');
+  assert.ok(rpcErrors.length === 1 && rpcErrors[0] instanceof UnsupportedStopError);
+
+  // 2. Proxy HTTP NDJSON connector must reject done and call onError with no silent swallow.
+  const proxyErrors = [];
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+    res.end(recs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const nexusProxy = new Nexus();
+    nexusProxy.on('subagentStart', (call) => call.stop('nope'));
+    const proxyHandle = connectProxyRawStream(nexusProxy, {
+      url: `http://127.0.0.1:${port}`,
+      onError: (err) => proxyErrors.push(err),
+    });
+    await assert.rejects(() => proxyHandle.done, (err) => err instanceof UnsupportedStopError);
+    assert.ok(proxyErrors.length === 1 && proxyErrors[0] instanceof UnsupportedStopError);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('gap resets decoder, request buffers, and exchange state so split Anthropic SSE never fabricates text', async () => {
+  const nexus = new Nexus();
+  const texts = [];
+  nexus.on('text', (t) => texts.push(t.value));
+
+  const consumer = createRawStreamConsumer(nexus, { maxOutputLength: 1024 });
+  const before = Buffer.from('data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"before', 'utf8');
+  const after = Buffer.from('after"}}\n\n', 'utf8');
+
+  await consumer.feedRecord({
+    kind: 'start',
+    number: 1,
+    exchangeId: 'gap_ex',
+    path: '/v1/messages',
+    caller: { agent: 'a1', session: 's1', program: 'claude' },
+  });
+  await consumer.feedRecord({
+    kind: 'request_piece',
+    number: 2,
+    exchangeId: 'gap_ex',
+    data: Buffer.from('{"messages":[{"role":"user","content":"part1', 'utf8').toString('base64'),
+  });
+  await consumer.feedRecord({
+    kind: 'response_head',
+    number: 3,
+    exchangeId: 'gap_ex',
+    status: 200,
+    headers: [],
+  });
+  await consumer.feedRecord({
+    kind: 'response_piece',
+    number: 4,
+    exchangeId: 'gap_ex',
+    data: before.toString('base64'),
+  });
+  await consumer.feedRecord({ kind: 'gap', oldestAvailable: 10, requestedAfter: 4 });
+  await consumer.feedRecord({
+    kind: 'response_piece',
+    number: 10,
+    exchangeId: 'gap_ex',
+    data: after.toString('base64'),
+  });
+  await consumer.feedRecord({ kind: 'end', number: 11, exchangeId: 'gap_ex', ok: true, status: 200 });
+
+  assert.deepEqual(texts, []);
+});
+
+test('raw stream consumer enforces maxOutputLength on gzipped request and response bodies', async () => {
+  const nexus = new Nexus();
+  let reqMsgs = 0;
+  let respBytes = 0;
+  nexus.on('message', () => { reqMsgs += 1; });
+  nexus.on('text', (t) => { respBytes += Buffer.byteLength(t.value, 'utf8'); });
+
+  const consumer = createRawStreamConsumer(nexus, { maxOutputLength: 64 });
+  const bigReq = gzipSync(Buffer.from(JSON.stringify({ messages: [{ role: 'user', content: 'x'.repeat(500) }] })));
+  const bigResp = gzipSync(Buffer.from(`data: ${JSON.stringify({
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'text_delta', text: 'y'.repeat(500) },
+  })}\n\n`));
+
+  await consumer.feedRecord({
+    kind: 'start',
+    number: 1,
+    exchangeId: 'cap_ex',
+    path: '/v1/messages',
+    headers: [['content-encoding', 'gzip']],
+    caller: { agent: 'a1', session: 's1', program: 'claude' },
+  });
+  await consumer.feedRecord({ kind: 'request_piece', number: 2, exchangeId: 'cap_ex', data: bigReq.toString('base64') });
+  await consumer.feedRecord({
+    kind: 'response_head',
+    number: 3,
+    exchangeId: 'cap_ex',
+    status: 200,
+    headers: [['content-encoding', 'gzip']],
+  });
+  await consumer.feedRecord({ kind: 'response_piece', number: 4, exchangeId: 'cap_ex', data: bigResp.toString('base64') });
+  await consumer.feedRecord({ kind: 'end', number: 5, exchangeId: 'cap_ex', ok: true, status: 200 });
+
+  assert.equal(reqMsgs, 0, 'oversized gzipped request must not be retained or emitted');
+  assert.ok(respBytes <= 64, `expected response bytes <= 64, got ${respBytes}`);
 });

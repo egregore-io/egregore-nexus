@@ -5,6 +5,7 @@
 
 import * as zlib from 'node:zlib';
 import { headerValue } from '../formats/format.mjs';
+import { UnsupportedStopError } from './events.mjs';
 
 export const SUPPORTED_ENCODINGS = Object.freeze(['gzip', 'x-gzip', 'deflate', 'br', 'zstd']);
 const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -37,8 +38,9 @@ function makeDecompressStream(enc, maxOutputLength) {
 /**
  * Create a streaming decoder that calls `onPiece(bytes, number)` as pieces arrive.
  * - Supports `gzip`, `x-gzip`, `deflate`, `br`, and `zstd`.
+ * - Enforces cumulative `maxOutputLength` explicitly before emitting.
  * - Unknown encodings hand on the original bytes unchanged.
- * - Corrupt streams fail quietly and never throw.
+ * - Corrupt streams and ordinary listener errors fail quietly; `UnsupportedStopError` propagates.
  */
 export function createStreamDecoder(contentEncoding, onPiece, options = {}) {
   const enc = normalizeEncoding(contentEncoding);
@@ -48,15 +50,45 @@ export function createStreamDecoder(contentEncoding, onPiece, options = {}) {
       ? options.maxOutputLength
       : DEFAULT_MAX_OUTPUT_BYTES;
 
+  let broken = false;
+  let fatalError = null;
+  let emittedBytes = 0;
+
+  const emitChecked = (bytes, number) => {
+    if (fatalError) throw fatalError;
+    if (broken || !bytes || bytes.byteLength === 0) return;
+    if (emittedBytes + bytes.byteLength > maxOutputLength) {
+      broken = true;
+      return;
+    }
+    emittedBytes += bytes.byteLength;
+    try {
+      emit(bytes, number);
+    } catch (err) {
+      if (err instanceof UnsupportedStopError) {
+        fatalError = err;
+        broken = true;
+        throw err;
+      }
+      // Ordinary listener faults stay isolated.
+    }
+  };
+
   if (!enc || !SUPPORTED_ENCODINGS.includes(enc)) {
     return {
       encoding: enc,
       known: !enc,
-      async push(bytes, number) {
-        if (!bytes || bytes.byteLength === 0) return;
-        try { emit(bytes, number); } catch { /* never throw */ }
+      async push(bytes, number = 0) {
+        if (fatalError) throw fatalError;
+        if (broken || !bytes || bytes.byteLength === 0) return;
+        emitChecked(bytes, number);
       },
-      async end() {},
+      async end() {
+        if (fatalError) throw fatalError;
+      },
+      destroy() {
+        broken = true;
+      },
     };
   }
 
@@ -65,44 +97,81 @@ export function createStreamDecoder(contentEncoding, onPiece, options = {}) {
     return {
       encoding: enc,
       known: false,
-      async push(bytes, number) {
-        if (!bytes || bytes.byteLength === 0) return;
-        try { emit(bytes, number); } catch { /* never throw */ }
+      async push(bytes, number = 0) {
+        if (fatalError) throw fatalError;
+        if (broken || !bytes || bytes.byteLength === 0) return;
+        emitChecked(bytes, number);
       },
-      async end() {},
+      async end() {
+        if (fatalError) throw fatalError;
+      },
+      destroy() {
+        broken = true;
+      },
     };
   }
 
-  let broken = false;
   let currentNumber = 0;
+  let activeSettle = null;
+
+  const stopStream = () => {
+    try {
+      stream.destroy();
+    } catch {
+      // Ignore destroy errors.
+    }
+  };
 
   stream.on('data', (chunk) => {
-    if (broken || !chunk || chunk.length === 0) return;
-    try { emit(chunk, currentNumber); } catch { /* never throw */ }
+    if (broken || fatalError || !chunk || chunk.length === 0) return;
+    if (emittedBytes + chunk.byteLength > maxOutputLength) {
+      broken = true;
+      stopStream();
+      if (activeSettle) activeSettle();
+      return;
+    }
+    try {
+      emitChecked(chunk, currentNumber);
+    } catch (err) {
+      if (err instanceof UnsupportedStopError) {
+        fatalError = err;
+        broken = true;
+        stopStream();
+        if (activeSettle) activeSettle();
+      }
+    }
   });
   stream.on('error', () => {
     broken = true;
+    if (activeSettle) activeSettle();
   });
 
   return {
     encoding: enc,
     known: true,
     push(bytes, number = 0) {
+      if (fatalError) return Promise.reject(fatalError);
       if (broken || !bytes || bytes.byteLength === 0) return Promise.resolve();
       currentNumber = number;
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
+        if (fatalError) { reject(fatalError); return; }
         if (broken) { resolve(); return; }
         let settled = false;
         const done = () => {
           if (settled) return;
           settled = true;
+          if (activeSettle === done) activeSettle = null;
           stream.off('error', done);
-          resolve();
+          stream.off('close', done);
+          if (fatalError) reject(fatalError);
+          else resolve();
         };
+        activeSettle = done;
         stream.once('error', done);
+        stream.once('close', done);
         try {
           stream.write(bytes, () => {
-            if (broken) { done(); return; }
+            if (broken || fatalError) { done(); return; }
             try {
               stream.flush(done);
             } catch {
@@ -116,9 +185,11 @@ export function createStreamDecoder(contentEncoding, onPiece, options = {}) {
       });
     },
     end(number = currentNumber) {
+      if (fatalError) return Promise.reject(fatalError);
       if (broken || !stream) return Promise.resolve();
       currentNumber = number;
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
+        if (fatalError) { reject(fatalError); return; }
         if (broken || stream.destroyed || stream.writableEnded) {
           resolve();
           return;
@@ -127,9 +198,14 @@ export function createStreamDecoder(contentEncoding, onPiece, options = {}) {
         const done = () => {
           if (settled) return;
           settled = true;
+          if (activeSettle === done) activeSettle = null;
           stream.off('error', done);
-          resolve();
+          stream.off('close', done);
+          stream.off('end', done);
+          if (fatalError) reject(fatalError);
+          else resolve();
         };
+        activeSettle = done;
         stream.once('end', done);
         stream.once('close', done);
         stream.once('error', done);
@@ -140,6 +216,11 @@ export function createStreamDecoder(contentEncoding, onPiece, options = {}) {
           done();
         }
       });
+    },
+    destroy() {
+      broken = true;
+      stopStream();
+      if (activeSettle) activeSettle();
     },
   };
 }
@@ -155,12 +236,14 @@ export function decodeBody(body, contentEncoding, options = {}) {
       : DEFAULT_MAX_OUTPUT_BYTES;
   const opts = { maxOutputLength };
   try {
-    if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(buf, opts);
-    if (enc === 'deflate') return zlib.inflateSync(buf, opts);
-    if (enc === 'br') return zlib.brotliDecompressSync(buf, opts);
-    if (enc === 'zstd' && typeof zlib.zstdDecompressSync === 'function') {
-      return zlib.zstdDecompressSync(buf, opts);
+    let out;
+    if (enc === 'gzip' || enc === 'x-gzip') out = zlib.gunzipSync(buf, opts);
+    else if (enc === 'deflate') out = zlib.inflateSync(buf, opts);
+    else if (enc === 'br') out = zlib.brotliDecompressSync(buf, opts);
+    else if (enc === 'zstd' && typeof zlib.zstdDecompressSync === 'function') {
+      out = zlib.zstdDecompressSync(buf, opts);
     }
+    if (out) return out.byteLength > maxOutputLength ? buf : out;
   } catch {
     return buf;
   }

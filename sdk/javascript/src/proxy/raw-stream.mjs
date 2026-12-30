@@ -19,6 +19,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { headerValue } from '../formats/format.mjs';
 import { createStreamDecoder } from '../shape/codec.mjs';
+import { UnsupportedStopError } from '../shape/events.mjs';
 
 function toBytes(data) {
   if (data instanceof Uint8Array) return data;
@@ -102,9 +103,26 @@ export function createRawStreamConsumer(nexus, options = {}) {
   const resolveCaller = typeof opts.resolveCaller === 'function' ? opts.resolveCaller : undefined;
   const onGap = typeof opts.onGap === 'function' ? opts.onGap : undefined;
   const onStopForExchange = typeof opts.stop === 'function' ? opts.stop : undefined;
+  const maxOutputLength =
+    typeof opts.maxOutputLength === 'number' && opts.maxOutputLength > 0
+      ? opts.maxOutputLength
+      : undefined;
+  const decoderOpts = maxOutputLength ? { maxOutputLength } : undefined;
 
   const exchanges = new Map();
   let lastNumber = typeof opts.after === 'number' && Number.isFinite(opts.after) ? opts.after : 0;
+
+  function disposeExchange(st) {
+    if (!st) return;
+    try { st.reqDecoder?.destroy?.(); } catch {}
+    try { st.respDecoder?.destroy?.(); } catch {}
+    if (Array.isArray(st.reqParts)) st.reqParts.length = 0;
+  }
+
+  function resetAllExchanges() {
+    for (const st of exchanges.values()) disposeExchange(st);
+    exchanges.clear();
+  }
 
   function bumpNumber(rec) {
     if (typeof rec.number === 'number' && Number.isFinite(rec.number) && rec.number > lastNumber) {
@@ -115,6 +133,7 @@ export function createRawStreamConsumer(nexus, options = {}) {
   async function feedRecord(rec) {
     if (!rec || typeof rec !== 'object') return;
     if (rec.kind === 'gap') {
+      resetAllExchanges();
       if (onGap) {
         try {
           onGap({
@@ -135,6 +154,11 @@ export function createRawStreamConsumer(nexus, options = {}) {
 
     switch (rec.kind) {
       case 'start': {
+        const prev = exchanges.get(id);
+        if (prev) {
+          disposeExchange(prev);
+          exchanges.delete(id);
+        }
         let caller = rec.caller;
         if (!caller && resolveCaller) {
           try {
@@ -156,16 +180,23 @@ export function createRawStreamConsumer(nexus, options = {}) {
         });
         const reqEnc = headerValue(rec.headers, 'content-encoding') ?? '';
         const reqParts = [];
+        let reqBytes = 0;
         const reqDecoder = createStreamDecoder(reqEnc, (decoded) => {
-          if (decoded.byteLength > 0) reqParts.push(decoded);
-        });
+          if (decoded.byteLength <= 0) return;
+          if (maxOutputLength && reqBytes + decoded.byteLength > maxOutputLength) {
+            reqParts.length = 0;
+            return;
+          }
+          reqBytes += decoded.byteLength;
+          reqParts.push(decoded);
+        }, decoderOpts);
         exchanges.set(id, {
           handle,
           reqDecoder,
           reqParts,
           respDecoder: createStreamDecoder('', (decoded, n) => {
             handle.piece(n, decoded);
-          }),
+          }, decoderOpts),
         });
         break;
       }
@@ -196,7 +227,7 @@ export function createRawStreamConsumer(nexus, options = {}) {
         const respEnc = headerValue(rec.headers, 'content-encoding') ?? '';
         st.respDecoder = createStreamDecoder(respEnc, (decoded, n) => {
           st.handle.piece(n, decoded);
-        });
+        }, decoderOpts);
         st.handle.begin(num, {
           status: rec.status,
           headers: rec.headers,
@@ -257,7 +288,8 @@ export function createRawStreamConsumer(nexus, options = {}) {
         for (const rec of ndjson.end()) {
           await feedRecord(rec);
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof UnsupportedStopError) throw err;
         // Never throw from a broken reader stream.
       }
     },
@@ -462,7 +494,7 @@ export function connectNexusRawStreamSocket(nexus, options = {}) {
   }
 
   let sock = null;
-  const done = new Promise((resolve) => {
+  const done = new Promise((resolve, reject) => {
     if (controller.signal.aborted) return resolve();
     sock = net.createConnection(socketPath);
     const onAbort = () => {
@@ -471,6 +503,16 @@ export function connectNexusRawStreamSocket(nexus, options = {}) {
     controller.signal.addEventListener('abort', onAbort, { once: true });
 
     let chain = Promise.resolve();
+    let fatalError = null;
+    const handleFatal = (err) => {
+      if (fatalError) return;
+      fatalError = err;
+      if (typeof opts.onError === 'function') {
+        try { opts.onError(err); } catch {}
+      }
+      controller.abort();
+      try { sock?.destroy(); } catch {}
+    };
     sock.on('connect', () => {
       try {
         const handshake = { after };
@@ -480,11 +522,27 @@ export function connectNexusRawStreamSocket(nexus, options = {}) {
       } catch {}
     });
     sock.on('data', (chunk) => {
-      chain = chain.then(() => consumer.feedChunk(chunk)).catch(() => {});
+      if (fatalError) return;
+      chain = chain
+        .then(() => (fatalError ? undefined : consumer.feedChunk(chunk)))
+        .catch((err) => {
+          if (err instanceof UnsupportedStopError) handleFatal(err);
+        });
     });
+    let finished = false;
     const finish = () => {
+      if (finished) return;
+      finished = true;
       controller.signal.removeEventListener('abort', onAbort);
-      chain.then(() => consumer.end()).catch(() => {}).finally(() => resolve());
+      chain
+        .then(() => (fatalError ? undefined : consumer.end()))
+        .catch((err) => {
+          if (err instanceof UnsupportedStopError) handleFatal(err);
+        })
+        .finally(() => {
+          if (fatalError) reject(fatalError);
+          else resolve();
+        });
     };
     sock.on('end', finish);
     sock.on('close', finish);
@@ -535,6 +593,7 @@ export function connectNexusRawStream(nexus, options = {}) {
     resolveCaller: opts.resolveCaller,
     onGap: opts.onGap,
     stop: opts.stop,
+    maxOutputLength: opts.maxOutputLength,
   });
 
   const controller = new AbortController();
@@ -575,6 +634,13 @@ export function connectNexusRawStream(nexus, options = {}) {
       try {
         await pullOnce();
       } catch (err) {
+        if (err instanceof UnsupportedStopError) {
+          if (onError) {
+            try { onError(err); } catch {}
+          }
+          controller.abort();
+          throw err;
+        }
         if (controller.signal.aborted) break;
         if (onError) {
           try { onError(err); } catch {}
@@ -638,7 +704,14 @@ export function connectProxyRawStream(nexus, options = {}) {
       const headerRun = res.headers.get('x-nexus-stream-instance');
       if (headerRun) instanceId = headerRun;
       await consumer.consume(res.body, controller.signal);
-    } catch {
+    } catch (err) {
+      if (err instanceof UnsupportedStopError) {
+        if (typeof opts.onError === 'function') {
+          try { opts.onError(err); } catch {}
+        }
+        controller.abort();
+        throw err;
+      }
       // Never throw on disconnect/abort.
     }
   })();

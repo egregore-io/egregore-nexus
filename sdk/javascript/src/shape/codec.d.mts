@@ -11,6 +11,7 @@ export interface StreamDecoder {
   readonly known: boolean;
   push(bytes: Uint8Array, number?: number): Promise<void>;
   end(number?: number): Promise<void>;
+  destroy?(): void;
 }
 
 export declare function normalizeEncoding(contentEncoding?: string): string;
