@@ -1,6 +1,9 @@
 import { NexusObject, type Answer, type ObjectBinding } from '../src/object.mjs';
 import { Me, permitsMe } from './me.mjs';
 import { ScriptIdentity, permitsScriptIdentity } from './job.mjs';
+import { Account, permitsAccount } from './account.mjs';
+import { Program, permitsProgram } from './harness.mjs';
+import { ScheduledJob, permitsJob } from './scheduled-job.mjs';
 export { NexusObject, Refusal, type Answer, type Completion, type ObjectBinding } from '../src/object.mjs';
 export { Me, permitsMe, type OwnerMetadata, type OwnerProfileSnapshot, type OwnerProfileSummary } from './me.mjs';
 export {
@@ -10,8 +13,6 @@ export {
   type ScriptIdentityActivity,
   type ScriptIdentitySnapshot,
 } from './job.mjs';
-import { Account, permitsAccount } from './account.mjs';
-import { Program, permitsProgram } from './harness.mjs';
 export {
   Account,
   permitsAccount,
@@ -32,6 +33,25 @@ export {
   type ProgramModelOption,
   type ProgramModelsResult,
 } from './harness.mjs';
+export {
+  ScheduledJob,
+  permitsJob,
+  type AgentJobSource,
+  type AgentJobsResult,
+  type JobDelivery,
+  type JobDeleteResult,
+  type JobKind,
+  type JobMisfirePolicy,
+  type JobMuteResult,
+  type JobNotifyWhen,
+  type JobRecentMessage,
+  type JobRecentMessagesResult,
+  type JobRunNowResult,
+  type ScheduledJobCreateInput,
+  type ScheduledJobRun,
+  type ScheduledJobSnapshot,
+  type ScheduledJobUpdateInput,
+} from './scheduled-job.mjs';
 
 type Data = Record<string, unknown>;
 const record = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -84,6 +104,7 @@ type Scope = { capabilities: readonly string[]; lookup(kind: string, id: string)
 export function permits(call: unknown, scope: Scope): boolean {
   if (permitsMe(call) || permitsScriptIdentity(call)) return true;
   if (permitsAccount(call) || permitsProgram(call)) return true;
+  if (permitsJob(call)) return true;
   if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
   const target = call.params;
   if (call.method === Agent.roster) return exact(target);

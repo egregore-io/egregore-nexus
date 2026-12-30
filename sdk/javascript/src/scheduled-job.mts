@@ -1,0 +1,852 @@
+import { NexusObject, type Answer, type ObjectBinding } from '../src/object.mjs';
+
+type Data = Record<string, unknown>;
+const record = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
+const exact = (v: unknown, ...keys: string[]): v is Data =>
+  record(v) && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
+const hasOnlyKeys = (obj: Data, allowed: readonly string[]): boolean => {
+  const allowedSet = new Set(allowed);
+  return Object.keys(obj).every(k => allowedSet.has(k));
+};
+const text = (v: unknown, max = 1024): v is string =>
+  typeof v === 'string' && !!v.trim() && v.length <= max;
+const boundedString = (v: unknown, max: number): v is string =>
+  typeof v === 'string' && v.length <= max;
+const nullableText = (v: unknown, max = 8192): string | null => {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'string' || v.length > max) throw new TypeError('Expected string or null');
+  const trimmed = v.trim();
+  return trimmed ? trimmed : null;
+};
+const optionalText = (v: unknown, max = 8192): string | undefined => {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'string' || v.length > max) throw new TypeError('Expected string');
+  return v;
+};
+const finite = (v: unknown): number => {
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw new TypeError('Expected finite number');
+  return v;
+};
+const nullableFinite = (v: unknown): number | null => {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw new TypeError('Expected finite number or null');
+  return v;
+};
+const optionalFinite = (v: unknown): number | undefined => {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw new TypeError('Expected finite number');
+  return v;
+};
+const stringArray = (v: unknown, maxItem = 4096): readonly string[] => {
+  if (!Array.isArray(v) || !v.every(item => typeof item === 'string' && item.length <= maxItem)) {
+    throw new TypeError('Expected string array');
+  }
+  return Object.freeze([...v]);
+};
+
+export type JobKind = 'reminder' | 'script' | 'watcher' | 'subscribed';
+export type JobDelivery = 'wake' | 'quiet';
+export type JobMisfirePolicy = 'skip' | 'run_once';
+export type JobNotifyWhen = 'always' | 'on_error' | 'on_output' | 'on_change' | 'never';
+
+const JOB_KINDS = new Set<JobKind>(['reminder', 'script', 'watcher', 'subscribed']);
+const JOB_DELIVERIES = new Set<JobDelivery>(['wake', 'quiet']);
+const JOB_MISFIRE_POLICIES = new Set<JobMisfirePolicy>(['skip', 'run_once']);
+const JOB_NOTIFY_WHEN = new Set<JobNotifyWhen>(['always', 'on_error', 'on_output', 'on_change', 'never']);
+
+export interface ScheduledJobSnapshot {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: JobKind;
+  readonly target: string;
+  readonly delivery: JobDelivery;
+  readonly message: string;
+  readonly scheduleKind: string;
+  readonly intervalSecs: number | null;
+  readonly clockHour: number | null;
+  readonly clockMinute: number | null;
+  readonly weekdays: readonly string[];
+  readonly runAtMs: number | null;
+  readonly timeZone: string;
+  readonly misfirePolicy: JobMisfirePolicy;
+  readonly ownerActorId: string;
+  readonly allowedActors: readonly string[];
+  readonly enabled: boolean;
+  readonly nextRunAtMs: number | null;
+  readonly lastRunAtMs: number | null;
+  readonly lastStatus: string | null;
+  readonly lastError: string | null;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly program?: string;
+  readonly args?: readonly string[];
+  readonly cwd?: string;
+  readonly timeoutSecs?: number;
+  readonly notifyWhen?: JobNotifyWhen;
+  readonly maxEventsPerMinute?: number;
+  readonly restartInitialBackoffMs?: number;
+  readonly eventFilter?: unknown;
+  readonly proposedByActorId?: string;
+  readonly approvalState?: string;
+  readonly lastOutputHash?: string;
+  readonly runningSinceMs?: number;
+  readonly lastLineSeenAtMs?: number;
+  readonly lastLineExcerpt?: string;
+  readonly restartCount?: number;
+}
+
+export interface ScheduledJobRun {
+  readonly id: string;
+  readonly jobId: string;
+  readonly scheduledForMs: number;
+  readonly startedAtMs: number;
+  readonly finishedAtMs: number;
+  readonly status: string;
+  readonly messageId: string | null;
+  readonly error: string | null;
+  readonly exitCode?: number;
+  readonly timedOut?: boolean;
+  readonly durationMs?: number;
+  readonly outputExcerpt?: string;
+}
+
+export interface AgentJobSource {
+  readonly source: string;
+  readonly kind: string;
+  readonly fromOutside: boolean;
+  readonly title: string;
+  readonly summary: string;
+  readonly schedule: Readonly<Data> | null;
+  readonly nextRunAt: number | null;
+  readonly paused: boolean;
+  readonly provenSender: boolean;
+  readonly enabled: boolean;
+  readonly mutedBy: string | null;
+  readonly mutedAt: number | null;
+  readonly lastDeliveredAt: number | null;
+  readonly deliveredToday: number;
+  readonly failure: Readonly<Data> | null;
+  readonly otherReceivers: readonly Readonly<Data>[];
+  readonly lastSeenAt: number | null;
+}
+
+export interface AgentJobsResult {
+  readonly agentId: string;
+  readonly items: readonly AgentJobSource[];
+}
+
+export interface JobRecentMessage {
+  readonly id: string;
+  readonly at: number;
+  readonly text: string;
+  readonly status: string;
+  readonly reason?: string;
+}
+
+export interface JobRecentMessagesResult {
+  readonly source: string;
+  readonly agentId: string;
+  readonly messages: readonly JobRecentMessage[];
+}
+
+export interface JobMuteResult {
+  readonly source: string;
+  readonly agentId: string;
+  readonly enabled: boolean;
+  readonly mutedBy: string | null;
+  readonly mutedAt: number | null;
+}
+
+export interface JobDeleteResult {
+  readonly deleted: boolean;
+  readonly id: string;
+}
+
+export interface JobRunNowResult {
+  readonly id: string;
+  readonly status: string;
+}
+
+export interface ScheduledJobCreateInput {
+  readonly name: string;
+  readonly kind?: JobKind;
+  readonly target?: string;
+  readonly delivery?: JobDelivery;
+  readonly message?: string;
+  readonly scheduleKind?: string;
+  readonly intervalSecs?: number;
+  readonly clockHour?: number;
+  readonly clockMinute?: number;
+  readonly weekdays?: readonly string[];
+  readonly runAtMs?: number;
+  readonly timeZone?: string;
+  readonly misfirePolicy?: JobMisfirePolicy;
+  readonly allowedActors?: readonly string[];
+  readonly enabled?: boolean;
+  readonly program?: string;
+  readonly args?: readonly string[];
+  readonly cwd?: string;
+  readonly timeoutSecs?: number;
+  readonly notifyWhen?: JobNotifyWhen;
+  readonly maxEventsPerMinute?: number;
+  readonly restartInitialBackoffMs?: number;
+  readonly eventFilter?: unknown;
+}
+
+export interface ScheduledJobUpdateInput {
+  readonly name?: string;
+  readonly target?: string;
+  readonly delivery?: JobDelivery;
+  readonly message?: string;
+  readonly scheduleKind?: string;
+  readonly intervalSecs?: number | null;
+  readonly clockHour?: number | null;
+  readonly clockMinute?: number | null;
+  readonly weekdays?: readonly string[];
+  readonly runAtMs?: number | null;
+  readonly timeZone?: string;
+  readonly misfirePolicy?: JobMisfirePolicy;
+  readonly enabled?: boolean;
+  readonly program?: string;
+  readonly args?: readonly string[];
+  readonly cwd?: string | null;
+  readonly timeoutSecs?: number;
+  readonly notifyWhen?: JobNotifyWhen;
+  readonly maxEventsPerMinute?: number;
+  readonly restartInitialBackoffMs?: number;
+  readonly eventFilter?: unknown;
+}
+
+function decodeJobRow(value: unknown, expectedId?: string): ScheduledJobSnapshot {
+  if (!record(value) || !text(value.id, 256) || !text(value.name, 256)) {
+    throw new TypeError('Invalid scheduled job payload');
+  }
+  const id = value.id.trim();
+  if (expectedId !== undefined && id !== expectedId) {
+    throw new TypeError('Scheduled job id mismatch');
+  }
+  if (typeof value.kind !== 'string' || !JOB_KINDS.has(value.kind as JobKind)) {
+    throw new TypeError('Invalid scheduled job kind');
+  }
+  if (!boundedString(value.target, 256)) {
+    throw new TypeError('Invalid scheduled job target');
+  }
+  if (typeof value.delivery !== 'string' || !JOB_DELIVERIES.has(value.delivery as JobDelivery)) {
+    throw new TypeError('Invalid scheduled job delivery');
+  }
+  if (!boundedString(value.message, 8192)) {
+    throw new TypeError('Invalid scheduled job message');
+  }
+  if (!text(value.scheduleKind, 64) || !text(value.timeZone, 128)) {
+    throw new TypeError('Invalid scheduled job schedule');
+  }
+  if (typeof value.misfirePolicy !== 'string' || !JOB_MISFIRE_POLICIES.has(value.misfirePolicy as JobMisfirePolicy)) {
+    throw new TypeError('Invalid scheduled job misfirePolicy');
+  }
+  if (!text(value.ownerActorId, 256) || typeof value.enabled !== 'boolean') {
+    throw new TypeError('Invalid scheduled job ownership or state');
+  }
+  let notifyWhen: JobNotifyWhen | undefined;
+  if (value.notifyWhen !== undefined && value.notifyWhen !== null) {
+    if (typeof value.notifyWhen !== 'string' || !JOB_NOTIFY_WHEN.has(value.notifyWhen as JobNotifyWhen)) {
+      throw new TypeError('Invalid scheduled job notifyWhen');
+    }
+    notifyWhen = value.notifyWhen as JobNotifyWhen;
+  }
+  const row: ScheduledJobSnapshot = {
+    id,
+    name: value.name.trim(),
+    kind: value.kind as JobKind,
+    target: value.target,
+    delivery: value.delivery as JobDelivery,
+    message: value.message,
+    scheduleKind: value.scheduleKind.trim(),
+    intervalSecs: nullableFinite(value.intervalSecs),
+    clockHour: nullableFinite(value.clockHour),
+    clockMinute: nullableFinite(value.clockMinute),
+    weekdays: stringArray(value.weekdays, 32),
+    runAtMs: nullableFinite(value.runAtMs),
+    timeZone: value.timeZone.trim(),
+    misfirePolicy: value.misfirePolicy as JobMisfirePolicy,
+    ownerActorId: value.ownerActorId.trim(),
+    allowedActors: stringArray(value.allowedActors, 256),
+    enabled: value.enabled,
+    nextRunAtMs: nullableFinite(value.nextRunAtMs),
+    lastRunAtMs: nullableFinite(value.lastRunAtMs),
+    lastStatus: nullableText(value.lastStatus, 128),
+    lastError: nullableText(value.lastError, 8192),
+    createdAtMs: finite(value.createdAtMs),
+    updatedAtMs: finite(value.updatedAtMs),
+    ...(value.program !== undefined && value.program !== null ? { program: optionalText(value.program, 1024) } : {}),
+    ...(value.args !== undefined && value.args !== null ? { args: stringArray(value.args, 4096) } : {}),
+    ...(value.cwd !== undefined && value.cwd !== null ? { cwd: optionalText(value.cwd, 4096) } : {}),
+    ...(value.timeoutSecs !== undefined && value.timeoutSecs !== null ? { timeoutSecs: optionalFinite(value.timeoutSecs) } : {}),
+    ...(notifyWhen !== undefined ? { notifyWhen } : {}),
+    ...(value.maxEventsPerMinute !== undefined && value.maxEventsPerMinute !== null
+      ? { maxEventsPerMinute: optionalFinite(value.maxEventsPerMinute) }
+      : {}),
+    ...(value.restartInitialBackoffMs !== undefined && value.restartInitialBackoffMs !== null
+      ? { restartInitialBackoffMs: optionalFinite(value.restartInitialBackoffMs) }
+      : {}),
+    ...(value.eventFilter !== undefined && value.eventFilter !== null ? { eventFilter: value.eventFilter } : {}),
+    ...(value.proposedByActorId !== undefined && value.proposedByActorId !== null
+      ? { proposedByActorId: optionalText(value.proposedByActorId, 256) }
+      : {}),
+    ...(value.approvalState !== undefined && value.approvalState !== null
+      ? { approvalState: optionalText(value.approvalState, 64) }
+      : {}),
+    ...(value.lastOutputHash !== undefined && value.lastOutputHash !== null
+      ? { lastOutputHash: optionalText(value.lastOutputHash, 256) }
+      : {}),
+    ...(value.runningSinceMs !== undefined && value.runningSinceMs !== null
+      ? { runningSinceMs: optionalFinite(value.runningSinceMs) }
+      : {}),
+    ...(value.lastLineSeenAtMs !== undefined && value.lastLineSeenAtMs !== null
+      ? { lastLineSeenAtMs: optionalFinite(value.lastLineSeenAtMs) }
+      : {}),
+    ...(value.lastLineExcerpt !== undefined && value.lastLineExcerpt !== null
+      ? { lastLineExcerpt: optionalText(value.lastLineExcerpt, 8192) }
+      : {}),
+    ...(value.restartCount !== undefined && value.restartCount !== null
+      ? { restartCount: optionalFinite(value.restartCount) }
+      : {}),
+  };
+  return Object.freeze(row);
+}
+
+function decodeWrappedJob(value: unknown, expectedId?: string, expectedEnabled?: boolean): ScheduledJobSnapshot {
+  if (!record(value)) throw new TypeError('Invalid wrapped job payload');
+  const job = decodeJobRow(value.job, expectedId);
+  if (expectedEnabled !== undefined && job.enabled !== expectedEnabled) {
+    throw new TypeError('Scheduled job enabled state mismatch');
+  }
+  return job;
+}
+
+function decodeJobRun(value: unknown, expectedJobId: string): ScheduledJobRun {
+  if (!record(value) || !text(value.id, 256) || !text(value.jobId, 256) || !text(value.status, 64)) {
+    throw new TypeError('Invalid scheduled job run payload');
+  }
+  const jobId = value.jobId.trim();
+  if (jobId !== expectedJobId) {
+    throw new TypeError('Scheduled job run jobId mismatch');
+  }
+  if (value.timedOut !== undefined && value.timedOut !== null && typeof value.timedOut !== 'boolean') {
+    throw new TypeError('Invalid scheduled job run timedOut');
+  }
+  return Object.freeze({
+    id: value.id.trim(),
+    jobId,
+    scheduledForMs: finite(value.scheduledForMs),
+    startedAtMs: finite(value.startedAtMs),
+    finishedAtMs: finite(value.finishedAtMs),
+    status: value.status.trim(),
+    messageId: nullableText(value.messageId, 256),
+    error: nullableText(value.error, 8192),
+    ...(value.exitCode !== undefined && value.exitCode !== null ? { exitCode: optionalFinite(value.exitCode) } : {}),
+    ...(typeof value.timedOut === 'boolean' ? { timedOut: value.timedOut } : {}),
+    ...(value.durationMs !== undefined && value.durationMs !== null ? { durationMs: optionalFinite(value.durationMs) } : {}),
+    ...(value.outputExcerpt !== undefined && value.outputExcerpt !== null
+      ? { outputExcerpt: optionalText(value.outputExcerpt, 16384) }
+      : {}),
+  });
+}
+
+function decodeAgentJobSource(value: unknown): AgentJobSource {
+  if (
+    !record(value) ||
+    !text(value.source, 256) ||
+    !text(value.kind, 64) ||
+    typeof value.fromOutside !== 'boolean' ||
+    typeof value.title !== 'string' ||
+    typeof value.summary !== 'string' ||
+    typeof value.paused !== 'boolean' ||
+    typeof value.provenSender !== 'boolean' ||
+    typeof value.enabled !== 'boolean' ||
+    !Array.isArray(value.otherReceivers)
+  ) {
+    throw new TypeError('Invalid agent job source row');
+  }
+  if (value.schedule !== null && value.schedule !== undefined && !record(value.schedule)) {
+    throw new TypeError('Invalid agent job source schedule');
+  }
+  if (value.failure !== null && value.failure !== undefined && !record(value.failure)) {
+    throw new TypeError('Invalid agent job source failure');
+  }
+  const otherReceivers = value.otherReceivers.map(entry => {
+    if (!record(entry)) throw new TypeError('Invalid otherReceiver row');
+    return Object.freeze({ ...entry });
+  });
+  return Object.freeze({
+    source: value.source.trim(),
+    kind: value.kind.trim(),
+    fromOutside: value.fromOutside,
+    title: value.title,
+    summary: value.summary,
+    schedule: record(value.schedule) ? Object.freeze({ ...value.schedule }) : null,
+    nextRunAt: nullableFinite(value.nextRunAt),
+    paused: value.paused,
+    provenSender: value.provenSender,
+    enabled: value.enabled,
+    mutedBy: nullableText(value.mutedBy, 256),
+    mutedAt: nullableFinite(value.mutedAt),
+    lastDeliveredAt: nullableFinite(value.lastDeliveredAt),
+    deliveredToday: finite(value.deliveredToday),
+    failure: record(value.failure) ? Object.freeze({ ...value.failure }) : null,
+    otherReceivers: Object.freeze(otherReceivers),
+    lastSeenAt: nullableFinite(value.lastSeenAt),
+  });
+}
+
+function decodeRecentMessage(value: unknown): JobRecentMessage {
+  if (
+    !record(value) ||
+    !text(value.id, 256) ||
+    typeof value.text !== 'string' ||
+    !text(value.status, 64)
+  ) {
+    throw new TypeError('Invalid job recent message row');
+  }
+  return Object.freeze({
+    id: value.id.trim(),
+    at: finite(value.at),
+    text: value.text,
+    status: value.status.trim(),
+    ...(value.reason !== undefined && value.reason !== null ? { reason: optionalText(value.reason, 4096) } : {}),
+  });
+}
+
+const CREATE_KEYS = [
+  'name',
+  'kind',
+  'target',
+  'delivery',
+  'message',
+  'scheduleKind',
+  'intervalSecs',
+  'clockHour',
+  'clockMinute',
+  'weekdays',
+  'runAtMs',
+  'timeZone',
+  'misfirePolicy',
+  'allowedActors',
+  'enabled',
+  'program',
+  'args',
+  'cwd',
+  'timeoutSecs',
+  'notifyWhen',
+  'maxEventsPerMinute',
+  'restartInitialBackoffMs',
+  'eventFilter',
+] as const;
+
+const UPDATE_KEYS = [
+  'id',
+  'name',
+  'target',
+  'delivery',
+  'message',
+  'scheduleKind',
+  'intervalSecs',
+  'clockHour',
+  'clockMinute',
+  'weekdays',
+  'runAtMs',
+  'timeZone',
+  'misfirePolicy',
+  'enabled',
+  'program',
+  'args',
+  'cwd',
+  'timeoutSecs',
+  'notifyWhen',
+  'maxEventsPerMinute',
+  'restartInitialBackoffMs',
+  'eventFilter',
+] as const;
+
+function buildJobMutationParams(input: Record<string, unknown>, base?: Record<string, unknown>): Record<string, unknown> {
+  const params: Record<string, unknown> = { ...(base ?? {}) };
+  for (const [key, val] of Object.entries(input)) {
+    if (val === undefined) continue;
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed) continue;
+      params[key] = trimmed;
+      continue;
+    }
+    params[key] = val;
+  }
+  return params;
+}
+
+export class ScheduledJob extends NexusObject {
+  static readonly listMethod = 'jobs.list';
+  static readonly getMethod = 'jobs.get';
+  static readonly runsMethod = 'jobs.runs';
+  static readonly forAgentMethod = 'jobs.for_agent';
+  static readonly recentMessagesMethod = 'jobs.recent_messages';
+  static readonly createMethod = 'jobs.create';
+  static readonly updateMethod = 'jobs.update';
+  static readonly pauseMethod = 'jobs.pause';
+  static readonly resumeMethod = 'jobs.resume';
+  static readonly deleteMethod = 'jobs.delete';
+  static readonly runNowMethod = 'jobs.runNow';
+  static readonly setMutedMethod = 'jobs.set_muted';
+
+  constructor(binding: ObjectBinding, snapshot: Pick<ScheduledJobSnapshot, 'id'>) {
+    if (!text(snapshot.id, 256)) {
+      throw new TypeError('Missing scheduled job id');
+    }
+    super(binding, snapshot.id.trim());
+    Object.freeze(this);
+  }
+
+  static list(binding: ObjectBinding): Promise<Answer<readonly ScheduledJobSnapshot[]>> {
+    const root = new ScheduledJob(binding, { id: binding.daemonBootId });
+    return root.call(
+      ScheduledJob.listMethod,
+      {},
+      value => {
+        if (!record(value) || !Array.isArray(value.jobs)) {
+          throw new TypeError('Invalid scheduled jobs list');
+        }
+        return Object.freeze(value.jobs.map(row => decodeJobRow(row)));
+      },
+      { query: true },
+    );
+  }
+
+  static get(binding: ObjectBinding, id: string): Promise<Answer<ScheduledJobSnapshot>> {
+    return new ScheduledJob(binding, { id }).get();
+  }
+
+  get(): Promise<Answer<ScheduledJobSnapshot>> {
+    return this.call(
+      ScheduledJob.getMethod,
+      { id: this.id },
+      value => decodeWrappedJob(value, this.id),
+      { query: true },
+    );
+  }
+
+  runs(limit?: number): Promise<Answer<readonly ScheduledJobRun[]>> {
+    const params: Record<string, unknown> = { id: this.id };
+    if (limit !== undefined) {
+      if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+        throw new TypeError('Invalid job runs limit');
+      }
+      params.limit = limit;
+    }
+    return this.call(
+      ScheduledJob.runsMethod,
+      params,
+      value => {
+        if (!record(value) || !Array.isArray(value.runs)) {
+          throw new TypeError('Invalid scheduled job runs payload');
+        }
+        return Object.freeze(value.runs.map(row => decodeJobRun(row, this.id)));
+      },
+      { query: true },
+    );
+  }
+
+  static forAgent(binding: ObjectBinding, agentId: string): Promise<Answer<AgentJobsResult>> {
+    if (!text(agentId, 256)) throw new TypeError('Missing agentId');
+    const cleanAgentId = agentId.trim();
+    const root = new ScheduledJob(binding, { id: binding.daemonBootId });
+    return root.call(
+      ScheduledJob.forAgentMethod,
+      { agentId: cleanAgentId },
+      value => {
+        if (!record(value) || !text(value.agentId, 256) || !Array.isArray(value.items)) {
+          throw new TypeError('Invalid jobs.for_agent payload');
+        }
+        if (value.agentId.trim() !== cleanAgentId) {
+          throw new TypeError('jobs.for_agent agentId mismatch');
+        }
+        return Object.freeze({
+          agentId: cleanAgentId,
+          items: Object.freeze(value.items.map(decodeAgentJobSource)),
+        });
+      },
+      { query: true },
+    );
+  }
+
+  static recentMessages(
+    binding: ObjectBinding,
+    source: string,
+    agentId: string,
+    limit?: number,
+  ): Promise<Answer<JobRecentMessagesResult>> {
+    if (!text(source, 256) || !text(agentId, 256)) {
+      throw new TypeError('Missing source or agentId');
+    }
+    const cleanSource = source.trim();
+    const cleanAgentId = agentId.trim();
+    const params: Record<string, unknown> = { source: cleanSource, agentId: cleanAgentId };
+    if (limit !== undefined) {
+      if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
+        throw new TypeError('Invalid recent messages limit');
+      }
+      params.limit = limit;
+    }
+    const root = new ScheduledJob(binding, { id: binding.daemonBootId });
+    return root.call(
+      ScheduledJob.recentMessagesMethod,
+      params,
+      value => {
+        if (
+          !record(value) ||
+          !text(value.source, 256) ||
+          !text(value.agentId, 256) ||
+          !Array.isArray(value.messages)
+        ) {
+          throw new TypeError('Invalid jobs.recent_messages payload');
+        }
+        if (value.source.trim() !== cleanSource || value.agentId.trim() !== cleanAgentId) {
+          throw new TypeError('jobs.recent_messages identity mismatch');
+        }
+        return Object.freeze({
+          source: cleanSource,
+          agentId: cleanAgentId,
+          messages: Object.freeze(value.messages.map(decodeRecentMessage)),
+        });
+      },
+      { query: true },
+    );
+  }
+
+  static create(
+    binding: ObjectBinding,
+    input: ScheduledJobCreateInput,
+    callId?: string,
+  ): Promise<Answer<ScheduledJobSnapshot>> {
+    if (!record(input) || !text(input.name, 256)) {
+      throw new TypeError('Missing scheduled job name');
+    }
+    const params = buildJobMutationParams(input as unknown as Record<string, unknown>);
+    const root = new ScheduledJob(binding, { id: binding.daemonBootId });
+    return root.call(
+      ScheduledJob.createMethod,
+      params,
+      value => decodeWrappedJob(value),
+      { callId },
+    );
+  }
+
+  update(patch: ScheduledJobUpdateInput, callId?: string): Promise<Answer<ScheduledJobSnapshot>> {
+    if (!record(patch)) throw new TypeError('Invalid scheduled job patch');
+    const params = buildJobMutationParams(patch as unknown as Record<string, unknown>, { id: this.id });
+    return this.call(
+      ScheduledJob.updateMethod,
+      params,
+      value => decodeWrappedJob(value, this.id),
+      { callId },
+    );
+  }
+
+  pause(callId?: string): Promise<Answer<ScheduledJobSnapshot>> {
+    return this.call(
+      ScheduledJob.pauseMethod,
+      { id: this.id },
+      value => decodeWrappedJob(value, this.id, false),
+      { callId },
+    );
+  }
+
+  resume(callId?: string): Promise<Answer<ScheduledJobSnapshot>> {
+    return this.call(
+      ScheduledJob.resumeMethod,
+      { id: this.id },
+      value => decodeWrappedJob(value, this.id, true),
+      { callId },
+    );
+  }
+
+  delete(callId?: string): Promise<Answer<JobDeleteResult>> {
+    return this.call(
+      ScheduledJob.deleteMethod,
+      { id: this.id },
+      value => {
+        if (!record(value) || typeof value.deleted !== 'boolean' || !text(value.id, 256)) {
+          throw new TypeError('Invalid jobs.delete payload');
+        }
+        if (value.id.trim() !== this.id) {
+          throw new TypeError('jobs.delete id mismatch');
+        }
+        return Object.freeze({ deleted: value.deleted, id: this.id });
+      },
+      { callId },
+    );
+  }
+
+  runNow(callId?: string): Promise<Answer<JobRunNowResult>> {
+    return this.call(
+      ScheduledJob.runNowMethod,
+      { id: this.id },
+      value => {
+        if (!record(value) || !text(value.id, 256) || !text(value.status, 64)) {
+          throw new TypeError('Invalid jobs.runNow payload');
+        }
+        if (value.id.trim() !== this.id) {
+          throw new TypeError('jobs.runNow id mismatch');
+        }
+        return Object.freeze({ id: this.id, status: value.status.trim() });
+      },
+      { callId },
+    );
+  }
+
+  static setMuted(
+    binding: ObjectBinding,
+    source: string,
+    agentId: string,
+    enabled: boolean,
+    callId?: string,
+  ): Promise<Answer<JobMuteResult>> {
+    if (!text(source, 256) || !text(agentId, 256) || typeof enabled !== 'boolean') {
+      throw new TypeError('Invalid jobs.set_muted input');
+    }
+    const cleanSource = source.trim();
+    const cleanAgentId = agentId.trim();
+    const root = new ScheduledJob(binding, { id: binding.daemonBootId });
+    return root.call(
+      ScheduledJob.setMutedMethod,
+      { source: cleanSource, agentId: cleanAgentId, enabled },
+      value => {
+        if (
+          !record(value) ||
+          !text(value.source, 256) ||
+          !text(value.agentId, 256) ||
+          typeof value.enabled !== 'boolean'
+        ) {
+          throw new TypeError('Invalid jobs.set_muted payload');
+        }
+        if (
+          value.source.trim() !== cleanSource ||
+          value.agentId.trim() !== cleanAgentId ||
+          value.enabled !== enabled
+        ) {
+          throw new TypeError('jobs.set_muted confirmation mismatch');
+        }
+        return Object.freeze({
+          source: cleanSource,
+          agentId: cleanAgentId,
+          enabled: value.enabled,
+          mutedBy: nullableText(value.mutedBy, 256),
+          mutedAt: nullableFinite(value.mutedAt),
+        });
+      },
+      { callId },
+    );
+  }
+}
+
+function validOptionalJobFields(p: Data): boolean {
+  if (p.kind !== undefined && (typeof p.kind !== 'string' || !JOB_KINDS.has(p.kind as JobKind))) return false;
+  if (p.name !== undefined && !text(p.name, 256)) return false;
+  if (p.target !== undefined && !boundedString(p.target, 256)) return false;
+  if (p.delivery !== undefined && (typeof p.delivery !== 'string' || !JOB_DELIVERIES.has(p.delivery as JobDelivery))) return false;
+  if (p.message !== undefined && !boundedString(p.message, 8192)) return false;
+  if (p.scheduleKind !== undefined && !text(p.scheduleKind, 64)) return false;
+  if (p.intervalSecs !== undefined && p.intervalSecs !== null && (typeof p.intervalSecs !== 'number' || !Number.isInteger(p.intervalSecs) || p.intervalSecs < 1)) return false;
+  if (p.clockHour !== undefined && p.clockHour !== null && (typeof p.clockHour !== 'number' || !Number.isInteger(p.clockHour) || p.clockHour < 0 || p.clockHour > 23)) return false;
+  if (p.clockMinute !== undefined && p.clockMinute !== null && (typeof p.clockMinute !== 'number' || !Number.isInteger(p.clockMinute) || p.clockMinute < 0 || p.clockMinute > 59)) return false;
+  if (p.weekdays !== undefined && (!Array.isArray(p.weekdays) || !p.weekdays.every(w => text(w, 16)))) return false;
+  if (p.runAtMs !== undefined && p.runAtMs !== null && (typeof p.runAtMs !== 'number' || !Number.isFinite(p.runAtMs))) return false;
+  if (p.timeZone !== undefined && !text(p.timeZone, 128)) return false;
+  if (p.misfirePolicy !== undefined && (typeof p.misfirePolicy !== 'string' || !JOB_MISFIRE_POLICIES.has(p.misfirePolicy as JobMisfirePolicy))) return false;
+  if (p.allowedActors !== undefined && (!Array.isArray(p.allowedActors) || !p.allowedActors.every(a => text(a, 256)))) return false;
+  if (p.enabled !== undefined && typeof p.enabled !== 'boolean') return false;
+  if (p.program !== undefined && !text(p.program, 1024)) return false;
+  if (p.args !== undefined && (!Array.isArray(p.args) || !p.args.every(a => typeof a === 'string' && a.length <= 4096))) return false;
+  if (p.cwd !== undefined && p.cwd !== null && !text(p.cwd, 4096)) return false;
+  if (p.timeoutSecs !== undefined && (typeof p.timeoutSecs !== 'number' || !Number.isInteger(p.timeoutSecs) || p.timeoutSecs < 1 || p.timeoutSecs > 600)) return false;
+  if (p.notifyWhen !== undefined && (typeof p.notifyWhen !== 'string' || !JOB_NOTIFY_WHEN.has(p.notifyWhen as JobNotifyWhen))) return false;
+  if (p.maxEventsPerMinute !== undefined && (typeof p.maxEventsPerMinute !== 'number' || !Number.isInteger(p.maxEventsPerMinute) || p.maxEventsPerMinute < 1 || p.maxEventsPerMinute > 600)) return false;
+  if (p.restartInitialBackoffMs !== undefined && (typeof p.restartInitialBackoffMs !== 'number' || !Number.isInteger(p.restartInitialBackoffMs) || p.restartInitialBackoffMs < 100 || p.restartInitialBackoffMs > 60_000)) return false;
+  return true;
+}
+
+export function permitsJob(call: unknown): boolean {
+  if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
+  if (call.method === ScheduledJob.listMethod) return exact(call.params);
+  if (call.method === ScheduledJob.getMethod) {
+    return exact(call.params, 'id') && text(call.params.id, 256);
+  }
+  if (call.method === ScheduledJob.runsMethod) {
+    if (!record(call.params) || !hasOnlyKeys(call.params, ['id', 'limit']) || !text(call.params.id, 256)) {
+      return false;
+    }
+    return (
+      call.params.limit === undefined ||
+      (typeof call.params.limit === 'number' &&
+        Number.isInteger(call.params.limit) &&
+        call.params.limit >= 1 &&
+        call.params.limit <= 500)
+    );
+  }
+  if (call.method === ScheduledJob.forAgentMethod) {
+    return exact(call.params, 'agentId') && text(call.params.agentId, 256);
+  }
+  if (call.method === ScheduledJob.recentMessagesMethod) {
+    if (
+      !record(call.params) ||
+      !hasOnlyKeys(call.params, ['source', 'agentId', 'limit']) ||
+      !text(call.params.source, 256) ||
+      !text(call.params.agentId, 256)
+    ) {
+      return false;
+    }
+    return (
+      call.params.limit === undefined ||
+      (typeof call.params.limit === 'number' &&
+        Number.isInteger(call.params.limit) &&
+        call.params.limit >= 1 &&
+        call.params.limit <= 20)
+    );
+  }
+  if (
+    call.method !== 'live.command' ||
+    !exact(call.params, 'callId', 'method', 'params') ||
+    !text(call.params.callId)
+  ) {
+    return false;
+  }
+  const innerMethod = call.params.method;
+  const p = call.params.params;
+  if (!record(p)) return false;
+
+  if (innerMethod === ScheduledJob.createMethod) {
+    return hasOnlyKeys(p, CREATE_KEYS) && text(p.name, 256) && validOptionalJobFields(p);
+  }
+  if (innerMethod === ScheduledJob.updateMethod) {
+    return (
+      hasOnlyKeys(p, UPDATE_KEYS) &&
+      text(p.id, 256) &&
+      Object.keys(p).length > 1 &&
+      validOptionalJobFields(p)
+    );
+  }
+  if (
+    innerMethod === ScheduledJob.pauseMethod ||
+    innerMethod === ScheduledJob.resumeMethod ||
+    innerMethod === ScheduledJob.deleteMethod ||
+    innerMethod === ScheduledJob.runNowMethod
+  ) {
+    return exact(p, 'id') && text(p.id, 256);
+  }
+  if (innerMethod === ScheduledJob.setMutedMethod) {
+    return (
+      exact(p, 'source', 'agentId', 'enabled') &&
+      text(p.source, 256) &&
+      text(p.agentId, 256) &&
+      typeof p.enabled === 'boolean'
+    );
+  }
+  return false;
+}
