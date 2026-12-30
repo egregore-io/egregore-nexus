@@ -2053,7 +2053,7 @@ impl PactRecorderFeeder {
         let wake = Arc::new(Notify::new());
         let draining = Arc::new(AtomicBool::new(false));
         let handing_off = Arc::new(AtomicBool::new(false));
-        let reacquire_terminal_failed = Arc<AtomicBool>::new(false);
+        let reacquire_terminal_failed = Arc::new(AtomicBool::new(false));
         let fallback_notice_count = Arc::new(AtomicU64::new(0));
         let store: Arc<Mutex<Option<Arc<Store>>>> = Arc::new(Mutex::new(initial_store));
         let core_events: Arc<Mutex<Option<Arc<CoreEventHub>>>> =
