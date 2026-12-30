@@ -1056,7 +1056,11 @@ impl HookRunnerProcess {
             .send_rpc(&req_id, &payload, Duration::from_secs(5))
             .await
         {
-            Ok(reply) if reply["result"]["ok"] == true => {
+            Ok(reply)
+                if validate_common_reply(&reply, READ_AUTH_PROTOCOL, &req_id, &self.generation)
+                    .is_ok()
+                    && reply["result"]["ok"] == true =>
+            {
                 let issuer = ReadGrantIssuer::new(self.generation.clone(), secret);
                 *self
                     .read_grant_issuer
@@ -2237,14 +2241,6 @@ impl PactRecorderFeeder {
 
     pub fn tracked_open_turn_count(&self) -> usize {
         self.spool.open_turn_count()
-    }
-
-    pub fn read_grant_issuer(&self) -> Option<ReadGrantIssuer> {
-        self.runner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|r| r.read_grant_issuer())
     }
 
     pub fn config(&self) -> &PactWriterConfig {
