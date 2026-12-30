@@ -33,6 +33,7 @@ pub(super) fn is_plugin_control_method(method: &str) -> bool {
             | "plugin.proxy.evaluate_request"
             | "plugin.proxy.evaluate_response"
             | "proxy.mode.get"
+            | "proxy.status"
             | "proxy.exchange.stop"
             | "proxy.raw_stream.read"
             | "local.proxy.utility_codex_route"
@@ -1281,6 +1282,67 @@ pub(super) async fn handle_query(
                 ),
             }
         }
+        "proxy.status" => {
+            let authorized =
+                has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await
+                    || is_authenticated_proxy_dependent_plugin(state, &params, caller.as_ref());
+            if !authorized {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    "proxy.status requires operator authority or a proxy-dependent pluginToken",
+                );
+            }
+            let req = if params.is_null() {
+                crate::daemon::proxy_control::lifecycle::ProxyStatusQuery::default()
+            } else {
+                match serde_json::from_value::<
+                    crate::daemon::proxy_control::lifecycle::ProxyStatusQuery,
+                >(params)
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return failure(
+                            request_id,
+                            codes::INVALID_PARAMS,
+                            format!("invalid proxy.status params: {err}"),
+                        );
+                    }
+                }
+            };
+            let explicit_slot = match req
+                .proxy_choice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => match crate::daemon::proxy_control::lifecycle::ProxySlot::parse(raw) {
+                    Some(slot) => Some(slot),
+                    None => {
+                        return failure(
+                            request_id,
+                            codes::INVALID_PARAMS,
+                            format!("invalid proxyChoice {raw:?} (expected 'legacy' or 'generic')"),
+                        );
+                    }
+                },
+                None => None,
+            };
+            let resp = crate::daemon::proxy_control::lifecycle::build_proxy_status_response(
+                state,
+                req.agent_id.as_deref(),
+                explicit_slot,
+            )
+            .await;
+            match serde_json::to_value(resp) {
+                Ok(val) => DaemonIpcResponse::success(request_id, val),
+                Err(err) => failure(
+                    request_id,
+                    codes::INTERNAL_ERROR,
+                    format!("serialize proxy.status response: {err}"),
+                ),
+            }
+        }
         "proxy.exchange.stop" => {
             let authorized = is_strict_local_operator(caller.as_ref())
                 || is_authenticated_proxy_dependent_plugin(state, &params, caller.as_ref());
@@ -2035,6 +2097,68 @@ mod proxy_access_control_tests {
         assert_eq!(on_val["mode"], json!("on"));
         assert_eq!(on_val["globalEnabled"], json!(true));
         assert_eq!(on_val["proxyOn"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn proxy_status_enforces_access_and_validates_proxy_choice() {
+        let (_dir, mut state, dep_tok, _, unrelated_tok) = setup_state_with_plugins().await;
+        state.plugin_manager = crate::daemon::plugin_manager::PluginManager::new(
+            _dir.path().to_path_buf(),
+            state.plugin_db.clone(),
+            state.retention_registry.clone(),
+        );
+        let mut active = BTreeMap::new();
+        active.insert(
+            "proxy-consumer".to_string(),
+            active_plugin("proxy-consumer", &["proxy"], &[], Some(dep_tok.clone())),
+        );
+        active.insert(
+            "unrelated-plugin".to_string(),
+            active_plugin("unrelated-plugin", &["identities"], &[], Some(unrelated_tok.clone())),
+        );
+        state.plugin_manager.install_test_active_plugins(active);
+        assert!(is_plugin_control_method("proxy.status"));
+
+        let denied_anon = handle_query(&state, "ps-anon".into(), None, "proxy.status", json!({})).await;
+        assert_eq!(denied_anon.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+
+        let denied_unrel = handle_query(
+            &state,
+            "ps-unrel".into(),
+            None,
+            "proxy.status",
+            json!({ "pluginToken": unrelated_tok }),
+        )
+        .await;
+        assert_eq!(denied_unrel.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+
+        let bad_slot = handle_query(
+            &state,
+            "ps-bad".into(),
+            Some(strict_operator()),
+            "proxy.status",
+            json!({ "proxyChoice": "bogus" }),
+        )
+        .await;
+        assert_eq!(bad_slot.error.as_ref().map(|e| e.code), Some(codes::INVALID_PARAMS));
+
+        let ok_plugin = handle_query(
+            &state,
+            "ps-plg".into(),
+            None,
+            "proxy.status",
+            json!({ "pluginToken": dep_tok }),
+        )
+        .await;
+        assert!(ok_plugin.error.is_none(), "expected ok: {ok_plugin:?}");
+        let val = ok_plugin.result.expect("result");
+        assert_eq!(val["installed"], json!(false));
+        assert_eq!(val["running"], json!(false));
+        assert_eq!(val["capabilitiesReported"], json!(false));
+        assert_eq!(val["capabilities"], json!({ "rawStream": false, "bodyHooks": false }));
+        assert!(val["slots"]["legacy"].is_object());
+        assert!(val["slots"]["generic"].is_object());
+        assert!(val["perAgent"].is_array());
     }
 
     #[tokio::test]

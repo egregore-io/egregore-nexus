@@ -401,12 +401,23 @@ pub struct ControlManifest {
     pub protocols: Vec<ProxyProtocol>,
 }
 
+/// Live capabilities reported directly by a running proxy instance in its signed `health` reply.
+/// Absent (`None` on `HealthResponse`) means the running proxy did not advertise them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProxyReportedCapabilities {
+    pub raw_stream: bool,
+    pub body_hooks: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HealthResponse {
     pub plugin_interface: u32,
     pub instance_id: String,
     pub protocols: Vec<ProxyProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ProxyReportedCapabilities>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1318,4 +1329,60 @@ fn require_u64_field(
     obj.get(key).and_then(Value::as_u64).ok_or_else(|| {
         ProxyControlError::protocol_invalid(format!("{key} must be a non-negative integer"))
     })
+}
+
+#[cfg(test)]
+mod health_capabilities_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn health_response_accepts_legacy_without_capabilities_and_new_with_capabilities() {
+        let legacy: HealthResponse = serde_json::from_value(json!({
+            "pluginInterface": 1,
+            "instanceId": "0123456789abcdef0123456789abcdef",
+            "protocols": ["anthropic.messages"]
+        }))
+        .expect("legacy health without capabilities must decode");
+        assert_eq!(legacy.capabilities, None);
+
+        let modern: HealthResponse = serde_json::from_value(json!({
+            "pluginInterface": 1,
+            "instanceId": "0123456789abcdef0123456789abcdef",
+            "protocols": ["anthropic.messages"],
+            "capabilities": { "rawStream": true, "bodyHooks": false }
+        }))
+        .expect("modern health with capabilities must decode");
+        assert_eq!(
+            modern.capabilities,
+            Some(ProxyReportedCapabilities {
+                raw_stream: true,
+                body_hooks: false,
+            })
+        );
+
+        let full: HealthResponse = serde_json::from_value(json!({
+            "pluginInterface": 1,
+            "instanceId": "0123456789abcdef0123456789abcdef",
+            "protocols": ["anthropic.messages"],
+            "capabilities": { "rawStream": true, "bodyHooks": true }
+        }))
+        .expect("health with both capabilities must decode");
+        assert_eq!(
+            full.capabilities,
+            Some(ProxyReportedCapabilities {
+                raw_stream: true,
+                body_hooks: true,
+            })
+        );
+
+        // Unknown fields on HealthResponse or capabilities are still rejected.
+        assert!(serde_json::from_value::<HealthResponse>(json!({
+            "pluginInterface": 1,
+            "instanceId": "0123456789abcdef0123456789abcdef",
+            "protocols": ["anthropic.messages"],
+            "capabilities": { "rawStream": true, "bodyHooks": true, "extra": 1 }
+        }))
+        .is_err());
+    }
 }

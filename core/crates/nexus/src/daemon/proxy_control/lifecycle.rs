@@ -23,12 +23,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use nexus_contracts::{Caller, ContractError, SessionId};
+use nexus_contracts::{Caller, ContractError, ProxyErrorCode, SessionId};
+use nexus_store::repos::agents::Agents;
 use nexus_store::repos::{normalize_proxy_choice_token, Metadata, Sessions};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use super::hmac_signing::ProxyReportedCapabilities;
 use super::policy::proxy_enabled_env;
+use crate::cli::plugin_registry::PluginState;
 use crate::daemon::AppState;
 
 /// Exact rapid recovery schedule: 0s, 0.5s, 1s, 2s, 4s, 8s — then degraded with ongoing 8s retries.
@@ -530,6 +533,430 @@ fn slot_status(state: &AppState, slot: ProxySlot) -> ProxySlotStatus {
         proxy_on: compute_proxy_on_for(state, slot),
         recovery_attempt: lc.recovery_attempt(),
         reason: lc.last_reason(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStatusQuery {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub proxy_choice: Option<String>,
+}
+
+/// Live status of one proxy slot (`legacy` or `generic`), including capabilities reported
+/// directly by the running proxy in its authenticated `health` response (never inferred from
+/// package version or path).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxySlotStatusReport {
+    pub slot: ProxySlot,
+    pub plugin_id: String,
+    pub installed: bool,
+    pub plugin_enabled: bool,
+    pub mode: ProxyMode,
+    pub global_enabled: bool,
+    pub routing_ready: bool,
+    pub running: bool,
+    pub proxy_on: bool,
+    pub capabilities: ProxyReportedCapabilities,
+    pub capabilities_reported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStatusSlots {
+    pub legacy: ProxySlotStatusReport,
+    pub generic: ProxySlotStatusReport,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyAgentStatusReport {
+    pub agent_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub enabled: bool,
+    pub slot: ProxySlot,
+    pub plugin_id: String,
+    pub installed: bool,
+    pub plugin_enabled: bool,
+    pub running: bool,
+    pub proxy_on: bool,
+    pub capabilities: ProxyReportedCapabilities,
+    pub capabilities_reported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStatusResponse {
+    pub slot: ProxySlot,
+    pub plugin_id: String,
+    pub installed: bool,
+    pub enabled: bool,
+    pub running: bool,
+    pub proxy_on: bool,
+    pub capabilities: ProxyReportedCapabilities,
+    pub capabilities_reported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub slots: ProxyStatusSlots,
+    pub per_agent: Vec<ProxyAgentStatusReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<ProxyAgentStatusReport>,
+}
+
+async fn probe_slot_status_report(
+    state: &AppState,
+    slot: ProxySlot,
+    registry_entry: Option<(bool, bool)>, // (installed, plugin_enabled)
+    registry_error: Option<&str>,
+) -> ProxySlotStatusReport {
+    let lc = state.proxy_lifecycle_for(slot);
+    let mode = lc.mode();
+    let global_enabled = lc.is_global_enabled();
+    let routing_ready = state.plugin_runtime.is_proxy_routing_ready_for(slot);
+    let proxy_on = compute_proxy_on_for(state, slot);
+    let (mut installed, plugin_enabled) = registry_entry.unwrap_or((false, false));
+
+    if let Some(err) = registry_error {
+        return ProxySlotStatusReport {
+            slot,
+            plugin_id: slot.plugin_id().to_string(),
+            installed: false,
+            plugin_enabled: false,
+            mode,
+            global_enabled,
+            routing_ready,
+            running: false,
+            proxy_on,
+            capabilities: ProxyReportedCapabilities::default(),
+            capabilities_reported: false,
+            instance_id: None,
+            reason: Some(format!("plugin registry unavailable: {err}")),
+        };
+    }
+
+    if !installed {
+        // Distinguish truly absent from an active grant registered outside registry.json.
+        let probe = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::discovery::resolve_ready_control_for(state, slot),
+        )
+        .await;
+        match probe {
+            Ok(Ok(ready)) => {
+                installed = true;
+                let capabilities_reported = ready.capabilities.is_some();
+                let capabilities = ready.capabilities.unwrap_or_default();
+                let reason = if !capabilities_reported {
+                    Some("running proxy did not report capabilities in its health response".into())
+                } else {
+                    Some("proxy is running with a grant but is not enabled in the plugin registry".into())
+                };
+                return ProxySlotStatusReport {
+                    slot,
+                    plugin_id: slot.plugin_id().to_string(),
+                    installed,
+                    plugin_enabled: false,
+                    mode,
+                    global_enabled,
+                    routing_ready,
+                    running: true,
+                    proxy_on,
+                    capabilities,
+                    capabilities_reported,
+                    instance_id: Some(ready.instance_id),
+                    reason,
+                };
+            }
+            Ok(Err(err)) if err.code == ProxyErrorCode::ProxyNotInstalled => {
+                return ProxySlotStatusReport {
+                    slot,
+                    plugin_id: slot.plugin_id().to_string(),
+                    installed: false,
+                    plugin_enabled: false,
+                    mode,
+                    global_enabled,
+                    routing_ready,
+                    running: false,
+                    proxy_on,
+                    capabilities: ProxyReportedCapabilities::default(),
+                    capabilities_reported: false,
+                    instance_id: None,
+                    reason: Some("not_installed: proxy plugin is not installed".into()),
+                };
+            }
+            Ok(Err(err)) => {
+                return ProxySlotStatusReport {
+                    slot,
+                    plugin_id: slot.plugin_id().to_string(),
+                    installed: true,
+                    plugin_enabled: false,
+                    mode,
+                    global_enabled,
+                    routing_ready,
+                    running: false,
+                    proxy_on,
+                    capabilities: ProxyReportedCapabilities::default(),
+                    capabilities_reported: false,
+                    instance_id: None,
+                    reason: Some(err.message),
+                };
+            }
+            Err(_) => {
+                return ProxySlotStatusReport {
+                    slot,
+                    plugin_id: slot.plugin_id().to_string(),
+                    installed: false,
+                    plugin_enabled: false,
+                    mode,
+                    global_enabled,
+                    routing_ready,
+                    running: false,
+                    proxy_on,
+                    capabilities: ProxyReportedCapabilities::default(),
+                    capabilities_reported: false,
+                    instance_id: None,
+                    reason: Some("proxy status check timed out".into()),
+                };
+            }
+        }
+    }
+
+    if !plugin_enabled {
+        return ProxySlotStatusReport {
+            slot,
+            plugin_id: slot.plugin_id().to_string(),
+            installed: true,
+            plugin_enabled: false,
+            mode,
+            global_enabled,
+            routing_ready,
+            running: false,
+            proxy_on,
+            capabilities: ProxyReportedCapabilities::default(),
+            capabilities_reported: false,
+            instance_id: None,
+            reason: Some("disabled: proxy plugin is switched off".into()),
+        };
+    }
+
+    let probe = tokio::time::timeout(
+        Duration::from_secs(2),
+        super::discovery::resolve_ready_control_for(state, slot),
+    )
+    .await;
+    match probe {
+        Ok(Ok(ready)) => {
+            let capabilities_reported = ready.capabilities.is_some();
+            let capabilities = ready.capabilities.unwrap_or_default();
+            let reason = if !capabilities_reported {
+                Some("running proxy did not report capabilities in its health response".into())
+            } else if !global_enabled || mode == ProxyMode::Off {
+                Some("disabled: proxy mode is switched off".into())
+            } else {
+                None
+            };
+            ProxySlotStatusReport {
+                slot,
+                plugin_id: slot.plugin_id().to_string(),
+                installed: true,
+                plugin_enabled: true,
+                mode,
+                global_enabled,
+                routing_ready,
+                running: true,
+                proxy_on,
+                capabilities,
+                capabilities_reported,
+                instance_id: Some(ready.instance_id),
+                reason,
+            }
+        }
+        Ok(Err(err)) => ProxySlotStatusReport {
+            slot,
+            plugin_id: slot.plugin_id().to_string(),
+            installed: true,
+            plugin_enabled: true,
+            mode,
+            global_enabled,
+            routing_ready,
+            running: false,
+            proxy_on,
+            capabilities: ProxyReportedCapabilities::default(),
+            capabilities_reported: false,
+            instance_id: None,
+            reason: Some(err.message),
+        },
+        Err(_) => ProxySlotStatusReport {
+            slot,
+            plugin_id: slot.plugin_id().to_string(),
+            installed: true,
+            plugin_enabled: true,
+            mode,
+            global_enabled,
+            routing_ready,
+            running: false,
+            proxy_on,
+            capabilities: ProxyReportedCapabilities::default(),
+            capabilities_reported: false,
+            instance_id: None,
+            reason: Some("proxy health verification timed out".into()),
+        },
+    }
+}
+
+fn agent_report_from_slot(
+    agent_id: String,
+    name: Option<String>,
+    enabled: bool,
+    slot_report: &ProxySlotStatusReport,
+) -> ProxyAgentStatusReport {
+    let reason = if !enabled {
+        Some("disabled: proxy is switched off for this agent".into())
+    } else {
+        slot_report.reason.clone()
+    };
+    ProxyAgentStatusReport {
+        agent_id,
+        name,
+        enabled,
+        slot: slot_report.slot,
+        plugin_id: slot_report.plugin_id.clone(),
+        installed: slot_report.installed,
+        plugin_enabled: slot_report.plugin_enabled,
+        running: slot_report.running,
+        proxy_on: enabled && slot_report.proxy_on,
+        capabilities: slot_report.capabilities,
+        capabilities_reported: slot_report.capabilities_reported,
+        reason,
+    }
+}
+
+/// Build the unified read-only `proxy.status` report covering installation, enablement, live
+/// running health, per-agent selection, and capabilities reported directly by the running proxy.
+pub async fn build_proxy_status_response(
+    state: &AppState,
+    agent_id: Option<&str>,
+    explicit_slot: Option<ProxySlot>,
+) -> ProxyStatusResponse {
+    let (legacy_entry, generic_entry, registry_error) = match state.plugin_manager.list_plugins_with_runtime() {
+        Ok(plugins) => {
+            let find = |id: &str| {
+                plugins
+                    .iter()
+                    .find(|p| p.record.id == id)
+                    .map(|p| (true, p.desired_state == PluginState::Enabled))
+            };
+            (
+                find(ProxySlot::Legacy.plugin_id()),
+                find(ProxySlot::Generic.plugin_id()),
+                None,
+            )
+        }
+        Err(err) => (None, None, Some(err.message)),
+    };
+
+    let (legacy, generic) = tokio::join!(
+        probe_slot_status_report(state, ProxySlot::Legacy, legacy_entry, registry_error.as_deref()),
+        probe_slot_status_report(state, ProxySlot::Generic, generic_entry, registry_error.as_deref()),
+    );
+
+    let slot_for = |slot: ProxySlot| match slot {
+        ProxySlot::Legacy => &legacy,
+        ProxySlot::Generic => &generic,
+    };
+
+    let mut per_agent = Vec::new();
+    let per_agent_error = match Agents::new(&state.store).list(None, false).await {
+        Ok(rows) => {
+            for row in rows {
+                let enabled =
+                    nexus_store::repos::resolve_agent_proxy_enabled(row.metadata_json.as_deref());
+                let slot = ProxySlot::parse(nexus_store::repos::resolve_agent_proxy_choice(
+                    row.metadata_json.as_deref(),
+                ))
+                .unwrap_or(ProxySlot::Legacy);
+                per_agent.push(agent_report_from_slot(
+                    row.agent_id,
+                    row.name,
+                    enabled,
+                    slot_for(slot),
+                ));
+            }
+            None
+        }
+        Err(err) => Some(format!("agent list unavailable: {err}")),
+    };
+
+    let clean_agent_id = agent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let agent = match clean_agent_id.as_deref() {
+        Some(aid) => {
+            if let Some(found) = per_agent.iter().find(|a| a.agent_id == aid).cloned() {
+                Some(found)
+            } else {
+                let enabled =
+                    crate::daemon::account_launch::agent_proxy_enabled_in_store(&state.store, aid)
+                        .await;
+                let slot =
+                    crate::daemon::account_launch::agent_proxy_choice_in_store(&state.store, aid)
+                        .await;
+                Some(agent_report_from_slot(
+                    aid.to_string(),
+                    None,
+                    enabled,
+                    slot_for(slot),
+                ))
+            }
+        }
+        None => None,
+    };
+
+    let selected_slot = if let Some(s) = explicit_slot {
+        s
+    } else if let Some(ref a) = agent {
+        a.slot
+    } else if generic.installed || generic.running {
+        ProxySlot::Generic
+    } else if legacy.installed || legacy.running {
+        ProxySlot::Legacy
+    } else {
+        ProxySlot::Generic
+    };
+    let selected = slot_for(selected_slot);
+    let top_enabled = match (&agent, explicit_slot) {
+        (Some(a), None) => a.enabled && selected.plugin_enabled && selected.global_enabled,
+        _ => selected.plugin_enabled && selected.global_enabled,
+    };
+    let top_reason = match (&agent, explicit_slot) {
+        (Some(a), None) => a.reason.clone().or(per_agent_error),
+        _ => selected.reason.clone().or(per_agent_error),
+    };
+
+    ProxyStatusResponse {
+        slot: selected_slot,
+        plugin_id: selected.plugin_id.clone(),
+        installed: selected.installed,
+        enabled: top_enabled,
+        running: selected.running,
+        proxy_on: selected.proxy_on && agent.as_ref().is_none_or(|a| a.enabled),
+        capabilities: selected.capabilities,
+        capabilities_reported: selected.capabilities_reported,
+        reason: top_reason,
+        slots: ProxyStatusSlots { legacy, generic },
+        per_agent,
+        agent,
     }
 }
 
@@ -1146,5 +1573,151 @@ mod tests {
         let (settled_slot, settled_mode) = waiter.await.unwrap();
         assert_eq!(settled_slot, ProxySlot::Legacy);
         assert_eq!(settled_mode, ProxyMode::On);
+    }
+
+    #[tokio::test]
+    async fn proxy_status_reports_absent_disabled_and_per_agent_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("nexus.db");
+        let mut cfg = Config::default();
+        cfg.db_path = db_path.to_string_lossy().into_owned();
+        let store = Arc::new(Store::open(&db_path.to_string_lossy()).await.unwrap());
+        store.migrate().await.unwrap();
+        let mut state = AppState::wire(store, &cfg);
+        state.plugin_manager = crate::daemon::plugin_manager::PluginManager::new(
+            dir.path().to_path_buf(),
+            None,
+            state.retention_registry.clone(),
+        );
+        let op = local_operator();
+
+        for aid in ["agent_off", "agent_gen"] {
+            Agents::new(&state.store)
+                .create(NewAgent {
+                    agent_id: aid.into(),
+                    project: "default".into(),
+                    name: Some(aid.into()),
+                    default_harness: Some("claude".into()),
+                    role: None,
+                    tier: Some("agent".into()),
+                    owner: None,
+                })
+                .await
+                .unwrap();
+        }
+        handle_mode_set_rpc(
+            &state,
+            &op,
+            ProxyModeSetRequest {
+                enabled: Some(false),
+                agent_id: Some("agent_off".into()),
+                proxy_choice: Some("legacy".into()),
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+        handle_mode_set_rpc(
+            &state,
+            &op,
+            ProxyModeSetRequest {
+                enabled: None,
+                agent_id: Some("agent_gen".into()),
+                proxy_choice: Some("generic".into()),
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let status = build_proxy_status_response(&state, None, None).await;
+        assert!(!status.installed);
+        assert!(!status.enabled);
+        assert!(!status.running);
+        assert!(!status.capabilities_reported);
+        assert!(!status.capabilities.raw_stream);
+        assert!(!status.capabilities.body_hooks);
+        assert_eq!(status.per_agent.len(), 2);
+
+        let a_off = status
+            .per_agent
+            .iter()
+            .find(|a| a.agent_id == "agent_off")
+            .expect("agent_off");
+        assert!(!a_off.enabled);
+        assert_eq!(a_off.slot, ProxySlot::Legacy);
+        assert!(
+            a_off
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("switched off for this agent"))
+        );
+
+        let a_gen = status
+            .per_agent
+            .iter()
+            .find(|a| a.agent_id == "agent_gen")
+            .expect("agent_gen");
+        assert!(a_gen.enabled);
+        assert_eq!(a_gen.slot, ProxySlot::Generic);
+        assert!(
+            a_gen
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("not_installed"))
+        );
+
+        // Filtered query for one agent sets top-level `agent` and `slot`.
+        let scoped = build_proxy_status_response(&state, Some("agent_off"), None).await;
+        assert_eq!(scoped.slot, ProxySlot::Legacy);
+        assert!(!scoped.enabled);
+        assert_eq!(
+            scoped.agent.as_ref().map(|a| a.agent_id.as_str()),
+            Some("agent_off")
+        );
+
+        // Registry entry installed with desired_state=Disabled reports installed=true, enabled=false, running=false.
+        let mut reg = crate::cli::plugin_registry::load_registry(dir.path()).unwrap();
+        let manifest: crate::cli::plugin_registry::PluginManifest = serde_json::from_value(
+            serde_json::json!({
+                "schemaVersion": 1,
+                "id": ProxySlot::Generic.plugin_id(),
+                "package": "@egregore/nexus-proxy",
+                "version": "0.1.0",
+                "binary": "bin/nexus-proxy",
+            }),
+        )
+        .unwrap();
+        reg.plugins.insert(
+            ProxySlot::Generic.plugin_id().to_string(),
+            crate::cli::plugin_registry::PluginRecord {
+                id: ProxySlot::Generic.plugin_id().to_string(),
+                state: PluginState::Disabled,
+                state_dir: dir.path().join("state").to_string_lossy().into_owned(),
+                install_dir: dir.path().join("install").to_string_lossy().into_owned(),
+                activated_binary: None,
+                installed_at: 1,
+                updated_at: 1,
+                last_failure: None,
+                origin: None,
+                origin_note: None,
+                bundled_manifest_digest: None,
+                refresh_warning: None,
+                manifest,
+            },
+        );
+        crate::cli::plugin_registry::save_registry(dir.path(), &reg).unwrap();
+
+        let disabled = build_proxy_status_response(&state, None, None).await;
+        assert!(disabled.installed);
+        assert!(!disabled.enabled);
+        assert!(!disabled.running);
+        assert!(!disabled.capabilities_reported);
+        assert!(
+            disabled
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("disabled"))
+        );
     }
 }
