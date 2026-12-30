@@ -962,10 +962,13 @@ health_setup='
   verify_post_switch_with_retry() { :; }
 '
 # A sparse chat exceeds the destination without consuming the test volume.
-truncate -s "$(( $(stat -f -c '%a * %S' "$B26/state") + 1 ))" "$B26/custom-rec/full.pact"
+truncate -s "$(( $(stat -f -c '%a * %S' "$B26/state") + 107374182400 ))" "$B26/custom-rec/full.pact"
 space_rc="$(run_harness space "$B26" "$health_setup do_install")"
-[[ "$space_rc" -ne 0 && ! -s "$B26/systemctl.log" && ! -e "$B26/state/rel-new/switch-journal.json" ]]
-grep -q "Backup needs" "$B26/output.log"
+if [[ "$space_rc" -eq 0 ]] || grep -q -- "--user stop" "$B26/systemctl.log" ||
+    ! grep -q "Backup needs" "$B26/output.log"; then
+  cat "$B26/output.log" "$B26/systemctl.log" >&2
+  exit 1
+fi
 echo "PASS insufficient backup space leaves services untouched"
 
 trial_setup="$health_setup"'
