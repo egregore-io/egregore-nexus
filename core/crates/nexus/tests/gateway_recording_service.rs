@@ -4226,6 +4226,22 @@ else:
                 data: json!({}),
             })
             .await;
+        // Drain the plain-SQLite `turn_recorded` receipt emitted for the disabled-period turn so
+        // the next receipt check strictly matches the post-reenable PACT turn.
+        let disabled_receipt = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                    {
+                        return frame.data;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("plain SQLite fallback turn must emit turn_recorded receipt");
+        assert_eq!(disabled_receipt["complete"], true);
+
         let disabled_owner: String = store
             .identity_conn()
             .query(
