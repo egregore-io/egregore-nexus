@@ -98,7 +98,7 @@ pub enum Destination {
     AlreadyOwnedByPeer,
 }
 
-fn tool_id(data: &Value) -> Option<&str> {
+pub(super) fn tool_id(data: &Value) -> Option<&str> {
     ["toolCallId", "tool_call_id", "id"]
         .iter()
         .find_map(|k| data[*k].as_str().map(str::trim).filter(|s| !s.is_empty()))
@@ -118,6 +118,54 @@ pub(super) async fn sealed_tool(
         ON t.position=o.turn_position WHERE o.session_id=? AND o.helper_id=? AND o.tool_id=? AND t.finished IS NOT NULL",
         params![sid,helper,tool]).await.map_err(error)?.next().await.map_err(error)?;
     row.map(|r| r.get::<String>(0).map_err(error)).transpose()
+}
+
+/// Completion state of one exact proxy-owned PACT turn (`owner = 'pact'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnCompletionState {
+    Completed,
+    Open,
+    Missing,
+}
+
+/// Inspect the completion state of one exact proxy-owned PACT turn by
+/// `(session_id, helper_id, turn_id)`. Requires `finished IS NOT NULL AND incomplete = 0`
+/// (PACT's durable acknowledgement) before reporting `Completed`.
+pub(crate) async fn seen_turn_completion_state(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    turn_id: &str,
+) -> Result<TurnCompletionState, NexusError> {
+    let tid = turn_id.trim();
+    if tid.is_empty() {
+        return Ok(TurnCompletionState::Missing);
+    }
+    let row = store
+        .identity_conn()
+        .query(
+            "SELECT finished, incomplete FROM chat_turn_owners
+             WHERE session_id = ?1 AND helper_id = ?2 AND owner = 'pact' AND turn_id = ?3
+             ORDER BY position DESC LIMIT 1",
+            params![session_id, helper_id, tid],
+        )
+        .await
+        .map_err(error)?
+        .next()
+        .await
+        .map_err(error)?;
+    match row {
+        None => Ok(TurnCompletionState::Missing),
+        Some(r) => {
+            let finished: Option<i64> = r.get(0).map_err(error)?;
+            let incomplete: i64 = r.get(1).map_err(error)?;
+            if finished.is_some() && incomplete == 0 {
+                Ok(TurnCompletionState::Completed)
+            } else {
+                Ok(TurnCompletionState::Open)
+            }
+        }
+    }
 }
 
 /// Consult durable turn ownership for `(session_id, helper_id, client_message_id)` across both
@@ -375,8 +423,18 @@ pub async fn record(
     let local = row.get::<String>(1).map_err(error)? == "sqlite";
     if !late && kind == AgentUpdateKind::ToolCall {
         if let Some(tool) = tool_id(data) {
-            txn.execute("INSERT INTO chat_tool_owners VALUES(?,?,?,?) ON CONFLICT(session_id,helper_id,tool_id)
-                DO UPDATE SET turn_position=excluded.turn_position",params![sid,helper,tool,pos]).await?;
+            // A delayed tool update cannot steal a link reserved by a recovered turn.
+            let inserted = txn.execute(
+                "INSERT INTO chat_tool_owners VALUES(?,?,?,?)
+                 ON CONFLICT(session_id,helper_id,tool_id) DO NOTHING",
+                params![sid,helper,tool,pos],
+            ).await?;
+            if inserted == 0 && txn.query(
+                "SELECT 1 FROM chat_tool_owners WHERE session_id=? AND helper_id=? AND tool_id=? AND turn_position!=?",
+                params![sid,helper,tool,pos],
+            ).await?.next().await.map_err(error)?.is_some() {
+                return Ok(AlreadyOwnedByPeer);
+            }
         }
     }
     if !late && kind == AgentUpdateKind::UserInput {
@@ -1060,4 +1118,73 @@ pub(super) async fn receipt(
         "expectedPieces":at.map(|_|n),"recordedPieces":n,"missingPieces":[],
         "contiguousFinishedStep":null,"finalizedAt":at}),
     ))
+}
+
+#[cfg(test)]
+mod completion_state_tests {
+    use super::{seen_turn_completion_state, TurnCompletionState};
+    use nexus_store::DaemonStore;
+
+    #[tokio::test]
+    async fn rapid_turn_a_closed_does_not_flag_turn_b_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = DaemonStore::open_with_transport(
+            &dir.path().join("nexus.db").to_string_lossy(),
+            &dir.path().join("transport.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let store = daemon.compatibility_store();
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO chat_turn_owners(session_id,helper_id,turn_id,owner,segment,producer,client,started,finished,incomplete)
+                 VALUES ('s_ab','', 'seen-turn-a', 'pact', 0, 'seen', 'cm_a', 1000, 1005, 0),
+                        ('s_ab','', 'seen-turn-unacked', 'pact', 1, 'seen', 'cm_u', 1005, 1006, 1),
+                        ('s_ab','', 'seen-turn-b', 'pact', 2, 'seen', 'cm_b', 1006, NULL, 0),
+                        ('s_ab','helper_x', 'seen-turn-h', 'pact', 3, 'seen', 'cm_h', 1007, 1008, 0)",
+                (),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-a")
+                .await
+                .unwrap(),
+            TurnCompletionState::Completed
+        );
+        // `finished IS NOT NULL` while `incomplete = 1` (before durable PACT ack) MUST stay Open.
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-unacked")
+                .await
+                .unwrap(),
+            TurnCompletionState::Open
+        );
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-b")
+                .await
+                .unwrap(),
+            TurnCompletionState::Open
+        );
+        // Exact helper_id isolation.
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-h")
+                .await
+                .unwrap(),
+            TurnCompletionState::Missing
+        );
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "helper_x", "seen-turn-h")
+                .await
+                .unwrap(),
+            TurnCompletionState::Completed
+        );
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-missing")
+                .await
+                .unwrap(),
+            TurnCompletionState::Missing
+        );
+    }
 }

@@ -9,7 +9,7 @@
 //! admitted before volatile append. This private single-owner lane has no replay or ACK.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nexus_common::{now, NexusError};
@@ -331,6 +331,11 @@ pub struct GatewayStreamPublisher {
     daemon_pact_feeder:
         Arc<std::sync::Mutex<Option<crate::daemon::pact_recorder::PactRecorderFeeder>>>,
     proxy_seen_ownership: Arc<std::sync::Mutex<Option<ProxySeenOwnership>>>,
+    /// Bounded recent warnings for turns that closed at the agent hook while remaining open in PACT.
+    open_proxy_turns:
+        Arc<std::sync::Mutex<Vec<crate::daemon::pact_recorder::OpenProxyTurnWarning>>>,
+    /// Single FIFO writer coordinating backup spool appends, prunes, and write-error tracking.
+    backup_spool_writer: Arc<std::sync::Mutex<Option<BackupSpoolWriter>>>,
     core_events: Arc<std::sync::Mutex<Option<Arc<crate::daemon::core_events::CoreEventHub>>>>,
     /// Wakes the durable state republisher after the Gateway accepts a loss boundary (T-1004).
     state_resync: Arc<tokio::sync::Notify>,
@@ -408,6 +413,8 @@ impl GatewayStreamPublisher {
             agent_hook: GatewayAgentHook::default(),
             daemon_pact_feeder: Arc::new(std::sync::Mutex::new(None)),
             proxy_seen_ownership: Arc::new(std::sync::Mutex::new(None)),
+            open_proxy_turns: Arc::new(std::sync::Mutex::new(Vec::new())),
+            backup_spool_writer: Arc::new(std::sync::Mutex::new(None)),
             core_events: Arc::new(std::sync::Mutex::new(None)),
             state_resync: Arc::new(tokio::sync::Notify::new()),
         }
@@ -620,6 +627,166 @@ impl GatewayStreamPublisher {
         self.agent_hook
             .observe(store, session_id, kind, data, true)
             .await;
+    }
+
+    /// Snapshot recent warnings for turns closed at the agent hook while open in PACT.
+    pub fn open_proxy_turn_warnings(
+        &self,
+    ) -> Vec<crate::daemon::pact_recorder::OpenProxyTurnWarning> {
+        self.open_proxy_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Compute the private backup spool path for `session_id` without performing disk I/O.
+    pub(crate) fn proxy_backup_spool_path(&self, session_id: &SessionId) -> Option<PathBuf> {
+        let nexus_home = self
+            .daemon_pact_feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|f| f.config().nexus_home.clone())?;
+        Some(
+            nexus_home
+                .join("runtime")
+                .join("proxy-backup-spool")
+                .join(format!(
+                    "{}.jsonl",
+                    sanitize_backup_spool_session_id(&session_id.0)
+                )),
+        )
+    }
+
+    fn ensure_backup_spool_writer(&self) -> BackupSpoolWriter {
+        let mut guard = self
+            .backup_spool_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(writer) = guard.as_ref() {
+            return writer.clone();
+        }
+        let writer = BackupSpoolWriter::spawn();
+        *guard = Some(writer.clone());
+        writer
+    }
+
+    /// Append a backup-reported piece (suppressed while proxy `"seen"` owns the session) to a
+    /// private `0600` JSONL spool file through the single FIFO writer (never reordered).
+    pub(crate) fn spool_proxy_backup_piece(
+        &self,
+        session_id: &SessionId,
+        kind: AgentUpdateKind,
+        data: &Value,
+        created_at_ms: i64,
+    ) -> Option<PathBuf> {
+        let path = self.proxy_backup_spool_path(session_id)?;
+        let helper_id = data
+            .get("helperId")
+            .or_else(|| data.get("helper_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let turn_id = data
+            .get("turnId")
+            .or_else(|| data.get("turn_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let key = (session_id.0.clone(), helper_id.clone(), turn_id.clone());
+        let line = match serde_json::to_string(&serde_json::json!({
+            "sessionId": session_id.0,
+            "helperId": helper_id,
+            "turnId": if turn_id.is_empty() { Value::Null } else { Value::String(turn_id) },
+            "clientMessageId": data.get("clientMessageId").or_else(|| data.get("client_message_id")),
+            "kind": format!("{kind:?}"),
+            "createdAtMs": created_at_ms,
+            "data": data,
+        })) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(
+                    target: "nexus::pact_recorder",
+                    event = "pact.backup_spool_write_failed",
+                    session_id = %session_id.0,
+                    %err,
+                    "failed serializing backup spool piece"
+                );
+                self.ensure_backup_spool_writer()
+                    .record_error(key, format!("serialize spool piece: {err}"));
+                return None;
+            }
+        };
+        self.ensure_backup_spool_writer()
+            .append(key, path.clone(), line);
+        Some(path)
+    }
+
+    /// Flush pending FIFO spool operations and return the last write error recorded for
+    /// `(session_id, helper_id, turn_id)` (if any), so warnings never claim `'kept'` after a
+    /// failed write or a closed writer.
+    pub(crate) async fn flush_backup_spool_status(
+        &self,
+        session_id: &SessionId,
+        helper_id: &str,
+        turn_id: &str,
+    ) -> Option<String> {
+        let writer = self
+            .backup_spool_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let key = (
+            session_id.0.clone(),
+            helper_id.to_string(),
+            turn_id.to_string(),
+        );
+        tokio::task::spawn_blocking(move || writer.flush_turn_error(key))
+            .await
+            .unwrap_or_else(|e| Some(format!("backup spool flush panicked: {e}")))
+    }
+
+    /// Prune backup spool entries ONLY for the exact `(session_id, helper_id, completed_turn_id)`
+    /// positively confirmed `Completed` in PACT (`finished IS NOT NULL AND incomplete = 0`),
+    /// strictly ordered behind prior appends.
+    pub(crate) fn prune_proxy_backup_spool(
+        &self,
+        session_id: &SessionId,
+        helper_id: &str,
+        completed_turn_id: &str,
+    ) {
+        let Some(path) = self.proxy_backup_spool_path(session_id) else {
+            return;
+        };
+        let key = (
+            session_id.0.clone(),
+            helper_id.to_string(),
+            completed_turn_id.to_string(),
+        );
+        self.ensure_backup_spool_writer().prune(key, path);
+    }
+
+    /// Record a warning when a turn closed at the agent hook while staying open in PACT.
+    pub(crate) fn record_open_proxy_turn_warning(
+        &self,
+        warning: crate::daemon::pact_recorder::OpenProxyTurnWarning,
+    ) {
+        let mut list = self
+            .open_proxy_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|w| w.session_id == warning.session_id && w.turn_id == warning.turn_id)
+        {
+            *existing = warning;
+            return;
+        }
+        if list.len() >= 64 {
+            list.remove(0);
+        }
+        list.push(warning);
     }
 
     pub(crate) fn has_agent_hook_owner(&self) -> bool {
@@ -1950,5 +2117,434 @@ impl SubscriptionSet {
                 },
             })
             .collect()
+    }
+}
+
+const MAX_BACKUP_SPOOL_BYTES: u64 = 16 * 1024 * 1024;
+
+type BackupSpoolKey = (String, String, String);
+
+enum BackupSpoolCmd {
+    Append {
+        key: BackupSpoolKey,
+        path: PathBuf,
+        line: String,
+    },
+    Prune {
+        key: BackupSpoolKey,
+        path: PathBuf,
+    },
+    Flush {
+        key: BackupSpoolKey,
+        reply: std::sync::mpsc::Sender<Option<String>>,
+    },
+}
+
+#[derive(Clone)]
+struct BackupSpoolWriter {
+    tx: std::sync::mpsc::Sender<BackupSpoolCmd>,
+    errors: Arc<std::sync::Mutex<HashMap<BackupSpoolKey, String>>>,
+}
+
+impl BackupSpoolWriter {
+    fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<BackupSpoolCmd>();
+        let errors: Arc<std::sync::Mutex<HashMap<BackupSpoolKey, String>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let worker_errors = Arc::clone(&errors);
+        let _ = std::thread::Builder::new()
+            .name("nexus-backup-spool".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        BackupSpoolCmd::Append { key, path, line } => {
+                            if let Err(err) = append_backup_spool_line(&path, &line) {
+                                tracing::warn!(
+                                    target: "nexus::pact_recorder",
+                                    event = "pact.backup_spool_write_failed",
+                                    session_id = %key.0,
+                                    helper_id = %key.1,
+                                    turn_id = %key.2,
+                                    path = %path.display(),
+                                    %err,
+                                    "failed writing backup piece to proxy backup spool"
+                                );
+                                worker_errors
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(key, err);
+                            }
+                        }
+                        BackupSpoolCmd::Prune { key, path } => {
+                            if let Err(err) =
+                                prune_backup_spool_file(&path, &key.0, Some(&key.1), Some(&key.2))
+                            {
+                                tracing::warn!(
+                                    target: "nexus::pact_recorder",
+                                    event = "pact.backup_spool_prune_failed",
+                                    session_id = %key.0,
+                                    helper_id = %key.1,
+                                    turn_id = %key.2,
+                                    path = %path.display(),
+                                    %err,
+                                    "failed pruning completed turn from proxy backup spool"
+                                );
+                            } else {
+                                // Clear only the pruned turn's error — never another turn's failure.
+                                worker_errors
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&key);
+                            }
+                        }
+                        BackupSpoolCmd::Flush { key, reply } => {
+                            let err = worker_errors
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&key)
+                                .cloned();
+                            let _ = reply.send(err);
+                        }
+                    }
+                }
+            });
+        Self { tx, errors }
+    }
+
+    fn append(&self, key: BackupSpoolKey, path: PathBuf, line: String) {
+        if let Err(err) = self.tx.send(BackupSpoolCmd::Append {
+            key: key.clone(),
+            path,
+            line,
+        }) {
+            self.record_error(key, format!("backup spool writer closed: {err}"));
+        }
+    }
+
+    fn prune(&self, key: BackupSpoolKey, path: PathBuf) {
+        if let Err(err) = self.tx.send(BackupSpoolCmd::Prune {
+            key: key.clone(),
+            path,
+        }) {
+            self.record_error(key, format!("backup spool writer closed: {err}"));
+        }
+    }
+
+    fn record_error(&self, key: BackupSpoolKey, err: String) {
+        self.errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, err);
+    }
+
+    fn flush_turn_error(&self, key: BackupSpoolKey) -> Option<String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if self
+            .tx
+            .send(BackupSpoolCmd::Flush {
+                key: key.clone(),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Some(
+                self.errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| "backup spool writer closed".to_string()),
+            );
+        }
+        match reply_rx.recv() {
+            Ok(err) => err,
+            Err(_) => Some("backup spool writer closed".to_string()),
+        }
+    }
+}
+
+fn sanitize_backup_spool_session_id(session_id: &str) -> String {
+    session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+const BACKUP_HEADER: &[u8] = b"{\"version\":1}\n";
+
+/// Never deserialize, append to, or compact a file from an unknown writer.
+fn checked_backup_file(path: &Path) -> std::result::Result<Option<std::fs::File>, String> {
+    use std::io::Read;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("open backup: {err}")),
+    };
+    let mut header = [0u8; BACKUP_HEADER.len()];
+    if file.read_exact(&mut header).is_err() || header.as_slice() != BACKUP_HEADER {
+        tracing::error!(path = %path.display(), "Unknown or missing proxy backup version. File left untouched");
+        return Err("unknown or missing proxy backup version".into());
+    }
+    Ok(Some(file))
+}
+
+pub(crate) fn read_backup_spool(path: &Path) -> std::result::Result<Option<String>, String> {
+    use std::io::Read;
+    let Some(file) = checked_backup_file(path)? else { return Ok(None) };
+    let mut body = String::new();
+    file.take(MAX_BACKUP_SPOOL_BYTES + 1).read_to_string(&mut body)
+        .map_err(|e| format!("read backup: {e}"))?;
+    if body.len() as u64 + BACKUP_HEADER.len() as u64 > MAX_BACKUP_SPOOL_BYTES {
+        return Err("backup exceeds byte limit".into());
+    }
+    Ok(Some(body))
+}
+
+fn append_backup_spool_line(path: &Path, line: &str) -> std::result::Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| "backup spool path missing parent directory".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create spool dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod spool dir: {e}"))?;
+    }
+    let existing = checked_backup_file(path)?;
+    let existing_len = match &existing {
+        Some(file) => file.metadata().map_err(|e| format!("stat backup: {e}"))?.len(),
+        None => BACKUP_HEADER.len() as u64,
+    };
+    if existing_len.saturating_add(line.len() as u64 + 1) > MAX_BACKUP_SPOOL_BYTES {
+        return Err(format!(
+            "backup spool reached {MAX_BACKUP_SPOOL_BYTES} byte limit"
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(existing.is_none()).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| format!("open spool file: {e}"))?;
+    use std::io::Write;
+    if existing.is_none() {
+        file.write_all(BACKUP_HEADER).map_err(|e| format!("write backup header: {e}"))?;
+    }
+    writeln!(file, "{line}").map_err(|e| format!("write spool line: {e}"))
+}
+
+fn prune_backup_spool_file(
+    path: &Path,
+    completed_session_id: &str,
+    completed_helper_id: Option<&str>,
+    completed_turn_id: Option<&str>,
+) -> std::result::Result<(), String> {
+    // Never delete the entire session file when no exact completed turn id is provided.
+    let Some(completed_turn) = completed_turn_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let Some(completed_helper) = completed_helper_id else {
+        return Ok(());
+    };
+    let Some(contents) = read_backup_spool(path)? else { return Ok(()) };
+    let kept: Vec<&str> = contents
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                // Preserve unparseable/uncertain rows rather than silently dropping them.
+                return true;
+            };
+            let Some(row_helper) = val.get("helperId").and_then(serde_json::Value::as_str) else {
+                // Preserve rows lacking explicit helperId ownership.
+                return true;
+            };
+            let Some(row_turn) = val.get("turnId").and_then(serde_json::Value::as_str) else {
+                return true;
+            };
+            !(val["sessionId"] == completed_session_id
+                && row_helper == completed_helper
+                && row_turn == completed_turn)
+        })
+        .collect();
+    if kept.is_empty() {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(format!("remove empty spool file: {err}")),
+        }
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    let body = format!("{}\n", kept.join("\n"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|e| format!("open spool tmp: {e}"))?;
+    use std::io::Write;
+    f.write_all(BACKUP_HEADER).and_then(|_| f.write_all(body.as_bytes()))
+        .map_err(|e| format!("write spool tmp: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename spool tmp: {e}"))
+}
+
+#[cfg(test)]
+mod backup_spool_tests {
+    use super::{append_backup_spool_line, prune_backup_spool_file};
+    use serde_json::json;
+
+    #[test]
+    fn unknown_backup_header_prevents_read_append_and_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup.jsonl");
+        for header in ["", "{\"version\":99}\n"] {
+            let contents = format!("{header}{}\n", json!({"sessionId":"s","helperId":"","turnId":"t"}));
+            std::fs::write(&path, &contents).unwrap();
+            assert!(super::read_backup_spool(&path).is_err());
+            assert!(append_backup_spool_line(&path, "{}").is_err());
+            assert!(prune_backup_spool_file(&path,"s",Some(""),Some("t")).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn backup_spool_prunes_completed_turn_and_removes_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s_test.jsonl");
+        let lines = [
+            json!({"sessionId": "s_test", "helperId": "", "turnId": "t_done", "kind": "Text", "createdAtMs": 1, "data": {"text": "ok"}}),
+            json!({"sessionId": "s_test", "helperId": "", "turnId": "t_done", "kind": "TurnEnd", "createdAtMs": 2, "data": {"turnId": "t_done"}}),
+            json!({"sessionId": "s_test", "helperId": "", "turnId": "t_open", "kind": "Text", "createdAtMs": 3, "data": {"text": "still open"}}),
+            json!({"sessionId": "s_test", "helperId": "helper_1", "turnId": "t_done", "kind": "Text", "createdAtMs": 4, "data": {"text": "helper same id"}}),
+        ];
+        for v in &lines {
+            append_backup_spool_line(&path, &serde_json::to_string(v).unwrap()).unwrap();
+        }
+
+        prune_backup_spool_file(&path, "another_session", Some(""), Some("t_done")).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"ok\""));
+
+        // Missing turnId MUST never delete the session spool file.
+        prune_backup_spool_file(&path, "s_test", Some(""), None).unwrap();
+        assert!(path.exists());
+
+        // Pruning main `t_done` keeps main `t_open` AND helper_1's same-ID `t_done` intact.
+        prune_backup_spool_file(&path, "s_test", Some(""), Some("t_done")).unwrap();
+        let remaining = std::fs::read_to_string(&path).unwrap();
+        assert!(remaining.contains("still open"));
+        assert!(remaining.contains("helper same id"));
+        assert!(!remaining.contains("\"ok\""));
+
+        // Pruning remaining exact tuples removes the spool file completely.
+        prune_backup_spool_file(&path, "s_test", Some(""), Some("t_open")).unwrap();
+        prune_backup_spool_file(&path, "s_test", Some("helper_1"), Some("t_done")).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn backup_spool_reports_write_failure_explicitly() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not_a_dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let impossible_path = blocker.join("s_test.jsonl");
+        let err = append_backup_spool_line(&impossible_path, r#"{"turnId":"t_1"}"#)
+            .expect_err("write failure must surface Err");
+        assert!(err.contains("create spool dir"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn oversized_first_line_rejected_on_absent_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.jsonl");
+        let oversized = "x".repeat(super::MAX_BACKUP_SPOOL_BYTES as usize + 1);
+        let err = append_backup_spool_line(&path, &oversized)
+            .expect_err("oversized first line must be rejected even when file is absent");
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn fifo_writer_preserves_order_across_concurrent_append_and_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s_fifo.jsonl");
+        let writer = super::BackupSpoolWriter::spawn();
+        let key_a = ("s_fifo".to_string(), "".to_string(), "t_a".to_string());
+        let key_b = ("s_fifo".to_string(), "".to_string(), "t_b".to_string());
+        for seq in 0..20 {
+            writer.append(
+                key_a.clone(),
+                path.clone(),
+                serde_json::to_string(&json!({"sessionId": "s_fifo", "helperId": "", "turnId": "t_a", "seq": seq})).unwrap(),
+            );
+        }
+        writer.prune(key_a.clone(), path.clone());
+        for seq in 0..20 {
+            writer.append(
+                key_b.clone(),
+                path.clone(),
+                serde_json::to_string(&json!({"sessionId": "s_fifo", "helperId": "", "turnId": "t_b", "seq": seq})).unwrap(),
+            );
+        }
+        assert!(writer.flush_turn_error(key_b).is_none());
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.as_bytes().starts_with(super::BACKUP_HEADER));
+        let seqs: Vec<i64> = contents
+            .lines().skip(1)
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                assert_eq!(v["turnId"], "t_b");
+                v["seq"].as_i64().unwrap()
+            })
+            .collect();
+        assert_eq!(seqs, (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn prune_turn_a_does_not_clear_turn_b_write_error_and_closed_writer_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s_err.jsonl");
+        let writer = super::BackupSpoolWriter::spawn();
+        let key_a = ("s_err".to_string(), "".to_string(), "t_a".to_string());
+        let key_b = ("s_err".to_string(), "".to_string(), "t_b".to_string());
+        writer.append(
+            key_a.clone(),
+            path.clone(),
+            serde_json::to_string(&json!({"sessionId": "s_err", "helperId": "", "turnId": "t_a", "seq": 1})).unwrap(),
+        );
+        // Oversized append for turn B fails at cap.
+        let oversized = "x".repeat(super::MAX_BACKUP_SPOOL_BYTES as usize + 1);
+        writer.append(key_b.clone(), path.clone(), oversized);
+        // Pruning turn A succeeds and MUST NOT clear turn B's recorded write error.
+        writer.prune(key_a, path);
+        let err = writer
+            .flush_turn_error(key_b.clone())
+            .expect("turn B write error must survive turn A prune");
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+
+        // Closed writer reports explicit failure rather than returning None.
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        drop(closed_rx);
+        let closed = super::BackupSpoolWriter {
+            tx: closed_tx,
+            errors: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        };
+        let closed_err = closed
+            .flush_turn_error(key_b)
+            .expect("closed writer must report failure");
+        assert!(closed_err.contains("closed"), "unexpected error: {closed_err}");
     }
 }

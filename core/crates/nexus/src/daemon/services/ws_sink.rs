@@ -947,6 +947,9 @@ pub struct WsSink {
     /// retired on `TurnEnd` so mid-turn feed reconnects/disconnects never split a turn across
     /// two owners.
     proxy_turn_decisions: Arc<Mutex<HashMap<String, bool>>>,
+    /// Per-turn remembered `clientMessageId` captured from earlier pieces of a delegated turn
+    /// so `TurnEnd` without `clientMessageId` still resolves the exact proxy turn.
+    proxy_turn_client_ids: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl WsSink {
@@ -972,6 +975,7 @@ impl WsSink {
             turn_registry: Arc::new(Mutex::new(TurnLaneRegistry::default())),
             lane_locks: Arc::new(Mutex::new(HashMap::new())),
             proxy_turn_decisions: Arc::new(Mutex::new(HashMap::new())),
+            proxy_turn_client_ids: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1049,6 +1053,10 @@ impl WsSink {
         data: &serde_json::Value,
         created: i64,
     ) -> Destination {
+        let helper_id = data["helperId"]
+            .as_str()
+            .or_else(|| data["helper_id"].as_str())
+            .unwrap_or("");
         if let Some(gateway) = &self.gateway_stream {
             let turn_key = data
                 .get("turnId")
@@ -1056,7 +1064,7 @@ impl WsSink {
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|tid| format!("{}\0{}", sid.0, tid));
+                .map(|tid| format!("{}\0{}\0{}", sid.0, helper_id, tid));
             let existing_decision = turn_key.as_ref().and_then(|k| {
                 self.proxy_turn_decisions
                     .lock()
@@ -1069,12 +1077,6 @@ impl WsSink {
                 None => {
                     let mut decided = gateway.is_session_proxy_seen_owned(store, sid).await;
                     if !decided && store.has_split_authority() {
-                        let helper_id = data
-                            .get("helperId")
-                            .or_else(|| data.get("helper_id"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or("");
                         let client_id = data
                             .get("clientMessageId")
                             .or_else(|| data.get("client_message_id"))
@@ -1143,9 +1145,25 @@ impl WsSink {
                 }
             }
             if delegated_to_proxy {
+                let captured_client_id =
+                    self.remember_or_capture_client_message_id(sid, kind, data);
+                let backup_spool_path =
+                    gateway.spool_proxy_backup_piece(sid, kind, data, created);
                 gateway
                     .observe_agent_output_tools_only(store, sid, kind, data)
                     .await;
+                if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
+                    if let Some(owned_store) = self.store.clone() {
+                        self.schedule_open_proxy_turn_check(
+                            gateway.clone(),
+                            owned_store,
+                            sid.clone(),
+                            data,
+                            captured_client_id,
+                            backup_spool_path,
+                        );
+                    }
+                }
                 return Destination::Pact;
             }
         }
@@ -1220,7 +1238,7 @@ impl WsSink {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let k = format!("{}\0{}", sid.0, turn_id);
+                let k = format!("{}\0{}\0{}", sid.0, helper_id, turn_id);
                 let mut map = self
                     .proxy_turn_decisions
                     .lock()
@@ -1235,9 +1253,25 @@ impl WsSink {
                 }
             }
             if let Some(gateway) = &self.gateway_stream {
+                let captured_client_id =
+                    self.remember_or_capture_client_message_id(sid, kind, data);
+                let backup_spool_path =
+                    gateway.spool_proxy_backup_piece(sid, kind, data, created);
                 gateway
                     .observe_agent_output_tools_only(store, sid, kind, data)
                     .await;
+                if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
+                    if let Some(owned_store) = self.store.clone() {
+                        self.schedule_open_proxy_turn_check(
+                            gateway.clone(),
+                            owned_store,
+                            sid.clone(),
+                            data,
+                            captured_client_id,
+                            backup_spool_path,
+                        );
+                    }
+                }
             }
             return Destination::Pact;
         }
@@ -1247,6 +1281,200 @@ impl WsSink {
                 .await;
         }
         destination
+    }
+
+    fn remember_or_capture_client_message_id(
+        &self,
+        sid: &nexus_contracts::SessionId,
+        kind: nexus_contracts::AgentUpdateKind,
+        data: &serde_json::Value,
+    ) -> Option<String> {
+        let helper_id = data
+            .get("helperId")
+            .or_else(|| data.get("helper_id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let native_turn_id = data
+            .get("turnId")
+            .or_else(|| data.get("turn_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let incoming = data
+            .get("clientMessageId")
+            .or_else(|| data.get("client_message_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let Some(tid) = native_turn_id else {
+            return incoming;
+        };
+        let key = format!("{}\0{}\0{}", sid.0, helper_id, tid);
+        let mut map = self
+            .proxy_turn_client_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
+            let remembered = map.remove(&key);
+            return incoming.or(remembered);
+        }
+        if let Some(ref cid) = incoming {
+            if map.len() >= 1_024 && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.insert(key, cid.clone());
+        }
+        incoming
+    }
+
+    fn schedule_open_proxy_turn_check(
+        &self,
+        gateway: crate::daemon::gateway_stream_socket::GatewayStreamPublisher,
+        store: Arc<Store>,
+        sid: nexus_contracts::SessionId,
+        data: &serde_json::Value,
+        client_message_id: Option<String>,
+        backup_spool_path: Option<std::path::PathBuf>,
+    ) {
+        if !store.has_split_authority() {
+            return;
+        }
+        let agent_id = self
+            .session_agent_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&sid.0)
+            .cloned()
+            .or_else(|| {
+                data.get("agentId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+        let helper_id = data
+            .get("helperId")
+            .or_else(|| data.get("helper_id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let native_turn_id = data
+            .get("turnId")
+            .or_else(|| data.get("turn_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let core_events = self
+            .core_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            if let Some(native) = native_turn_id.as_deref() {
+                if crate::daemon::pact_spool::recovery::recover(
+                    &gateway, &store, &sid, &helper_id, native,
+                ).await.is_some() {
+                    return;
+                }
+            }
+            let exact_proxy_turn_id = match client_message_id.as_deref() {
+                Some(cid) => crate::daemon::chat_history::owner_turn_for_client_message(
+                    &store,
+                    &sid.0,
+                    &helper_id,
+                    cid,
+                )
+                .await
+                .ok()
+                .flatten(),
+                None => None,
+            }
+            .or_else(|| native_turn_id.clone());
+            let Some(proxy_turn_id) = exact_proxy_turn_id else {
+                // Without an exact turn identity, keep spool entries untouched rather than
+                // mislabeling or pruning another turn.
+                return;
+            };
+            let state = match crate::daemon::chat_history::seen_turn_completion_state(
+                &store,
+                &sid.0,
+                &helper_id,
+                &proxy_turn_id,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            match state {
+                crate::daemon::chat_history::TurnCompletionState::Completed => {
+                    // Recovery retains ambiguous or incomplete backups for inspection.
+                }
+                crate::daemon::chat_history::TurnCompletionState::Open
+                | crate::daemon::chat_history::TurnCompletionState::Missing => {
+                    let write_err = gateway
+                        .flush_backup_spool_status(
+                            &sid,
+                            &helper_id,
+                            native_turn_id.as_deref().unwrap_or(""),
+                        )
+                        .await;
+                    let reason = if state == crate::daemon::chat_history::TurnCompletionState::Open
+                    {
+                        "proxy_turn_left_open"
+                    } else {
+                        "proxy_turn_missing_in_pact"
+                    };
+                    let spool_str = backup_spool_path.as_ref().map(|p| p.display().to_string());
+                    let backup_clause = match (&write_err, &spool_str) {
+                        (Some(err), _) => format!("BACKUP WRITE FAILED ({err})"),
+                        (None, Some(path)) => format!("backup output kept in {path}"),
+                        (None, None) => "backup spool unavailable".to_string(),
+                    };
+                    let detected_at_ms = nexus_common::now();
+                    let msg = format!(
+                        "turn {proxy_turn_id} did not finish in PACT ({reason}, agent={}, session={}); {backup_clause}",
+                        agent_id.as_deref().unwrap_or("unknown"),
+                        sid.0,
+                    );
+                    tracing::warn!(
+                        target: "nexus::pact_recorder",
+                        event = "pact.proxy_turn_left_open",
+                        reason,
+                        agent_id = agent_id.as_deref().unwrap_or("unknown"),
+                        session_id = %sid.0,
+                        turn_id = %proxy_turn_id,
+                        native_turn_id = native_turn_id.as_deref().unwrap_or(""),
+                        backup_spool_path = spool_str.as_deref().unwrap_or(""),
+                        backup_write_error = write_err.as_deref().unwrap_or(""),
+                        "{msg}"
+                    );
+                    gateway.record_open_proxy_turn_warning(
+                        crate::daemon::pact_recorder::OpenProxyTurnWarning {
+                            agent_id,
+                            session_id: sid.0.clone(),
+                            turn_id: proxy_turn_id,
+                            native_turn_id,
+                            backup_spool_path: if write_err.is_some() {
+                                None
+                            } else {
+                                spool_str
+                            },
+                            detected_at_ms,
+                        },
+                    );
+                    if let Some(ref hub) = core_events {
+                        hub.publish_recording_fallback_notice(
+                            &sid.0,
+                            reason,
+                            &msg,
+                            detected_at_ms,
+                        );
+                    }
+                }
+            }
+        });
     }
 
     fn plain_receipt(

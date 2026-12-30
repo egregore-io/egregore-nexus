@@ -5,9 +5,8 @@
 //! - Stores finished pieces only (never token deltas), keyed by `(agent_id, spool_seq)` for
 //!   strict per-agent ordering across session rotations.
 //! - Supports two piece sources from the start: `"seen"` (proxy raw stream, with `exchange_id`
-//!   and `step_number`) and `"reported"` (agent hooks / native stream). Enforces one owning
-//!   source per turn (never switching source mid-turn) and strict per-piece deduplication so a
-//!   piece is never written twice.
+//!   and `step_number`) and `"reported"` (agent hooks / native stream). A turn has one writer. Only the atomic
+//!   recovery transaction may append a reported suffix and close the turn to proxy writes.
 //! - Persists each immutable batch (`binding`, exact ordered `invocation_id`s, stamped payload,
 //!   and `checkpoint`) BEFORE sending to `hook-runner`. On lost ACK or crash, retries that exact
 //!   identical batch (matching `multi_batch_identity` deduplication) rather than splitting to
@@ -19,6 +18,8 @@
 //! - Separates the logical spool byte cap (256 MiB) from real disk-full (`ENOSPC` / `SQLITE_FULL`)
 //!   failures so active PACT turns stay durably incomplete while only new turns fall back to plain
 //!   SQLite history with one visible notice.
+
+pub(crate) mod recovery;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -215,6 +216,7 @@ pub struct PactWaystationSpool {
     fallback_notice_emitted: Arc<AtomicBool>,
     inject_enospc: Arc<AtomicBool>,
     checkpoint_seq: Arc<AtomicU64>,
+    settled: tokio::sync::broadcast::Sender<(String, String, String)>,
 }
 
 impl PactWaystationSpool {
@@ -239,6 +241,28 @@ impl PactWaystationSpool {
         let conn = db
             .connect()
             .map_err(|e| classify_libsql_err("connect pact-spool.db", e))?;
+
+        // SQLite stores user_version in its file header. Only an installation
+        // that never had recovery data can initialize this format from zero.
+        let version = conn.query("PRAGMA user_version", ()).await
+            .map_err(|e| classify_libsql_err("read spool version", e))?
+            .next().await.map_err(|e| classify_libsql_err("read spool version", e))?
+            .and_then(|r| r.get::<i64>(0).ok());
+        let fresh = if version == Some(0) {
+            conn.query("SELECT 1 FROM sqlite_master WHERE name='pact_spool_proxy_prefix'", ())
+                .await.map_err(|e| classify_libsql_err("inspect spool schema", e))?
+                .next().await.map_err(|e| classify_libsql_err("inspect spool schema", e))?
+                .is_none()
+        } else {
+            false
+        };
+        if version != Some(1) && !fresh {
+            tracing::error!(path = %path.display(), ?version,
+                "Unknown or missing proxy prefix version. Spool left untouched");
+            return Err(SpoolEnqueueError::StoreError(
+                "unknown or missing proxy prefix version".into()
+            ));
+        }
 
         #[cfg(unix)]
         {
@@ -265,6 +289,10 @@ impl PactWaystationSpool {
             {}
         }
 
+        if fresh {
+            conn.execute_batch("PRAGMA user_version = 1;").await
+                .map_err(|e| classify_libsql_err("initialize spool version", e))?;
+        }
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS pact_spool_pieces (
@@ -313,6 +341,17 @@ impl PactWaystationSpool {
                 piece_seq INTEGER NOT NULL,
                 PRIMARY KEY(session_id, helper_id, turn_id, piece_seq)
             ) WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS pact_spool_proxy_prefix (
+                session_id TEXT NOT NULL, helper_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+                piece_seq INTEGER NOT NULL, identity TEXT NOT NULL,
+                PRIMARY KEY(session_id, helper_id, turn_id, piece_seq)
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS forget_proxy_prefix AFTER DELETE ON pact_spool_seen_pieces
+            BEGIN
+                DELETE FROM pact_spool_proxy_prefix WHERE session_id=OLD.session_id
+                    AND helper_id=OLD.helper_id AND turn_id=OLD.turn_id AND piece_seq=OLD.piece_seq;
+            END;
 
             CREATE TABLE IF NOT EXISTS pact_spool_pending_batches (
                 agent_id TEXT PRIMARY KEY,
@@ -380,6 +419,7 @@ impl PactWaystationSpool {
             fallback_notice_emitted: Arc::new(AtomicBool::new(false)),
             inject_enospc: Arc::new(AtomicBool::new(false)),
             checkpoint_seq: Arc::new(AtomicU64::new(max_seq)),
+            settled: tokio::sync::broadcast::channel(256).0,
         })
     }
 
@@ -482,6 +522,47 @@ impl PactWaystationSpool {
             self.fallback_notice_emitted.store(false, Ordering::Release);
         }
         true
+    }
+
+    async fn insert_piece(
+        tx: &libsql::Transaction,
+        piece: SpoolPieceInput,
+        kind_str: String,
+        data_json: String,
+        approx_bytes: usize,
+    ) -> Result<u64, libsql::Error> {
+        let helper = piece.helper_id.as_deref().unwrap_or("");
+        let explicit_incomplete = has_explicit_incomplete_flag(&piece.data);
+        tx
+            .execute(
+                "INSERT INTO pact_spool_pieces (
+                    source, exchange_id, step_number,
+                    agent_id, runtime_id, session_id, helper_id, turn_id, client_message_id,
+                    piece_seq, piece_count, late_after_end, explicit_incomplete, invocation_id,
+                    kind, data_json, approx_bytes, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                params![
+                    piece.source.as_str(),
+                    piece.exchange_id,
+                    piece.step_number.map(|v| v as i64),
+                    piece.binding.agent_id,
+                    piece.binding.runtime_id,
+                    piece.binding.session_id,
+                    helper,
+                    piece.turn_id,
+                    piece.client_message_id,
+                    piece.piece_seq.map(|v| v as i64),
+                    piece.piece_count.map(|v| v as i64),
+                    if piece.late_after_end { 1i64 } else { 0i64 },
+                    if explicit_incomplete { 1i64 } else { 0i64 },
+                    piece.invocation_id,
+                    kind_str,
+                    data_json,
+                    approx_bytes as i64,
+                    piece.created_at,
+                ],
+            )
+            .await
     }
 
     /// Persist one finished piece into `pact_spool_pieces`.
@@ -617,6 +698,15 @@ impl PactWaystationSpool {
                 }
             }
 
+            if piece.source == RecorderPieceSource::Seen && !piece.late_after_end {
+                if let Some(seq) = piece.piece_seq {
+                    tx.execute("INSERT INTO pact_spool_proxy_prefix VALUES (?1,?2,?3,?4,?5)",
+                        params![piece.binding.session_id.as_str(), helper, turn_id, seq as i64,
+                            recovery::identity(piece.kind, &piece.data)])
+                        .await.map_err(|e| self.map_write_err("save proxy prefix", e))?;
+                }
+            }
+
             if explicit_incomplete {
                 tx.execute(
                     "INSERT INTO pact_spool_turn_flags(session_id, helper_id, turn_id, dropped, drop_reason, updated_at)
@@ -632,36 +722,7 @@ impl PactWaystationSpool {
             }
         }
 
-        let res = tx
-            .execute(
-                "INSERT INTO pact_spool_pieces (
-                    source, exchange_id, step_number,
-                    agent_id, runtime_id, session_id, helper_id, turn_id, client_message_id,
-                    piece_seq, piece_count, late_after_end, explicit_incomplete, invocation_id,
-                    kind, data_json, approx_bytes, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-                params![
-                    piece.source.as_str(),
-                    piece.exchange_id,
-                    piece.step_number.map(|v| v as i64),
-                    piece.binding.agent_id,
-                    piece.binding.runtime_id,
-                    piece.binding.session_id,
-                    helper,
-                    piece.turn_id,
-                    piece.client_message_id,
-                    piece.piece_seq.map(|v| v as i64),
-                    piece.piece_count.map(|v| v as i64),
-                    if piece.late_after_end { 1i64 } else { 0i64 },
-                    if explicit_incomplete { 1i64 } else { 0i64 },
-                    piece.invocation_id,
-                    kind_str,
-                    data_json,
-                    approx_bytes as i64,
-                    piece.created_at,
-                ],
-            )
-            .await;
+        let res = Self::insert_piece(&tx, piece, kind_str, data_json, approx_bytes).await;
         match res {
             Ok(_) => {
                 let seq = conn.last_insert_rowid() as u64;
@@ -1349,6 +1410,7 @@ impl PactWaystationSpool {
         )
         .await
         .map_err(|e| classify_libsql_err("delete settled completed turn", e))?;
+        let _ = self.settled.send((session_id.into(), helper_id.into(), turn_id.into()));
         Ok(())
     }
 

@@ -2122,6 +2122,23 @@ async fn persist_completed_exchange(
     // NOT write a second copy or emit a second receipt under `seen-turn-{exchange}`.
     if cfg.store.has_split_authority() {
         if let (Some(ref sid), Some(ref turn_id)) = (&plan.session_id, &plan.turn_id) {
+            // The spool's sealed-source cache is bounded. Durable settlement still
+            // suppresses a late replay of this same turn after cache eviction.
+            if plan.pieces.iter().all(|p| {
+                p.data["turnId"].as_str() == Some(turn_id.as_str())
+                    && p.data["lateAfterEnd"] != true
+                    && p.data["scopedAfterEnd"] != true
+            }) && crate::daemon::chat_history::seen_turn_completion_state(
+                &cfg.store, &sid.0, &plan.helper_id, turn_id,
+            )
+            .await
+            .map_err(|_| ())? == crate::daemon::chat_history::TurnCompletionState::Completed
+            {
+                if let Some(commit) = plan.commit_state {
+                    commit();
+                }
+                return Ok(());
+            }
             if let Some(ref cid) = plan.turn_client_message_id {
                 match crate::daemon::chat_history::owner_turn_for_client_message(
                     &cfg.store,
