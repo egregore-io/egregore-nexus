@@ -468,7 +468,7 @@ impl AdapterLaneState {
     }
 
     /// True when `current_user_digests` introduces a new user prompt occurrence rather than
-    /// replaying the exact (or prefix) user history already committed on this lane.
+    /// replaying the exact (or prefix/unproven-rewind) user history already committed on this lane.
     pub fn has_new_user_prompt_occurrence(&self, current_user_digests: &[String]) -> bool {
         if current_user_digests.is_empty() {
             return false;
@@ -485,19 +485,37 @@ impl AdapterLaneState {
                 .saturating_sub(MAX_OBSERVED_USER_TAIL);
             return &current_user_digests[tail_start..] != self.last_observed_user_tail.as_slice();
         }
-        // Shorter history: reject exact prefix rewinds of previously observed history, while
-        // allowing genuinely compacted/new conversations whose prefix changed.
-        if current_user_digests.len() <= self.last_observed_user_tail.len()
-            && self.last_observed_user_tail.starts_with(current_user_digests)
-        {
+        // Shorter history (`current_user_digests.len() < last_observed_user_count`):
+        // - If we retain the full prior history (`last_observed_user_count <= tail.len()`), reject
+        //   exact prefix rewinds while allowing genuinely compacted/replaced prefixes.
+        // - If `last_observed_user_count > tail.len()` (e.g., 130 prompts seen with a 128-item
+        //   retained tail), compare any overlapping region `[tail_offset..current.len()]` against
+        //   the retained tail prefix, and reject unproven rewinds whose length does not exceed
+        //   `tail_offset` so replaying e.g. 129 of 130 prompts is never treated as new.
+        let tail_offset = self
+            .last_observed_user_count
+            .saturating_sub(self.last_observed_user_tail.len());
+        if current_user_digests.len() <= tail_offset {
+            return false;
+        }
+        let overlap = current_user_digests.len() - tail_offset;
+        if self.last_observed_user_tail[..overlap] == current_user_digests[tail_offset..] {
             return false;
         }
         true
     }
 
     /// Record the user-message digest history after a non-error primary turn commit.
+    ///
+    /// Never regresses `last_observed_user_count` downward on an unproven rewind so a shorter
+    /// replay cannot lower the baseline and make the next replay look new.
     pub fn record_observed_user_digests(&mut self, current_user_digests: &[String]) {
         if current_user_digests.is_empty() {
+            return;
+        }
+        if current_user_digests.len() < self.last_observed_user_count
+            && !self.has_new_user_prompt_occurrence(current_user_digests)
+        {
             return;
         }
         self.last_observed_user_count = current_user_digests.len();
@@ -1225,5 +1243,42 @@ mod tests {
         assert!(matches!(norm.events[0].event, NormalizedEvent::Unknown { .. }));
         assert_eq!(norm.events[0].blob_ref.as_deref(), Some("blob:sha256:999"));
         assert_eq!(norm.caller.model, "unknown");
+    }
+
+    #[test]
+    fn prompt_history_rejects_unproven_rewinds_beyond_retained_tail_without_regressing_baseline() {
+        let mut state = AdapterLaneState::default();
+        let full_130: Vec<String> = (0..130)
+            .map(|i| prompt_text_sha256(&format!("user prompt number {i}")))
+            .collect();
+        assert!(state.has_new_user_prompt_occurrence(&full_130));
+        state.record_observed_user_digests(&full_130);
+        assert_eq!(state.last_observed_user_count, 130);
+        assert_eq!(state.last_observed_user_tail.len(), MAX_OBSERVED_USER_TAIL);
+
+        // Replaying the first 129 of 130 prompts must NOT look new and must NOT regress baseline.
+        let first_129 = &full_130[..129];
+        assert!(
+            !state.has_new_user_prompt_occurrence(first_129),
+            "prefix rewind of 129 of 130 prompts must be rejected as historical replay"
+        );
+        state.record_observed_user_digests(first_129);
+        assert_eq!(
+            state.last_observed_user_count, 130,
+            "unproven rewind must never lower last_observed_user_count"
+        );
+
+        // Replaying only the first 2 prompts (<= tail_offset) is also an unproven rewind.
+        assert!(!state.has_new_user_prompt_occurrence(&full_130[..2]));
+        state.record_observed_user_digests(&full_130[..2]);
+        assert_eq!(state.last_observed_user_count, 130);
+
+        // Repeated replay of all 130 prompts is still rejected; a 131st prompt is accepted.
+        assert!(!state.has_new_user_prompt_occurrence(&full_130));
+        let mut with_131 = full_130.clone();
+        with_131.push(prompt_text_sha256("brand new prompt 130"));
+        assert!(state.has_new_user_prompt_occurrence(&with_131));
+        state.record_observed_user_digests(&with_131);
+        assert_eq!(state.last_observed_user_count, 131);
     }
 }

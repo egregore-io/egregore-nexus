@@ -159,7 +159,8 @@ impl CapturedProxyExchange {
 }
 
 /// One finished piece produced by a [`ProxyExchangeHandler`] ready for [`PactRecorderFeeder::observe_seen_durable`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FeedPieceEmission {
     pub session_id: SessionId,
     pub kind: AgentUpdateKind,
@@ -172,63 +173,214 @@ pub struct FeedPieceEmission {
 
 const MAX_TRACKED_ADAPTER_LANES: usize = 512;
 
+/// Durable translation record for a completed exchange whose `last_seq` is still above the
+/// contiguous proxy ACK watermark (for example `B2` finished while earlier exchange `A` is still
+/// open). Reused verbatim on replay so replaying `B2` after a disconnect before `A` closes emits
+/// bit-identical `turnId`, `pieceSeq`, tool results, and `invocationId`s instead of re-parsing
+/// against an already-finished lane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StagedExchangeTranslation {
+    first_seq: u64,
+    last_seq: u64,
+    lane_key: String,
+    resulting_lane_state: AdapterLaneState,
+    session_id: Option<SessionId>,
+    helper_id: String,
+    turn_id: Option<String>,
+    turn_client_message_id: Option<String>,
+    tool_call_ids: Vec<String>,
+    pieces: Vec<FeedPieceEmission>,
+    loss_notice: Option<(String, String, String)>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedAdapterHandlerState {
     version: u32,
+    #[serde(default)]
+    cursor_instance_id: String,
+    #[serde(default)]
+    cursor_acked_seq: u64,
     next_use_seq: u64,
+    /// Adapter lane state strictly at `cursor_acked_seq`.
     lanes: HashMap<String, (u64, AdapterLaneState)>,
+    /// Completed-but-unacked exchange translations above `cursor_acked_seq`, keyed by
+    /// `"{exchange_id}\0{attempt}"`. Folded into `lanes` and pruned as `cursor_acked_seq` advances.
+    #[serde(default)]
+    staged_exchanges: HashMap<String, StagedExchangeTranslation>,
 }
 
 #[derive(Default)]
 struct AdapterHandlerState {
+    /// Whether the on-disk checkpoint file existed at `open()`.
+    checkpoint_exists: bool,
+    /// False if the on-disk checkpoint file was corrupt/unreadable/symlink/oversized; forces
+    /// fail-closed refusal instead of silently resuming with defaulted lanes.
+    checkpoint_loaded_ok: bool,
+    cursor_instance_id: String,
+    cursor_acked_seq: u64,
+    /// Authoritative lane state strictly at `cursor_acked_seq`.
     lanes: HashMap<String, (u64, AdapterLaneState)>,
+    /// Live working lane state (`lanes` + folded `staged_exchanges`).
+    live_lanes: HashMap<String, (u64, AdapterLaneState)>,
+    staged_exchanges: HashMap<String, StagedExchangeTranslation>,
     next_use_seq: u64,
 }
 
 impl AdapterHandlerState {
     fn from_persisted(persisted: PersistedAdapterHandlerState) -> Self {
-        Self {
-            lanes: persisted.lanes,
+        let mut st = Self {
+            checkpoint_exists: true,
+            checkpoint_loaded_ok: true,
+            cursor_instance_id: persisted.cursor_instance_id,
+            cursor_acked_seq: persisted.cursor_acked_seq,
+            lanes: persisted.lanes.clone(),
+            live_lanes: persisted.lanes,
+            staged_exchanges: persisted.staged_exchanges,
             next_use_seq: persisted.next_use_seq,
+        };
+        st.rebuild_live_lanes();
+        st
+    }
+
+    fn fresh_empty() -> Self {
+        Self {
+            checkpoint_exists: false,
+            checkpoint_loaded_ok: true,
+            ..Self::default()
+        }
+    }
+
+    fn corrupt_marker() -> Self {
+        Self {
+            checkpoint_exists: true,
+            checkpoint_loaded_ok: false,
+            ..Self::default()
         }
     }
 
     fn to_persisted(&self) -> PersistedAdapterHandlerState {
         PersistedAdapterHandlerState {
             version: PROTOCOL_VERSION as u32,
+            cursor_instance_id: self.cursor_instance_id.clone(),
+            cursor_acked_seq: self.cursor_acked_seq,
             next_use_seq: self.next_use_seq,
             lanes: self.lanes.clone(),
+            staged_exchanges: self.staged_exchanges.clone(),
         }
     }
 
-    fn record_commit(&mut self, lane_key: String, state: AdapterLaneState) {
-        self.next_use_seq = self.next_use_seq.wrapping_add(1);
-        let seq = self.next_use_seq;
-        if self.lanes.len() >= MAX_TRACKED_ADAPTER_LANES && !self.lanes.contains_key(&lane_key) {
+    fn rebuild_live_lanes(&mut self) {
+        self.live_lanes = self.lanes.clone();
+        let mut ordered: Vec<&StagedExchangeTranslation> =
+            self.staged_exchanges.values().collect();
+        ordered.sort_by_key(|s| (s.last_seq, s.first_seq));
+        let mut seq = self.next_use_seq;
+        for staged in ordered {
+            seq = seq.wrapping_add(1);
+            Self::insert_lane_bounded(
+                &mut self.live_lanes,
+                staged.lane_key.clone(),
+                seq,
+                staged.resulting_lane_state.clone(),
+            );
+        }
+    }
+
+    fn insert_lane_bounded(
+        map: &mut HashMap<String, (u64, AdapterLaneState)>,
+        lane_key: String,
+        seq: u64,
+        state: AdapterLaneState,
+    ) {
+        if map.len() >= MAX_TRACKED_ADAPTER_LANES && !map.contains_key(&lane_key) {
             // Never evict an active lane (pending tool calls, open turnId, pieceSeq). Among idle
             // lanes, prefer evicting those without consumed prompt IDs first so replay identities
             // survive while prompt rings remain live.
-            let evict_key = self
-                .lanes
+            let evict_key = map
                 .iter()
                 .filter(|(_, (_, st))| {
                     !st.has_active_turn() && st.consumed_client_message_ids.is_empty()
                 })
                 .min_by_key(|(_, (used, _))| *used)
                 .or_else(|| {
-                    self.lanes
-                        .iter()
+                    map.iter()
                         .filter(|(_, (_, st))| !st.has_active_turn())
                         .min_by_key(|(_, (used, _))| *used)
                 })
                 .map(|(k, _)| k.clone());
             if let Some(oldest_key) = evict_key {
-                self.lanes.remove(&oldest_key);
+                map.remove(&oldest_key);
             }
         }
-        self.lanes.insert(lane_key, (seq, state));
+        map.insert(lane_key, (seq, state));
     }
+
+    fn record_commit(
+        &mut self,
+        exchange_key: Option<String>,
+        staged: Option<StagedExchangeTranslation>,
+        lane_key: String,
+        state: AdapterLaneState,
+    ) {
+        self.next_use_seq = self.next_use_seq.wrapping_add(1);
+        let seq = self.next_use_seq;
+        Self::insert_lane_bounded(&mut self.live_lanes, lane_key.clone(), seq, state.clone());
+        match (exchange_key, staged) {
+            (Some(k), Some(tr)) if tr.last_seq > self.cursor_acked_seq => {
+                self.staged_exchanges.insert(k, tr);
+            }
+            _ => {
+                // Direct unit-test call (`last_seq == 0`) or already at/below watermark.
+                Self::insert_lane_bounded(&mut self.lanes, lane_key, seq, state);
+            }
+        }
+    }
+
+    fn advance_watermark(&mut self, cursor: &RecorderFeedCursor) {
+        let ready_keys: Vec<(u64, u64, String)> = self
+            .staged_exchanges
+            .iter()
+            .filter(|(_, s)| s.last_seq <= cursor.acked_seq)
+            .map(|(k, s)| (s.last_seq, s.first_seq, k.clone()))
+            .collect();
+        let mut ready_keys = ready_keys;
+        ready_keys.sort_by_key(|(last_seq, first_seq, _)| (*last_seq, *first_seq));
+        for (_, _, k) in ready_keys {
+            if let Some(tr) = self.staged_exchanges.remove(&k) {
+                self.next_use_seq = self.next_use_seq.wrapping_add(1);
+                let seq = self.next_use_seq;
+                Self::insert_lane_bounded(
+                    &mut self.lanes,
+                    tr.lane_key,
+                    seq,
+                    tr.resulting_lane_state,
+                );
+            }
+        }
+        self.cursor_acked_seq = cursor.acked_seq;
+        if !cursor.instance_id.is_empty() {
+            self.cursor_instance_id = cursor.instance_id.clone();
+        }
+        self.checkpoint_exists = true;
+        self.checkpoint_loaded_ok = true;
+        self.rebuild_live_lanes();
+    }
+
+    fn reset_watermark(&mut self, cursor: &RecorderFeedCursor) {
+        self.lanes.clear();
+        self.live_lanes.clear();
+        self.staged_exchanges.clear();
+        self.cursor_acked_seq = cursor.acked_seq;
+        self.cursor_instance_id = cursor.instance_id.clone();
+        self.checkpoint_exists = true;
+        self.checkpoint_loaded_ok = true;
+    }
+}
+
+fn staged_exchange_key(exchange_id: &str, attempt: u32) -> String {
+    format!("{}\0{}", exchange_id.trim(), attempt.max(1))
 }
 
 fn adapter_lane_key(session_id: &SessionId, helper_id: Option<&str>) -> String {
@@ -236,23 +388,44 @@ fn adapter_lane_key(session_id: &SessionId, helper_id: Option<&str>) -> String {
 }
 
 fn load_adapter_handler_state(path: &Path) -> AdapterHandlerState {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return AdapterHandlerState::default();
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return AdapterHandlerState::fresh_empty();
+        }
+        Err(err) => {
+            tracing::error!(
+                target: "nexus::proxy_recorder_feed",
+                path = %path.display(),
+                %err,
+                "failed to stat proxy recorder feed state file; failing closed"
+            );
+            return AdapterHandlerState::corrupt_marker();
+        }
     };
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STATE_FILE_BYTES {
         tracing::error!(
             target: "nexus::proxy_recorder_feed",
             path = %path.display(),
             len = meta.len(),
-            "refusing to load invalid or oversized proxy recorder feed state file"
+            "refusing to load invalid or oversized proxy recorder feed state file; failing closed"
         );
-        return AdapterHandlerState::default();
+        return AdapterHandlerState::corrupt_marker();
     }
-    std::fs::read(path)
+    match std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<PersistedAdapterHandlerState>(&b).ok())
-        .map(AdapterHandlerState::from_persisted)
-        .unwrap_or_default()
+    {
+        Some(persisted) => AdapterHandlerState::from_persisted(persisted),
+        None => {
+            tracing::error!(
+                target: "nexus::proxy_recorder_feed",
+                path = %path.display(),
+                "corrupt proxy recorder feed state file; failing closed instead of defaulting lanes"
+            );
+            AdapterHandlerState::corrupt_marker()
+        }
+    }
 }
 
 fn serialize_bounded_adapter_state(state: &AdapterHandlerState) -> io::Result<Vec<u8>> {
@@ -373,8 +546,33 @@ impl ExchangeDispatchPlan {
 pub trait ProxyExchangeHandler: Send + Sync {
     fn plan_exchange(&self, exchange: &CapturedProxyExchange) -> ExchangeDispatchPlan;
 
-    /// Durably persist per-lane adapter & replay-dedup state BEFORE acknowledging `spoolSeq` to
-    /// the proxy. Returning `Err` withholds the proxy ACK.
+    /// Validate that the handler's persisted lane checkpoint matches the loaded cursor watermark
+    /// before resuming a session. Returning `Err` fails closed rather than resuming a nonzero
+    /// cursor against defaulted or mismatched lane state.
+    fn verify_watermark(&self, _cursor: &RecorderFeedCursor) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Reset persisted lane state and watermark when the proxy starts a fresh spool instance
+    /// (`lastAckedSeq == 0` with a new `instanceId`).
+    fn reset_to_watermark(&self, _cursor: &RecorderFeedCursor) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Whether this handler durably checkpoints the proxy cursor together with its lane state in
+    /// one atomic file (so the feed client does not split cursor & lane state across two files).
+    fn manages_cursor_checkpoint(&self) -> bool {
+        false
+    }
+
+    /// Durably persist per-lane adapter state and staged translations at `cursor` BEFORE
+    /// acknowledging `cursor.acked_seq` to the proxy. Returning `Err` withholds the proxy ACK.
+    fn persist_watermark(&self, _cursor: &RecorderFeedCursor) -> io::Result<()> {
+        self.persist_state()
+    }
+
+    /// Durably persist current adapter state (including any staged out-of-order translations above
+    /// the ACK watermark) without advancing the ACK watermark.
     fn persist_state(&self) -> io::Result<()> {
         Ok(())
     }
@@ -408,7 +606,7 @@ impl AdapterRegistryExchangeHandler {
         }
         Self {
             adapters: by_program,
-            state: Arc::new(Mutex::new(AdapterHandlerState::default())),
+            state: Arc::new(Mutex::new(AdapterHandlerState::fresh_empty())),
             state_path: None,
         }
     }
@@ -521,6 +719,32 @@ fn caller_from_binding(binding: &Value, session_id: &SessionId, program: &str) -
 
 impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
     fn plan_exchange(&self, exchange: &CapturedProxyExchange) -> ExchangeDispatchPlan {
+        // Reuse any already-committed staged translation verbatim when an exchange above the ACK
+        // watermark (e.g. `B2` committed while earlier exchange `A` stayed open) is replayed after
+        // a disconnect before `A` closes, preserving bit-identical PACT piece IDs and payloads.
+        let ex_key = staged_exchange_key(&exchange.exchange_id, exchange.attempt);
+        if !exchange.exchange_id.trim().is_empty() {
+            let staged_hit = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.staged_exchanges.get(&ex_key).cloned()
+            };
+            if let Some(staged) = staged_hit {
+                // `staged_exchanges` and `live_lanes` already include this translation in
+                // sequence order, so replay needs no lane mutation (and must not roll back any
+                // later staged exchange on the same lane).
+                return ExchangeDispatchPlan {
+                    pieces: staged.pieces,
+                    commit_state: None,
+                    session_id: staged.session_id,
+                    helper_id: staged.helper_id,
+                    turn_id: staged.turn_id,
+                    turn_client_message_id: staged.turn_client_message_id,
+                    tool_call_ids: staged.tool_call_ids,
+                    loss_notice: staged.loss_notice,
+                };
+            }
+        }
+
         let Some(session_id) = exchange.session_id() else {
             if exchange.truncated || !exchange.ok || exchange.end_reason.is_some() {
                 let reason = exchange
@@ -651,7 +875,7 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
         let mut staged_state = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard
-                .lanes
+                .live_lanes
                 .get(&lane_key)
                 .map(|(_, st)| st.clone())
                 .unwrap_or_default()
@@ -693,18 +917,17 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
         let mut synthesized_turn_id = None;
         if pieces.is_empty() && (truncated || !exchange.ok || exchange.end_reason.is_some()) {
             // Evicted header-only / malformed / empty-body exchanges MUST NOT silently advance ACK
-            // with zero durable outcome. Persist an explicit incomplete+dropped terminal piece
-            // (never certifying delivery) and emit an operator-visible loss notice.
-            let had_active = staged_state.active_turn_id.is_some();
-            let turn_id = staged_state
-                .active_turn_id
-                .clone()
-                .unwrap_or_else(|| staged_state.mint_turn_id(&exchange.exchange_id));
-            let piece_seq = if had_active {
-                staged_state.next_turn_piece_seq()
+            // with zero durable outcome, AND an unrelated zero-piece failed exchange MUST NOT end
+            // or corrupt an active multi-exchange tool turn on this lane. Always synthesize an
+            // explicit incomplete+dropped terminal piece under its own separate loss identity while
+            // preserving any active tool turn + pending tool call IDs untouched.
+            let suffix = exchange.exchange_id.trim();
+            let turn_id = if suffix.is_empty() {
+                format!("seen-loss-{}", exchange.first_seq)
             } else {
-                1
+                format!("seen-loss-{suffix}")
             };
+            let piece_seq = 1u64;
             let reason = exchange
                 .end_reason
                 .as_deref()
@@ -737,12 +960,6 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
             {
                 obj.insert("agentId".into(), json!(aid));
             }
-            if had_active {
-                if let Some(ref cid) = staged_state.active_turn_client_message_id {
-                    obj.insert("clientMessageId".into(), json!(cid));
-                }
-                staged_state.finish_active_turn();
-            }
             synthesized_turn_id = Some(turn_id);
             pieces.push(FeedPieceEmission {
                 session_id: session_id.clone(),
@@ -763,6 +980,7 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
             ));
         }
 
+        let is_synthesized_loss = synthesized_turn_id.is_some();
         let turn_id = normalized
             .turn_id
             .clone()
@@ -772,19 +990,23 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
                     .first()
                     .and_then(|p| p.data["turnId"].as_str().map(ToOwned::to_owned))
             });
-        let turn_client_message_id = normalized
-            .matched_prompt
-            .as_ref()
-            .map(|p| p.client_message_id.clone())
-            .or_else(|| staged_state.active_turn_client_message_id.clone())
-            .or(prior_active_cid)
-            .or_else(|| {
-                pieces.iter().find_map(|p| {
-                    p.data["clientMessageId"]
-                        .as_str()
-                        .map(ToOwned::to_owned)
+        let turn_client_message_id = if is_synthesized_loss {
+            None
+        } else {
+            normalized
+                .matched_prompt
+                .as_ref()
+                .map(|p| p.client_message_id.clone())
+                .or_else(|| staged_state.active_turn_client_message_id.clone())
+                .or(prior_active_cid)
+                .or_else(|| {
+                    pieces.iter().find_map(|p| {
+                        p.data["clientMessageId"]
+                            .as_str()
+                            .map(ToOwned::to_owned)
+                    })
                 })
-            });
+        };
         let mut tool_call_ids = Vec::new();
         for piece in &pieces {
             if piece.kind == AgentUpdateKind::ToolCall {
@@ -802,20 +1024,102 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
             }
         }
 
+        let helper_id_out = helper_id.unwrap_or_default();
+        let staged_record = (!exchange.exchange_id.trim().is_empty() && exchange.last_seq > 0)
+            .then(|| StagedExchangeTranslation {
+                first_seq: exchange.first_seq,
+                last_seq: exchange.last_seq,
+                lane_key: lane_key.clone(),
+                resulting_lane_state: staged_state.clone(),
+                session_id: Some(session_id.clone()),
+                helper_id: helper_id_out.clone(),
+                turn_id: turn_id.clone(),
+                turn_client_message_id: turn_client_message_id.clone(),
+                tool_call_ids: tool_call_ids.clone(),
+                pieces: pieces.clone(),
+                loss_notice: loss_notice.clone(),
+            });
+        let ex_key_opt = staged_record.as_ref().map(|_| ex_key);
+
         let state = Arc::clone(&self.state);
         ExchangeDispatchPlan {
             pieces,
             commit_state: Some(Box::new(move || {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.record_commit(lane_key, staged_state);
+                guard.record_commit(ex_key_opt, staged_record, lane_key, staged_state);
             })),
             session_id: Some(session_id),
-            helper_id: helper_id.unwrap_or_default(),
+            helper_id: helper_id_out,
             turn_id,
             turn_client_message_id,
             tool_call_ids,
             loss_notice,
         }
+    }
+
+    fn verify_watermark(&self, cursor: &RecorderFeedCursor) -> Result<(), String> {
+        if self.state_path.is_none() {
+            return Ok(());
+        }
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.checkpoint_loaded_ok {
+            return Err(format!(
+                "corrupt or unreadable proxy recorder feed state file while resuming cursor ackedSeq={}",
+                cursor.acked_seq
+            ));
+        }
+        if cursor.acked_seq > 0 {
+            if !guard.checkpoint_exists {
+                return Err(format!(
+                    "missing proxy recorder feed state checkpoint while resuming nonzero cursor ackedSeq={}",
+                    cursor.acked_seq
+                ));
+            }
+            if guard.cursor_acked_seq != cursor.acked_seq {
+                return Err(format!(
+                    "proxy recorder feed state watermark mismatch (state ackedSeq={}, cursor ackedSeq={})",
+                    guard.cursor_acked_seq, cursor.acked_seq
+                ));
+            }
+            if !cursor.instance_id.is_empty()
+                && !guard.cursor_instance_id.is_empty()
+                && guard.cursor_instance_id != cursor.instance_id
+            {
+                return Err(format!(
+                    "proxy recorder feed state instanceId mismatch (state={}, cursor={})",
+                    guard.cursor_instance_id, cursor.instance_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn manages_cursor_checkpoint(&self) -> bool {
+        self.state_path.is_some()
+    }
+
+    fn reset_to_watermark(&self, cursor: &RecorderFeedCursor) -> io::Result<()> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reset_watermark(cursor);
+        if let Some(ref path) = self.state_path {
+            save_adapter_handler_state(path, &guard)?;
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_file(parent.join(RECORDER_FEED_CURSOR_FILENAME));
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_watermark(&self, cursor: &RecorderFeedCursor) -> io::Result<()> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.advance_watermark(cursor);
+        if let Some(ref path) = self.state_path {
+            save_adapter_handler_state(path, &guard)?;
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_file(parent.join(RECORDER_FEED_CURSOR_FILENAME));
+            }
+        }
+        Ok(())
     }
 
     fn persist_state(&self) -> io::Result<()> {
@@ -1339,20 +1643,38 @@ pub fn read_recorder_feed_token(token_path: &Path) -> io::Result<String> {
     Ok(token)
 }
 
-/// Load persisted cursor from `<NEXUS_HOME>/runtime/proxy-recorder-feed-cursor.json`.
+/// Load persisted cursor from `<NEXUS_HOME>/runtime/proxy-recorder-feed-cursor.json` (when
+/// present) or the unified atomic checkpoint `<NEXUS_HOME>/runtime/proxy-recorder-feed-state.json`.
 pub fn load_recorder_feed_cursor(nexus_home: &Path) -> RecorderFeedCursor {
-    let path = nexus_home
-        .join("runtime")
-        .join(RECORDER_FEED_CURSOR_FILENAME);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+    let runtime_dir = nexus_home.join("runtime");
+    let cursor_path = runtime_dir.join(RECORDER_FEED_CURSOR_FILENAME);
+    let legacy_cursor = std::fs::symlink_metadata(&cursor_path)
+        .ok()
+        .filter(|meta| {
+            !meta.file_type().is_symlink()
+                && meta.is_file()
+                && meta.len() <= MAX_ENDPOINT_FILE_BYTES
+        })
+        .and_then(|_| std::fs::read(&cursor_path).ok())
+        .and_then(|b| serde_json::from_slice::<RecorderFeedCursor>(&b).ok());
+    if let Some(c) = legacy_cursor {
+        return c;
+    }
+    let state_path = runtime_dir.join(RECORDER_FEED_STATE_FILENAME);
+    let Ok(meta) = std::fs::symlink_metadata(&state_path) else {
         return RecorderFeedCursor::default();
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_ENDPOINT_FILE_BYTES {
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STATE_FILE_BYTES {
         return RecorderFeedCursor::default();
     }
-    std::fs::read(&path)
+    std::fs::read(&state_path)
         .ok()
-        .and_then(|b| serde_json::from_slice::<RecorderFeedCursor>(&b).ok())
+        .and_then(|b| serde_json::from_slice::<PersistedAdapterHandlerState>(&b).ok())
+        .map(|st| RecorderFeedCursor {
+            version: st.version.max(1),
+            instance_id: st.cursor_instance_id,
+            acked_seq: st.cursor_acked_seq,
+        })
         .unwrap_or_default()
 }
 
@@ -1593,8 +1915,30 @@ where
     {
         cursor.instance_id = instance_id;
         cursor.acked_seq = 0;
-        let _ = save_recorder_feed_cursor(&cfg.nexus_home, cursor);
+        let _ = cfg.handler.reset_to_watermark(cursor);
+        if !cfg.handler.manages_cursor_checkpoint() {
+            let _ = save_recorder_feed_cursor(&cfg.nexus_home, cursor);
+        }
         return SessionOutcome::ResetCursorAndRetry;
+    }
+
+    if let Err(reason) = cfg.handler.verify_watermark(cursor) {
+        tracing::error!(
+            target: "nexus::proxy_recorder_feed",
+            acked_seq = cursor.acked_seq,
+            instance_id = %cursor.instance_id,
+            %reason,
+            "refusing to resume proxy recorder feed: adapter state checkpoint invalid or mismatched"
+        );
+        if let Some(hub) = cfg.core_events.as_ref() {
+            hub.publish_recording_fallback_notice(
+                "proxy_recorder_feed",
+                "proxy_feed_state_mismatch",
+                &reason,
+                nexus_common::now(),
+            );
+        }
+        return SessionOutcome::Disconnected { progressed: false };
     }
 
     if !instance_id.is_empty() {
@@ -1674,34 +2018,38 @@ where
         }
         to_persist.extend(assembler.drain_orphans());
 
+        let mut persisted_any = false;
         for completed in to_persist {
             if persist_completed_exchange(cfg, &completed).await.is_err() {
                 return SessionOutcome::Disconnected { progressed: false };
             }
+            persisted_any = true;
         }
 
         let safe_ack = assembler.safe_ack_seq();
         if safe_ack > cursor.acked_seq {
-            if let Err(err) = cfg.handler.persist_state() {
-                tracing::warn!(
-                    target: "nexus::proxy_recorder_feed",
-                    %err,
-                    "failed to persist adapter lane state; withholding proxy ack"
-                );
-                return SessionOutcome::Disconnected { progressed: false };
-            }
             let next_cursor = RecorderFeedCursor {
                 version: PROTOCOL_VERSION as u32,
                 instance_id: cursor.instance_id.clone(),
                 acked_seq: safe_ack,
             };
-            if let Err(err) = save_recorder_feed_cursor(&cfg.nexus_home, &next_cursor) {
+            if let Err(err) = cfg.handler.persist_watermark(&next_cursor) {
                 tracing::warn!(
                     target: "nexus::proxy_recorder_feed",
                     %err,
-                    "failed to persist recorder feed cursor; withholding proxy ack"
+                    "failed to persist adapter watermark checkpoint; withholding proxy ack"
                 );
                 return SessionOutcome::Disconnected { progressed: false };
+            }
+            if !cfg.handler.manages_cursor_checkpoint() {
+                if let Err(err) = save_recorder_feed_cursor(&cfg.nexus_home, &next_cursor) {
+                    tracing::warn!(
+                        target: "nexus::proxy_recorder_feed",
+                        %err,
+                        "failed to persist recorder feed cursor; withholding proxy ack"
+                    );
+                    return SessionOutcome::Disconnected { progressed: false };
+                }
             }
             let ack_msg = json!({ "ack": safe_ack }).to_string();
             let ack_res = tokio::select! {
@@ -1714,6 +2062,19 @@ where
             }
             *cursor = next_cursor;
             progressed = true;
+        } else if persisted_any {
+            // An out-of-order exchange finished above the contiguous ACK watermark (e.g. B2
+            // committed while earlier exchange A is still open). Durably checkpoint its staged
+            // translation BEFORE returning so a disconnect before A closes replays B2 with
+            // bit-identical turnId, pieceSeq, and invocationIds.
+            if let Err(err) = cfg.handler.persist_state() {
+                tracing::warn!(
+                    target: "nexus::proxy_recorder_feed",
+                    %err,
+                    "failed to persist staged out-of-order exchange translation"
+                );
+                return SessionOutcome::Disconnected { progressed: false };
+            }
         }
     }
 }
@@ -1941,6 +2302,18 @@ async fn persist_completed_exchange(
                         );
                     }
                 }
+            }
+            crate::daemon::chat_history::Destination::AlreadyOwnedByPeer => {
+                // Atomic cross-path ownership claim in `chat_history::record` saw a different
+                // durable turnId already owns this prompt or tool call; skip remaining pieces of
+                // this duplicate turn and advance cleanly without double-writing PACT.
+                tracing::info!(
+                    target: "nexus::proxy_recorder_feed",
+                    exchange_id = %completed.exchange_id,
+                    session_id = %emission.session_id.0,
+                    "skipping proxy turn atomically claimed by peer writer in chat_turn_owners"
+                );
+                break;
             }
             crate::daemon::chat_history::Destination::Incomplete => {
                 tracing::warn!(
@@ -2513,14 +2886,14 @@ for line in sys.stdin:
         active_lane.active_turn_id = Some("seen-turn-active".into());
         active_lane.pending_tool_call_ids.insert("toolu_keep".into());
         active_lane.consume_client_message_id("cm_keep");
-        state.record_commit("s_active\0".into(), active_lane);
+        state.record_commit(None, None, "s_active\0".into(), active_lane);
 
         for i in 0..=MAX_TRACKED_ADAPTER_LANES {
             let mut idle = AdapterLaneState::default();
             if i % 2 == 0 {
                 idle.consume_client_message_id(&format!("cm_idle_{i}"));
             }
-            state.record_commit(format!("s_idle_{i}\0"), idle);
+            state.record_commit(None, None, format!("s_idle_{i}\0"), idle);
         }
         assert!(
             state.lanes.contains_key("s_active\0"),
@@ -2550,7 +2923,7 @@ for line in sys.stdin:
         for i in 0..40 {
             let mut active = AdapterLaneState::default();
             active.active_turn_id = Some(format!("seen-turn-{i}-{big_pad}"));
-            huge_state.record_commit(format!("s_huge_{i}\0"), active);
+            huge_state.record_commit(None, None, format!("s_huge_{i}\0"), active);
         }
         let err = serialize_bounded_adapter_state(&huge_state)
             .expect_err("oversized active-only snapshot must fail instead of writing & ACKing");

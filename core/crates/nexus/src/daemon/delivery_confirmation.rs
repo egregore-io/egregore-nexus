@@ -655,18 +655,23 @@ pub struct DeliveredPromptRef {
 /// Shared daemon-owned tracker for per-session proxy routing, compaction-safe proxy position
 /// assignment, explicit transcript path hints, confirmation deduplication, and bounded
 /// direct-session transcript confirmation watches.
-/// RAII guard for a provisional `recent_prompts` entry during prompt/steer admission.
-/// Automatically removes the entry if dispatch is rejected or returns an error before acceptance.
+/// RAII guard for a `recent_prompts` entry during prompt/steer admission.
+/// Holds the candidate ref privately without publishing it to `recent_prompts` until
+/// [`DeliveredPromptGuard::commit`] is called after admission succeeds, so concurrent proxy
+/// `promptRefs` snapshots never observe or certify an unadmitted or rejected send.
 pub struct DeliveredPromptGuard {
     tracker: Arc<DeliveryConfirmationTracker>,
     session_id: String,
     client_message_id: String,
+    text: String,
     committed: bool,
 }
 
 impl DeliveredPromptGuard {
     pub fn commit(mut self) {
         self.committed = true;
+        self.tracker
+            .note_delivered_prompt(&self.session_id, &self.client_message_id, &self.text);
     }
 }
 
@@ -778,19 +783,19 @@ impl DeliveryConfirmationTracker {
         }
     }
 
-    /// Arm a provisional prompt ref for an in-flight dispatch; automatically forgets the ref on
-    /// drop unless [`DeliveredPromptGuard::commit`] is called after acceptance succeeds.
+    /// Arm a private prompt ref for an in-flight dispatch; publishes into `recent_prompts` only
+    /// when [`DeliveredPromptGuard::commit`] is called after admission succeeds.
     pub fn arm_delivered_prompt(
         self: &Arc<Self>,
         session_id: &str,
         client_message_id: &str,
         text: &str,
     ) -> DeliveredPromptGuard {
-        self.note_delivered_prompt(session_id, client_message_id, text);
         DeliveredPromptGuard {
             tracker: Arc::clone(self),
             session_id: session_id.to_string(),
             client_message_id: client_message_id.to_string(),
+            text: text.to_string(),
             committed: false,
         }
     }
@@ -1816,4 +1821,33 @@ fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     let days = era * 146_097 + doe - 719_468;
     let total_secs = days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_secs;
     Some(total_secs * 1000 + ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn armed_prompt_ref_stays_hidden_until_admitted_commit() {
+        let tracker = Arc::new(DeliveryConfirmationTracker::new());
+        {
+            let guard = tracker.arm_delivered_prompt("s_arm", "cm_provisional", "hello model");
+            assert!(
+                tracker.recent_prompt_refs("s_arm").is_empty(),
+                "unadmitted provisional ref must never be snapshotted before admission"
+            );
+            drop(guard);
+        }
+        assert!(
+            tracker.recent_prompt_refs("s_arm").is_empty(),
+            "rejected prompt guard dropped without commit must leave recent_prompt_refs empty"
+        );
+
+        let guard = tracker.arm_delivered_prompt("s_arm", "cm_admitted", "hello model");
+        assert!(tracker.recent_prompt_refs("s_arm").is_empty());
+        guard.commit();
+        let refs = tracker.recent_prompt_refs("s_arm");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].client_message_id, "cm_admitted");
+    }
 }

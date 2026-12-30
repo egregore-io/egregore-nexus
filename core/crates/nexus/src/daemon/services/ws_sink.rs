@@ -1209,6 +1209,38 @@ impl WsSink {
                 }
             };
         }
+        if destination == Destination::AlreadyOwnedByPeer {
+            // Atomic cross-path claim lost to peer writer (e.g. proxy vs native race): pin this
+            // native turnId as delegated so remaining pieces of the duplicate turn are skipped too,
+            // and never forward a duplicate copy to PACT or emit a second receipt.
+            if let Some(turn_id) = data
+                .get("turnId")
+                .or_else(|| data.get("turn_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let k = format!("{}\0{}", sid.0, turn_id);
+                let mut map = self
+                    .proxy_turn_decisions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
+                    map.remove(&k);
+                } else {
+                    if map.len() >= 1_024 && !map.contains_key(&k) {
+                        map.clear();
+                    }
+                    map.insert(k, true);
+                }
+            }
+            if let Some(gateway) = &self.gateway_stream {
+                gateway
+                    .observe_agent_output_tools_only(store, sid, kind, data)
+                    .await;
+            }
+            return Destination::Pact;
+        }
         if let Some(gateway) = &self.gateway_stream {
             gateway
                 .observe_agent_output(store, sid, kind, data, destination != Destination::Pact)

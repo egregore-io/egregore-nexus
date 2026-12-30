@@ -92,6 +92,10 @@ pub enum Destination {
     PlainIncomplete,
     /// Write failed / could not be durably committed (caller must withhold ACK and retry).
     Incomplete,
+    /// Another durable turn (`turn_id`) already owns this `clientMessageId` or model `toolCallId`
+    /// inside the serialized SQLite write transaction (atomic cross-path dedup between native and
+    /// proxy writers). Caller must skip emitting to PACT/plain and skip duplicate receipts.
+    AlreadyOwnedByPeer,
 }
 
 fn tool_id(data: &Value) -> Option<&str> {
@@ -267,13 +271,58 @@ pub async fn record(
             .or_else(|| data["client_message_id"].as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        // Atomic cross-path ownership check inside the serialized SQLite write transaction:
+        // if a different `turn_id` already claimed this `clientMessageId` or model `toolCallId`
+        // (e.g., native vs proxy racing on reconnect), refuse to mint a second turn row.
+        if let Some(cid) = client_id {
+            let peer = txn
+                .query(
+                    "SELECT t.turn_id FROM chat_turn_owners t
+                     WHERE t.session_id = ?1 AND t.helper_id = ?2 AND t.turn_id != ?3
+                       AND (
+                         t.client = ?4
+                         OR EXISTS (
+                           SELECT 1 FROM chat_prompt_links l
+                           WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?4
+                         )
+                       )
+                     LIMIT 1",
+                    params![sid, helper, turn, cid],
+                )
+                .await?
+                .next()
+                .await
+                .map_err(error)?;
+            if peer.is_some() {
+                return Ok(AlreadyOwnedByPeer);
+            }
+        }
+        if kind == AgentUpdateKind::ToolCall {
+            if let Some(tid) = tool_id(data) {
+                let peer = txn
+                    .query(
+                        "SELECT t.turn_id FROM chat_tool_owners o
+                         JOIN chat_turn_owners t ON t.position = o.turn_position
+                         WHERE o.session_id = ?1 AND o.helper_id = ?2 AND o.tool_id = ?3 AND t.turn_id != ?4
+                         LIMIT 1",
+                        params![sid, helper, tid, turn],
+                    )
+                    .await?
+                    .next()
+                    .await
+                    .map_err(error)?;
+                if peer.is_some() {
+                    return Ok(AlreadyOwnedByPeer);
+                }
+            }
+        }
         txn.execute("INSERT INTO chat_turn_owners(session_id,helper_id,turn_id,owner,segment,producer,client,started,incomplete)
           VALUES(?1,?2,?3,?4,COALESCE((SELECT CASE WHEN owner=?4 THEN segment END
           FROM chat_turn_owners WHERE session_id=?1 ORDER BY position DESC LIMIT 1),?3),?5,?6,?7,?8)
           ON CONFLICT(session_id,helper_id,turn_id) DO NOTHING",
           params![sid,helper,turn,owner,data["producerTurnId"].as_str(),client_id,created,initial_incomplete]).await?;
     }
-    let row = txn
+    let Some(row) = txn
         .query(
             "SELECT position,owner,finished,incomplete FROM chat_turn_owners
         WHERE session_id=? AND helper_id=? AND turn_id=?",
@@ -283,7 +332,38 @@ pub async fn record(
         .next()
         .await
         .map_err(error)?
-        .ok_or_else(|| error("missing turn owner"))?;
+    else {
+        // Subsequent pieces of a turn whose `seq == 1` was atomically rejected as
+        // `AlreadyOwnedByPeer` have no owner row; check whether a peer turn owns this turn's
+        // client/tool identity or treat missing owner on seq > 1 safely.
+        if let Some(cid) = data["clientMessageId"]
+            .as_str()
+            .or_else(|| data["client_message_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if txn
+                .query(
+                    "SELECT 1 FROM chat_turn_owners t
+                     WHERE t.session_id = ?1 AND t.helper_id = ?2 AND t.turn_id != ?3
+                       AND (t.client = ?4 OR EXISTS (
+                         SELECT 1 FROM chat_prompt_links l
+                         WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?4
+                       ))
+                     LIMIT 1",
+                    params![sid, helper, turn, cid],
+                )
+                .await?
+                .next()
+                .await
+                .map_err(error)?
+                .is_some()
+            {
+                return Ok(AlreadyOwnedByPeer);
+            }
+        }
+        return Err(error("missing turn owner"));
+    };
     let pos = row.get::<i64>(0).map_err(error)?;
     let local = row.get::<String>(1).map_err(error)? == "sqlite";
     if !late && kind == AgentUpdateKind::ToolCall {
