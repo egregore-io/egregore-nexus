@@ -2610,14 +2610,21 @@ impl AppState {
             let transition = w.store.lock_presence_transition().await;
             match check_witness() {
                 Ok(()) | Err(PtyOnlineActivationError::InputUnresponsive) => {
-                    w.registry.set(
-                        session,
-                        if paused {
-                            nexus_dispatch::AgentState::Paused
-                        } else {
-                            nexus_dispatch::AgentState::Idle
-                        },
-                    );
+                    if paused {
+                        w.registry.set(session, nexus_dispatch::AgentState::Paused);
+                    } else {
+                        w.registry.transition_if(
+                            session,
+                            |cur| {
+                                matches!(
+                                    cur,
+                                    nexus_dispatch::AgentState::Offline
+                                        | nexus_dispatch::AgentState::Paused
+                                )
+                            },
+                            nexus_dispatch::AgentState::Idle,
+                        );
+                    }
                     w.spawn_loop_under_transition(session, project, &transition);
                     w.ring(session);
                 }
