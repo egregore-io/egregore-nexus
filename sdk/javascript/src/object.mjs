@@ -1,5 +1,6 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
+export class Refusal extends Error {}
 const bindings = new WeakMap();
 const unknown = callId => ({ state: 'unknown', callId });
 const notReached = callId => ({ state: 'not_reached', callId });
@@ -40,12 +41,14 @@ export async function invoke(object, method, params) {
       const reply = await transport.write(bytes, { signal, current, operator: !!direct,
         authorize: (_, advertised) => !method.capability || !advertised.includes(method.capability) });
       const outcome = JSON.parse(decoder.decode(reply));
-      if (!object.isCurrent() || (!direct &&
-          (outcome?.callId !== callId || outcome.ok !== true || outcome.status !== 'done'))) return unknown(callId);
+      if (!object.isCurrent() || (!direct && outcome?.callId !== callId)) return unknown(callId);
+      if (!direct && outcome.ok === false && typeof outcome.status === 'string' && outcome.status.trim())
+        throw new Refusal(typeof outcome.message === 'string' && outcome.message.trim() || outcome.status);
+      if (!direct && (outcome.ok !== true || outcome.status !== 'done')) return unknown(callId);
       return { state: 'done', callId, value: method.decode(direct ? outcome : outcome.result) };
     } catch (error) {
       if (error?.state === 'not_reached') return notReached(callId);
-      if (object.isCurrent() && error?.state === 'refused') return { state: 'refused', callId, reason: error.message };
+      if (object.isCurrent() && (error instanceof Refusal || error?.state === 'refused')) return { state: 'refused', callId, reason: error.message };
       return unknown(callId);
     }
   }

@@ -573,3 +573,22 @@ test('durable commands use the supplied delivery key and require verified local 
   assert.deepEqual(seen, [{ mode: 'command', kind: 'notification.send', params: { message: 'test' },
     commandId: 'delivery-key', idempotencyKey: 'delivery-key' }]);
 });
+
+test('a correlated negative answer is refused and a mismatched reply is unknown', async () => {
+  const { NexusObject, Refusal } = await import('../dist/objects.mjs');
+  let reply;
+  const target = new NexusObject({ capabilities: [], current: () => true, signal: new AbortController().signal,
+    transport: { write: async () => Buffer.from(JSON.stringify(reply)) } }, 'request');
+  for (const status of ['already_settled', 'detached']) {
+    reply = { ok: false, status, callId: 'answer' };
+    const answer = () => target.call('question.answer', {}, value => value, { callId: 'answer' });
+    assert.deepEqual(await answer(), { state: 'refused', reason: status, callId: 'answer' });
+    reply.callId = 'another';
+    assert.equal((await answer()).state, 'unknown');
+  }
+  reply = { delivered: false, status: 'muted_for_agent' };
+  const delivery = await target.call('notification.send', {}, row => {
+    if (row.delivered === false) throw new Refusal(row.status);
+  }, { command: true, callId: 'notice' });
+  assert.deepEqual(delivery, { state: 'refused', reason: 'muted_for_agent', callId: 'notice' });
+});

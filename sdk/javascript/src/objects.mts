@@ -1,5 +1,5 @@
 import { NexusObject, type Answer, type ObjectBinding } from '../src/object.mjs';
-export { NexusObject, type Answer, type Completion, type ObjectBinding } from '../src/object.mjs';
+export { NexusObject, Refusal, type Answer, type Completion, type ObjectBinding } from '../src/object.mjs';
 
 type Data = Record<string, unknown>;
 const record = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
