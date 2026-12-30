@@ -551,15 +551,28 @@ export class ScheduledJob extends NexusObject {
   }
 
   static decodeList(value: unknown): readonly ScheduledJobSnapshot[] {
-    return decodeJobList(value);
+    if (!record(value) || !Array.isArray(value.jobs)) {
+      throw new TypeError('Invalid scheduled jobs list');
+    }
+    return Object.freeze(value.jobs.map(row => decodeJobRow(row)));
   }
 
   static decodeGet(value: unknown, expectedId: string): ScheduledJobSnapshot {
     return decodeWrappedJob(value, expectedId);
   }
 
-  static decodeForAgent(value: unknown, expectedAgentId: string): JobForAgentResult {
-    return decodeForAgent(value, expectedAgentId);
+  static decodeForAgent(value: unknown, expectedAgentId: string): AgentJobsResult {
+    if (!record(value) || !text(value.agentId, 256) || !Array.isArray(value.items)) {
+      throw new TypeError('Invalid jobs.for_agent payload');
+    }
+    const cleanAgentId = expectedAgentId.trim();
+    if (value.agentId.trim() !== cleanAgentId) {
+      throw new TypeError('jobs.for_agent agentId mismatch');
+    }
+    return Object.freeze({
+      agentId: cleanAgentId,
+      items: Object.freeze(value.items.map(decodeAgentJobSource)),
+    });
   }
 
   static list(binding: ObjectBinding): Promise<Answer<readonly ScheduledJobSnapshot[]>> {
@@ -567,12 +580,7 @@ export class ScheduledJob extends NexusObject {
     return root.call(
       ScheduledJob.listMethod,
       {},
-      value => {
-        if (!record(value) || !Array.isArray(value.jobs)) {
-          throw new TypeError('Invalid scheduled jobs list');
-        }
-        return Object.freeze(value.jobs.map(row => decodeJobRow(row)));
-      },
+      ScheduledJob.decodeList,
       { query: true },
     );
   }
