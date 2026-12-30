@@ -1,7 +1,8 @@
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { openDaemonAcpChannel, type DaemonIpcRequest } from "../daemon/ipc";
 
 const target = { agentId: "agent", runtimeId: "runtime", sessionId: "session" };
@@ -348,5 +349,41 @@ describe("context-descriptor seam negotiation", () => {
       await expect(openDaemonAcpChannel(target, caller, { nexusHome: fx.home, contextDescriptor: true })).rejects.toMatchObject({ code: "context_aliases_unsupported" });
       await vi.waitFor(() => expect(fx.sockets.size).toBe(0)); expect(fx.requests).toHaveLength(1);
     } finally { await fx.close(); }
+  });
+  it("keeps ACP channel frame and queue limits identical to the Rust daemon", async () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+    const [tsSource, rustAcpSource, rustIpcSource] = await Promise.all([
+      readFile(path.join(repoRoot, "gateway/src/server/acp/daemonChannel.ts"), "utf8"),
+      readFile(path.join(repoRoot, "core/crates/nexus/src/daemon/services/acp_channel.rs"), "utf8"),
+      readFile(path.join(repoRoot, "core/crates/nexus/src/daemon/daemon_ipc.rs"), "utf8"),
+    ]);
+    const evalProduct = (expr: string): number => {
+      const cleaned = expr.replace(/_/g, "").trim();
+      const parts = cleaned.split("*").map(p => p.trim());
+      if (parts.length === 0 || parts.some(p => !/^\d+$/.test(p))) {
+        throw new Error(`unsupported constant expression: ${expr}`);
+      }
+      return parts.reduce((acc, p) => acc * Number(p), 1);
+    };
+    const readTsConst = (name: string): number => {
+      const m = tsSource.match(new RegExp(`^const\\s+${name}\\s*=\\s*([^;]+);`, "m"));
+      if (!m) throw new Error(`missing TypeScript constant ${name} in daemonChannel.ts`);
+      return evalProduct(m[1]!);
+    };
+    const readRustConst = (src: string, name: string): string => {
+      const m = src.match(new RegExp(`^pub(?:\\([^)]*\\))?\\s+const\\s+${name}\\s*:\\s*usize\\s*=\\s*([^;]+);`, "m"));
+      if (!m) throw new Error(`missing Rust constant ${name}`);
+      return m[1]!.trim();
+    };
+    const resolveRustConst = (expr: string): number => {
+      const ipcRef = expr.match(/^(?:super::super|crate::daemon)::daemon_ipc::([A-Z0-9_]+)$/);
+      if (ipcRef) return evalProduct(readRustConst(rustIpcSource, ipcRef[1]!));
+      return evalProduct(expr);
+    };
+    for (const name of ["FRAME_BYTES", "QUEUE_BYTES", "QUEUE_FRAMES"] as const) {
+      expect(readTsConst(name), `${name} drifted between daemonChannel.ts and acp_channel.rs`).toBe(
+        resolveRustConst(readRustConst(rustAcpSource, name)),
+      );
+    }
   });
 });
