@@ -529,7 +529,7 @@ impl AppState {
         let slot =
             crate::daemon::account_launch::agent_proxy_choice_in_store(&self.store, agent_id).await;
         let lifecycle = self.proxy_lifecycle_for(slot);
-        let mode = if lifecycle.is_supervised()
+        let mut mode = if lifecycle.is_supervised()
             && lifecycle.mode() == crate::daemon::proxy_control::lifecycle::ProxyMode::Recovering
         {
             lifecycle
@@ -538,6 +538,35 @@ impl AppState {
         } else {
             lifecycle.mode()
         };
+        if lifecycle.is_supervised()
+            && mode == crate::daemon::proxy_control::lifecycle::ProxyMode::On
+            && !self.plugin_runtime.is_proxy_routing_ready_for(slot)
+        {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !self.plugin_runtime.is_proxy_routing_ready_for(slot)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                mode = lifecycle.mode();
+                if mode != crate::daemon::proxy_control::lifecycle::ProxyMode::On {
+                    break;
+                }
+            }
+        }
+        if slot == crate::daemon::proxy_control::lifecycle::ProxySlot::Generic
+            && lifecycle.is_supervised()
+            && !self.plugin_runtime.is_proxy_routing_ready_for(slot)
+            && mode != crate::daemon::proxy_control::lifecycle::ProxyMode::On
+        {
+            tracing::warn!(
+                target: "nexus::proxy",
+                event = "proxy.launch.generic_unavailable",
+                agent_id = %agent_id,
+                mode = ?mode,
+                reason = %lifecycle.last_reason().unwrap_or_else(|| "not ready".to_string()),
+                "default Rust proxy slot 'generic' is unavailable; never falling back silently to legacy — restart with NEXUS_PROXY_IMPL=js or set proxyChoice to legacy to proceed"
+            );
+        }
         (slot, mode)
     }
 

@@ -650,6 +650,7 @@ pub async fn resolve_launch_account_with_proxy_context(
                     event = "agent.launch.credentials_direct_proxy_inactive",
                     agent_id = agent_id,
                     harness = eff_harness,
+                    proxy_slot = proxy_slot.as_str(),
                     policy_allows_proxy = decision.policy_allows_proxy,
                     supervisor_ready = decision.supervisor_ready,
                     session_route_active = decision.session_route_active,
@@ -715,6 +716,18 @@ pub async fn resolve_launch_account_with_proxy_context(
                         return Ok(resolve_passthrough_launch_account(store, agent_id).await);
                     }
                     return Err(NexusError::Invalid(err.message));
+                }
+                Err(err)
+                    if err.message.contains("while the proxy is off")
+                        && decision.policy_allows_proxy
+                        && decision.plugin_has_proxy_cap
+                        && !decision.supervisor_ready
+                        && proxy_slot == crate::daemon::proxy_control::lifecycle::ProxySlot::Generic =>
+                {
+                    return Err(NexusError::Invalid(format!(
+                        "{} (default Rust proxy slot 'generic' is unavailable or did not finish starting; never falling back silently to legacy — inspect daemon.log for proxy.supervisor.package_absent or restart with NEXUS_PROXY_IMPL=js / set agent proxyChoice to legacy)",
+                        err.message
+                    )));
                 }
                 Err(err) => return Err(NexusError::Invalid(err.message)),
             };
