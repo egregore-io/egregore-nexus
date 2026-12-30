@@ -83,7 +83,7 @@ fn is_human_agent_row(agent_id: &str, tier: Option<&str>, metadata_json: Option<
 async fn resolve_agent_row(
     state: &AppState,
     target: &str,
-) -> Result<Option<nexus_store::repos::AgentRow>, ContractError> {
+) -> Result<Option<nexus_store::types::AgentRow>, ContractError> {
     let agents = Agents::new(&state.store);
     let row = match agents
         .find_by_id(target)
@@ -97,7 +97,11 @@ async fn resolve_agent_row(
             .map_err(|e| e.to_contract_error())?,
     };
     Ok(row.filter(|r| {
-        !is_human_agent_row(&r.agent_id, r.tier.as_deref(), r.metadata_json.as_deref())
+        !is_human_agent_row(
+            &r.agent_id,
+            Some(r.tier.as_str()),
+            r.metadata_json.as_deref(),
+        )
     }))
 }
 
@@ -989,7 +993,7 @@ pub(crate) async fn handle_notification_mark_read(
                 vec![
                     nexus_store::SqlParam::Text(id.clone()),
                     nexus_store::SqlParam::Text(OPERATOR_READER_SCOPE.to_string()),
-                    nexus_store::SqlParam::Int(read_at),
+                    nexus_store::SqlParam::Integer(read_at),
                 ],
             ));
         }
@@ -1006,7 +1010,7 @@ pub(crate) async fn handle_notification_mark_read(
             .begin_write_txn("notification.mark_read")
             .await
             .map_err(|e| e.to_contract_error())?;
-        let res: Result<(), libsql::Error> = async {
+        let res: Result<(), nexus_common::NexusError> = async {
             txn.execute(create_sql, ()).await?;
             for id in &unique_ids {
                 txn.execute(
@@ -1019,7 +1023,7 @@ pub(crate) async fn handle_notification_mark_read(
         }
         .await;
         if let Err(err) = res {
-            let _ = txn.rollback().await;
+            let _ = txn.rollback(&err).await;
             return Err(ContractError {
                 code: codes::INTERNAL_ERROR,
                 message: format!("mark notifications read failed: {err}"),

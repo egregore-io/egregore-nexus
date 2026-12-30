@@ -1889,8 +1889,9 @@ async fn verify_request_process_identity(
                 | PeerProvenance::WindowsNamedPipe { .. }
                 | PeerProvenance::Missing
         );
-        if is_os_peer {
-            if let Some(ref sess) = session {
+        if let Some(ref sess) = session {
+            let mut system_fingerprint_verified = false;
+            if is_os_peer {
                 let runtime = nexus_store::repos::AgentRuntimes::new(&state.store)
                     .find_by_runtime_id(&sess.session_id.0)
                     .await
@@ -1960,7 +1961,6 @@ async fn verify_request_process_identity(
                 // service/script without requiring a daemon-minted harness session key file; a
                 // mismatched process logs `would_deny` (or fails closed when `enforce_process_ancestry`
                 // is enabled).
-                let mut system_fingerprint_verified = false;
                 if !is_trusted_forwarder
                     && matches!(
                         provenance,
@@ -2141,48 +2141,71 @@ async fn verify_request_process_identity(
                     }
                     let _ = system_service_content_changed;
                 }
-                if session_is_system {
-                    if let Some(agent_id) = sess.agent_id.as_deref() {
-                        if !super::system_identities::system_identity_session_is_active(
-                            &state.store,
+            }
+            if session_is_system {
+                if let Some(agent_id) = sess.agent_id.as_deref() {
+                    if !super::system_identities::system_identity_session_is_active(
+                        &state.store,
+                        agent_id,
+                        &sess.session_id.0,
+                    )
+                    .await
+                    {
+                        return Err((
+                            codes::UNAUTHORIZED,
+                            "system identity session has been revoked or retired".into(),
+                        ));
+                    }
+                    // Stamp `system:full_operator` or `system:local_program_read` ONLY when
+                    // forwarded by trusted Gateway, OS peer fingerprint matched, or explicit
+                    // `InProcessTest` provenance (never `PeerProvenance::Missing` or bare
+                    // stolen `clientKey` on a direct OS socket).
+                    let verified_in_process_test =
+                        matches!(provenance, PeerProvenance::InProcessTest);
+                    if verified_in_process_test
+                        || is_trusted_forwarder
+                        || system_fingerprint_verified
+                    {
+                        if super::system_identities::active_delegation_scope_for_agent(
+                            state,
                             agent_id,
-                            &sess.session_id.0,
+                            Some(&sess.session_id.0),
+                        )
+                        .await
+                        .as_deref()
+                            == Some(super::system_identities::DELEGATION_SCOPE_FULL_OPERATOR)
+                        {
+                            if let Some(caller) = request.caller.as_mut() {
+                                caller.tier = Tier::System;
+                                if caller.agent_id.is_none() {
+                                    caller.agent_id = Some(agent_id.to_string());
+                                }
+                                caller.access = Some(
+                                    super::system_identities::DELEGATED_FULL_OPERATOR_ACCESS
+                                        .to_string(),
+                                );
+                            }
+                        } else if super::system_identities::is_active_manual_local_program(
+                            state,
+                            agent_id,
+                            Some(&sess.session_id.0),
                         )
                         .await
                         {
-                            return Err((
-                                codes::UNAUTHORIZED,
-                                "system identity session has been revoked or retired".into(),
-                            ));
-                        }
-                        // Stamp `system:full_operator` ONLY when either forwarded by trusted Gateway
-                        // or OS peer fingerprint matched (prevents stolen clientKey escalation).
-                        let direct_os_socket = matches!(
-                            provenance,
-                            PeerProvenance::UnixSocket { .. }
-                                | PeerProvenance::WindowsNamedPipe { .. }
-                        );
-                        if (!direct_os_socket
-                            || is_trusted_forwarder
-                            || system_fingerprint_verified)
-                            && super::system_identities::active_delegation_scope_for_agent(
-                                state,
-                                agent_id,
-                                Some(&sess.session_id.0),
-                            )
-                            .await
-                            .as_deref()
-                                == Some(super::system_identities::DELEGATION_SCOPE_FULL_OPERATOR)
-                        {
                             if let Some(caller) = request.caller.as_mut() {
+                                caller.tier = Tier::System;
+                                if caller.agent_id.is_none() {
+                                    caller.agent_id = Some(agent_id.to_string());
+                                }
                                 caller.access = Some(
-                                    super::system_identities::DELEGATED_FULL_OPERATOR_ACCESS
+                                    super::system_identities::DELEGATED_LOCAL_PROGRAM_READ_ACCESS
                                         .to_string(),
                                 );
                             }
                         }
                     }
                 }
+            }
 
                 // Session key proof audit / enforcement on direct OS connections (never forwarders
                 // and never registered system identities already verified by OS binary/script hash).
@@ -2242,7 +2265,6 @@ async fn verify_request_process_identity(
                         }
                     }
                 }
-            }
         }
 
         // T-1917 Slice 1 + Slice 3: verify client-key ticket against the signed session mint ledger.
@@ -3174,6 +3196,19 @@ async fn handle_query(
                     Ok(result) => DaemonIpcResponse::success(request_id, result),
                     Err(error) => store_failure(request_id, error),
                 };
+            }
+        } else if method == "local.system.list" {
+            let allowed = has_ipc_operator_authority(state, caller.as_ref(), is_local_operator)
+                .await
+                || caller
+                    .as_ref()
+                    .is_some_and(is_local_program_read_ipc_caller);
+            if !allowed {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    format!("{method} requires local operator authority"),
+                );
             }
         } else if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await {
             return failure(
@@ -5453,6 +5488,17 @@ async fn resolve_registered_query_caller_with_session(
             {
                 caller.access =
                     Some(super::system_identities::DELEGATED_FULL_OPERATOR_ACCESS.to_string());
+            } else if evidence.access.as_deref()
+                == Some(super::system_identities::DELEGATED_LOCAL_PROGRAM_READ_ACCESS)
+                && super::system_identities::is_active_manual_local_program(
+                    state,
+                    agent_id,
+                    Some(&session.session_id.0),
+                )
+                .await
+            {
+                caller.access =
+                    Some(super::system_identities::DELEGATED_LOCAL_PROGRAM_READ_ACCESS.to_string());
             } else {
                 caller.access = None;
             }
@@ -6054,6 +6100,23 @@ pub(super) fn is_delegated_system_ipc_caller(caller: &DaemonIpcCaller) -> bool {
         && caller.agent_id.is_some()
         && caller.access.as_deref()
             == Some(super::system_identities::DELEGATED_FULL_OPERATOR_ACCESS)
+}
+
+/// True when `caller` carries a server-stamped marker for an active manually registered local
+/// program (`system:full_operator` or `system:local_program_read`). Used strictly for read-only
+/// list endpoints (`local.system.list`).
+pub(super) fn is_local_program_read_ipc_caller(caller: &DaemonIpcCaller) -> bool {
+    caller.device_authority.is_none()
+        && caller.locality == Locality::Local
+        && caller.tier == Tier::System
+        && caller.agent_id.is_some()
+        && matches!(
+            caller.access.as_deref(),
+            Some(
+                super::system_identities::DELEGATED_FULL_OPERATOR_ACCESS
+                    | super::system_identities::DELEGATED_LOCAL_PROGRAM_READ_ACCESS
+            )
+        )
 }
 
 /// T-1234: session id of the Gateway's own service principal on daemon IPC.

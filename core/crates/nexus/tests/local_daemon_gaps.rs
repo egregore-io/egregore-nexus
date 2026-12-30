@@ -4,10 +4,19 @@
 //! - `notification.feed` / `notification.mark_read`
 //! - delegated `system:full_operator` authority on `owner.profile.get`/`update` and `mcp_hub.*`
 
+#![cfg(unix)]
+
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::Engine;
+use ed25519_dalek::{Signer, SigningKey};
 use nexus::daemon::daemon_ipc;
+use nexus::daemon::operator_proof::{
+    canonical_target_digest, OperatorKeyAttestation, SignedOperatorProof,
+};
 use nexus::daemon::AppState;
+use nexus::operator_provenance::{OsProcessProvenanceProbe, PeerProvenance};
 use nexus_common::{now, Config};
 use nexus_contracts::enums::Scope;
 use nexus_contracts::message::{Message, Provenance};
@@ -39,19 +48,83 @@ fn local_operator_caller() -> DaemonIpcCaller {
     }
 }
 
-fn delegated_system_caller(agent_id: &str) -> DaemonIpcCaller {
+async fn register_manual_program(
+    state: &AppState,
+    name: &str,
+    path: &str,
+    sha: &str,
+    clear_delegation: bool,
+) -> DaemonIpcCaller {
+    let ensured = call_query(
+        state,
+        Some(local_operator_caller()),
+        "local.system.ensure",
+        json!({
+            "name": name,
+            "fingerprint": { "path": path, "sha256": sha },
+        }),
+    )
+    .await;
+    assert!(
+        ensured.error.is_none(),
+        "ensure {name}: {:?}",
+        ensured.error
+    );
+    let val = ensured.result.expect("ensure result");
+    let agent_id = val["agentId"].as_str().expect("agentId").to_string();
+    let credential = val
+        .get("credential")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if clear_delegation {
+        let refreshed = call_query(
+            state,
+            Some(local_operator_caller()),
+            "local.system.refresh",
+            json!({
+                "name": name,
+                "fingerprint": { "path": path, "sha256": sha },
+                "clearDelegation": true,
+            }),
+        )
+        .await;
+        assert!(
+            refreshed.error.is_none(),
+            "refresh {name}: {:?}",
+            refreshed.error
+        );
+    }
+    let registered = state
+        .identity
+        .register(nexus_contracts::RegisterRequest {
+            agent_id: Some(AgentId(agent_id.clone())),
+            name: Some(name.into()),
+            harness: nexus_contracts::HarnessId::new("other").expect("valid harness id"),
+            harness_session_id: format!("harness-{name}"),
+            project: "default".into(),
+            client_key: format!("client-{name}"),
+            runtime_credential: credential,
+            tier: Tier::Agent,
+            kind: Some(Kind::App),
+            locality: Locality::Local,
+            access: None,
+            role: None,
+            cwd: None,
+        })
+        .await
+        .expect("register system program session");
     DaemonIpcCaller {
-        name: Some("lens-system".into()),
+        name: Some(name.into()),
         project: "default".into(),
-        session_id: Some("s_lens_sys".into()),
-        agent_id: Some(agent_id.into()),
-        runtime_id: Some("s_lens_sys".into()),
-        client_key: None,
-        kind: Kind::System,
+        session_id: Some(registered.session_id.0.clone()),
+        agent_id: Some(agent_id),
+        runtime_id: Some(registered.session_id.0),
+        client_key: Some(format!("client-{name}")),
+        kind: Kind::App,
         locality: Locality::Local,
-        access: Some("system:full_operator".into()),
+        access: None,
         principal_id: None,
-        tier: Tier::System,
+        tier: Tier::Agent,
         device_authority: None,
     }
 }
@@ -89,14 +162,107 @@ async fn call_query(
             params,
         },
     };
-    daemon_ipc::handle_request(state, TEST_TOKEN, req).await
+    daemon_ipc::handle_request_with_key_proof(
+        state,
+        TEST_TOKEN,
+        req,
+        &PeerProvenance::InProcessTest,
+        &OsProcessProvenanceProbe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await
+}
+
+async fn register_operator_proof_key(state: &AppState) -> (SigningKey, OperatorKeyAttestation) {
+    let mut seed = [0_u8; 32];
+    seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let key = SigningKey::from_bytes(&seed);
+    let pub_b64 = B64_STD.encode(key.verifying_key().to_bytes());
+    let reg = daemon_ipc::handle_request_with_key_proof(
+        state,
+        TEST_TOKEN,
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: TEST_TOKEN.into(),
+            request_id: "req-proof-register".into(),
+            caller: Some(local_operator_caller()),
+            call: DaemonIpcCall::Query {
+                method: "local.operator.proof.register".into(),
+                params: json!({ "pubkey": pub_b64 }),
+            },
+        },
+        &PeerProvenance::UnixSocket {
+            pid: Some(std::process::id()),
+            uid: Some(unsafe { libc::geteuid() }),
+        },
+        &OsProcessProvenanceProbe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(reg.error.is_none(), "proof register: {:?}", reg.error);
+    let att: OperatorKeyAttestation =
+        serde_json::from_value(reg.result.expect("proof result")["attestation"].clone())
+            .expect("attestation");
+    (key, att)
+}
+
+async fn call_signed_live_command(
+    state: &AppState,
+    key: &SigningKey,
+    attestation: &OperatorKeyAttestation,
+    method: &str,
+    params: Value,
+) -> Value {
+    let call_id = format!("call-{}", uuid::Uuid::new_v4().simple());
+    let target = json!({
+        "callId": call_id,
+        "method": method,
+        "params": params,
+    });
+    let mut proof = SignedOperatorProof {
+        daemon_boot_id: TEST_BOOT_ID.to_string(),
+        action: "live.command".to_string(),
+        target_digest: canonical_target_digest(&target),
+        nonce: format!("nonce-{}", uuid::Uuid::new_v4().simple()),
+        issued_at_ms: now(),
+        attestation: attestation.clone(),
+        sig: String::new(),
+    };
+    let sig = key.sign(&proof.signing_bytes());
+    proof.sig = B64_STD.encode(sig.to_bytes());
+
+    let resp = call_query(
+        state,
+        Some(local_operator_caller()),
+        "live.command",
+        json!({
+            "callId": call_id,
+            "method": method,
+            "params": params,
+            "operatorProof": serde_json::to_value(proof).expect("proof json"),
+        }),
+    )
+    .await;
+    assert!(
+        resp.error.is_none(),
+        "live.command {method} failed: {:?}",
+        resp.error
+    );
+    let outer = resp.result.expect("live.command result");
+    assert_eq!(outer["ok"], true, "live.command {method}: {outer}");
+    outer["result"].clone()
 }
 
 async fn setup_state() -> (tempfile::TempDir, AppState) {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("nexus.db");
-    let store = Arc::new(Store::open(db_path.to_str().unwrap()).await.unwrap());
-    store.migrate().await.unwrap();
+    let daemon = nexus_store::DaemonStore::open(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon.compatibility_store());
     let mut cfg = Config::default();
     cfg.db_path = db_path.to_string_lossy().into_owned();
     let state = AppState::wire(store, &cfg).with_nexus_home(dir.path().to_string_lossy());
@@ -175,50 +341,52 @@ async fn auto_approve_get_and_set_enforce_operator_authority() {
         access: None,
         principal_id: None,
     };
-    let denied_meta = state
-        .identity_admin
-        .set_entity_metadata(
-            &agent_core,
-            nexus_contracts::MetadataSetRequest {
-                entity: nexus_contracts::MetadataEntityKind::Agent,
-                id: "a_worker".into(),
-                id_kind: None,
-                metadata: json!({ "autoApprovePermissions": false }),
-                expected_revision: None,
-                replace: Some(false),
-            },
-        )
-        .await;
+    let denied_meta = nexus::daemon::routing::route_request(
+        &state,
+        Some(agent_core),
+        nexus_contracts::Request {
+            jsonrpc: nexus_contracts::JSONRPC_VERSION.into(),
+            id: None,
+            method: "metadata.set".into(),
+            params: Some(json!({
+                "entity": "agent",
+                "id": "a_worker",
+                "metadata": { "autoApprovePermissions": false },
+                "replace": false,
+            })),
+        },
+    )
+    .await;
     assert!(
-        denied_meta.is_err(),
-        "agent must not modify autoApprovePermissions via metadata.set"
+        denied_meta.error.is_some(),
+        "agent must not modify autoApprovePermissions via metadata.set: {denied_meta:?}"
     );
 
-    // Operator (including delegated system caller) can toggle it via local_gaps helper.
-    let op_core = Caller {
-        agent_id: Some(AgentId("a_lens_sys".into())),
-        session: SessionId("s_lens_sys".into()),
-        name: "lens-system".into(),
-        project: "default".into(),
-        tier: Tier::System,
-        locality: Locality::Local,
-        access: Some("system:full_operator".into()),
-        principal_id: None,
-    };
-    let updated = nexus::daemon::local_gaps::handle_auto_approve_set(
+    // Operator can toggle it via signed live.command.
+    let (proof_key, proof_att) = register_operator_proof_key(&state).await;
+    let updated = call_signed_live_command(
         &state,
-        &op_core,
-        &json!({ "agentId": "a_worker", "autoApprove": false }),
+        &proof_key,
+        &proof_att,
+        "permissions.autoApprove.set",
+        json!({ "agentId": "a_worker", "autoApprove": false }),
     )
-    .await
-    .expect("delegated operator can disable autoApprove");
+    .await;
     assert_eq!(updated["ok"], true);
     assert_eq!(updated["autoApprove"], false);
 
-    // Subsequent read reflects false with explicit=false.
+    // Subsequent read reflects false with explicit=false via real registered delegated program.
+    let lens_full = register_manual_program(
+        &state,
+        "lens-full",
+        "/opt/lens/lens-bin",
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        false,
+    )
+    .await;
     let get_after = call_query(
         &state,
-        Some(delegated_system_caller("a_lens_sys")),
+        Some(lens_full),
         "permissions.autoApprove.get",
         json!({ "agentId": "worker" }),
     )
@@ -462,10 +630,18 @@ async fn notification_feed_and_mark_read_match_shape_and_preserve_earliest_read_
     .await;
     assert!(denied.error.is_some());
 
-    // Unfiltered feed has both items, counts unread=2, needsAttention=2.
+    // Unfiltered feed has both items, counts unread=2, needsAttention=2 via real registered program.
+    let lens_notif = register_manual_program(
+        &state,
+        "lens-notif",
+        "/opt/lens/notif-bin",
+        "4444444444444444444444444444444444444444444444444444444444444444",
+        false,
+    )
+    .await;
     let feed = call_query(
         &state,
-        Some(delegated_system_caller("a_lens_sys")),
+        Some(lens_notif),
         "notification.feed",
         json!({ "kind": "notification" }),
     )
@@ -480,36 +656,29 @@ async fn notification_feed_and_mark_read_match_shape_and_preserve_earliest_read_
     assert_eq!(feed_val["counts"]["byKind"]["notification"], 1);
     assert_eq!(feed_val["counts"]["byKind"]["delivery_failure"], 1);
 
-    // Mark n_1 read twice; earliest read_at must stay stable.
-    let op_core = Caller {
-        agent_id: Some(AgentId("a_lens_sys".into())),
-        session: SessionId("s_lens_sys".into()),
-        name: "lens-system".into(),
-        project: "default".into(),
-        tier: Tier::System,
-        locality: Locality::Local,
-        access: Some("system:full_operator".into()),
-        principal_id: None,
-    };
-    let m1 = nexus::daemon::local_gaps::handle_notification_mark_read(
+    // Mark n_1 read twice via signed live.command; earliest read_at must stay stable.
+    let (proof_key, proof_att) = register_operator_proof_key(&state).await;
+    let m1 = call_signed_live_command(
         &state,
-        &op_core,
-        &json!({ "ids": ["n_1", "n_1", "  "] }),
+        &proof_key,
+        &proof_att,
+        "notification.mark_read",
+        json!({ "ids": ["n_1", "n_1", "  "] }),
     )
-    .await
-    .expect("mark read succeeds");
+    .await;
     assert_eq!(m1["ok"], true);
     assert_eq!(m1["markedIds"], json!(["n_1"]));
     let first_read_at = m1["readAt"].as_i64().unwrap();
 
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    let _m2 = nexus::daemon::local_gaps::handle_notification_mark_read(
+    let _m2 = call_signed_live_command(
         &state,
-        &op_core,
-        &json!({ "ids": ["n_1"] }),
+        &proof_key,
+        &proof_att,
+        "notification.mark_read",
+        json!({ "ids": ["n_1"] }),
     )
-    .await
-    .expect("repeat mark read succeeds");
+    .await;
 
     let after = call_query(
         &state,
@@ -530,18 +699,11 @@ async fn notification_feed_and_mark_read_match_shape_and_preserve_earliest_read_
 #[tokio::test]
 async fn delegated_system_caller_allowed_on_owner_profile_and_agents_refused() {
     let (_dir, state) = setup_state().await;
-    Agents::new(&state.store)
-        .create(NewAgent {
-            agent_id: "h_owner".into(),
-            project: "default".into(),
-            name: Some("Owner".into()),
-            default_harness: None,
-            role: Some("human".into()),
-            tier: Some("admin".into()),
-            owner: None,
-        })
+    let owner_id = state
+        .ensure_owner_identity()
         .await
-        .unwrap();
+        .expect("ensure owner identity")
+        .expect("owner id");
 
     let delegated_core = Caller {
         agent_id: Some(AgentId("a_lens_sys".into())),
@@ -573,7 +735,6 @@ async fn delegated_system_caller_allowed_on_owner_profile_and_agents_refused() {
             method: "owner.profile.get".into(),
             params: Some(json!({})),
         },
-        None,
     )
     .await;
     assert!(
@@ -581,7 +742,7 @@ async fn delegated_system_caller_allowed_on_owner_profile_and_agents_refused() {
         "delegated system caller must read owner profile: {:?}",
         ok_get.error
     );
-    assert_eq!(ok_get.result.unwrap()["ownerId"], "h_owner");
+    assert_eq!(ok_get.result.unwrap()["ownerId"], owner_id.0);
 
     let denied_get = nexus::daemon::routing::route_request(
         &state,
@@ -592,7 +753,6 @@ async fn delegated_system_caller_allowed_on_owner_profile_and_agents_refused() {
             method: "owner.profile.get".into(),
             params: Some(json!({})),
         },
-        None,
     )
     .await;
     assert!(
@@ -609,7 +769,6 @@ async fn delegated_system_caller_allowed_on_owner_profile_and_agents_refused() {
             method: "owner.profile.update".into(),
             params: Some(json!({ "email": "owner@example.test", "shareEmailWithPeers": false })),
         },
-        None,
     )
     .await;
     assert!(
@@ -629,7 +788,6 @@ async fn delegated_system_caller_allowed_on_owner_profile_and_agents_refused() {
             method: "mcp_hub.list".into(),
             params: Some(json!({})),
         },
-        None,
     )
     .await;
     assert_ne!(
@@ -657,7 +815,6 @@ async fn delegated_system_caller_allowed_on_owner_profile_and_agents_refused() {
             method: "mcp_hub.list".into(),
             params: Some(json!({})),
         },
-        None,
     )
     .await;
     assert_eq!(
@@ -667,4 +824,78 @@ async fn delegated_system_caller_allowed_on_owner_profile_and_agents_refused() {
         denied_mcp.error
     );
     let _ = TEST_BOOT_ID;
+}
+
+#[tokio::test]
+async fn registered_local_program_reads_roster_and_system_list_only() {
+    let (_dir, state) = setup_state().await;
+    seed_agent(&state.store, "a_worker", "worker").await;
+
+    let lens_read = register_manual_program(
+        &state,
+        "lens-read",
+        "/opt/lens/read-bin",
+        "2222222222222222222222222222222222222222222222222222222222222222",
+        true,
+    )
+    .await;
+    let lens_full = register_manual_program(
+        &state,
+        "lens-full-roster",
+        "/opt/lens/full-bin",
+        "3333333333333333333333333333333333333333333333333333333333333333",
+        false,
+    )
+    .await;
+
+    // Both delegated and non-delegated manually registered local programs can read agents.roster and local.system.list.
+    for (label, caller) in [("read-only", lens_read.clone()), ("full", lens_full)] {
+        let roster = call_query(&state, Some(caller.clone()), "agents.roster", json!({})).await;
+        assert!(
+            roster.error.is_none(),
+            "{label} registered program must read agents.roster: {:?}",
+            roster.error
+        );
+        let list = call_query(&state, Some(caller), "local.system.list", Value::Null).await;
+        assert!(
+            list.error.is_none(),
+            "{label} registered program must read local.system.list: {:?}",
+            list.error
+        );
+    }
+
+    // Non-delegated registered program MUST remain refused on everything else.
+    for (method, params) in [
+        ("local.system.show", json!({ "name": "lens-read" })),
+        ("local.system.revoke", json!({ "name": "lens-full-roster" })),
+        (
+            "permissions.autoApprove.get",
+            json!({ "agentId": "a_worker" }),
+        ),
+        ("local.daemon.shutdown", Value::Null),
+    ] {
+        let refused = call_query(&state, Some(lens_read.clone()), method, params).await;
+        assert_eq!(
+            refused.error.as_ref().map(|e| e.code),
+            Some(nexus_contracts::codes::FORBIDDEN),
+            "read-only registered program must remain refused on {method}: {:?}",
+            refused.error
+        );
+    }
+
+    // An ordinary agent spoofing system:local_program_read on the wire is stripped and refused.
+    let mut spoofed_agent = agent_ipc_caller("a_worker", "worker");
+    spoofed_agent.access = Some("system:local_program_read".into());
+    for (method, params) in [
+        ("agents.roster", json!({})),
+        ("local.system.list", Value::Null),
+    ] {
+        let refused = call_query(&state, Some(spoofed_agent.clone()), method, params).await;
+        assert_eq!(
+            refused.error.as_ref().map(|e| e.code),
+            Some(nexus_contracts::codes::FORBIDDEN),
+            "spoofed agent must be refused on {method}: {:?}",
+            refused.error
+        );
+    }
 }

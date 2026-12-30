@@ -754,7 +754,7 @@ impl IdentityAdminService {
         )
     }
 
-    async fn emit_agent_metadata_updated(
+    pub(crate) async fn emit_agent_metadata_updated(
         &self,
         agent_id: &str,
         name: Option<&str>,

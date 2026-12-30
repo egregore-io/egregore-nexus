@@ -1503,6 +1503,7 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
                                 "effect": params["effect"],
                                 "updatedAt": 1234,
                                 "updatedBy": params["actor"],
+                                "note": params["note"],
                             }
                         }),
                         "grants.reset" => json!({ "revision": 3, "removedCount": 1 }),
@@ -1510,13 +1511,12 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
                             "revision": 4,
                             "changed": true,
                             "target": params["target"],
-                            "effect": params["effect"],
-                            "updatedAt": 1235,
-                            "updatedBy": params["actor"],
+                            "enabled": params["enabled"],
+                            "notifiedSessions": 0,
                         }),
                         _ => json!({ "revision": 1 }),
                     };
-                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                    let reply = json!({ "id": id, "ok": true, "result": result });
                     let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
                     let _ = w.flush().await;
                 }
@@ -1532,7 +1532,7 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
         boot_id,
         &mut covered,
         "mcp_hub.grant",
-        json!({ "agentId": worker_aid, "target": "demo_provider" }),
+        json!({ "agent": worker_aid, "target": "demo_provider" }),
     )
     .await;
 
@@ -1544,7 +1544,7 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
         boot_id,
         &mut covered,
         "mcp_hub.revoke",
-        json!({ "agentId": worker_aid, "target": "demo_provider" }),
+        json!({ "agent": worker_aid, "target": "demo_provider" }),
     )
     .await;
 
@@ -1556,7 +1556,7 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
         boot_id,
         &mut covered,
         "mcp_hub.reset",
-        json!({ "agentId": worker_aid }),
+        json!({ "agent": worker_aid }),
     )
     .await;
 
@@ -1568,7 +1568,7 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
         boot_id,
         &mut covered,
         "mcp_hub.set_global",
-        json!({ "target": "demo_provider", "effect": "allow" }),
+        json!({ "target": "demo_provider", "enabled": true }),
     )
     .await;
 
