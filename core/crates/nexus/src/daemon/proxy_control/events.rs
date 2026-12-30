@@ -1824,6 +1824,7 @@ mod tests {
         let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
             .await
             .unwrap();
+        store.migrate().await.unwrap();
         let state = AppState::wire(
             std::sync::Arc::new(store),
             &nexus_common::Config::default(),
@@ -1852,6 +1853,7 @@ mod tests {
         let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
             .await
             .unwrap();
+        store.migrate().await.unwrap();
         let state = AppState::wire(
             std::sync::Arc::new(store),
             &nexus_common::Config::default(),
@@ -1892,6 +1894,7 @@ mod tests {
         let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
             .await
             .unwrap();
+        store.migrate().await.unwrap();
         let state = AppState::wire(
             std::sync::Arc::new(store),
             &nexus_common::Config::default(),
@@ -2549,6 +2552,7 @@ mod tests {
         let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
             .await
             .unwrap();
+        store.migrate().await.unwrap();
         let state = AppState::wire(
             std::sync::Arc::new(store),
             &nexus_common::Config::default(),
@@ -2610,6 +2614,7 @@ mod tests {
         let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
             .await
             .unwrap();
+        store.migrate().await.unwrap();
         let state = AppState::wire(
             std::sync::Arc::new(store),
             &nexus_common::Config::default(),
