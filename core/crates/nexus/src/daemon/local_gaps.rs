@@ -502,6 +502,7 @@ pub async fn handle_notification_feed_with_scan_limit(
     let mut notif_cursor_id = before_id.clone();
     let mut notif_matches: usize = 0;
     let mut notif_exhausted = false;
+    let mut notif_table_exists = true;
     let mut notif_last_watermark: Option<(i64, String)> = None;
     for _ in 0..max_scan_pages {
         let notif_query = match (notif_cursor_ts, notif_cursor_id.as_deref()) {
@@ -588,6 +589,7 @@ pub async fn handle_notification_feed_with_scan_limit(
                 }
             }
             Err(err) if is_no_such_table(&err.to_string()) => {
+                notif_table_exists = false;
                 notif_exhausted = true;
                 break;
             }
@@ -794,120 +796,141 @@ pub async fn handle_notification_feed_with_scan_limit(
         attempted_at: Option<i64>,
         settled_at: Option<i64>,
     }
+    let mut notif_exists_cache: HashMap<String, bool> = notif_message_ids
+        .iter()
+        .map(|mid| (mid.clone(), true))
+        .collect();
     let mut raw_failures: Vec<RawDeliveryFailure> = Vec::new();
-    let mut fail_cursor: Option<(i64, String, String)> = None;
+    let mut fail_cursor_ts = before;
+    let mut fail_cursor_id = before_id.clone();
     let mut fail_exhausted = false;
     let mut fail_last_watermark: Option<(i64, String)> = None;
     let mut fail_matches: usize = 0;
+    const DERIVED_ID_SQL: &str = "('df:' || message_id || ':' || COALESCE(NULLIF(recipient_agent_id, ''), NULLIF(recipient_runtime_id, ''), 'unknown'))";
     for _ in 0..max_scan_pages {
-        let fail_query = match (&fail_cursor, before, before_id.as_deref()) {
-            (Some((cts, cmid, crecip)), _, _) => {
+        let fail_query = match (fail_cursor_ts, fail_cursor_id.as_deref()) {
+            (Some(b), Some(bid)) => {
+                let sql = format!(
+                    "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
+                            created_at, updated_at, {DERIVED_ID_SQL} AS derived_id \
+                     FROM delivery_obligations \
+                     WHERE state IN ('error', 'unknown', 'failed') \
+                       AND (COALESCE(updated_at, created_at, 0) < ?1 \
+                         OR (COALESCE(updated_at, created_at, 0) = ?1 AND {DERIVED_ID_SQL} < ?2)) \
+                     ORDER BY COALESCE(updated_at, created_at, 0) DESC, derived_id DESC \
+                     LIMIT ?3"
+                );
                 state
                     .store
                     .identity_conn()
-                    .query(
-                        "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
-                                created_at, updated_at, \
-                                COALESCE(NULLIF(recipient_agent_id, ''), NULLIF(recipient_runtime_id, ''), 'unknown') AS recip_key \
-                         FROM delivery_obligations \
-                         WHERE state IN ('error', 'unknown', 'failed') \
-                           AND (COALESCE(updated_at, created_at, 0) < ?1 \
-                             OR (COALESCE(updated_at, created_at, 0) = ?1 AND message_id < ?2) \
-                             OR (COALESCE(updated_at, created_at, 0) = ?1 AND message_id = ?2 \
-                                 AND COALESCE(NULLIF(recipient_agent_id, ''), NULLIF(recipient_runtime_id, ''), 'unknown') < ?3)) \
-                         ORDER BY COALESCE(updated_at, created_at, 0) DESC, message_id DESC, recip_key DESC \
-                         LIMIT ?4",
-                        params![*cts, cmid.as_str(), crecip.as_str(), max_scan_rows],
-                    )
+                    .query(&sql, params![b, bid, max_scan_rows])
                     .await
             }
-            (None, Some(b), Some(_)) => {
+            (Some(b), None) => {
+                let sql = format!(
+                    "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
+                            created_at, updated_at, {DERIVED_ID_SQL} AS derived_id \
+                     FROM delivery_obligations \
+                     WHERE state IN ('error', 'unknown', 'failed') \
+                       AND COALESCE(updated_at, created_at, 0) < ?1 \
+                     ORDER BY COALESCE(updated_at, created_at, 0) DESC, derived_id DESC \
+                     LIMIT ?2"
+                );
                 state
                     .store
                     .identity_conn()
-                    .query(
-                        "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
-                                created_at, updated_at, \
-                                COALESCE(NULLIF(recipient_agent_id, ''), NULLIF(recipient_runtime_id, ''), 'unknown') AS recip_key \
-                         FROM delivery_obligations \
-                         WHERE state IN ('error', 'unknown', 'failed') \
-                           AND COALESCE(updated_at, created_at, 0) <= ?1 \
-                         ORDER BY COALESCE(updated_at, created_at, 0) DESC, message_id DESC, recip_key DESC \
-                         LIMIT ?2",
-                        params![b, max_scan_rows],
-                    )
+                    .query(&sql, params![b, max_scan_rows])
                     .await
             }
-            (None, Some(b), None) => {
+            (None, _) => {
+                let sql = format!(
+                    "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
+                            created_at, updated_at, {DERIVED_ID_SQL} AS derived_id \
+                     FROM delivery_obligations \
+                     WHERE state IN ('error', 'unknown', 'failed') \
+                     ORDER BY COALESCE(updated_at, created_at, 0) DESC, derived_id DESC \
+                     LIMIT ?1"
+                );
                 state
                     .store
                     .identity_conn()
-                    .query(
-                        "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
-                                created_at, updated_at, \
-                                COALESCE(NULLIF(recipient_agent_id, ''), NULLIF(recipient_runtime_id, ''), 'unknown') AS recip_key \
-                         FROM delivery_obligations \
-                         WHERE state IN ('error', 'unknown', 'failed') \
-                           AND COALESCE(updated_at, created_at, 0) < ?1 \
-                         ORDER BY COALESCE(updated_at, created_at, 0) DESC, message_id DESC, recip_key DESC \
-                         LIMIT ?2",
-                        params![b, max_scan_rows],
-                    )
-                    .await
-            }
-            (None, None, _) => {
-                state
-                    .store
-                    .identity_conn()
-                    .query(
-                        "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
-                                created_at, updated_at, \
-                                COALESCE(NULLIF(recipient_agent_id, ''), NULLIF(recipient_runtime_id, ''), 'unknown') AS recip_key \
-                         FROM delivery_obligations \
-                         WHERE state IN ('error', 'unknown', 'failed') \
-                         ORDER BY COALESCE(updated_at, created_at, 0) DESC, message_id DESC, recip_key DESC \
-                         LIMIT ?1",
-                        params![max_scan_rows],
-                    )
+                    .query(&sql, params![max_scan_rows])
                     .await
             }
         };
         let mut page_rows: usize = 0;
-        let mut last_key: Option<(i64, String, String)> = None;
+        let mut last_key: Option<(i64, String)> = None;
         match fail_query {
             Ok(mut rows) => {
-                while let Ok(Some(row)) = rows.next().await {
+                while let Some(row) = rows.next().await.map_err(|e| ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: format!("read delivery failure row failed: {e}"),
+                })? {
                     page_rows += 1;
                     let raw_mid = opt_non_empty(row.get::<Option<String>>(0).unwrap_or(None));
                     let raw_agent = opt_non_empty(row.get::<Option<String>>(1).unwrap_or(None));
                     let session_id = opt_non_empty(row.get::<Option<String>>(2).unwrap_or(None));
                     let attempted_at = row.get::<Option<i64>>(4).unwrap_or(None);
                     let settled_at = row.get::<Option<i64>>(5).unwrap_or(None);
-                    let recip_key = row
-                        .get::<Option<String>>(6)
-                        .unwrap_or(None)
-                        .unwrap_or_else(|| "unknown".to_string());
                     let when_key = settled_at.or(attempted_at).unwrap_or(0);
                     let Some(message_id) = raw_mid else {
                         continue;
                     };
-                    last_key = Some((when_key, message_id.clone(), recip_key));
-                    if notif_message_ids.contains(&message_id) {
-                        continue;
-                    }
-                    let derived_id = delivery_failure_item_id(
-                        &message_id,
-                        raw_agent.as_deref(),
-                        session_id.as_deref(),
-                    );
-                    if let Some(b) = before {
-                        let before_ok = match before_id.as_deref() {
-                            Some(bid) => (when_key, derived_id.as_str()) < (b, bid),
-                            None => when_key < b,
-                        };
-                        if !before_ok {
-                            continue;
+                    let derived_id = row
+                        .get::<Option<String>>(6)
+                        .unwrap_or(None)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            delivery_failure_item_id(
+                                &message_id,
+                                raw_agent.as_deref(),
+                                session_id.as_deref(),
+                            )
+                        });
+                    last_key = Some((when_key, derived_id.clone()));
+                    let cached_hit = notif_exists_cache.get(&message_id).copied();
+                    let has_notification = if let Some(cached) = cached_hit {
+                        cached
+                    } else if !notif_table_exists {
+                        false
+                    } else {
+                        match state
+                            .store
+                            .identity_conn()
+                            .query(
+                                "SELECT 1 FROM gateway_notifications WHERE message_id = ?1 LIMIT 1",
+                                params![message_id.as_str()],
+                            )
+                            .await
+                        {
+                            Ok(mut exists_rows) => {
+                                let found = exists_rows
+                                    .next()
+                                    .await
+                                    .map_err(|e| ContractError {
+                                        code: codes::INTERNAL_ERROR,
+                                        message: format!(
+                                            "check notification existence failed: {e}"
+                                        ),
+                                    })?
+                                    .is_some();
+                                notif_exists_cache.insert(message_id.clone(), found);
+                                found
+                            }
+                            Err(err) if is_no_such_table(&err.to_string()) => {
+                                notif_table_exists = false;
+                                false
+                            }
+                            Err(err) => {
+                                return Err(ContractError {
+                                    code: codes::INTERNAL_ERROR,
+                                    message: format!("check notification existence failed: {err}"),
+                                });
+                            }
                         }
+                    };
+                    if has_notification {
+                        continue;
                     }
                     let raw_state = row
                         .get::<Option<String>>(3)
@@ -943,8 +966,8 @@ pub async fn handle_notification_feed_with_scan_limit(
                 });
             }
         }
-        if let Some((ts, ref mid, ref recip)) = last_key {
-            fail_last_watermark = Some((ts, format!("df:{mid}:{recip}")));
+        if let Some((ts, ref did)) = last_key {
+            fail_last_watermark = Some((ts, did.clone()));
         }
         if page_rows < max_scan_rows as usize {
             fail_exhausted = true;
@@ -961,11 +984,12 @@ pub async fn handle_notification_feed_with_scan_limit(
         {
             break;
         }
-        let Some(next_key) = last_key else {
+        let Some((next_ts, next_id)) = last_key else {
             fail_exhausted = true;
             break;
         };
-        fail_cursor = Some(next_key);
+        fail_cursor_ts = Some(next_ts);
+        fail_cursor_id = Some(next_id);
     }
 
     struct MsgMeta {

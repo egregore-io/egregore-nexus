@@ -1400,7 +1400,16 @@ async fn notification_feed_tied_failures_mixed_kinds_older_agent_and_cap_exhaust
         .await
         .unwrap();
 
-    let op = nexus::daemon::live_command::operator_caller(&cap_state);
+    let op = Caller {
+        agent_id: None,
+        session: SessionId("local-operator".into()),
+        name: "Local Operator".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+    };
     let mut cap_ids = Vec::new();
     let mut saw_incomplete = false;
     let mut cb: Option<i64> = None;
@@ -1433,4 +1442,121 @@ async fn notification_feed_tied_failures_mixed_kinds_older_agent_and_cap_exhaust
     }
     assert!(saw_incomplete, "reduced budget must report incomplete=true");
     assert_eq!(cap_ids, vec!["nc_5", "nc_4", "nc_3", "nc_2", "nc_1"]);
+
+    // 4. Strict SQL progress on tied delivery_obligations (scan 2x1, limit 10, one message m
+    //    at T=11 with recipients c, b, a) + dedup across pages (notification n_m + matching
+    //    failure at T plus older notification n_old at T-1, limit=1).
+    let (_tie_dir, tie_state) = setup_state().await;
+    tie_state
+        .store
+        .identity_conn()
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS gateway_notifications (
+                notification_id TEXT PRIMARY KEY,
+                message_id TEXT,
+                source TEXT,
+                target_json TEXT,
+                summary TEXT,
+                body TEXT,
+                created_at INTEGER
+            );
+            INSERT INTO delivery_obligations
+              (message_id, recipient_agent_id, recipient_runtime_id, payload_json, dedupe_key, state, attempt, created_at, updated_at)
+            VALUES
+              ('m', 'a', 's_a', '{}', 'dk_m_a', 'error', 1, 11, 11),
+              ('m', 'b', 's_b', '{}', 'dk_m_b', 'error', 1, 11, 11),
+              ('m', 'c', 's_c', '{}', 'dk_m_c', 'error', 1, 11, 11);",
+        )
+        .await
+        .unwrap();
+    let p1 = nexus::daemon::local_gaps::handle_notification_feed_with_scan_limit(
+        &tie_state,
+        &op,
+        &json!({ "limit": 10 }),
+        2,
+        1,
+    )
+    .await
+    .expect("tied page 1");
+    assert_eq!(p1["incomplete"], true);
+    assert_eq!(p1["hasMore"], true);
+    assert_eq!(
+        p1["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["df:m:c", "df:m:b"]
+    );
+    let p2 = nexus::daemon::local_gaps::handle_notification_feed_with_scan_limit(
+        &tie_state,
+        &op,
+        &json!({
+            "limit": 10,
+            "before": p1["nextBefore"],
+            "beforeId": p1["nextBeforeId"],
+        }),
+        2,
+        1,
+    )
+    .await
+    .expect("tied page 2");
+    assert_eq!(
+        p2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["df:m:a"],
+        "strict SQL cursor must advance past df:m:b without looping empty forever"
+    );
+    assert_eq!(p2["incomplete"], false);
+    assert_eq!(p2["hasMore"], false);
+
+    // Cross-page dedup: notification n_m and matching failure share message_id 'm_dup' at T=20.
+    tie_state
+        .store
+        .identity_conn()
+        .execute_batch(
+            "INSERT INTO gateway_notifications
+              (notification_id, message_id, source, target_json, summary, body, created_at)
+            VALUES
+              ('n_m', 'm_dup', 'cron', '{}', 'dup', 'ok', 20),
+              ('n_old', 'm_old', 'cron', '{}', 'old', 'ok', 19);
+            INSERT INTO delivery_obligations
+              (message_id, recipient_agent_id, recipient_runtime_id, payload_json, dedupe_key, state, attempt, created_at, updated_at)
+            VALUES
+              ('m_dup', 'a', 's_a', '{}', 'dk_m_dup', 'error', 1, 20, 20);",
+        )
+        .await
+        .unwrap();
+    let d1 = call_query(
+        &tie_state,
+        Some(local_operator_caller()),
+        "notification.feed",
+        json!({ "limit": 1 }),
+    )
+    .await;
+    assert!(d1.error.is_none(), "{:?}", d1.error);
+    let d1v = d1.result.unwrap();
+    assert_eq!(d1v["items"][0]["id"], "n_m");
+    let d2 = call_query(
+        &tie_state,
+        Some(local_operator_caller()),
+        "notification.feed",
+        json!({
+            "limit": 1,
+            "before": d1v["nextBefore"],
+            "beforeId": d1v["nextBeforeId"],
+        }),
+    )
+    .await;
+    assert!(d2.error.is_none(), "{:?}", d2.error);
+    let d2v = d2.result.unwrap();
+    assert_eq!(
+        d2v["items"][0]["id"], "n_old",
+        "failure for message_id with existing notification must remain deduped on page 2"
+    );
 }
