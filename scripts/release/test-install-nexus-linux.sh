@@ -830,6 +830,10 @@ trial_fixture() {
   local base
   base="$(make_fixture "$1")"
   mkdir -p "$base/home/plugins/pact"
+  local grant="$base/home/plugins/egregore.proxy/grants/active"
+  mkdir -p "$grant"
+  echo secret > "$grant/control.key"
+  ln "$grant/control.key" "$base/original-key"
   echo old > "$base/home/plugins/pact/version"
   echo old > "$base/home/plugins/registry.json"
   echo old > "$base/state/rel-old/runtime/value"
@@ -839,7 +843,9 @@ trial_fixture() {
 }
 assert_selected() {
   local base="$1" value="$2"
-  [[ "$(readlink "$base/state/current")" == "$base/state/rel-$value" &&
+  [[ ! -L "$base/home/plugins" &&
+     "$base/home/plugins/egregore.proxy/grants/active/control.key" -ef "$base/original-key" &&
+     "$(readlink "$base/state/current")" == "$base/state/rel-$value" &&
      "$(cat "$base/state/current/runtime/value")" == "$value" &&
      "$(cat "$base/home/plugins/pact/version")" == "$value" &&
      "$(cat "$base/home/plugins/registry.json")" == "$value" ]] || {
@@ -885,6 +891,19 @@ grep -q "START rel-old" "$b/output.log"
 grep -q VERIFIED "$b/output.log"
 grep -q ROLLED_BACK "$b/state/rel-new/switch-journal.json"
 echo "PASS daemon-reload failure and interrupted recovery retry old startup and verification"
+
+b="$(trial_fixture alias)"
+mkdir "$b/state/rel-old/installed"
+mv "$b/home/plugins" "$b/state/rel-old/installed/plugins"
+ln -s "$b/state/current/installed/plugins" "$b/home/plugins"
+rc="$(run_harness alias "$b" "$trial_setup"'
+  write_switch_journal RESTARTING install "$ROLLBACK_DIR" "$RELEASE_DIR" stale
+  do_rollback
+')"
+[[ "$rc" == 0 ]] || { cat "$b/output.log"; exit 1; }
+assert_selected "$b" old
+grep -q "START rel-old" "$b/output.log"
+echo "PASS restore original directory and active grant before restarting prior daemon"
 
 b="$(trial_fixture terminal)"
 rc="$(run_harness terminal "$b" "$trial_setup do_install")"
@@ -967,6 +986,10 @@ faults='
   mv() {
     command mv "$@"
     case "${!#}" in
+      */.switch.*/pact) after save-program ;;
+      */.switch.*/registry.json) after save-registry ;;
+      "$NEXUS_HOME_DIR/plugins/pact") after publish-program ;;
+      "$NEXUS_HOME_DIR/plugins/registry.json") after publish-registry ;;
       *.previous) after moved ;;
       */runtime) after runtime ;;
     esac
@@ -975,11 +998,12 @@ faults='
   start_and_wait_stack() { after start; }
   verify_post_switch_with_retry() { after verified; }
 '
-for point in moved runtime PREPARING stopped bind SWAPPING staged select-rel-new daemon-reload start verified COMMITTED; do
+for point in moved runtime PREPARING stopped bind SWAPPING staged save-program publish-program save-registry publish-registry select-rel-new daemon-reload start verified COMMITTED; do
   b="$(trial_fixture "interrupt-$point")"
   rc="$(run_harness crash "$b" "$trial_setup$faults do_install")"
   [[ "$rc" == 137 ]] || { echo "missed $point ($rc)"; cat "$b/output.log"; exit 1; }
   case "$point" in
+    save-*|publish-*) [[ ! -L "$b/home/plugins" && "$b/home/plugins/egregore.proxy/grants/active/control.key" -ef "$b/original-key" ]] ;;
     select-rel-new|daemon-reload|start|verified|COMMITTED) assert_selected "$b" new ;;
     *) assert_selected "$b" old ;;
   esac

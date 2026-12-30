@@ -70,7 +70,7 @@ Safety:
     plugins/registry.json, and .pact files into ${RELEASE_DIR}/pre-switch-backup-<UTC>/ after services stop and
     before switching (prints size and duration; last-resort insurance; existing backups are preserved; never
     auto-restored by --rollback).
-  - Selects plugins and registry.json through current/installed/plugins with an atomic switch journal (${JOURNAL_FILE}) before offline edits so
+  - Renames program folders and registry.json inside the real plugins directory with a switch journal (${JOURNAL_FILE}) before offline edits so
     abort, crash, or power cut recovers cleanly on re-run without restarting into an inconsistent state.
   - Waits up to ${WAIT_TIMEOUT_SECS}s for the new daemon's own IPC socket to answer a real call and Gateway health
     to reach status=ok (never accepting migrating), printing progress every ${PROGRESS_INTERVAL_SECS}s.
@@ -626,32 +626,86 @@ PY
   } | python3 - "$@"
 }
 
-# One-time conversion. The exchange moves the original directory intact and
-# installs its stable alias in the same syscall. EXDEV fails before any move.
-bind_plugin_root() {
-  python3 - "$NEXUS_HOME_DIR/plugins" "$CURRENT_LINK" "$1" <<'PY'
+# Never move the plugin data namespace (including egregore.proxy/grants).
+# Only reverse the exact alias created by the previous installer, while stopped.
+repair_plugin_root() {
+  local live="$NEXUS_HOME_DIR/plugins"
+  [[ -L "$live" ]] || return 0
+  python3 - "$live" "$CURRENT_LINK" "$1" <<'PY'
 import ctypes, os, sys
 from pathlib import Path
-live, current, previous = map(Path, sys.argv[1:])
-alias = current / "installed" / "plugins"
-slot = previous / "installed" / "plugins"
-if live.is_symlink():
-    if os.readlink(live) != str(alias) or slot.is_symlink() or not slot.is_dir():
-        raise SystemExit(f"unexpected plugins link: {live}")
-else:
-    live.mkdir(mode=0o700, exist_ok=True)
-    slot.parent.mkdir(mode=0o700, exist_ok=True)
-    if not live.is_dir() or slot.parent.is_symlink():
-        raise SystemExit("invalid plugin root")
-    if not slot.is_symlink():
-        slot.symlink_to(alias)
-    if os.readlink(slot) != str(alias):
-        raise SystemExit("unexpected plugin migration target")
-    rename = ctypes.CDLL(None, use_errno=True).renameat2
-    if rename(-100, os.fsencode(slot), -100, os.fsencode(live), 2):
-        raise OSError(ctypes.get_errno(), "cannot atomically bind plugin directory")
+live, current, selected = map(Path, sys.argv[1:])
+slot = selected / "installed" / "plugins"
+if (os.readlink(live) != str(current / "installed" / "plugins")
+        or selected.is_symlink() or current.resolve(strict=True) != selected
+        or slot.parent.is_symlink() or slot.is_symlink() or not slot.is_dir()):
+    raise SystemExit("unexpected plugin root or missing original tree")
+rename = ctypes.CDLL(None, use_errno=True).renameat2
+if rename(-100, os.fsencode(slot), -100, os.fsencode(live), 2):
+    raise OSError(ctypes.get_errno(), "cannot restore real plugin directory")
+slot.unlink()
 PY
+  sync -f "$live"
+}
+
+# These are package names, not a scan of plugin-owned storage. Publish the
+# registry last. A complete immutable copy remains available for repeated undo.
+program_entries=(proxy accounts mcp-hub pact-recorder identities pact lens gateway registry.json)
+bind_plugin_root() {
+  local live="$NEXUS_HOME_DIR/plugins" slot="$1/installed" tmp name
+  [[ ! -L "$live" && ! -L "$slot" ]] || return 1
+  mkdir -pm700 "$live"
+  tmp="$(mktemp -d "$1/.snapshot.XXXXXXXX")"
+  mkdir -m700 "$tmp/plugins"
+  for name in "${program_entries[@]}"; do
+    [[ ! -L "$live/$name" ]] || return 1
+    if [[ -e "$live/$name" ]]; then
+      cp -a "$live/$name" "$tmp/plugins/"
+    fi
+  done
+  if [[ -e "$slot" ]]; then
+    mv -T "$slot" "$tmp.previous"
+  fi
+  mv -T "$tmp" "$slot"
   sync -f "$1"
+}
+
+publish_programs() {
+  local source="$1/installed/plugins" live="$NEXUS_HOME_DIR/plugins" saved name changes
+  [[ -d "$source" && ! -L "$source" && ! -L "$1/installed" &&
+     -d "$live" && ! -L "$live" ]] || return 1
+  changes="$(plugin_python "$source" "$live" "${program_entries[@]}" <<'PY'
+def identity(path):
+    if path.is_symlink():
+        raise SystemExit(f"unexpected symlink: {path}")
+    if not path.exists():
+        return None
+    if path.name == "registry.json" and path.is_file():
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    return tree_digest(path)
+
+source, live = map(Path, sys.argv[1:3])
+for name in sys.argv[3:]:
+    if identity(source / name) != identity(live / name):
+        print(name)
+PY
+)" || return 1
+  [[ -n "$changes" ]] || return 0
+  saved="$(mktemp -d "$live/.switch.XXXXXXXX")" || return 1
+  log_step saved_programs 0 "$saved"
+  while IFS= read -r name; do
+    [[ ! -L "$source/$name" && ! -L "$live/$name" ]] || return 1
+    if [[ -e "$source/$name" ]]; then
+      cp -a "$source/$name" "$saved/new" || return 1
+    fi
+    if [[ -e "$live/$name" ]]; then
+      mv -T "$live/$name" "$saved/$name" || return 1
+    fi
+    if [[ -e "$saved/new" ]]; then
+      mv -T "$saved/new" "$live/$name" || return 1
+    fi
+  done <<< "$changes"
+  sync -f "$live"
 }
 
 generation_digest() {
@@ -1100,7 +1154,7 @@ except BaseException:
 
 # Keep both bundled replacements even when we cannot prove ownership.
 # These are the complete trees moved aside in the inactive candidate. The
-# original live generation stays intact until current is atomically switched.
+# live copies are only displaced after the switch journal is durable.
 kept = None
 for dst, bak in prev_backups:
     if dst.name in ("lens", "pact") and (target_runtime / "plugins" / dst.name).is_dir():
@@ -2495,18 +2549,31 @@ check_selected_generation() {
   local selected="$1" digest="$2" live="$NEXUS_HOME_DIR/plugins"
   [[ "$(readlink -e "$CURRENT_LINK")" == "$selected" && -d "$selected/runtime" &&
      ! -L "$selected" && ! -L "$selected/runtime" ]] || return 1
-  # PREPARING may have stopped before the initial exchange.
-  if [[ -n "$digest" || -L "$live" ]]; then
-    [[ "$(readlink "$live")" == "$CURRENT_LINK/installed/plugins" &&
-       ! -L "$selected/installed" && ! -L "$selected/installed/plugins" &&
-       -d "$selected/installed/plugins" && "$live" -ef "$selected/installed/plugins" ]] || return 1
+  [[ ! -L "$live" && ( -z "$digest" || -d "$live" ) ]] || return 1
+  if [[ -n "$digest" && -d "$selected/installed" ]]; then
+    [[ ! -L "$selected/installed" && -d "$selected/installed/plugins" &&
+       ! -L "$selected/installed/plugins" ]] || return 1
+  fi
+  if [[ -f "$selected/installed/plugins/registry.json" ]]; then
+    [[ -f "$live/registry.json" && ! -L "$live/registry.json" ]] || return 1
   fi
 }
 
-# The journal records intent before stop and a durable fingerprint before
-# publication. Only current is switched. Recovery never rebuilds live plugins.
+# A crash during any program rename replays the complete prior snapshot
+# before starting services. RESTARTING never overwrites post-start changes.
 recover_interrupted_journal_if_any() {
-  [[ -f "$JOURNAL_FILE" ]] || return 0
+  if [[ ! -f "$JOURNAL_FILE" ]]; then
+    [[ ! -L "$NEXUS_HOME_DIR/plugins" ]] && return 0
+    local selected
+    selected="$(readlink -e "$CURRENT_LINK")" || return 1
+    if [[ "$selected" == "$ROLLBACK_DIR" ]]; then
+      write_switch_journal RESTARTING install "$ROLLBACK_DIR" "$RELEASE_DIR" || return 1
+    elif [[ "$selected" == "$RELEASE_DIR" ]]; then
+      write_switch_journal RESTARTING rollback "$RELEASE_DIR" "$ROLLBACK_DIR" || return 1
+    else
+      return 1
+    fi
+  fi
   local info phase mode previous target hub digest actual
   info="$(python3 - "$JOURNAL_FILE" "$RELEASE_DIR" "$ROLLBACK_DIR" <<'PY'
 import json, sys
@@ -2535,6 +2602,17 @@ PY
     COMMITTED|ROLLED_BACK)
       local selected="$previous"
       [[ "$phase" != COMMITTED ]] || selected="$target"
+      if [[ -L "$NEXUS_HOME_DIR/plugins" ]]; then
+        [[ "$actual" == "$selected" ]] || return 1
+        MCP_HUB_WAS_ACTIVE="$hub"
+        if [[ "$selected" == "$target" ]]; then
+          [[ "$mode" == install ]] && mode=rollback || mode=install
+          target="$previous"
+        fi
+        write_switch_journal RESTARTING "$mode" "$selected" "$target" || return 1
+        recover_interrupted_journal_if_any
+        return $?
+      fi
       check_selected_generation "$selected" "$digest" || {
         echo "ERROR: $phase target missing or inconsistent: $selected" >&2
         return 1
@@ -2552,14 +2630,23 @@ PY
   if [[ "$phase" == SWAPPING ]]; then
     local check
     check="$(generation_digest "$previous")" || return 1
-    if [[ "$check" != "$digest" || "$(readlink "$NEXUS_HOME_DIR/plugins")" != "$CURRENT_LINK/installed/plugins" ]]; then
+    if [[ "$check" != "$digest" ]]; then
       echo "ERROR: missing snapshot or changed prior generation; refusing restart" >&2
       log_step "auto_rollback_degraded:failed=plugins" 1
       return 1
     fi
+    if [[ ! -L "$NEXUS_HOME_DIR/plugins" ]]; then
+      publish_programs "$previous" || return 1
+    fi
     select_generation "$previous" || return 1
   elif [[ "$actual" != "$previous" ]]; then
     return 1
+  fi
+  if [[ -L "$NEXUS_HOME_DIR/plugins" ]]; then
+    digest=""
+    write_switch_journal RESTARTING "$mode" "$previous" "$target" || return 1
+    repair_plugin_root "$previous" || return 1
+    echo "Restored real plugin directory at $NEXUS_HOME_DIR/plugins"
   fi
   check_selected_generation "$previous" "$digest" || return 1
   # Once the old daemon starts it may legitimately change the registry. Retry
@@ -2680,6 +2767,7 @@ switch_release() {
   [[ "$(generation_digest "$previous")" == "$digest" ]] || {
     echo "ERROR: previous generation changed during staging" >&2; exit 1
   }
+  publish_programs "$target"
   select_generation "$target"
   systemctl --user daemon-reload
   local start=$SECONDS deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
