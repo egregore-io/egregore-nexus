@@ -2436,13 +2436,14 @@ fn lifecycle_hook_env_entries(
     out
 }
 
-pub(crate) fn run_lifecycle_hook_with_env(
+pub(crate) fn run_lifecycle_hook_with_env<G>(
     binary: &Path,
     hook_args: &[String],
     nexus_home: &Path,
     nexus_bin: &Path,
     extra_args: &[&str],
     extra_env: &[(&str, &str)],
+    on_spawn: impl FnOnce(u32) -> G,
 ) -> Result<(), ContractError> {
     if hook_args.is_empty() {
         return Ok(());
@@ -2472,7 +2473,9 @@ pub(crate) fn run_lifecycle_hook_with_env(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = cmd.output().map_err(|e| {
+    let child = cmd.spawn().map_err(|e| err_internal(format!("spawn plugin hook: {e}")))?;
+    let _registration = on_spawn(child.id());
+    let output = child.wait_with_output().map_err(|e| {
         err_internal(format!(
             "failed to invoke plugin lifecycle hook {} {:?}: {e}",
             binary.display(),
@@ -2637,7 +2640,7 @@ fn run_lifecycle_hook(
     nexus_bin: &Path,
     extra_args: &[&str],
 ) -> Result<(), ContractError> {
-    run_lifecycle_hook_with_env(binary, hook_args, nexus_home, nexus_bin, extra_args, &[])
+    run_lifecycle_hook_with_env(binary, hook_args, nexus_home, nexus_bin, extra_args, &[], |_| ())
 }
 
 async fn notify_daemon_provider_lifecycle(

@@ -1069,7 +1069,14 @@ where
         if subscribes_live {
             let request_id = request.request_id;
             let caller = request.caller;
-            return live_stream::serve(stream, &state, request_id, caller, plugin, params).await;
+            // An ancestor is useful for attribution but cannot grant a subscription.
+            let direct = caller.as_ref().and_then(|c| c.access.as_deref())
+                .and_then(|access| access.strip_prefix("system:plugin:")).map(str::to_owned);
+            if plugin.is_some() && direct.is_none() {
+                let response = failure(request_id, codes::FORBIDDEN, "live stream requires a verified plugin process");
+                return write_connection_response(&mut stream, &state, &response).await;
+            }
+            return live_stream::serve(stream, &state, request_id, caller, direct, params).await;
         }
         // Open cancels each pre-ownership/read wait internally. Do not select/drop the whole
         // future: it may own an attachment whose explicit close must be joined before return.
@@ -1638,6 +1645,52 @@ async fn verify_request_process_identity(
             return Err((codes::UNAUTHORIZED, denial.message()));
         }
         return Ok(VerifiedIpcIdentityContext::default());
+    }
+
+    // Only direct, daemon-spawned programs can use these grants. Discard all
+    // wire identity fields, including claims of local operator authority.
+    let pid = match provenance {
+        PeerProvenance::UnixSocket { pid, .. } | PeerProvenance::WindowsNamedPipe { pid } => *pid,
+        _ => None,
+    };
+    if let Some(pid) = pid {
+        let manager = &state.plugin_manager;
+        if let Some(id) = manager.worker_pool().direct_program(manager, pid, probe)
+            .map_err(|reason| (codes::UNAUTHORIZED, reason.into()))?
+        {
+            verify_operator_provenance_with_probe(provenance, probe)
+                .map_err(|reason| (codes::UNAUTHORIZED, reason.message()))?;
+            let method = match &request.call {
+                DaemonIpcCall::Query { method, .. } => method.as_str(),
+                _ => return Err((codes::FORBIDDEN, "plugin cannot submit commands".into())),
+            };
+            let allowed = match id.as_str() {
+                "lens" => method == live_stream::SUBSCRIBE && manager
+                    .bindings_for(crate::cli::plugin_registry::ExtensionPointKind::LiveStream)
+                    .iter().any(|binding| binding.plugin_id == id),
+                "accounts" => matches!(method, "whoami" | "account_binding.get" | "account_binding.list")
+                    && manager.plugin_has_capability(&id, crate::cli::plugin_registry::ACCOUNTS_PROVIDER_CAPABILITY),
+                // The handler additionally requires an active migration token.
+                "gateway" => method == "plugin.legacy.export_gateway_store",
+                _ => false,
+            };
+            if !allowed {
+                return Err((codes::FORBIDDEN, format!("plugin {id} cannot call {method}")));
+            }
+            request.caller = Some(DaemonIpcCaller {
+                name: Some(format!("plugin {id}")),
+                session_id: Some(format!("plugin:{id}")),
+                access: Some(format!("system:plugin:{id}")),
+                kind: Kind::System,
+                tier: Tier::System,
+                locality: Locality::Local,
+                ..anonymous_caller()
+            });
+            return Ok(VerifiedIpcIdentityContext {
+                daemon_stamped_system_caller: true,
+                ..Default::default()
+            });
+        }
     }
 
     // Verified sibling `nexus-tray` service principal: never claims `Kind::Human`, never carries

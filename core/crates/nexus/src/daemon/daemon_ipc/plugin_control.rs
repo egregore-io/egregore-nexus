@@ -2525,6 +2525,97 @@ mod proxy_access_control_tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn supervised_plugin_is_not_an_operator_and_copies_have_no_grant() {
+        use crate::operator_provenance::compute_file_sha256;
+        let (dir, state, ..) = setup_state_with_plugins().await;
+        *state.process_identity_policy.write().unwrap() = crate::daemon::process_identity::ProcessIdentityPolicy {
+            enforce_process_ancestry: true,
+            enforce_session_key_proof: true,
+            enforce_operator_tty: true,
+            enforce_provenance_kind: true,
+            enforce_script_identity: true,
+            enforce_script_envelope: true,
+            enforce_session_mint: true,
+            enforce_session_succession: true,
+            enforce_fork_isolation: true,
+            enforce_workspace_cwd: true,
+        };
+        let path = dir.path().join("worker");
+        std::fs::copy("/bin/sleep", &path).unwrap();
+        let digest = compute_file_sha256(&path).unwrap();
+        let launch = |binary: &Path| {
+            tokio::process::Command::new(binary)
+                .arg("30").kill_on_drop(true).spawn().unwrap()
+        };
+        let child = launch(&path);
+        let peer = |pid| PeerProvenance::UnixSocket {
+            pid: Some(pid),
+            uid: OsProcessProvenanceProbe.current_euid(),
+        };
+        let pid = child.id().unwrap();
+        let check = |pid, method: &str| {
+            let mut req = DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: "test".into(),
+                request_id: "test".into(),
+                caller: Some(strict_operator()),
+                call: DaemonIpcCall::Query { method: method.into(), params: json!({}) },
+            };
+            let state = &state;
+            async move {
+                verify_request_process_identity(state, &mut req, "test", None, &peer(pid),
+                    &OsProcessProvenanceProbe, false).await?;
+                Ok::<_, (i32, String)>(req.caller.unwrap())
+            }
+        };
+        let mut accounts = active_plugin("accounts", &[], &["accounts.provider"], None);
+        accounts.binary_path = path.clone();
+        accounts.manifest.files.insert("bin/plugin".into(), digest.clone());
+        let mut lens = active_plugin("lens", &[], &[], None);
+        lens.binary_path = path.clone();
+        lens.manifest.files.insert("bin/plugin".into(), digest.clone());
+        lens.manifest.hooks.push(serde_json::from_value(json!({
+            "hook":"live.stream", "rpc":"lens.live", "timeoutMs":5000
+        })).unwrap());
+        state.plugin_manager.install_test_active_plugins(BTreeMap::from([
+            ("accounts".to_string(), accounts), ("lens".to_string(), lens),
+        ]));
+        let pool = state.plugin_manager.worker_pool();
+        let registration = pool.track_worker(&child, "accounts");
+        for method in ["whoami", "account_binding.get", "account_binding.list"] {
+            let caller = check(pid, method).await.unwrap();
+            assert_eq!(caller.kind, Kind::System);
+            assert_eq!(caller.name.as_deref(), Some("plugin accounts"));
+            assert!(!is_local_operator(&caller));
+        }
+        for method in ["account_binding.sync", "local.operator.token", "live.subscribe"] {
+            assert!(check(pid, method).await.is_err());
+        }
+        let other = launch(&path);
+        let copy = dir.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        let copy = copy.join("worker");
+        std::fs::copy(&path, &copy).unwrap();
+        let copied = launch(&copy);
+        for child in [&other, &copied] {
+            assert!(check(child.id().unwrap(), "account_binding.get").await.is_err());
+        }
+        drop(registration);
+        assert!(check(pid, "account_binding.get").await.is_err());
+        let bad = pool.track_hook(pid, "accounts", &path, "wrong".into());
+        assert!(check(pid, "account_binding.get").await.is_err());
+        drop(bad);
+        let bridge = pool.track_worker(&child, "lens");
+        assert_eq!(check(pid, "live.subscribe").await.unwrap().kind, Kind::System);
+        assert!(check(pid, "account_binding.get").await.is_err());
+        drop(bridge);
+        let _migration = pool.track_hook(pid, "gateway", &path, digest);
+        assert_eq!(check(pid, "plugin.legacy.export_gateway_store").await.unwrap().kind, Kind::System);
+        assert!(check(pid, "plugin.enable").await.is_err());
+    }
+
     #[tokio::test]
     async fn plugin_capability_auth_allows_proxy_ingest_and_account_reads_under_strict_policy() {
         use crate::cli::plugin_registry::ACCOUNTS_PROVIDER_CAPABILITY;

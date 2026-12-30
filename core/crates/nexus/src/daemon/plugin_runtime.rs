@@ -254,37 +254,48 @@ pub(crate) fn build_plugin_command(binary_path: &Path) -> Result<Command, String
 }
 
 /// The process numbers of the programs Nexus runs for plugins, and whose they are.
-type RunningPrograms = Arc<RwLock<HashMap<u32, String>>>;
+type RunningPrograms = Arc<RwLock<HashMap<u32, Arc<Program>>>>;
+
+struct Program {
+    id: String,
+    start: Option<u64>,
+    // A lifecycle hook can run before the new manifest is published.
+    migration: Option<(PathBuf, String)>,
+}
 
 /// Known as a program of its plugin until dropped.
-struct RunningProgram {
+pub(crate) struct RunningProgram {
+    entry: Arc<Program>,
     programs: RunningPrograms,
     pid: Option<u32>,
 }
 
 impl RunningProgram {
     fn new(programs: &RunningPrograms, child: &Child, plugin_id: &str) -> Self {
-        let pid = child.id();
+        Self::track(programs, child.id(), plugin_id, None)
+    }
+
+    fn track(programs: &RunningPrograms, pid: Option<u32>, id: &str, migration: Option<(PathBuf, String)>) -> Self {
+        use crate::operator_provenance::{OsProcessProvenanceProbe, ProcessProvenanceProbe};
+        let entry = Arc::new(Program {
+            id: id.to_owned(),
+            start: pid.and_then(|pid| OsProcessProvenanceProbe.process_start_ticks(pid)),
+            migration,
+        });
         if let Some(pid) = pid {
-            programs
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(pid, plugin_id.to_string());
+            programs.write().unwrap_or_else(|p| p.into_inner()).insert(pid, entry.clone());
         }
-        Self {
-            programs: Arc::clone(programs),
-            pid,
-        }
+        Self { programs: programs.clone(), entry, pid }
     }
 }
 
 impl Drop for RunningProgram {
     fn drop(&mut self) {
         if let Some(pid) = self.pid {
-            self.programs
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&pid);
+            let mut programs = self.programs.write().unwrap_or_else(|p| p.into_inner());
+            if programs.get(&pid).is_some_and(|entry| Arc::ptr_eq(entry, &self.entry)) {
+                programs.remove(&pid);
+            }
         }
     }
 }
@@ -419,7 +430,60 @@ impl PluginWorkerPool {
     /// The plugin one of these processes belongs to. `pids` are a process and its ancestors.
     pub fn plugin_of(&self, pids: impl IntoIterator<Item = u32>) -> Option<String> {
         let programs = self.programs.read().unwrap_or_else(|p| p.into_inner());
-        pids.into_iter().find_map(|pid| programs.get(&pid).cloned())
+        pids.into_iter().find_map(|pid| programs.get(&pid).map(|program| program.id.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn track_worker(&self, child: &Child, id: &str) -> RunningProgram {
+        RunningProgram::new(&self.programs, child, id)
+    }
+
+    pub(crate) fn track_hook(&self, pid: u32, id: &str, path: &Path, digest: String) -> RunningProgram {
+        RunningProgram::track(&self.programs, Some(pid), id, Some((path.to_owned(), digest)))
+    }
+
+    /// Only the direct child is a principal. Parent walks are for attribution, never authority.
+    pub(crate) fn direct_program(
+        &self, manager: &PluginManager, pid: u32, probe: &dyn crate::operator_provenance::ProcessProvenanceProbe,
+    ) -> Result<Option<String>, &'static str> {
+        let Some(program) = self.programs.read().unwrap_or_else(|p| p.into_inner()).get(&pid).cloned() else {
+            return Ok(None);
+        };
+        if !matches!(program.id.as_str(), "accounts" | "lens" | "gateway") {
+            return Ok(None);
+        }
+        let start = program.start.ok_or("missing plugin process start")?;
+        if probe.process_start_ticks(pid) != Some(start) {
+            return Err("plugin process changed");
+        }
+        let (path, digest) = program.migration.clone().or_else(|| manager.active_program(&program.id))
+            .ok_or("plugin is not active")?;
+        let exe = probe.process_exe(pid).ok_or("missing plugin executable")?;
+        let js = crate::gateway_lifecycle::is_js_script_path(&path);
+        let expected = if js {
+            let snapshot = probe.inspect_process(pid).map_err(|_| "missing plugin command")?;
+            if snapshot.cmdline.get(1).map(Path::new) != Some(path.as_path()) {
+                return Err("unexpected plugin script");
+            }
+            crate::gateway_lifecycle::resolve_node_for_launcher(&path).map_err(|_| "missing plugin launcher")?
+        } else {
+            path.clone()
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let running = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(|_| "missing plugin image")?;
+            let registered = std::fs::metadata(&expected).map_err(|_| "missing plugin file")?;
+            if (running.dev(), running.ino()) != (registered.dev(), registered.ino()) {
+                return Err("plugin image replaced");
+            }
+        }
+        if expected.canonicalize().ok().as_ref() != Some(&exe)
+            || probe.file_sha256(&path).as_deref() != Some(digest.as_str())
+            || probe.process_start_ticks(pid) != Some(start) {
+            return Err("plugin executable changed");
+        }
+        Ok(Some(program.id.clone()))
     }
 
     /// What the Gateway hands on so that Nexus knows the message comes from this plugin. Give it
