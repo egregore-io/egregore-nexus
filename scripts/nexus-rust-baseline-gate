@@ -33,6 +33,7 @@ import json
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -90,12 +91,77 @@ def classify_binary_run(returncode: int, output: str) -> tuple[str, list[str], s
     return "fail", incomplete, summ
 
 
-def _decode_partial(data: str | bytes | None) -> str:
-    if data is None:
-        return ""
-    if isinstance(data, bytes):
-        return data.decode("utf-8", errors="replace")
-    return data
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
+def run_bounded_command(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout_secs: int | float,
+    out_dir: pathlib.Path,
+    tag: str,
+) -> tuple[int | None, str, bool]:
+    """Run cmd in its own process group with stdout/stderr written to files.
+
+    File-backed capture avoids pipe-EOF hangs when a leaked grandchild inherits
+    stdout/stderr, and killing the process group before reaping guarantees no
+    PID reuse while stopping every child spawned by a timed-out test.
+    """
+    safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", tag)[:96] or "cmd"
+    stdout_path = out_dir / f"{safe_tag}.stdout.log"
+    stderr_path = out_dir / f"{safe_tag}.stderr.log"
+    timed_out = False
+    returncode: int | None = None
+    popen_kwargs: dict[str, object] = {"env": env}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    try:
+        with open(stdout_path, "wb") as out_f, open(stderr_path, "wb") as err_f:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=out_f,
+                stderr=err_f,
+                stdin=subprocess.DEVNULL,
+                **popen_kwargs,
+            )
+            try:
+                returncode = proc.wait(timeout=timeout_secs)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_process_group(proc)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            except BaseException:
+                _kill_process_group(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise
+        stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
+        stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+        return returncode, stdout_text + "\n" + stderr_text, timed_out
+    finally:
+        for path in (stdout_path, stderr_path):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def known_timeouts_by_binary(known: dict[str, dict[str, str]]) -> dict[str, list[str]]:
@@ -228,6 +294,8 @@ def run_suite(
     with tempfile.TemporaryDirectory(prefix="nx-rt-", dir="/tmp") as td:
         fake_home = pathlib.Path(td) / "home"
         fake_home.mkdir(parents=True, exist_ok=True)
+        logs_dir = pathlib.Path(td) / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
         env["TMPDIR"] = td
         env["HOME"] = str(fake_home)
@@ -238,13 +306,35 @@ def run_suite(
             env["RUSTUP_HOME"] = rustup_home
         env.setdefault("RUST_MIN_STACK", "33554432")
 
-        for label, extra in (
-            ("--lib", ["--lib"]),
-            ("--bins", ["--bins"]),
-            ("--doc", ["--doc"]),
+        for label, extra, prebuild in (
+            ("--lib", ["--lib"], True),
+            ("--bins", ["--bins"], True),
+            ("--doc", ["--doc"], False),
         ):
             print(f"── rust-baseline: {label:<7s} ───────────────", flush=True)
-            res = subprocess.run(
+            if prebuild:
+                build_phase = subprocess.run(
+                    [
+                        "cargo",
+                        "test",
+                        "--manifest-path",
+                        str(manifest),
+                        "-p",
+                        "egregore-nexus",
+                        *extra,
+                        "--no-run",
+                    ],
+                    env=env,
+                    check=False,
+                )
+                if build_phase.returncode != 0:
+                    print(
+                        f"rust-baseline-gate: FAIL ({label} build failed)",
+                        file=sys.stderr,
+                    )
+                    return 1
+            t_phase = time.monotonic()
+            phase_rc, phase_out, phase_to = run_bounded_command(
                 [
                     "cargo",
                     "test",
@@ -256,11 +346,27 @@ def run_suite(
                     "--no-fail-fast",
                 ],
                 env=env,
-                check=False,
+                timeout_secs=timeout_secs,
+                out_dir=logs_dir,
+                tag=f"phase-{label}",
             )
-            if res.returncode != 0:
+            dt_phase = time.monotonic() - t_phase
+            if phase_to:
+                tail = "\n".join(phase_out.splitlines()[-60:])
+                if tail.strip():
+                    print(tail, file=sys.stderr, flush=True)
+                print(
+                    f"rust-baseline-gate: FAIL ({label} timed out after {dt_phase:.1f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            if phase_rc != 0:
+                if phase_out.strip():
+                    print(phase_out, file=sys.stderr, flush=True)
                 print(f"rust-baseline-gate: FAIL ({label} failed)", file=sys.stderr)
                 return 1
+            summ, _ = find_libtest_summary(phase_out)
+            print(f"    {label} PASS ({dt_phase:.1f}s) {summ}", flush=True)
 
         print("── rust-baseline: build integration tests ─", flush=True)
         build_res = subprocess.run(
@@ -316,18 +422,17 @@ def run_suite(
             cmd = build_binary_cmd(exe, skip_tests)
 
             t0 = time.monotonic()
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_secs,
-                    env=env,
-                    check=False,
-                )
-                dt = time.monotonic() - t0
-                combined = proc.stdout + "\n" + proc.stderr
-                bin_status, parsed, summ = classify_binary_run(proc.returncode, combined)
+            rc, combined, timed_out = run_bounded_command(
+                cmd,
+                env=env,
+                timeout_secs=timeout_secs,
+                out_dir=logs_dir,
+                tag=f"bin-{idx}-{name}",
+            )
+            dt = time.monotonic() - t0
+            if not timed_out:
+                assert rc is not None
+                bin_status, parsed, summ = classify_binary_run(rc, combined)
                 binary_statuses[name] = bin_status
                 failed_tests[name] = parsed
                 if bin_status == "pass":
@@ -344,38 +449,34 @@ def run_suite(
                 if marker == "FAIL":
                     tail = "\n".join(combined.splitlines()[-40:])
                     print(tail, file=sys.stderr, flush=True)
-            except subprocess.TimeoutExpired as exc:
-                dt = time.monotonic() - t0
+            else:
                 binary_statuses[name] = "timeout"
-                partial = _decode_partial(exc.stdout) + "\n" + _decode_partial(exc.stderr)
-                parsed = parse_failed_tests(partial)
+                parsed = parse_failed_tests(combined)
                 failed_tests[name] = parsed
                 print(
                     f"[{idx}/{total}] {'TIMEOUT':10s} {name} ({dt:.1f}s) pre_timeout_fails={len(parsed)}",
                     flush=True,
                 )
-                if partial.strip():
-                    print("\n".join(partial.splitlines()[-40:]), file=sys.stderr, flush=True)
+                if combined.strip():
+                    print("\n".join(combined.splitlines()[-40:]), file=sys.stderr, flush=True)
 
             # Probe each known hanging test in isolation to ratchet timeouts.
             for t in skip_tests:
                 key = f"{name}::{t}"
                 t1 = time.monotonic()
-                try:
-                    sub = subprocess.run(
-                        [exe, "--exact", t, "--nocapture"],
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_known_secs,
-                        env=env,
-                        check=False,
-                    )
-                    dt1 = time.monotonic() - t1
-                    status = "pass" if sub.returncode == 0 else "fail"
+                sub_rc, _sub_out, sub_to = run_bounded_command(
+                    [exe, "--exact", t, "--nocapture"],
+                    env=env,
+                    timeout_secs=timeout_known_secs,
+                    out_dir=logs_dir,
+                    tag=f"known-{idx}-{name}-{t}",
+                )
+                dt1 = time.monotonic() - t1
+                if not sub_to:
+                    status = "pass" if sub_rc == 0 else "fail"
                     timeout_test_statuses[key] = status
                     print(f"    [known-to] {status.upper():10s} {key} ({dt1:.1f}s)", flush=True)
-                except subprocess.TimeoutExpired:
-                    dt1 = time.monotonic() - t1
+                else:
                     timeout_test_statuses[key] = "timeout"
                     print(f"    [known-to] {'KNOWN-TO':10s} {key} ({dt1:.1f}s)", flush=True)
 

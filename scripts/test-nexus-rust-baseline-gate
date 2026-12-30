@@ -198,7 +198,7 @@ test gamma_bad ... FAILED
     assert unsteady_n == 3, f"expected 3 unsteady tests, got {unsteady_n}"
 
     # Verify load_known enforces the unsteady cap of 3.
-    import json, tempfile
+    import json, os, signal, sys, tempfile, time
     with tempfile.NamedTemporaryFile("w", suffix=".json") as tf:
         json.dump(
             {
@@ -215,6 +215,96 @@ test gamma_bad ... FAILED
             raise AssertionError("expected load_known to reject >3 unsteady entries")
         except ValueError as exc:
             assert "too many unsteady entries" in str(exc), exc
+
+    # Verify run_bounded_command captures stdout/stderr via files and cleans up temp logs.
+    with tempfile.TemporaryDirectory(prefix="nx-gate-test-") as td:
+        logs = pathlib.Path(td)
+        rc, out, to = mod.run_bounded_command(
+            [sys.executable, "-c", "import sys; print('hello-out'); print('hello-err', file=sys.stderr)"],
+            env=os.environ.copy(),
+            timeout_secs=5,
+            out_dir=logs,
+            tag="ok-case",
+        )
+        assert rc == 0 and not to, (rc, to)
+        assert "hello-out" in out and "hello-err" in out, out
+        assert list(logs.iterdir()) == [], list(logs.iterdir())
+
+        # Timeout with a leaked grandchild holding stdout/stderr open must return promptly,
+        # preserve partial pre-timeout output, and kill the entire process group.
+        pidfile = logs / "grandchild.pid"
+        hang_code = (
+            "import pathlib, subprocess, sys, time; "
+            "print('test pre_hang_fail ... FAILED', flush=True); "
+            "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            "pathlib.Path(sys.argv[1]).write_text(str(gc.pid), encoding='utf-8'); "
+            "time.sleep(60)"
+        )
+        t0 = time.monotonic()
+        rc, out, to = mod.run_bounded_command(
+            [sys.executable, "-c", hang_code, str(pidfile)],
+            env=os.environ.copy(),
+            timeout_secs=1.0,
+            out_dir=logs,
+            tag="hang-grandchild",
+        )
+        elapsed = time.monotonic() - t0
+        assert to is True and rc is None, (rc, to)
+        assert elapsed < 4.0, f"expected prompt timeout, took {elapsed:.2f}s"
+        assert mod.parse_failed_tests(out) == ["pre_hang_fail"], out
+        if os.name == "posix":
+            assert pidfile.exists(), "grandchild pidfile was never written before timeout"
+            gc_pid = int(pidfile.read_text(encoding="utf-8").strip())
+            # Wait briefly for kernel process teardown after SIGKILL.
+            alive = True
+            for _ in range(20):
+                try:
+                    os.kill(gc_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            assert not alive, f"grandchild pid {gc_pid} survived process-group kill"
+            pidfile.unlink(missing_ok=True)
+        assert list(logs.iterdir()) == [], list(logs.iterdir())
+
+        # Fast-exiting child leaving a detached process with inherited stdout/stderr FDs must
+        # still return immediately without blocking on pipe EOF.
+        if os.name == "posix":
+            bg_pidfile = logs / "detached.pid"
+            fast_code = (
+                "import pathlib, subprocess, sys; "
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], start_new_session=True); "
+                "pathlib.Path(sys.argv[1]).write_text(str(gc.pid), encoding='utf-8'); "
+                "print('fast-done', flush=True)"
+            )
+            bg_pid = None
+            try:
+                t1 = time.monotonic()
+                rc, out, to = mod.run_bounded_command(
+                    [sys.executable, "-c", fast_code, str(bg_pidfile)],
+                    env=os.environ.copy(),
+                    timeout_secs=5,
+                    out_dir=logs,
+                    tag="fast-detached",
+                )
+                elapsed_fast = time.monotonic() - t1
+                assert rc == 0 and not to, (rc, to)
+                assert "fast-done" in out, out
+                assert elapsed_fast < 2.0, f"blocked on detached FD holder: {elapsed_fast:.2f}s"
+                bg_pid = int(bg_pidfile.read_text(encoding="utf-8").strip())
+            finally:
+                if bg_pid is not None:
+                    try:
+                        os.kill(bg_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                bg_pidfile.unlink(missing_ok=True)
+
+    # Verify main-regression.yml sets timeout-minutes: 60 on the rust job and cancels old PR runs.
+    wf_src = (repo / ".github" / "workflows" / "main-regression.yml").read_text(encoding="utf-8")
+    assert "timeout-minutes: 60" in wf_src, "main-regression.yml rust job must set timeout-minutes: 60"
+    assert "cancel-in-progress:" in wf_src, "main-regression.yml must keep PR concurrency cancellation"
 
     print("test-nexus-rust-baseline-gate: PASS")
     return 0

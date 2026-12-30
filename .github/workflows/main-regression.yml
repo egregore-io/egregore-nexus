@@ -53,6 +53,7 @@ jobs:
 
   rust:
     name: Rust regression gates
+    timeout-minutes: 60
     env:
       # Unoptimized async revival tests need the same 32 MiB stack as the
       # Docker test environment. Explicit 2 MiB worker checks set their own size.
