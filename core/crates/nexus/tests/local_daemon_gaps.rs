@@ -1257,3 +1257,180 @@ async fn registered_local_program_reads_roster_and_system_list_only() {
         );
     }
 }
+
+#[tokio::test]
+async fn notification_feed_tied_failures_mixed_kinds_older_agent_and_cap_exhaustion() {
+    let (_dir, state) = setup_state().await;
+    state
+        .store
+        .identity_conn()
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS gateway_notifications (
+                notification_id TEXT PRIMARY KEY,
+                message_id TEXT,
+                source TEXT,
+                target_json TEXT,
+                summary TEXT,
+                body TEXT,
+                created_at INTEGER
+            );",
+        )
+        .await
+        .unwrap();
+
+    // 1. Tied delivery failures (same message_id, different recipients, same timestamp)
+    //    AND a notification at that exact same timestamp (mixed kinds).
+    let tie_ts = 1_700_100_000_000i64;
+    let mut sql = String::from("BEGIN;");
+    sql.push_str(&format!(
+        "INSERT INTO delivery_obligations \
+         (message_id, recipient_agent_id, recipient_runtime_id, payload_json, dedupe_key, state, attempt, created_at, updated_at) \
+         VALUES ('m_same', 'a_rec_a', 's_a', '{{}}', 'dk_tie_a', 'error', 1, {tie_ts}, {tie_ts});"
+    ));
+    sql.push_str(&format!(
+        "INSERT INTO delivery_obligations \
+         (message_id, recipient_agent_id, recipient_runtime_id, payload_json, dedupe_key, state, attempt, created_at, updated_at) \
+         VALUES ('m_same', 'a_rec_b', 's_b', '{{}}', 'dk_tie_b', 'error', 1, {tie_ts}, {tie_ts});"
+    ));
+    sql.push_str(&format!(
+        "INSERT INTO gateway_notifications \
+         (notification_id, message_id, source, target_json, summary, body, created_at) \
+         VALUES ('n_mixed', 'm_notif_mix', 'cron', '{{}}', 'mix', 'ok', {tie_ts});"
+    ));
+    // 2. Older agent match behind 1,005 newer unrelated delivery failures.
+    sql.push_str(&format!(
+        "INSERT INTO delivery_obligations \
+         (message_id, recipient_agent_id, recipient_runtime_id, payload_json, dedupe_key, state, attempt, created_at, updated_at) \
+         VALUES ('m_old_target', 'a_target', 's_target', '{{}}', 'dk_old_t', 'error', 1, {}, {});",
+        tie_ts - 5_000,
+        tie_ts - 5_000
+    ));
+    for i in 0..1_005i64 {
+        let ts = tie_ts - 2_000 + i;
+        sql.push_str(&format!(
+            "INSERT INTO delivery_obligations \
+             (message_id, recipient_agent_id, recipient_runtime_id, payload_json, dedupe_key, state, attempt, created_at, updated_at) \
+             VALUES ('m_noise_{i}', 'a_noise', 's_noise', '{{}}', 'dk_noise_{i}', 'error', 1, {ts}, {ts});"
+        ));
+    }
+    sql.push_str("COMMIT;");
+    state
+        .store
+        .identity_conn()
+        .execute_batch(&sql)
+        .await
+        .unwrap();
+
+    // Mixed kinds at tie_ts paged with limit=1: n_mixed > df:m_same:a_rec_b > df:m_same:a_rec_a.
+    let mut seen_ids = Vec::new();
+    let mut before: Option<i64> = None;
+    let mut before_id: Option<String> = None;
+    for _ in 0..3 {
+        let mut params = json!({ "limit": 1 });
+        if let Some(b) = before {
+            params["before"] = json!(b);
+        }
+        if let Some(ref bid) = before_id {
+            params["beforeId"] = json!(bid);
+        }
+        let resp = call_query(
+            &state,
+            Some(local_operator_caller()),
+            "notification.feed",
+            params,
+        )
+        .await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let body = resp.result.unwrap();
+        let item_id = body["items"][0]["id"].as_str().unwrap().to_string();
+        seen_ids.push(item_id);
+        assert_eq!(body["hasMore"], true);
+        before = body["nextBefore"].as_i64();
+        before_id = body["nextBeforeId"].as_str().map(str::to_string);
+    }
+    assert_eq!(
+        seen_ids,
+        vec!["n_mixed", "df:m_same:a_rec_b", "df:m_same:a_rec_a"],
+        "tied failures and mixed kinds must paginate without skipping any row"
+    );
+
+    // Older a_target failure hidden behind 1,005 newer a_noise failures is still found.
+    let target_resp = call_query(
+        &state,
+        Some(local_operator_caller()),
+        "notification.feed",
+        json!({ "agentId": "a_target", "limit": 1 }),
+    )
+    .await;
+    assert!(target_resp.error.is_none(), "{:?}", target_resp.error);
+    let target_items = target_resp.result.unwrap()["items"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(target_items.len(), 1);
+    assert_eq!(target_items[0]["id"], "df:m_old_target:a_target");
+
+    // 3. Cap exhaustion with reduced budget (max_scan_rows=2, max_scan_pages=1) across 5 rows:
+    //    must report incomplete=true, hasMore=true, and paginate cleanly without skips/duplicates.
+    let (_cap_dir, cap_state) = setup_state().await;
+    let mut cap_sql = String::from(
+        "CREATE TABLE IF NOT EXISTS gateway_notifications (
+            notification_id TEXT PRIMARY KEY,
+            message_id TEXT,
+            source TEXT,
+            target_json TEXT,
+            summary TEXT,
+            body TEXT,
+            created_at INTEGER
+        ); BEGIN;",
+    );
+    for i in 1..=5i64 {
+        cap_sql.push_str(&format!(
+            "INSERT INTO gateway_notifications \
+             (notification_id, message_id, source, target_json, summary, body, created_at) \
+             VALUES ('nc_{i}', NULL, 'cap', '{{}}', 'cap {i}', 'ok', {});",
+            1_700_200_000_000i64 + i
+        ));
+    }
+    cap_sql.push_str("COMMIT;");
+    cap_state
+        .store
+        .identity_conn()
+        .execute_batch(&cap_sql)
+        .await
+        .unwrap();
+
+    let op = nexus::daemon::live_command::operator_caller(&cap_state);
+    let mut cap_ids = Vec::new();
+    let mut saw_incomplete = false;
+    let mut cb: Option<i64> = None;
+    let mut cbid: Option<String> = None;
+    for _ in 0..10 {
+        let mut params = json!({ "limit": 10 });
+        if let Some(b) = cb {
+            params["before"] = json!(b);
+        }
+        if let Some(ref bid) = cbid {
+            params["beforeId"] = json!(bid);
+        }
+        let body = nexus::daemon::local_gaps::handle_notification_feed_with_scan_limit(
+            &cap_state, &op, &params, 2, 1,
+        )
+        .await
+        .expect("capped feed query");
+        if body["incomplete"] == true {
+            saw_incomplete = true;
+            assert_eq!(body["hasMore"], true);
+        }
+        for item in body["items"].as_array().unwrap() {
+            cap_ids.push(item["id"].as_str().unwrap().to_string());
+        }
+        if body["hasMore"] != true {
+            break;
+        }
+        cb = body["nextBefore"].as_i64();
+        cbid = body["nextBeforeId"].as_str().map(str::to_string);
+    }
+    assert!(saw_incomplete, "reduced budget must report incomplete=true");
+    assert_eq!(cap_ids, vec!["nc_5", "nc_4", "nc_3", "nc_2", "nc_1"]);
+}
