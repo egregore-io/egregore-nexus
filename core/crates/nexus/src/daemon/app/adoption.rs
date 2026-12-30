@@ -1572,32 +1572,32 @@ impl AppState {
             .pty
             .as_ref()
             .map(|supervisor| supervisor.claude_turn_completion(session));
-        let claimed = match self.pty.as_ref().zip(completion.as_ref()) {
+        let shutdown = match self.pty.as_ref().zip(completion.as_ref()) {
             Some((supervisor, owner)) => {
                 // Owner capture above must precede this await. The synchronous owner gate then
                 // rejects OLD if a replacement appeared while waiting for the same Store guard.
                 let transition = w.store.lock_presence_transition().await;
                 supervisor
                     .with_claude_owner(session, owner, || {
-                        w.claim_native_forwarder_for_owner(
+                        w.claim_native_forwarder_for_owner_with_shutdown(
                             HARNESS,
                             session,
                             owner.owner_id(),
                             &transition,
                         )
                     })
-                    .unwrap_or(false)
+                    .flatten()
             }
-            None => w.claim_native_forwarder(HARNESS, session).await,
+            None => w.claim_native_forwarder_with_shutdown(HARNESS, session).await,
         };
-        if !claimed {
+        let Some(shutdown) = shutdown else {
             tracing::debug!(
                 target: "nexus::claude_native_forwarder",
                 session = %session,
                 "Claude native forwarder already running"
             );
             return;
-        }
+        };
         let release = || match &completion {
             Some(owner) => w.release_native_forwarder_for_owner(HARNESS, session, owner.owner_id()),
             None => w.release_native_forwarder(HARNESS, session),
@@ -1702,7 +1702,7 @@ impl AppState {
             }
         }
         let attach = || {
-            let handle = spawn_claude_native_forwarder_with_tool_events(
+            let handle = spawn_headed_native_b_with_shutdown(
                 self.store.clone(),
                 session.clone(),
                 paths,
@@ -1711,6 +1711,7 @@ impl AppState {
                 DEFAULT_CLAUDE_NATIVE_FORWARDER_POLL_MS,
                 tool_events,
                 completion.clone(),
+                shutdown,
             );
             match &completion {
                 Some(owner) => {
@@ -1750,30 +1751,30 @@ impl AppState {
             .pty
             .as_ref()
             .map(|supervisor| supervisor.antigravity_turn_completion(session));
-        let claimed = match self.pty.as_ref().zip(completion.as_ref()) {
+        let shutdown = match self.pty.as_ref().zip(completion.as_ref()) {
             Some((supervisor, owner)) => {
                 let transition = w.store.lock_presence_transition().await;
                 supervisor
                     .with_antigravity_owner(session, owner, || {
-                        w.claim_native_forwarder_for_owner(
+                        w.claim_native_forwarder_for_owner_with_shutdown(
                             HARNESS,
                             session,
                             owner.owner_id(),
                             &transition,
                         )
                     })
-                    .unwrap_or(false)
+                    .flatten()
             }
-            None => w.claim_native_forwarder(HARNESS, session).await,
+            None => w.claim_native_forwarder_with_shutdown(HARNESS, session).await,
         };
-        if !claimed {
+        let Some(shutdown) = shutdown else {
             tracing::debug!(
                 target: "nexus::antigravity_native_forwarder",
                 session = %session,
                 "Antigravity native forwarder already running"
             );
             return;
-        }
+        };
         let release = || match &completion {
             Some(owner) => w.release_native_forwarder_for_owner(HARNESS, session, owner.owner_id()),
             None => w.release_native_forwarder(HARNESS, session),
@@ -1919,7 +1920,7 @@ impl AppState {
                 )
             });
         let attach = || {
-            let handle = spawn_antigravity_native_forwarder_with_approval_tracker(
+            let handle = spawn_headed_native_a_with_shutdown(
                 self.store.clone(),
                 session.clone(),
                 paths,
@@ -1929,6 +1930,7 @@ impl AppState {
                 tool_events,
                 completion.clone(),
                 approval_tracker,
+                shutdown,
             );
             match &completion {
                 Some(owner) => {
@@ -1952,14 +1954,15 @@ impl AppState {
     /// Start the headed OpenCode native SQLite event forwarder once for a session.
     pub(crate) async fn spawn_opencode_native_forwarder_if_needed(&self, session: &SessionId) {
         let Some(w) = &self.loop_wiring else { return };
-        if !w.claim_native_forwarder("opencode", session).await {
+        let Some(shutdown) = w.claim_native_forwarder_with_shutdown("opencode", session).await
+        else {
             tracing::debug!(
                 target: "nexus::opencode_native_forwarder",
                 session = %session,
                 "OpenCode native forwarder already running"
             );
             return;
-        }
+        };
 
         match OpenCodeRuntimeStateRepo::new(&self.store)
             .find_by_runtime_id(session)
@@ -2015,13 +2018,14 @@ impl AppState {
             None
         };
 
-        let handle = spawn_opencode_native_forwarder_with_tool_events(
+        let handle = spawn_headed_native_c_with_shutdown(
             self.store.clone(),
             session.clone(),
             w.events.clone(),
             w.bell.clone(),
             DEFAULT_OPENCODE_NATIVE_FORWARDER_POLL_MS,
             tool_events,
+            shutdown,
         );
         w.track_native_forwarder("opencode", session, handle);
     }
@@ -2029,14 +2033,15 @@ impl AppState {
     /// Start the headed Hermes native SQLite message forwarder once for a session.
     pub(crate) async fn spawn_hermes_native_forwarder_if_needed(&self, session: &SessionId) {
         let Some(w) = &self.loop_wiring else { return };
-        if !w.claim_native_forwarder("hermes", session).await {
+        let Some(shutdown) = w.claim_native_forwarder_with_shutdown("hermes", session).await
+        else {
             tracing::debug!(
                 target: "nexus::hermes_native_forwarder",
                 session = %session,
                 "Hermes native forwarder already running"
             );
             return;
-        }
+        };
 
         match HermesRuntimeStateRepo::new(&self.store)
             .find_by_runtime_id(session)
@@ -2092,13 +2097,14 @@ impl AppState {
             None
         };
 
-        let handle = spawn_hermes_native_forwarder_with_tool_events(
+        let handle = spawn_headed_native_d_with_shutdown(
             self.store.clone(),
             session.clone(),
             w.events.clone(),
             w.bell.clone(),
             DEFAULT_HERMES_NATIVE_FORWARDER_POLL_MS,
             tool_events,
+            shutdown,
         );
         w.track_native_forwarder("hermes", session, handle);
     }

@@ -25,10 +25,21 @@ use nexus_contracts::{RuntimeSubagentKind, RuntimeSubagentSummary};
 use nexus_dispatch::Bell;
 use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
 use nexus_harness_antigravity::native::forwarder::{
-    file_identity, forward_once_with_observations, AntigravityForwarderStats,
+    drain_after_teardown, file_identity, forward_once_with_observations,
+    forward_once_with_observations_in_brain_root, AntigravityForwarderStats,
     AntigravityHookObservationSink, AntigravityToolObservationSink,
     AntigravityTranscriptUserInputRow,
 };
+pub(crate) async fn drain_native_after_teardown(
+    store: Arc<Store>,
+    session: SessionId,
+    state_dir: &Path,
+    events: Arc<dyn EventSink>,
+) -> Result<(), NexusError> {
+    drain_after_teardown(store, session, state_dir, events)
+        .await
+        .map(|_| ())
+}
 use nexus_harness_antigravity::native::input_queue::{queue_entry_shows_with_kind, QueueEntry};
 use nexus_harness_antigravity::native::model_reporting::{
     capture_response_source, capture_response_source_in_brain_root, AntigravityResponseModel,
@@ -1505,6 +1516,12 @@ impl AntigravityTurnCompletion {
                 end_offset,
                 proof,
             } => {
+                // Only live adoption of an already-running pane may reconstruct an open turn
+                // from historical hooks. A freshly spawned `--resume` incarnation starts after
+                // the previous process exited and must never inherit a killed turn as live.
+                if !self.adopting {
+                    return;
+                }
                 let parsed = nexus_harness_antigravity::native::transcript::parse_hook_record(
                     &record, end_offset,
                 );
@@ -3231,7 +3248,64 @@ pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
     poll_ms: u64,
     tool_events: Option<Arc<dyn AntigravityToolObservationSink>>,
     completion: Option<Arc<AntigravityTurnCompletion>>,
+    approval_tracker: Option<crate::daemon::hook_decisions::ScreenApprovalTracker>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_native_forwarder_with_shutdown_in_brain_root(
+        store,
+        session,
+        paths,
+        events,
+        bell,
+        poll_ms,
+        tool_events,
+        completion,
+        approval_tracker,
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_native_forwarder_with_shutdown(
+    store: Arc<Store>,
+    session: SessionId,
+    paths: AntigravityNativeBridgePaths,
+    events: Arc<dyn EventSink>,
+    bell: Bell,
+    poll_ms: u64,
+    tool_events: Option<Arc<dyn AntigravityToolObservationSink>>,
+    completion: Option<Arc<AntigravityTurnCompletion>>,
+    approval_tracker: Option<crate::daemon::hook_decisions::ScreenApprovalTracker>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    spawn_native_forwarder_with_shutdown_in_brain_root(
+        store,
+        session,
+        paths,
+        events,
+        bell,
+        poll_ms,
+        tool_events,
+        completion,
+        approval_tracker,
+        None,
+        shutdown,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_native_forwarder_with_shutdown_in_brain_root(
+    store: Arc<Store>,
+    session: SessionId,
+    paths: AntigravityNativeBridgePaths,
+    events: Arc<dyn EventSink>,
+    bell: Bell,
+    poll_ms: u64,
+    tool_events: Option<Arc<dyn AntigravityToolObservationSink>>,
+    completion: Option<Arc<AntigravityTurnCompletion>>,
     mut approval_tracker: Option<crate::daemon::hook_decisions::ScreenApprovalTracker>,
+    brain_root: Option<PathBuf>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     struct ModelLifetime(Option<Arc<AntigravityTurnCompletion>>);
     impl Drop for ModelLifetime {
@@ -3247,24 +3321,42 @@ pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
         let _model_lifetime = model_lifetime;
         let delay = Duration::from_millis(poll_ms.max(1));
         loop {
-            if completion.as_ref().is_some_and(|c| !c.is_current()) {
+            if shutdown.is_cancelled() || completion.as_ref().is_some_and(|c| !c.is_current()) {
                 break;
             }
             let bus_queue_full_before_pass = completion
                 .as_ref()
                 .is_some_and(|c| c.bus_native_queue_is_full());
-            match forward_once_with_observations(
-                store.clone(),
-                session.clone(),
-                paths.clone(),
-                events.clone(),
-                tool_events.clone(),
-                completion
-                    .clone()
-                    .map(|c| c as Arc<dyn AntigravityHookObservationSink>),
-            )
-            .await
-            {
+            let pass_result = match brain_root.as_deref() {
+                Some(root) => {
+                    forward_once_with_observations_in_brain_root(
+                        store.clone(),
+                        session.clone(),
+                        paths.clone(),
+                        events.clone(),
+                        tool_events.clone(),
+                        completion
+                            .clone()
+                            .map(|c| c as Arc<dyn AntigravityHookObservationSink>),
+                        Some(root),
+                    )
+                    .await
+                }
+                None => {
+                    forward_once_with_observations(
+                        store.clone(),
+                        session.clone(),
+                        paths.clone(),
+                        events.clone(),
+                        tool_events.clone(),
+                        completion
+                            .clone()
+                            .map(|c| c as Arc<dyn AntigravityHookObservationSink>),
+                    )
+                    .await
+                }
+            };
+            match pass_result {
                 Ok(stats) => {
                     if let Some(completion) = completion.as_ref() {
                         let had_full_bus_queue =
@@ -3306,25 +3398,43 @@ pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
                     );
                 }
             }
+            if shutdown.is_cancelled() {
+                break;
+            }
             if let Some(tracker) = approval_tracker.as_mut() {
                 tracker.poll_once().await;
             }
             if let Some(owner) = completion.as_ref() {
                 owner.publish_native_queue_if_changed(&store, &session).await;
             }
+            if shutdown.is_cancelled() {
+                break;
+            }
             if let Some(owner) = completion.as_ref() {
                 if owner.should_poll_fast() {
-                    tokio::time::sleep(delay.min(FAST_RECEIPT_POLL)).await;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(delay.min(FAST_RECEIPT_POLL)) => {}
+                    }
                 } else {
                     let wake = owner.receipt_poll_wake().notified();
                     tokio::pin!(wake);
                     wake.as_mut().enable();
                     if !owner.should_poll_fast() && owner.is_current() {
-                        let _ = tokio::time::timeout(delay, wake).await;
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => break,
+                            _ = tokio::time::timeout(delay, wake) => {}
+                        }
                     }
                 }
             } else {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(delay) => {}
+                }
             }
         }
     })

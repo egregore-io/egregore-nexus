@@ -38,6 +38,7 @@ import {
   runLifecycleCase8RefusalAndTerminal,
   runLifecycleCase9GatewayOffEnforced,
 } from './stop-resume-restart-cases.mjs';
+import { assertSealedContainerRuntime } from './sealed-guard.mjs';
 
 const NEXUS_HOME = process.env.NEXUS_HOME || '/work/h';
 const NEXUS_STAGE_RO = process.env.NEXUS_STAGE || '/opt/nexus';
@@ -3795,6 +3796,11 @@ const GATEWAY_OFF_CASES = new Set([
 ]);
 
 async function main() {
+  const sealed = assertSealedContainerRuntime({ nexusHome: NEXUS_HOME });
+  if (!sealed.ok) {
+    console.error(`ERROR: ${sealed.reason}`);
+    process.exit(2);
+  }
   pointActiveStage(NEXUS_STAGE_RO);
   const version = runCmd(nexusBin(), ['--version']).stdout.trim();
   console.log(`=== Nexus Agent Matrix (binary: ${version}, filter: ${filter || 'all'}) ===`);

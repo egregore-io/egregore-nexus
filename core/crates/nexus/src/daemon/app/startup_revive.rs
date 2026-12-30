@@ -60,6 +60,7 @@ pub(super) struct CoordInner {
     pub(super) tasks: Vec<JoinHandle<()>>,
     pub(super) degraded_boot_epoch: Option<String>,
     shared_server_boot: SharedServerBootGate,
+    post_publish_watches: HashMap<String, u64>,
 }
 
 pub(crate) struct StartupReviveCoordinator {
@@ -87,6 +88,9 @@ pub(crate) struct StartupReviveCoordinator {
             >,
         >,
     >,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) post_publish_watch_gate_for_test:
+        Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     pub(super) supervision_poll_ms: AtomicU64,
     pub(super) supervision_changed: tokio::sync::Notify,
     pub(super) supervision_started: AtomicBool,
@@ -165,6 +169,8 @@ impl StartupReviveCoordinator {
             skip_readiness_for_test: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             readiness_hook_for_test: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            post_publish_watch_gate_for_test: Mutex::new(None),
             supervision_poll_ms: AtomicU64::new(60_000),
             supervision_changed: tokio::sync::Notify::new(),
             supervision_started: AtomicBool::new(false),
@@ -208,6 +214,33 @@ impl StartupReviveCoordinator {
             .active
             .get(rid)
             .is_some_and(|attempt| attempt.id == attempt_id && !attempt.cancel.is_cancelled())
+    }
+
+    pub(super) fn has_active_post_publish_watch(&self, rid: &str) -> bool {
+        let g = self.inner.lock().unwrap();
+        let Some(&watch_id) = g.post_publish_watches.get(rid) else {
+            return false;
+        };
+        g.active
+            .get(rid)
+            .is_some_and(|attempt| attempt.id == watch_id && !attempt.cancel.is_cancelled())
+    }
+
+    pub(super) fn begin_post_publish_watch(
+        self: &Arc<Self>,
+        rid: &str,
+        attempt_id: u64,
+    ) -> PostPublishWatchGuard {
+        self.inner
+            .lock()
+            .unwrap()
+            .post_publish_watches
+            .insert(rid.to_string(), attempt_id);
+        PostPublishWatchGuard {
+            coord: Arc::clone(self),
+            rid: rid.to_string(),
+            attempt_id,
+        }
     }
 
     fn mark_failed(&self, rid: &str, attempt_id: u64) {
@@ -271,6 +304,21 @@ impl StartupReviveCoordinator {
             .saturating_mul(1u64 << attempts.saturating_sub(1).min(10))
             .min(self.max_backoff_ms);
         Duration::from_millis(ms)
+    }
+}
+
+pub(super) struct PostPublishWatchGuard {
+    coord: Arc<StartupReviveCoordinator>,
+    rid: String,
+    attempt_id: u64,
+}
+
+impl Drop for PostPublishWatchGuard {
+    fn drop(&mut self) {
+        let mut g = self.coord.inner.lock().unwrap();
+        if g.post_publish_watches.get(&self.rid).copied() == Some(self.attempt_id) {
+            g.post_publish_watches.remove(&self.rid);
+        }
     }
 }
 
@@ -1095,10 +1143,8 @@ impl AppState {
                 p = self.startup_revive.concurrency.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => return }
             };
             let step = self
-                .run_one_revive_attempt(&epoch, &rid, &aid, permit)
+                .run_one_revive_attempt(&epoch, &rid, &aid, permit, spawn)
                 .await;
-            // Neither desktop readiness nor launch backoff may starve unrelated candidates.
-            drop(spawn);
             match step {
                 AttemptStep::Done => continue,
                 AttemptStep::Hold(reason) => {
@@ -1320,6 +1366,7 @@ impl AppState {
         rid: &str,
         aid: &str,
         permit: tokio::sync::OwnedSemaphorePermit,
+        spawn: tokio::sync::OwnedMutexGuard<()>,
     ) -> AttemptStep {
         let (sd, max_att) = (
             self.startup_revive.shutdown.clone(),
@@ -1824,10 +1871,14 @@ impl AppState {
                 return AttemptStep::Retry(attempts, "bind_failed", cancel);
             }
         };
-        // Native publication ends the expensive launch/readiness phase. Keep the
-        // same-agent fence during idle stability, but let other agents launch.
+        // Native publication ends the expensive launch/readiness phase. Register the
+        // post-publish watch guard BEFORE dropping `spawn` so a queued explicit resume
+        // on another worker never cancels the deferred PTY activator or marks Adopted
+        // prematurely.
+        let watch_guard = self.startup_revive.begin_post_publish_watch(rid, attempt_id);
         drop(permit);
-        self.finalize_published_revive_attempt(
+        drop(spawn);
+        self.finalize_published_revive_attempt_with_watch(
             epoch,
             rid,
             aid,
@@ -1839,8 +1890,27 @@ impl AppState {
             pty_witness,
             &sd,
             cancel,
+            watch_guard,
         )
         .await
+    }
+
+    async fn acquire_spawn_for_teardown(
+        &self,
+        aid: &str,
+        rid: &str,
+        sd: &CancellationToken,
+        cancel: &CancellationToken,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let key = LifecycleKey::for_runtime(
+            (!aid.is_empty()).then_some(aid),
+            &SessionId(rid.into()),
+        );
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            guard = self.runtime_revive_gate.acquire_spawn(&key, sd) => guard,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1857,6 +1927,40 @@ impl AppState {
         pty_witness: Option<Arc<crate::daemon::pty_transport::HeadedBinding>>,
         sd: &CancellationToken,
         cancel: CancellationToken,
+    ) -> AttemptStep {
+        let watch_guard = self.startup_revive.begin_post_publish_watch(rid, attempt_id);
+        self.finalize_published_revive_attempt_with_watch(
+            epoch,
+            rid,
+            aid,
+            attempt_id,
+            attempts,
+            max_att,
+            fallback,
+            row,
+            pty_witness,
+            sd,
+            cancel,
+            watch_guard,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_published_revive_attempt_with_watch(
+        &self,
+        epoch: &str,
+        rid: &str,
+        aid: &str,
+        attempt_id: u64,
+        attempts: u32,
+        max_att: u32,
+        fallback: Option<&'static str>,
+        row: &SessionRow,
+        pty_witness: Option<Arc<crate::daemon::pty_transport::HeadedBinding>>,
+        sd: &CancellationToken,
+        cancel: CancellationToken,
+        _watch_guard: PostPublishWatchGuard,
     ) -> AttemptStep {
         let started = tokio::time::Instant::now();
         let stability_deadline =
@@ -1900,9 +2004,18 @@ impl AppState {
                     exit_code = ?exit_code,
                     "startup_revive attempt failed stability/readiness watch"
                 );
+                // Re-acquire spawn before lease (matching run_one_revive_attempt lock order)
+                // so a concurrent dm_or_wake cannot launch a replacement mid-teardown.
+                let Some(_spawn) = self.acquire_spawn_for_teardown(aid, rid, sd, &cancel).await
+                else {
+                    return AttemptStep::Done;
+                };
                 let Some(lease) = self.lock_cand(aid, rid).await else {
                     return AttemptStep::Done;
                 };
+                if sd.is_cancelled() || cancel.is_cancelled() {
+                    return AttemptStep::Done;
+                }
                 let owns = self.startup_revive.is_owner(rid, attempt_id)
                     && pty_witness.as_ref().is_none_or(|w| {
                         self.pty.as_ref().is_some_and(|sup| {
@@ -1988,6 +2101,21 @@ impl AppState {
                             exit_code = ?exit_code,
                             "startup_revive PTY became unresponsive before final Online activation"
                         );
+                        drop(lease);
+                        let Some(_spawn) =
+                            self.acquire_spawn_for_teardown(aid, rid, sd, &cancel).await
+                        else {
+                            return AttemptStep::Done;
+                        };
+                        let Some(lease) = self.lock_cand(aid, rid).await else {
+                            return AttemptStep::Done;
+                        };
+                        if sd.is_cancelled()
+                            || cancel.is_cancelled()
+                            || !self.startup_revive.is_owner(rid, attempt_id)
+                        {
+                            return AttemptStep::Done;
+                        }
                         self.startup_revive.mark_failed(rid, attempt_id);
                         let owns = self.pty.as_ref().is_some_and(|sup| {
                             sup.transport()
@@ -2018,6 +2146,21 @@ impl AppState {
                             exit_code = ?exit_code,
                             "startup_revive PTY child exited before final Online activation"
                         );
+                        drop(lease);
+                        let Some(_spawn) =
+                            self.acquire_spawn_for_teardown(aid, rid, sd, &cancel).await
+                        else {
+                            return AttemptStep::Done;
+                        };
+                        let Some(lease) = self.lock_cand(aid, rid).await else {
+                            return AttemptStep::Done;
+                        };
+                        if sd.is_cancelled()
+                            || cancel.is_cancelled()
+                            || !self.startup_revive.is_owner(rid, attempt_id)
+                        {
+                            return AttemptStep::Done;
+                        }
                         self.startup_revive.mark_failed(rid, attempt_id);
                         let owns = self.pty.as_ref().is_some_and(|sup| {
                             sup.transport()
@@ -2041,6 +2184,21 @@ impl AppState {
                             %error,
                             "failed to activate Online presence for startup-revived PTY runtime"
                         );
+                        drop(lease);
+                        let Some(_spawn) =
+                            self.acquire_spawn_for_teardown(aid, rid, sd, &cancel).await
+                        else {
+                            return AttemptStep::Done;
+                        };
+                        let Some(lease) = self.lock_cand(aid, rid).await else {
+                            return AttemptStep::Done;
+                        };
+                        if sd.is_cancelled()
+                            || cancel.is_cancelled()
+                            || !self.startup_revive.is_owner(rid, attempt_id)
+                        {
+                            return AttemptStep::Done;
+                        }
                         self.startup_revive.mark_failed(rid, attempt_id);
                         let owns = self.pty.as_ref().is_some_and(|sup| {
                             sup.transport()
@@ -2143,6 +2301,27 @@ impl AppState {
                             }
                             HeadedWitnessState::Healthy => {
                                 if now_inst >= stability_deadline {
+                                    #[cfg(any(test, feature = "test-support"))]
+                                    {
+                                        let gate = self
+                                            .startup_revive
+                                            .post_publish_watch_gate_for_test
+                                            .lock()
+                                            .unwrap()
+                                            .take();
+                                        if let Some((entered, release)) = gate {
+                                            entered.notify_one();
+                                            tokio::select! {
+                                                biased;
+                                                _ = sd.cancelled() => return Err("cancelled"),
+                                                _ = cancel.cancelled() => return Err("cancelled"),
+                                                _ = release.notified() => {}
+                                            }
+                                            if !self.startup_revive.is_owner(rid, attempt_id) {
+                                                return Err("cancelled");
+                                            }
+                                        }
+                                    }
                                     return Ok(());
                                 }
                             }
@@ -2727,7 +2906,7 @@ mod tests {
     use nexus_contracts::enums::Presence;
     use nexus_pty::{HarnessInput, InputHealth};
     use nexus_store::repos::{
-        AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
+        AgentRuntimes, Agents, HarnessSupervision, NewAgent, NewAgentRuntime, NewSession, Sessions,
     };
     use nexus_store::DaemonStore;
     use std::sync::atomic::AtomicBool;
@@ -4889,6 +5068,360 @@ mod tests {
         state.shutdown_startup_revive_coordinator().await;
         state.teardown_owned_transports_for_shutdown().await;
     }
+
+    struct CountingPtyInput {
+        alive: Arc<AtomicBool>,
+        health: Arc<Mutex<InputHealth>>,
+        prompt_ready: Arc<AtomicBool>,
+        sends: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl HarnessInput for CountingPtyInput {
+        async fn send_turn(&self, _text: &str) -> Result<(), String> {
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        fn turn_completion_evidence(&self) -> nexus_pty::TurnCompletionEvidence {
+            nexus_pty::TurnCompletionEvidence::Terminal
+        }
+
+        fn uses_native_plugin_bridge(&self) -> bool {
+            true
+        }
+
+        fn check_input_health(&self) -> InputHealth {
+            self.health.lock().unwrap().clone()
+        }
+
+        fn check_prompt_readiness(&self) -> nexus_pty::PromptReadiness {
+            if self.prompt_ready.load(Ordering::SeqCst) {
+                nexus_pty::PromptReadiness::Ready
+            } else {
+                nexus_pty::PromptReadiness::NotReady("prompt_initializing".into())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_resume_mid_pty_watch_preserves_deferred_activator_and_delivers_once() {
+        let (_dir, state, store, row, alive, health) =
+            setup_headed_pty_state("s_mid_watch_resume", 50, 2_000).await;
+        *health.lock().unwrap() = InputHealth::Healthy;
+        let sid = row.session_id.clone();
+        let aid = row.agent_id.clone().unwrap();
+        let sup = state.pty.as_ref().unwrap().clone();
+
+        let prompt_ready = Arc::new(AtomicBool::new(false));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        sup.transport().bind(
+            sid.clone(),
+            Arc::new(CountingPtyInput {
+                alive,
+                health: health.clone(),
+                prompt_ready: prompt_ready.clone(),
+                sends: sends.clone(),
+            }),
+        );
+
+        let ts = now();
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_mid_watch", ts)
+            .await
+            .unwrap();
+        DaemonState::new(&store)
+            .update_startup_revive_state("seed_mid_watch", ts, |plan| {
+                *plan = Some(StartupReviveState {
+                    boot_epoch: "boot_mid_watch".into(),
+                    candidates: vec![StartupReviveCandidate {
+                        runtime_id: sid.0.clone(),
+                        agent_id: aid.clone(),
+                        session_id: sid.0.clone(),
+                        harness: "other".into(),
+                        transport: "pty".into(),
+                        state: CState::InProgress,
+                        attempts: 1,
+                        notice_status: NStatus::None,
+                        reason_code: None,
+                        supervision: Some(HarnessSupervision {
+                            desired: HarnessDesiredState::Running,
+                            generation: 1,
+                            report: nexus_contracts::RuntimeSupervisionReport {
+                                revision: 1,
+                                state: Health::Watching,
+                                restart_attempts: 1,
+                                attempt_limit: 3,
+                                reason: None,
+                                next_retry_at_ms: None,
+                                updated_at_ms: ts,
+                            },
+                        }),
+                    }],
+                });
+            })
+            .await
+            .unwrap();
+
+        state
+            .attach_pty_session_machinery_with_online_mode(
+                &sup,
+                &sid,
+                &row.project,
+                row.agent.as_deref(),
+                row.paused,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let entered_gate = Arc::new(tokio::sync::Notify::new());
+        let release_gate = Arc::new(tokio::sync::Notify::new());
+        *state
+            .startup_revive
+            .post_publish_watch_gate_for_test
+            .lock()
+            .unwrap() = Some((entered_gate.clone(), release_gate.clone()));
+
+        let witness = sup.transport().current_binding(&sid).expect("pty witness");
+        let sd = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let (attempt_id, _refundable) =
+            state
+                .startup_revive
+                .alloc("boot_mid_watch", &sid.0, &aid, 1, 1, cancel.clone());
+
+        // Hold spawn like run_one_revive_attempt does before publication completes, queue an
+        // explicit resume waiter, then register the watch guard BEFORE dropping spawn.
+        let key = LifecycleKey::for_runtime(Some(&aid), &sid);
+        let held_spawn = state
+            .runtime_revive_gate
+            .acquire_spawn(&key, &sd)
+            .await
+            .expect("hold spawn");
+        let r_state = state.clone();
+        let r_row = row.clone();
+        let queued_resume = tokio::spawn(async move {
+            r_state
+                .ensure_live_row_with_authority(
+                    r_row,
+                    super::super::revive_headed::EnsureAuthority::ExplicitOperatorResume,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !queued_resume.is_finished(),
+            "explicit resume waiter must queue behind held spawn lock"
+        );
+
+        let watch_guard = state
+            .startup_revive
+            .begin_post_publish_watch(&sid.0, attempt_id);
+        let f_state = state.clone();
+        let f_row = row.clone();
+        let f_aid = aid.clone();
+        let f_sid = sid.0.clone();
+        let f_sd = sd.clone();
+        let f_cancel = cancel.clone();
+        let finalizer = tokio::spawn(async move {
+            f_state
+                .finalize_published_revive_attempt_with_watch(
+                    "boot_mid_watch",
+                    &f_sid,
+                    &f_aid,
+                    attempt_id,
+                    1,
+                    3,
+                    None,
+                    &f_row,
+                    Some(witness),
+                    &f_sd,
+                    f_cancel,
+                    watch_guard,
+                )
+                .await
+        });
+        // Release spawn right after registering the watch guard (exact handoff order).
+        drop(held_spawn);
+
+        // Queue one DM while the PTY is Healthy for input health but prompt is NotReady.
+        let msg_id = nexus_contracts::MessageId("m_mid_watch_once_1".into());
+        nexus_store::repos::Messages::new(&store)
+            .insert(&nexus_contracts::Message {
+                id: msg_id.clone(),
+                project: nexus_contracts::ProjectId(row.project.clone()),
+                from: "operator".into(),
+                scope: nexus_contracts::Scope::Dm,
+                thread: None,
+                topic: None,
+                body: "mid-watch delivery".into(),
+                summary: Some("once".into()),
+                provenance: nexus_contracts::Provenance {
+                    from: "operator".into(),
+                    kind: nexus_contracts::Kind::Human,
+                    locality: nexus_contracts::Locality::Local,
+                    access: None,
+                    via: None,
+                    node: None,
+                    thread: None,
+                    topic: None,
+                    stamp: None,
+                },
+                created_at: ts,
+                auto_reply: false,
+                relay: None,
+            })
+            .await
+            .unwrap();
+        nexus_store::repos::Inbox::new(&store)
+            .enqueue(&msg_id, &sid)
+            .await
+            .unwrap();
+
+        // Queued public explicit resume must unblock cleanly, report NotReady (without tearing
+        // down Healthy input), preserve the deferred PTY activator, and NOT mark Adopted.
+        let resume_res = tokio::time::timeout(Duration::from_secs(2), queued_resume)
+            .await
+            .expect("queued explicit resume must unblock promptly after spawn drop")
+            .unwrap();
+        assert!(
+            resume_res.is_err(),
+            "public resume must return NotReady when prompt readiness is NotReady: {resume_res:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), entered_gate.notified())
+            .await
+            .expect("preserved deferred activator must reach deterministic watch gate");
+        assert!(
+            state.startup_revive.is_owner(&sid.0, attempt_id),
+            "queued explicit resume mid-watch must preserve the deferred PTY activator"
+        );
+        let mid_cand = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == sid.0)
+            .unwrap();
+        assert_eq!(
+            mid_cand.state,
+            CState::InProgress,
+            "queued explicit resume mid-watch must not mark candidate Adopted before prompt readiness"
+        );
+        assert!(
+            !state
+                .loop_wiring
+                .as_ref()
+                .expect("loop_wiring")
+                .spawned
+                .lock()
+                .unwrap()
+                .contains_key(&sid),
+            "dispatch loop must not spawn while deferred PTY activation is still waiting"
+        );
+
+        // Once the prompt becomes Ready and the deterministic gate releases, the preserved
+        // activator finishes, clears the watch guard, spawns one loop, marks Respawned, and
+        // delivers the queued DM exactly once.
+        prompt_ready.store(true, Ordering::SeqCst);
+        release_gate.notify_one();
+        let step = tokio::time::timeout(Duration::from_secs(4), finalizer)
+            .await
+            .expect("preserved activator must finish once gate releases")
+            .unwrap();
+        assert!(matches!(step, AttemptStep::Done));
+        assert!(
+            !state.startup_revive.has_active_post_publish_watch(&sid.0),
+            "post-publish watch flag must clear when finalizer completes"
+        );
+        let final_cand = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == sid.0)
+            .unwrap();
+        assert_eq!(final_cand.state, CState::Respawned);
+        let session_after = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(session_after.presence.as_deref(), Some("online" | "busy")),
+            "expected live presence after deferred activation, got {:?}",
+            session_after.presence
+        );
+        assert!(
+            state
+                .loop_wiring
+                .as_ref()
+                .expect("loop_wiring")
+                .spawned
+                .lock()
+                .unwrap()
+                .contains_key(&sid),
+            "preserved activator must spawn dispatch loop once Ready"
+        );
+        let send_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while sends.load(Ordering::SeqCst) < 1 {
+            assert!(
+                tokio::time::Instant::now() < send_deadline,
+                "queued DM was not delivered after deferred activation"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            sends.load(Ordering::SeqCst),
+            1,
+            "queued DM must be delivered exactly once"
+        );
+
+        // After the watch finishes, a later explicit operator resume performs the normal reset
+        // (clearing an operator_stop supervision reason).
+        let stop_lease = state
+            .runtime_revive_gate
+            .acquire_for_runtime(Some(&aid), &sid)
+            .await;
+        state
+            .record_operator_stop_under_lease(Some(&stop_lease), &sid.0, Some(&aid))
+            .await
+            .unwrap();
+        drop(stop_lease);
+        state
+            .ensure_live_row_with_authority(
+                row.clone(),
+                super::super::revive_headed::EnsureAuthority::ExplicitOperatorResume,
+            )
+            .await
+            .expect("post-watch explicit resume succeeds");
+        let reset_cand = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == sid.0)
+            .unwrap();
+        assert_eq!(
+            reset_cand.supervision.as_ref().and_then(|s| s.report.reason),
+            None,
+            "later explicit resume after watch completion must clear operator_stop normally"
+        );
+
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
+    }
 }
 
 #[cfg(test)]
@@ -6211,5 +6744,108 @@ mod supervision_backoff_tests {
             Duration::from_secs(5),
             "short (< 10s) test overrides must be preserved verbatim"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_lock_released_during_post_publish_stability_watch() {
+        let path = unique_split_path("spawn-release-watch");
+        let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+        let store = Arc::new(daemon.compatibility_store());
+        let (aid, sid) = ("a_spawn_release", "s_spawn_release");
+        seed_live_acp(&store, aid, "pa-release", sid).await;
+
+        let recent_ts = now();
+        DaemonState::new(&store)
+            .update_startup_revive_state("seed_spawn_release", recent_ts, |plan| {
+                *plan = Some(StartupReviveState {
+                    boot_epoch: "boot_prev".into(),
+                    candidates: vec![StartupReviveCandidate {
+                        runtime_id: sid.into(),
+                        agent_id: aid.into(),
+                        session_id: sid.into(),
+                        harness: "other".into(),
+                        transport: "acp".into(),
+                        state: CState::Pending,
+                        attempts: 0,
+                        notice_status: StartupReviveNoticeStatus::None,
+                        reason_code: None,
+                        supervision: Some(HarnessSupervision {
+                            desired: HarnessDesiredState::Running,
+                            generation: 1,
+                            report: RuntimeSupervisionReport {
+                                revision: 1,
+                                state: Health::Watching,
+                                restart_attempts: 0,
+                                attempt_limit: 3,
+                                reason: None,
+                                next_retry_at_ms: None,
+                                updated_at_ms: recent_ts,
+                            },
+                        }),
+                    }],
+                });
+            })
+            .await
+            .unwrap();
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_spawn_release", now())
+            .await
+            .unwrap();
+
+        let probe = ProbeState::default();
+        let mut cfg = fast_config();
+        cfg.revive_crash_loop_window_ms = 60_000;
+        let state =
+            AppState::wire_with_registry(store.clone(), &cfg, registry_with_probe(probe.clone()));
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        wait_for(Duration::from_secs(4), || async {
+            probe.spawns.load(Ordering::SeqCst) >= 1
+                && state
+                    .agent_concrete
+                    .as_ref()
+                    .is_some_and(|a| a.is_live(&SessionId(sid.into())))
+                && DaemonState::new(&store)
+                    .startup_revive_state()
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
+                    .is_some_and(|c| c.state == CState::InProgress)
+        })
+        .await;
+
+        let key = LifecycleKey::for_runtime(Some(aid), &SessionId(sid.into()));
+        let cancel = CancellationToken::new();
+        let acquired = tokio::time::timeout(
+            Duration::from_millis(500),
+            state.runtime_revive_gate.acquire_spawn(&key, &cancel),
+        )
+        .await;
+        assert!(
+            acquired.is_ok(),
+            "per-agent spawn lock must be released right after native publication instead of blocking for crash_loop_window_ms"
+        );
+        drop(acquired);
+
+        let cand = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == sid)
+            .unwrap();
+        assert_eq!(
+            cand.state,
+            CState::InProgress,
+            "stability watch must still be running when spawn lock is acquired"
+        );
+
+        state.startup_revive.shutdown.cancel();
+        drop(state);
+        drop(store);
+        drop(daemon);
     }
 }

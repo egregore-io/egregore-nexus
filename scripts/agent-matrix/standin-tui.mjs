@@ -406,6 +406,34 @@ async function main() {
         const agyDraft = text.match(/\[enter-draft:([^\]]+)\]/);
         const agyStreamTool = text.match(/\[bridge-stream-tool:([A-Za-z0-9_-]+)\]/);
         const agySelfStart = text.match(/\[bridge-self-start:([A-Za-z0-9_-]+)\]/);
+        const agySelfRestart = text.match(/\[self-restart:([A-Za-z0-9_-]+)(?::(now))?\]/);
+
+        if (agySelfRestart) {
+          const target = agySelfRestart[1];
+          const isNow = agySelfRestart[2] === 'now';
+          scheduleAgy(60, () => {
+            const cli = process.env.NEXUS_CLI || 'nexus';
+            const args = ['restart', target];
+            if (isNow) args.push('--now');
+            args.push('--json');
+            const res = spawnSync(cli, args, {
+              encoding: 'utf8',
+              timeout: 15_000,
+              env: process.env,
+            });
+            record('self_restart_called', {
+              target,
+              now: isNow,
+              status: res.status ?? 1,
+              stdout: (res.stdout || '').trim().slice(0, 400),
+              stderr: (res.stderr || '').trim().slice(0, 300),
+              pid: process.pid,
+            });
+            appendAgyAssistant(`self-restart-ack:${target}:${res.status ?? 1}`);
+            finishAgyTurn(`self-restart-ack:${target}:${res.status ?? 1}`);
+          });
+          return;
+        }
 
         if (agyDraft) {
           const draftText = agyDraft[1];
@@ -625,6 +653,34 @@ async function main() {
       const draftMatch = text.match(/\[enter-draft:([^\]]+)\]/);
       const pacedMatch = text.match(/\[bridge-paced:(\d+):(\d+):([A-Za-z0-9_-]+)\]/);
       const selfStartMatch = text.match(/\[bridge-self-start:([A-Za-z0-9_-]+)\]/);
+      const selfRestartMatch = text.match(/\[self-restart:([A-Za-z0-9_-]+)(?::(now))?\]/);
+
+      if (selfRestartMatch) {
+        const target = selfRestartMatch[1];
+        const isNow = selfRestartMatch[2] === 'now';
+        scheduleTurn(60, () => {
+          const cli = process.env.NEXUS_CLI || 'nexus';
+          const args = ['restart', target];
+          if (isNow) args.push('--now');
+          args.push('--json');
+          const res = spawnSync(cli, args, {
+            encoding: 'utf8',
+            timeout: 15_000,
+            env: process.env,
+          });
+          record('self_restart_called', {
+            target,
+            now: isNow,
+            status: res.status ?? 1,
+            stdout: (res.stdout || '').trim().slice(0, 400),
+            stderr: (res.stderr || '').trim().slice(0, 300),
+            pid: process.pid,
+          });
+          appendAssistant([{ type: 'text', text: `self-restart-ack:${target}:${res.status ?? 1}` }], 'end_turn');
+          finishClaudeTurn(`self-restart-ack:${target}:${res.status ?? 1}`);
+        });
+        return;
+      }
 
       if (selfStartMatch) {
         const tok = selfStartMatch[1];

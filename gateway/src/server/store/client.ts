@@ -470,9 +470,16 @@ export function shouldUseDaemonPluginDb(
     existsSync(join(resolvedNexusHome, "daemon.lock")) ||
     existsSync(join(resolvedNexusHome, "plugins", "registry.json")) ||
     existsSync(join(resolvedNexusHome, "gateway.follow-daemon"));
-  const explicitDb = env.NEXUS_GATEWAY_DB?.trim();
+  // Packaged nexus-gateway.service always sets NEXUS_GATEWAY_DISCOVERY=write; if it boots
+  // before the daemon writes its endpoint/lock/registry files, wait for daemon plugin.db
+  // instead of falling back to opening stream.db directly.
+  const managedService = env.NEXUS_GATEWAY_DISCOVERY?.trim() === "write";
+  const explicitDb = env.NEXUS_GATEWAY_DB?.trim() || env.NEXUS_WEBCONSOLE_DB?.trim();
   if (explicitDb) {
-    if (daemonPresent && isLegacyDefaultGatewayDbEnv(explicitDb, resolvedNexusHome)) {
+    if (
+      (daemonPresent || managedService) &&
+      isLegacyDefaultGatewayDbEnv(explicitDb, resolvedNexusHome)
+    ) {
       if (!loggedLegacyEnvNotice) {
         loggedLegacyEnvNotice = true;
         process.stderr.write(
@@ -483,7 +490,7 @@ export function shouldUseDaemonPluginDb(
     }
     return false;
   }
-  return daemonPresent;
+  return daemonPresent || managedService;
 }
 
 /** Return the sole process-wide Gateway database client. */
@@ -543,7 +550,11 @@ export function getGatewayStore(
       const config = gatewayStoreConfig(env);
       resolveAndGuardStoreUrl(config.url, process.env, deps?.operatorHome);
       const open = deps?.open ?? ((c: GatewayStoreConfig) => new ThreadClient(c));
-      sharedStore = createGatewayStore(config, open, deps);
+      const pending = createGatewayStore(config, open, deps);
+      pending.catch(() => {
+        if (sharedStore === pending) sharedStore = undefined;
+      });
+      sharedStore = pending;
     }
   }
   return sharedStore;

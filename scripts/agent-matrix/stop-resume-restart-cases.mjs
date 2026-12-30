@@ -545,7 +545,7 @@ export async function runLifecycleCase2Resume(ctx) {
             emptyResumeMs,
             emptyOk
               ? `stopped before first turn and resumed in ${emptyResumeMs}ms`
-              : `stopErr=${JSON.stringify(emptyStopRes.error || null)} stopTimedOut=${emptyOff.timedOut} resumeRc=${emptyResumeCmd.status} ms=${emptyResumeMs} presence=${emptyResumed?.presence} p=${emptyPrompt.detail} stderr=${(emptyResumeCmd.stderr || emptyResumeCmd.stdout).trim().slice(0, 200)}`,
+              : `stopErr=${JSON.stringify(emptyStopRes.error || null)} stopTimedOut=${emptyOff.timedOut} resumeRc=${emptyResumeCmd.status} ms=${emptyResumeMs} presence=${emptyResumed?.presence} p=${emptyPrompt.detail} stderr=${cleanDiagnosticStderr(emptyResumeCmd.stderr || emptyResumeCmd.stdout, 200)}`,
           );
           if (emptyResumed?.sessionId) {
             await stopAgent(emptyResumed, `c2empty_clean_${tag}`).catch(() => null);
@@ -557,7 +557,7 @@ export async function runLifecycleCase2Resume(ctx) {
             `${tag}:stop-resume-before-first-turn`,
             false,
             emptyLaunchRes.elapsedMs,
-            `launch failed (rc=${emptyLaunchRes.status}): ${(emptyLaunchRes.stderr || emptyLaunchRes.stdout).trim().slice(0, 220)}`,
+            `launch failed (rc=${emptyLaunchRes.status}): ${cleanDiagnosticStderr(emptyLaunchRes.stderr || emptyLaunchRes.stdout, 220)}`,
           );
         }
       }
@@ -623,40 +623,54 @@ export async function runLifecycleCase3Restart(ctx) {
         continue;
       }
 
-      // 3a. Restart while idle.
+      const sharedServerPids = () =>
+        harness === 'codex' && mode === 'headed' ? findPooledCodexAppServerPids(nexusHome) : [];
+      const wantPids = expectedStandinCount(harness, mode);
+
+      // 3a. Restart while idle via dedicated `nexus restart <name> --json` CLI (without Gateway).
       {
         const p0 = await verifyPromptRoundTrip(member, harness, mode, `c3p0-${tag}`);
         const oldPids = findLiveStandinPids(harness, mode);
-        const { res: rstRes, elapsedMs } = await restartAgent(member, `c3idle_${tag}`);
+        const rstCmd = await runCmdAsync(nexusBin(), ['restart', '--json', name], { timeoutMs: 30_000 });
+        const parsed = parseRestartCliJson(rstCmd.stdout);
         const after = (await waitMemberPresence(name, 'online', 8_000)).member;
-        const oldGone = await waitPidsGone(oldPids, 4_000);
+        const exempt = sharedServerPids();
+        const nonSharedOld = oldPids.filter((pid) => !exempt.includes(pid));
+        await waitPidsGone(nonSharedOld, 4_000);
         const newPids = findLiveStandinPids(harness, mode);
-        const wantPids = expectedStandinCount(harness, mode);
+        const inc = evaluateIncarnationTransition({
+          beforePids: oldPids,
+          afterPids: newPids,
+          expectedCount: wantPids,
+          elapsedMs: rstCmd.elapsedMs,
+          maxMs: FAST_LIMIT_MS,
+          sharedServerPids: exempt,
+        });
         const p1 = after?.presence === 'online'
           ? await verifyPromptRoundTrip(after, harness, mode, `c3p1-${tag}`)
-          : { ok: false, detail: 'offline' };
+          : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
         const ok =
           p0.ok &&
-          !rstRes.error &&
+          rstCmd.status === 0 &&
+          parsed?.sessionId === member.sessionId &&
+          parsed?.scheduled !== true &&
           after?.presence === 'online' &&
           after.agentId === member.agentId &&
           after.sessionId === member.sessionId &&
-          elapsedMs <= FAST_LIMIT_MS &&
-          oldGone.ok &&
-          newPids.length === wantPids &&
+          inc.ok &&
           p1.ok;
         recordResult(
           caseName,
           `${tag}:restart-idle`,
           ok,
-          elapsedMs,
+          rstCmd.elapsedMs,
           ok
-            ? `restarted idle in ${elapsedMs}ms oldPidGone newPids=${newPids.length}/${wantPids} answered prompt`
-            : `p0=${p0.ok} err=${JSON.stringify(rstRes.error || null)} ms=${elapsedMs} oldAlive=[${oldGone.alive.join(',')}] newPids=[${newPids.join(',')}](want ${wantPids}) p1=${p1.detail}`,
+            ? `restarted idle via nexus restart in ${rstCmd.elapsedMs}ms pids=[${oldPids.join(',')}]->[${newPids.join(',')}] answered prompt`
+            : `p0=${p0.ok} rc=${rstCmd.status} ms=${rstCmd.elapsedMs} parsed=${JSON.stringify(parsed)} inc=${inc.ok ? 'ok' : inc.reason} p1=${p1.detail} stderr=${cleanDiagnosticStderr(rstCmd.stderr, 160)}`,
         );
       }
 
-      // 3b. Restart while busy (2.5s active turn fired WITHOUT awaiting first!) -> must WAIT until turn completes.
+      // 3b. Restart while busy (2.5s active turn) via `nexus restart <name>` -> must WAIT and explain why.
       {
         const tok = `c3busy_${harness}_${mode}_${crypto.randomBytes(2).toString('hex')}`;
         const tSend = Date.now();
@@ -664,30 +678,50 @@ export async function runLifecycleCase3Restart(ctx) {
           nexusHome,
           timeoutMs: 12_000,
         });
+        const oldPids = findLiveStandinPids(harness, mode);
         const promptPromise = sendPromptFire(member, `[bridge-hold:${tok}:2500]`, `c3busy_${tag}`);
         const sawPrompt = await waitForJournalPrompt(readJournalSince, harness, tSend - 200, tok, 8_000);
-        await sleep(250);
-        const { res: rstRes, elapsedMs } = await restartAgent(member, `c3busy_${tag}`);
+        await sleep(300);
+        const rstCmd = await runCmdAsync(nexusBin(), ['restart', name], { timeoutMs: 30_000 });
         await promptPromise.catch(() => null);
         const finished = await holdDone;
         const after = (await waitMemberPresence(name, 'online', 8_000)).member;
+        const exempt = sharedServerPids();
+        await waitPidsGone(oldPids.filter((pid) => !exempt.includes(pid)), 4_000);
+        const newPids = findLiveStandinPids(harness, mode);
+        const inc = evaluateIncarnationTransition({
+          beforePids: oldPids,
+          afterPids: newPids,
+          expectedCount: wantPids,
+          elapsedMs: rstCmd.elapsedMs,
+          maxMs: 15_000,
+          sharedServerPids: exempt,
+        });
         const pAfter = after?.presence === 'online'
           ? await verifyPromptRoundTrip(after, harness, mode, `c3busy-after-${tag}`)
-          : { ok: false, detail: 'offline' };
-        const waitedForTurn = elapsedMs >= 1_500 && finished.ok;
-        const ok = sawPrompt && !rstRes.error && waitedForTurn && after?.presence === 'online' && pAfter.ok;
+          : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
+        const waitedForTurn = rstCmd.elapsedMs >= 1_500 && finished.ok;
+        const explainsWait = /waiting for .* to become idle:/i.test(rstCmd.stderr);
+        const ok =
+          sawPrompt &&
+          rstCmd.status === 0 &&
+          waitedForTurn &&
+          explainsWait &&
+          inc.ok &&
+          after?.presence === 'online' &&
+          pAfter.ok;
         recordResult(
           caseName,
           `${tag}:restart-while-busy-waits`,
           ok,
-          elapsedMs,
+          rstCmd.elapsedMs,
           ok
-            ? `waited ${elapsedMs}ms for active turn to finish before restarting, then answered prompt`
-            : `sawPrompt=${sawPrompt} err=${JSON.stringify(rstRes.error || null)} elapsed=${elapsedMs}ms holdDone=${finished.ok} presence=${after?.presence} pAfter=${pAfter.detail}`,
+            ? `waited ${rstCmd.elapsedMs}ms for active turn (${cleanDiagnosticStderr(rstCmd.stderr, 100)}), then answered prompt`
+            : `sawPrompt=${sawPrompt} rc=${rstCmd.status} elapsed=${rstCmd.elapsedMs}ms holdDone=${finished.ok} explainsWait=${explainsWait} inc=${inc.ok ? 'ok' : inc.reason} presence=${after?.presence} pAfter=${pAfter.detail} stderr=${cleanDiagnosticStderr(rstCmd.stderr, 160)}`,
         );
       }
 
-      // 3c. Restart while headed composer has half-typed draft -> must refuse & say why (draft/typing).
+      // 3c. Restart while headed composer has half-typed draft -> refuses naming draft, while `--now` overrides.
       if (mode === 'headed' && (harness === 'claude' || harness === 'agy')) {
         const draftWatch = waitForSessionReply(member.sessionId, 'draft-ready', '', {
           nexusHome,
@@ -699,15 +733,146 @@ export async function runLifecycleCase3Restart(ctx) {
         const { res: rstRes, elapsedMs } = await restartAgent(member, `c3draft_${tag}`);
         const errMsg = String(rstRes.error?.message || '');
         const explainsDraft = Boolean(rstRes.error) && /draft|typing|human|input|composer/i.test(errMsg);
-        const ok = ready.ok && explainsDraft;
+        const oldPids = findLiveStandinPids(harness, mode);
+        const nowCmd = await runCmdAsync(nexusBin(), ['restart', '--now', '--json', name], { timeoutMs: 25_000 });
+        const afterNow = (await waitMemberPresence(name, 'online', 8_000)).member;
+        await waitPidsGone(oldPids, 4_000);
+        const newPids = findLiveStandinPids(harness, mode);
+        const nowInc = evaluateIncarnationTransition({
+          beforePids: oldPids,
+          afterPids: newPids,
+          expectedCount: wantPids,
+          elapsedMs: nowCmd.elapsedMs,
+          maxMs: FAST_LIMIT_MS,
+          sharedServerPids: [],
+        });
+        const pNow = afterNow?.presence === 'online'
+          ? await verifyPromptRoundTrip(afterNow, harness, mode, `c3draft-now-${tag}`)
+          : { ok: false, detail: `skipped(presence=${afterNow?.presence ?? 'missing'})` };
+        const ok = ready.ok && explainsDraft && nowCmd.status === 0 && nowInc.ok && pNow.ok;
         recordResult(
           caseName,
           `${tag}:restart-busy-draft-explains`,
           ok,
           elapsedMs,
           ok
-            ? `refused with clear reason: ${errMsg.slice(0, 140)}`
-            : `ready=${ready.ok} err=${JSON.stringify(rstRes.error || null)} (expected refusal naming draft/typing)`,
+            ? `refused (${errMsg.slice(0, 90)}); --now overrode draft in ${nowCmd.elapsedMs}ms and answered prompt`
+            : `ready=${ready.ok} err=${JSON.stringify(rstRes.error || null)} nowRc=${nowCmd.status} nowInc=${nowInc.ok ? 'ok' : nowInc.reason} pNow=${pNow.detail} stderr=${cleanDiagnosticStderr(nowCmd.stderr, 140)}`,
+        );
+      }
+
+      // 3d. `nexus restart <name> --now` while busy with a 15s turn -> does NOT wait.
+      {
+        const tok = `c3now_${harness}_${mode}_${crypto.randomBytes(2).toString('hex')}`;
+        const tSend = Date.now();
+        const oldPids = findLiveStandinPids(harness, mode);
+        const promptPromise = sendPromptFire(member, `[bridge-hold:${tok}:15000]`, `c3now_${tag}`);
+        const sawPrompt = await waitForJournalPrompt(readJournalSince, harness, tSend - 200, tok, 8_000);
+        await sleep(250);
+        const nowCmd = await runCmdAsync(nexusBin(), ['restart', '--now', '--json', name], { timeoutMs: 25_000 });
+        await promptPromise.catch(() => null);
+        const parsed = parseRestartCliJson(nowCmd.stdout);
+        const after = (await waitMemberPresence(name, 'online', 8_000)).member;
+        const exempt = sharedServerPids();
+        await waitPidsGone(oldPids.filter((pid) => !exempt.includes(pid)), 4_000);
+        const newPids = findLiveStandinPids(harness, mode);
+        const inc = evaluateIncarnationTransition({
+          beforePids: oldPids,
+          afterPids: newPids,
+          expectedCount: wantPids,
+          elapsedMs: nowCmd.elapsedMs,
+          maxMs: FAST_LIMIT_MS,
+          sharedServerPids: exempt,
+        });
+        const pAfter = after?.presence === 'online'
+          ? await verifyPromptRoundTrip(after, harness, mode, `c3now-after-${tag}`)
+          : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
+        const ok =
+          sawPrompt &&
+          nowCmd.status === 0 &&
+          parsed?.now === true &&
+          parsed?.sessionId === member.sessionId &&
+          inc.ok &&
+          after?.presence === 'online' &&
+          after.agentId === member.agentId &&
+          after.sessionId === member.sessionId &&
+          pAfter.ok;
+        recordResult(
+          caseName,
+          `${tag}:restart-now-does-not-wait`,
+          ok,
+          nowCmd.elapsedMs,
+          ok
+            ? `--now restarted mid-15s-turn in ${nowCmd.elapsedMs}ms pids=[${oldPids.join(',')}]->[${newPids.join(',')}] and answered prompt`
+            : `sawPrompt=${sawPrompt} rc=${nowCmd.status} ms=${nowCmd.elapsedMs} parsed=${JSON.stringify(parsed)} inc=${inc.ok ? 'ok' : inc.reason} presence=${after?.presence} pAfter=${pAfter.detail} stderr=${cleanDiagnosticStderr(nowCmd.stderr, 160)}`,
+        );
+      }
+
+      // 3e. Self-restart: privileged agent invokes `nexus restart <self> --now --json` from its own process and comes back.
+      if (mode === 'headless' || harness !== 'codex') {
+        const grantCmd = runCmd(nexusBin(), ['admin', 'grant-tier', name, 'admin'], { timeoutMs: 10_000 });
+        const oldPids = findLiveStandinPids(harness, mode);
+        const tSelf = Date.now();
+        await sendPromptFire(member, `[self-restart:${name}:now]`, `c3self_${tag}`).catch(() => null);
+        let selfEntry = null;
+        const callDeadline = Date.now() + 10_000;
+        while (Date.now() < callDeadline) {
+          const hits = readJournalSince(tSelf - 200).filter(
+            (e) => e.event === 'self_restart_called' && e.target === name,
+          );
+          if (hits.length > 0) {
+            selfEntry = hits[hits.length - 1];
+            break;
+          }
+          await sleep(100);
+        }
+        const selfParsed = selfEntry ? parseRestartCliJson(selfEntry.stdout) : null;
+        const gone = await waitPidsGone(oldPids, 10_000);
+        // Wait for the detached respawn to settle at the expected stand-in count
+        // (avoids snapping while a transient login probe child is mid-exit).
+        let newPids = [];
+        const spawnDeadline = Date.now() + 10_000;
+        while (Date.now() < spawnDeadline) {
+          const curPids = findLiveStandinPids(harness, mode);
+          if (curPids.length === wantPids && curPids.every((pid) => !oldPids.includes(pid))) {
+            newPids = curPids;
+            break;
+          }
+          await sleep(40);
+        }
+        if (newPids.length === 0) newPids = findLiveStandinPids(harness, mode);
+        const after = (await waitMemberPresence(name, 'online', 10_000)).member;
+        const selfMs = Date.now() - tSelf;
+        const inc = evaluateIncarnationTransition({
+          beforePids: oldPids,
+          afterPids: newPids,
+          expectedCount: wantPids,
+          elapsedMs: selfMs,
+          maxMs: 10_000,
+          sharedServerPids: [],
+        });
+        const pAfter = after?.presence === 'online'
+          ? await verifyPromptRoundTrip(after, harness, mode, `c3self-after-${tag}`)
+          : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
+        const ok =
+          grantCmd.status === 0 &&
+          selfEntry?.status === 0 &&
+          selfParsed?.scheduled === true &&
+          selfParsed?.sessionId === member.sessionId &&
+          gone.ok &&
+          inc.ok &&
+          after?.presence === 'online' &&
+          after.agentId === member.agentId &&
+          after.sessionId === member.sessionId &&
+          pAfter.ok;
+        recordResult(
+          caseName,
+          `${tag}:self-restart`,
+          ok,
+          selfMs,
+          ok
+            ? `self-restarted detached in ${selfMs}ms pids=[${oldPids.join(',')}]->[${newPids.join(',')}] same identity and answered prompt`
+            : `grantRc=${grantCmd.status} selfStatus=${selfEntry?.status ?? 'missing'} parsed=${JSON.stringify(selfParsed)} selfStderr=${cleanDiagnosticStderr(selfEntry?.stderr || '', 120)} oldAlive=[${gone.alive.join(',')}] inc=${inc.ok ? 'ok' : inc.reason} presence=${after?.presence} pAfter=${pAfter.detail}`,
         );
       }
 
@@ -963,27 +1128,62 @@ export async function runLifecycleCase5Messages(ctx) {
       // 1. BEFORE restart.
       const beforeP = await verifyPromptRoundTrip(member, harness, mode, `c5before-${tag}`);
 
-      // 2. DURING restart (send prompt concurrently while restart is in flight).
+      // 2. DURING restart (synchronize with daemon entering restart / tearing down old PID).
       const duringTok = `tok_c5during_${tag}_${crypto.randomBytes(3).toString('hex')}`;
-      const duringWatch = waitForSessionReply(member.sessionId, '', duringTok, {
-        nexusHome,
-        timeoutMs: 18_000,
+      const sharedExempt =
+        harness === 'codex' && mode === 'headed' ? findPooledCodexAppServerPids(nexusHome) : [];
+      const oldPids = findLiveStandinPids(harness, mode);
+      const nonSharedOld = oldPids.filter((pid) => !sharedExempt.includes(pid));
+      let rstSettled = false;
+      const rstPromise = restartAgent(member, `c5rst_${tag}`).finally(() => {
+        rstSettled = true;
       });
-      const rstPromise = restartAgent(member, `c5rst_${tag}`);
-      await sleep(80);
-      const duringRes = await sendPromptFire(member, duringTok, `c5during_${tag}`).catch((e) => ({
-        error: { message: String(e?.message || e) },
-      }));
-      const { res: rstRes } = await rstPromise;
+      // Wait until restart_runtime has passed its idle gate, acquired the restart fence,
+      // and torn down the old non-shared stand-in PID while restart is still pending.
+      // On timeout or premature settlement, fail without sending the prompt.
+      const teardownSync = await waitForRestartTeardownWindow({
+        nonSharedOldPids: nonSharedOld,
+        isRestartSettled: () => rstSettled,
+        timeoutMs: 6_000,
+        pollMs: 5,
+      });
+      const sentWhileRestartInFlight = teardownSync.observedExit && !rstSettled;
+      let duringWatch = null;
+      let duringRes = null;
+      if (sentWhileRestartInFlight) {
+        duringWatch = waitForSessionReply(member.sessionId, '', duringTok, {
+          nexusHome,
+          timeoutMs: 18_000,
+        });
+        duringRes = await sendPromptFire(member, duringTok, `c5during_${tag}`).catch((e) => ({
+          transportError: String(e?.message || e),
+        }));
+      }
+      const { res: rstRes, elapsedMs: rstMs } = await rstPromise;
       await waitMemberPresence(name, 'online', 8_000);
-      const duringReply = await duringWatch;
+      await waitPidsGone(nonSharedOld, 4_000);
+      const newPids = findLiveStandinPids(harness, mode);
+      const rstInc = evaluateIncarnationTransition({
+        beforePids: oldPids,
+        afterPids: newPids,
+        expectedCount: expectedStandinCount(harness, mode),
+        elapsedMs: rstMs,
+        maxMs: 15_000,
+        sharedServerPids: sharedExempt,
+      });
+      const duringReply = duringWatch
+        ? await duringWatch
+        : { ok: false, detail: teardownSync.reason || 'restart teardown not observed' };
 
-      // 3. WHILE STOPPED (record exact behavior today — queued vs refused — and verify after resume).
-      await stopAgent(member, `c5stop_${tag}`);
-      await waitMemberStopped(name, 8_000);
+      // 3. WHILE STOPPED (require clean stop + verify exact outcome and matching delivery count).
+      const { res: stopRes } = await stopAgent(member, `c5stop_${tag}`).catch((e) => ({
+        res: { transportError: String(e?.message || e) },
+      }));
+      const stopWait = await waitMemberStopped(name, 8_000);
+      const durableStopped = checkDurableStoppedState(ctx, name);
       const stoppedTok = `tok_c5stopped_${tag}_${crypto.randomBytes(3).toString('hex')}`;
       const stoppedRes = await sendPromptFire(member, stoppedTok, `c5stopped_${tag}`).catch((e) => ({
-        error: { message: String(e?.message || e) },
+        transportError: String(e?.message || e),
       }));
 
       // 4. AFTER resume.
@@ -992,7 +1192,7 @@ export async function runLifecycleCase5Messages(ctx) {
       await sleep(800);
       const afterP = resumed?.presence === 'online'
         ? await verifyPromptRoundTrip(resumed, harness, mode, `c5after-${tag}`)
-        : { ok: false, detail: 'offline' };
+        : { ok: false, detail: `skipped(presence=${resumed?.presence ?? 'missing'})` };
 
       const beforeCount = countJournalPromptsContaining(readJournalSince, harness, tCase - 500, beforeP.token);
       const duringCount = countJournalPromptsContaining(readJournalSince, harness, tCase - 500, duringTok);
@@ -1001,26 +1201,38 @@ export async function runLifecycleCase5Messages(ctx) {
         ? countJournalPromptsContaining(readJournalSince, harness, tCase - 500, afterP.token)
         : 0;
 
-      // Before, during, and after must each arrive exactly once (never lost, never doubled).
-      // While stopped: record exact behavior today (0 if refused or 1 if queued & delivered on resume; never >1).
-      const ok =
-        beforeP.ok &&
-        beforeCount === 1 &&
-        !rstRes.error &&
-        duringCount === 1 &&
-        resCmd.status === 0 &&
-        afterP.ok &&
-        afterCount === 1 &&
-        stoppedCount <= 1;
+      const duringOutcome = classifyPromptOutcome(duringRes);
+      const stoppedOutcome = classifyPromptOutcome(stoppedRes);
+      const evalRes = evaluateCase5MessageOutcome({
+        beforeOk: beforeP.ok,
+        beforeCount,
+        restartOk: !rstRes?.error && !rstRes?.transportError && rstInc.ok,
+        restartReason: rstRes?.error?.message || rstRes?.transportError || (rstInc.ok ? '' : rstInc.reason),
+        sentWhileRestartInFlight,
+        teardownSyncReason: teardownSync.reason,
+        duringOutcome,
+        duringReplyOk: duringReply.ok,
+        duringCount,
+        stopOk: !stopRes?.error && !stopRes?.transportError,
+        stopWaitTimedOut: stopWait.timedOut,
+        durableStopped: durableStopped.ok,
+        stoppedOutcome,
+        stoppedErrorMessage: String(stoppedRes?.error?.message || stoppedRes?.transportError || ''),
+        stoppedCount,
+        expectedStoppedPolicy: 'refused',
+        resumeOk: resCmd.status === 0 && resumed?.presence === 'online',
+        afterOk: afterP.ok,
+        afterCount,
+      });
 
       recordResult(
         caseName,
         `${tag}:messages`,
-        ok,
+        evalRes.ok,
         Date.now() - tCase,
-        ok
-          ? `before=1 during=1(err=${duringRes?.error ? 'yes' : 'no'},reply=${duringReply.ok}) whileStopped=${stoppedCount}(err=${stoppedRes?.error ? stoppedRes.error.message?.slice(0, 60) : 'none'}) after=1`
-          : `before=${beforeCount}(ok=${beforeP.ok}) rstErr=${JSON.stringify(rstRes.error || null)} during=${duringCount}(err=${JSON.stringify(duringRes?.error || null)}) whileStopped=${stoppedCount}(err=${JSON.stringify(stoppedRes?.error || null)}) resumeRc=${resCmd.status} after=${afterCount}(ok=${afterP.ok})`,
+        evalRes.ok
+          ? `before=1 during=1(inFlight=true,reply=true) stop=clean whileStopped=${stoppedOutcome}/${stoppedCount}(${String(stoppedRes?.error?.message || 'none').slice(0, 60)}) after=1`
+          : `${evalRes.reason} (before=${beforeCount} during=${duringOutcome}/${duringCount} stopErr=${JSON.stringify(stopRes?.error || stopRes?.transportError || null)} stopTimedOut=${stopWait.timedOut} durable=${durableStopped.state} whileStopped=${stoppedOutcome}/${stoppedCount} err=${JSON.stringify(stoppedRes?.error || stoppedRes?.transportError || null)} resumeRc=${resCmd.status} after=${afterCount})`,
       );
 
       if (resumed?.sessionId) {
@@ -1157,7 +1369,7 @@ export async function runLifecycleCase6DaemonRestart(ctx) {
     const sameId = after?.agentId === a.member.agentId && after?.sessionId === a.member.sessionId;
     const p = after?.presence === 'online'
       ? await verifyPromptRoundTrip(after, a.harness, 'headed', `c6post-${a.name}`)
-      : { ok: false, detail: 'offline' };
+      : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
     const ok = a.warmOk && stayedAlive && sameId && after?.presence === 'online' && p.ok;
     recordResult(
       caseName,
@@ -1176,7 +1388,7 @@ export async function runLifecycleCase6DaemonRestart(ctx) {
     const sameId = after?.agentId === a.member.agentId && after?.sessionId === a.member.sessionId;
     const p = after?.presence === 'online'
       ? await verifyPromptRoundTrip(after, a.harness, 'headless', `c6post-${a.name}`)
-      : { ok: false, detail: 'offline' };
+      : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
     const ok = a.warmOk && sameId && after?.presence === 'online' && p.ok;
     recordResult(
       caseName,
@@ -1210,6 +1422,232 @@ export async function runLifecycleCase6DaemonRestart(ctx) {
 // ---------------------------------------------------------------------------
 // Pure verification helpers (unit-tested in stop-resume-restart-cases.test.mjs)
 // ---------------------------------------------------------------------------
+export async function waitForRestartTeardownWindow({
+  nonSharedOldPids,
+  isRestartSettled,
+  isPidAlive = pidAlive,
+  timeoutMs = 6_000,
+  pollMs = 5,
+  nowFn = Date.now,
+  sleepFn = sleep,
+}) {
+  const pids = Array.isArray(nonSharedOldPids) ? nonSharedOldPids : [];
+  if (pids.length === 0) {
+    return { observedExit: false, exitedPids: [], reason: 'no non-shared old stand-in PID to observe' };
+  }
+  const deadline = nowFn() + timeoutMs;
+  while (true) {
+    if (isRestartSettled()) {
+      return {
+        observedExit: false,
+        exitedPids: [],
+        reason: 'restart settled before old stand-in PID exit was observed',
+      };
+    }
+    const exitedPids = pids.filter((pid) => !isPidAlive(pid));
+    if (exitedPids.length > 0) {
+      if (isRestartSettled()) {
+        return {
+          observedExit: false,
+          exitedPids: [],
+          reason: 'restart settled before old stand-in PID exit was observed',
+        };
+      }
+      return { observedExit: true, exitedPids, reason: '' };
+    }
+    if (nowFn() >= deadline) {
+      return {
+        observedExit: false,
+        exitedPids: [],
+        reason: `timed out after ${timeoutMs}ms waiting for old stand-in PID(s) [${pids.join(',')}] to exit while restart pending`,
+      };
+    }
+    await sleepFn(pollMs);
+  }
+}
+
+export function classifyPromptOutcome(res) {
+  if (!res || typeof res !== 'object' || res.transportError) {
+    return 'transport_error';
+  }
+  if (res.error) {
+    return 'refused';
+  }
+  return 'accepted';
+}
+
+export function evaluateCase5MessageOutcome({
+  beforeOk,
+  beforeCount,
+  restartOk,
+  restartReason = '',
+  sentWhileRestartInFlight,
+  teardownSyncReason = '',
+  duringOutcome,
+  duringReplyOk,
+  duringCount,
+  stopOk,
+  stopWaitTimedOut,
+  durableStopped,
+  stoppedOutcome,
+  stoppedErrorMessage = '',
+  stoppedCount,
+  expectedStoppedPolicy = 'refused',
+  resumeOk,
+  afterOk,
+  afterCount,
+}) {
+  if (!beforeOk || beforeCount !== 1) {
+    return { ok: false, reason: `before-restart message failed (ok=${beforeOk}, count=${beforeCount})` };
+  }
+  if (!restartOk) {
+    return { ok: false, reason: `restart failed (${restartReason || 'error'})` };
+  }
+  if (!sentWhileRestartInFlight) {
+    return {
+      ok: false,
+      reason: teardownSyncReason
+        ? `during-restart prompt was not sent while restart was in flight (${teardownSyncReason})`
+        : 'during-restart prompt was not sent while restart was in flight',
+    };
+  }
+  if (duringOutcome === 'transport_error') {
+    return { ok: false, reason: 'during-restart prompt hit a transport error' };
+  }
+  if (duringOutcome !== 'accepted' || !duringReplyOk || duringCount !== 1) {
+    return {
+      ok: false,
+      reason: `during-restart message failed (outcome=${duringOutcome}, replyOk=${duringReplyOk}, count=${duringCount})`,
+    };
+  }
+  if (!stopOk) {
+    return { ok: false, reason: 'stop before while-stopped send returned an error' };
+  }
+  if (stopWaitTimedOut) {
+    return { ok: false, reason: 'waitMemberStopped timed out before while-stopped send' };
+  }
+  if (!durableStopped) {
+    return { ok: false, reason: 'durable state did not reach stopped/offline before while-stopped send' };
+  }
+  if (stoppedOutcome === 'transport_error') {
+    return { ok: false, reason: `while-stopped prompt hit a transport error (${stoppedErrorMessage})` };
+  }
+  if (expectedStoppedPolicy === 'refused') {
+    if (stoppedOutcome !== 'refused') {
+      return {
+        ok: false,
+        reason: `while-stopped prompt expected refusal but got ${stoppedOutcome} (count=${stoppedCount})`,
+      };
+    }
+    if (!/dead-letter|stopped|offline|unavailable|not running|inactive/i.test(stoppedErrorMessage)) {
+      return {
+        ok: false,
+        reason: `while-stopped refusal lacked stopped/dead-letter reason (${stoppedErrorMessage})`,
+      };
+    }
+    if (stoppedCount !== 0) {
+      return {
+        ok: false,
+        reason: `while-stopped prompt was refused but still delivered (count=${stoppedCount})`,
+      };
+    }
+  } else if (expectedStoppedPolicy === 'accepted') {
+    if (stoppedOutcome !== 'accepted') {
+      return {
+        ok: false,
+        reason: `while-stopped prompt expected acceptance but got ${stoppedOutcome} (count=${stoppedCount})`,
+      };
+    }
+    if (stoppedCount === 0) {
+      return { ok: false, reason: 'while-stopped prompt was accepted but lost after resume (count=0)' };
+    }
+    if (stoppedCount !== 1) {
+      return { ok: false, reason: `while-stopped prompt was accepted and delivered ${stoppedCount} times` };
+    }
+  } else {
+    return { ok: false, reason: `unknown expectedStoppedPolicy: ${expectedStoppedPolicy}` };
+  }
+  if (!resumeOk) {
+    return { ok: false, reason: 'resume after while-stopped send failed' };
+  }
+  if (!afterOk || afterCount !== 1) {
+    return { ok: false, reason: `after-resume message failed (ok=${afterOk}, count=${afterCount})` };
+  }
+  return { ok: true, reason: 'ok' };
+}
+
+export function cleanDiagnosticStderr(raw, maxLen = 200) {
+  const cleaned = String(raw || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/weak version [`']?GLIBC_[\d.]+[`']? not found/i.test(line))
+    .join(' | ');
+  return cleaned.slice(0, maxLen);
+}
+
+export function parseRestartCliJson(stdout) {
+  const text = String(stdout || '').trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(text.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function runCmdAsync(cmd, args, opts = {}) {
+  const started = Date.now();
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, {
+      env: { ...process.env, ...(opts.env || {}) },
+      cwd: opts.cwd || '/work',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (status, signal = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        status: status ?? (signal ? 128 : 1),
+        signal,
+        stdout,
+        stderr,
+        elapsedMs: Date.now() - started,
+      });
+    };
+    child.stdout?.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on('error', (err) => {
+      stderr += String(err?.message || err);
+      finish(1, null);
+    });
+    child.on('close', (code, signal) => finish(code, signal));
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+      finish(124, 'SIGKILL');
+    }, timeoutMs);
+  });
+}
+
 export function evaluateTerminalAttachOutput({
   output,
   expectedTokens,
@@ -1464,7 +1902,7 @@ export async function runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReco
 
     const pAfter = after?.presence === 'online'
       ? await verifyPromptRoundTrip(after, harness, 'headed', `c8post-${harness}`)
-      : { ok: false, token: '', detail: 'offline' };
+      : { ok: false, token: '', detail: `skipped(presence=${after?.presence ?? 'missing'})` };
 
     if (includeOpenReconnect && openClient) {
       await sleep(600);
@@ -1508,7 +1946,7 @@ export async function runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReco
       freshClient.stderr.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
       const freshPrompt = after?.presence === 'online'
         ? await verifyPromptRoundTrip(after, harness, 'headed', `c8fresh-${harness}`)
-        : { ok: false, token: '', detail: 'offline' };
+        : { ok: false, token: '', detail: `skipped(presence=${after?.presence ?? 'missing'})` };
       const newPidMarkers = (incCheck.newlySpawned || []).map((pid) => `pid=${pid}`);
       const freshDeadline = Date.now() + 4_000;
       while (Date.now() < freshDeadline) {

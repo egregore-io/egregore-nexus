@@ -1188,6 +1188,7 @@ export async function attachAguiWsUpgrade(server, options = {}) {
     });
   };
   const upgrade = (req, socket, head) => dispatchUpgrade(req, socket, head);
+  options.beforeAttachUpgrade?.();
   server.on("upgrade", upgrade);
   return Object.assign(wss, {
     commandQueueHub,
