@@ -9,7 +9,11 @@ on:
       - "**/Cargo.lock"
       - "**/package-lock.json"
       - "**/pnpm-lock.yaml"
+      - "**/yarn.lock"
+      - "**/bun.lock"
+      - "**/bun.lockb"
       - "deny.toml"
+      - ".github/scripts/check-dependency-advisories.sh"
       - ".github/workflows/dependency-advisories.yml"
   workflow_dispatch:
 
@@ -40,55 +44,8 @@ jobs:
         with:
           node-version: 24
 
-      - name: Check Rust and JS lockfiles for advisories
-        run: |
-          set +e
-          mkdir -p advisory-reports
-          failed=0
-
-          echo "::group::cargo-deny core/Cargo.toml"
-          cargo deny --manifest-path core/Cargo.toml --locked --config deny.toml check advisories > "advisory-reports/cargo-deny-core_Cargo.toml.txt" 2>&1
-          rc=$?
-          echo "::endgroup::"
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::cargo-deny reported advisories for core/Cargo.toml (exit $rc)"
-            failed=1
-          fi
-
-          # Lockfile-only scan: nexus-mcp-hub/Cargo.lock is currently out of sync with --locked.
-          echo "::group::cargo-audit core/crates/nexus-mcp-hub/Cargo.lock"
-          cargo audit --file core/crates/nexus-mcp-hub/Cargo.lock --json > advisory-reports/cargo-audit-nexus-mcp-hub.json 2> advisory-reports/cargo-audit-nexus-mcp-hub.err
-          rc=$?
-          echo "::endgroup::"
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::cargo-audit reported advisories for core/crates/nexus-mcp-hub/Cargo.lock (exit $rc)"
-            failed=1
-          fi
-
-          echo "::group::pnpm audit gateway"
-          pnpm --dir gateway audit --audit-level=moderate --json > advisory-reports/pnpm-gateway.json 2> advisory-reports/pnpm-gateway.err
-          rc=$?
-          echo "::endgroup::"
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::pnpm audit reported advisories for gateway (exit $rc)"
-            failed=1
-          fi
-
-          for dir in \
-            scripts/acp \
-            sdk/javascript; do
-            name=$(echo "$dir" | tr '/' '_')
-            echo "::group::npm audit $dir"
-            npm --prefix "$dir" audit --package-lock-only --audit-level=moderate --json > "advisory-reports/npm-${name}.json" 2> "advisory-reports/npm-${name}.err"
-            rc=$?
-            echo "::endgroup::"
-            if [ "$rc" -ne 0 ]; then
-              echo "::error::npm audit reported advisories for $dir (exit $rc)"
-              failed=1
-            fi
-          done
-
-          exit "$failed"
+      - name: Check all tracked Rust and JS lockfiles for advisories
+        run: bash .github/scripts/check-dependency-advisories.sh
 
       - name: Upload advisory reports
         if: failure()
