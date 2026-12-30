@@ -26,10 +26,60 @@ const MAX_ACTIVITY_BUCKETS: usize = 168;
 const DEFAULT_NOTIFICATION_FEED_LIMIT: usize = 50;
 const MAX_NOTIFICATION_FEED_LIMIT: usize = 200;
 const MAX_NOTIFICATION_BODY_CHARS: usize = 4_000;
+const MAX_NOTIFICATION_ERROR_CHARS: usize = 300;
 const MAX_NOTIFICATION_READ_IDS: usize = 200;
 const MAX_SOURCE_SCAN_ROWS: i64 = 1_000;
 const DEFAULT_MAX_SCAN_PAGES: usize = 50;
 const OPERATOR_READER_SCOPE: &str = "operator";
+
+fn sanitize_short_delivery_error(raw: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= MAX_NOTIFICATION_ERROR_CHARS {
+        return Some(trimmed.to_string());
+    }
+    let mut bounded: String = trimmed
+        .chars()
+        .take(MAX_NOTIFICATION_ERROR_CHARS.saturating_sub(1))
+        .collect();
+    bounded.push('…');
+    Some(bounded)
+}
+
+fn extract_short_delivery_error(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) {
+        for key in ["message", "error", "reason", "code"] {
+            if let Some(candidate) = map
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(sanitize_short_delivery_error)
+            {
+                return Some(candidate);
+            }
+        }
+        return None;
+    }
+    sanitize_short_delivery_error(text)
+}
 
 fn require_operator_caller(caller: &Caller, op: &str) -> Result<(), ContractError> {
     let is_local_human_admin = caller.locality == Locality::Local
@@ -626,19 +676,22 @@ pub async fn handle_notification_feed_with_scan_limit(
         notif_cursor_id = Some(id);
     }
 
+    #[derive(Clone)]
     struct DeliverySummary {
         recipient_agent_id: Option<String>,
         recipient_session_id: Option<String>,
         state: &'static str,
+        error: Option<String>,
         rank: u8,
         ts: i64,
     }
     let mut delivery_by_msg: HashMap<String, DeliverySummary> = HashMap::new();
+    let mut delivery_by_pair: HashMap<(String, String), DeliverySummary> = HashMap::new();
     match state
         .store
         .identity_conn()
         .query(
-            "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, created_at, updated_at \
+            "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, error_json, created_at, updated_at \
              FROM delivery_obligations",
             (),
         )
@@ -652,30 +705,40 @@ pub async fn handle_notification_feed_with_scan_limit(
                 if !notif_message_ids.contains(&mid) {
                     continue;
                 }
+                let recipient_agent_id = opt_non_empty(row.get::<Option<String>>(1).unwrap_or(None));
+                let recipient_session_id =
+                    opt_non_empty(row.get::<Option<String>>(2).unwrap_or(None));
                 let raw_state = row.get::<Option<String>>(3).unwrap_or(None).unwrap_or_default();
+                let error_raw = row.get::<Option<String>>(4).unwrap_or(None);
+                let error = extract_short_delivery_error(error_raw.as_deref());
                 let state_norm = normalize_delivery_state(&raw_state);
                 let rank = delivery_state_rank(state_norm);
-                let created_at = row.get::<Option<i64>>(4).unwrap_or(None).unwrap_or(0);
-                let updated_at = row.get::<Option<i64>>(5).unwrap_or(None).unwrap_or(created_at);
+                let created_at = row.get::<Option<i64>>(5).unwrap_or(None).unwrap_or(0);
+                let updated_at = row.get::<Option<i64>>(6).unwrap_or(None).unwrap_or(created_at);
+                let summary = DeliverySummary {
+                    recipient_agent_id: recipient_agent_id.clone(),
+                    recipient_session_id,
+                    state: state_norm,
+                    error,
+                    rank,
+                    ts: updated_at,
+                };
                 let replace = delivery_by_msg
                     .get(&mid)
                     .map(|prev| rank < prev.rank || (rank == prev.rank && updated_at > prev.ts))
                     .unwrap_or(true);
                 if replace {
-                    delivery_by_msg.insert(
-                        mid,
-                        DeliverySummary {
-                            recipient_agent_id: opt_non_empty(
-                                row.get::<Option<String>>(1).unwrap_or(None),
-                            ),
-                            recipient_session_id: opt_non_empty(
-                                row.get::<Option<String>>(2).unwrap_or(None),
-                            ),
-                            state: state_norm,
-                            rank,
-                            ts: updated_at,
-                        },
-                    );
+                    delivery_by_msg.insert(mid.clone(), summary.clone());
+                }
+                if let Some(aid) = recipient_agent_id {
+                    let pair_key = (mid, aid);
+                    let replace_pair = delivery_by_pair
+                        .get(&pair_key)
+                        .map(|prev| rank < prev.rank || (rank == prev.rank && updated_at > prev.ts))
+                        .unwrap_or(true);
+                    if replace_pair {
+                        delivery_by_pair.insert(pair_key, summary);
+                    }
                 }
             }
         }
@@ -716,14 +779,29 @@ pub async fn handle_notification_feed_with_scan_limit(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let matched = n.message_id.as_deref().and_then(|m| delivery_by_msg.get(m));
-        let mut agent_id = target_val
+        let explicit_agent_id = target_val
             .as_ref()
             .and_then(|v| v.get("agentId"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
+            .or_else(|| {
+                target_val
+                    .as_ref()
+                    .and_then(|v| v.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|name| id_by_name.get(&name.to_ascii_lowercase()).cloned())
+            });
+        let matched = n.message_id.as_deref().and_then(|m| {
+            explicit_agent_id
+                .as_deref()
+                .and_then(|aid| delivery_by_pair.get(&(m.to_string(), aid.to_string())))
+                .or_else(|| delivery_by_msg.get(m))
+        });
+        let mut agent_id = explicit_agent_id
             .or_else(|| matched.and_then(|d| d.recipient_agent_id.clone()));
         let mut agent_name = target_val
             .as_ref()
@@ -770,7 +848,7 @@ pub async fn handle_notification_feed_with_scan_limit(
             "threadId": thread_id,
             "node": Value::Null,
             "deliveryState": state_norm,
-            "deliveryError": Value::Null,
+            "deliveryError": matched.and_then(|d| d.error.clone()),
             "retryable": retryable,
             "messageId": n.message_id,
             "readAt": read_at,
@@ -793,6 +871,7 @@ pub async fn handle_notification_feed_with_scan_limit(
         raw_agent: Option<String>,
         session_id: Option<String>,
         state_norm: &'static str,
+        error: Option<String>,
         attempted_at: Option<i64>,
         settled_at: Option<i64>,
     }
@@ -811,7 +890,7 @@ pub async fn handle_notification_feed_with_scan_limit(
         let fail_query = match (fail_cursor_ts, fail_cursor_id.as_deref()) {
             (Some(b), Some(bid)) => {
                 let sql = format!(
-                    "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
+                    "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, error_json, \
                             created_at, updated_at, {DERIVED_ID_SQL} AS derived_id \
                      FROM delivery_obligations \
                      WHERE state IN ('error', 'unknown', 'failed') \
@@ -828,7 +907,7 @@ pub async fn handle_notification_feed_with_scan_limit(
             }
             (Some(b), None) => {
                 let sql = format!(
-                    "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
+                    "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, error_json, \
                             created_at, updated_at, {DERIVED_ID_SQL} AS derived_id \
                      FROM delivery_obligations \
                      WHERE state IN ('error', 'unknown', 'failed') \
@@ -844,7 +923,7 @@ pub async fn handle_notification_feed_with_scan_limit(
             }
             (None, _) => {
                 let sql = format!(
-                    "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
+                    "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, error_json, \
                             created_at, updated_at, {DERIVED_ID_SQL} AS derived_id \
                      FROM delivery_obligations \
                      WHERE state IN ('error', 'unknown', 'failed') \
@@ -870,14 +949,16 @@ pub async fn handle_notification_feed_with_scan_limit(
                     let raw_mid = opt_non_empty(row.get::<Option<String>>(0).unwrap_or(None));
                     let raw_agent = opt_non_empty(row.get::<Option<String>>(1).unwrap_or(None));
                     let session_id = opt_non_empty(row.get::<Option<String>>(2).unwrap_or(None));
-                    let attempted_at = row.get::<Option<i64>>(4).unwrap_or(None);
-                    let settled_at = row.get::<Option<i64>>(5).unwrap_or(None);
+                    let error_raw = row.get::<Option<String>>(4).unwrap_or(None);
+                    let error = extract_short_delivery_error(error_raw.as_deref());
+                    let attempted_at = row.get::<Option<i64>>(5).unwrap_or(None);
+                    let settled_at = row.get::<Option<i64>>(6).unwrap_or(None);
                     let when_key = settled_at.or(attempted_at).unwrap_or(0);
                     let Some(message_id) = raw_mid else {
                         continue;
                     };
                     let derived_id = row
-                        .get::<Option<String>>(6)
+                        .get::<Option<String>>(7)
                         .unwrap_or(None)
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| {
@@ -950,6 +1031,7 @@ pub async fn handle_notification_feed_with_scan_limit(
                         raw_agent,
                         session_id,
                         state_norm: normalize_delivery_state(&raw_state),
+                        error,
                         attempted_at,
                         settled_at,
                     });
@@ -1008,20 +1090,27 @@ pub async fn handle_notification_feed_with_scan_limit(
         if msg_by_id.contains_key(&f.message_id) {
             continue;
         }
-        if let Ok(mut rows) = state
-            .store
-            .conn
-            .query(
+        let mut found: Option<MsgMeta> = None;
+        for (conn, sql) in [
+            (
+                &state.store.conn,
                 "SELECT kind, from_name, to_name, to_agent_id, thread_id, topic, summary, body, created_at \
                  FROM messages WHERE message_id = ?1 LIMIT 1",
-                params![f.message_id.clone()],
-            )
-            .await
-        {
-            if let Ok(Some(row)) = rows.next().await {
-                msg_by_id.insert(
-                    f.message_id.clone(),
-                    MsgMeta {
+            ),
+            (
+                state.store.identity_conn(),
+                "SELECT kind, from_name, to_name, to_agent_id, thread_id, topic, summary, body, created_at \
+                 FROM core_non_thread_messages WHERE message_id = ?1 LIMIT 1",
+            ),
+            (
+                state.store.identity_conn(),
+                "SELECT kind, from_name, to_name, to_agent_id, thread_id, topic, summary, body, created_at \
+                 FROM core_thread_messages WHERE message_id = ?1 LIMIT 1",
+            ),
+        ] {
+            if let Ok(mut rows) = conn.query(sql, params![f.message_id.clone()]).await {
+                if let Ok(Some(row)) = rows.next().await {
+                    found = Some(MsgMeta {
                         kind: opt_non_empty(row.get::<Option<String>>(0).unwrap_or(None)),
                         from_name: opt_non_empty(row.get::<Option<String>>(1).unwrap_or(None)),
                         to_name: opt_non_empty(row.get::<Option<String>>(2).unwrap_or(None)),
@@ -1031,9 +1120,13 @@ pub async fn handle_notification_feed_with_scan_limit(
                         summary: opt_non_empty(row.get::<Option<String>>(6).unwrap_or(None)),
                         body: row.get::<Option<String>>(7).unwrap_or(None).unwrap_or_default(),
                         created_at: row.get::<Option<i64>>(8).unwrap_or(None).unwrap_or(0),
-                    },
-                );
+                    });
+                    break;
+                }
             }
+        }
+        if let Some(meta) = found {
+            msg_by_id.insert(f.message_id.clone(), meta);
         }
     }
 
@@ -1042,6 +1135,7 @@ pub async fn handle_notification_feed_with_scan_limit(
         let raw_agent = f.raw_agent;
         let session_id = f.session_id;
         let state_norm = f.state_norm;
+        let delivery_error = f.error;
         let attempted_at = f.attempted_at;
         let settled_at = f.settled_at;
         let id = delivery_failure_item_id(&message_id, raw_agent.as_deref(), session_id.as_deref());
@@ -1098,7 +1192,7 @@ pub async fn handle_notification_feed_with_scan_limit(
             "threadId": thread_id,
             "node": Value::Null,
             "deliveryState": state_norm,
-            "deliveryError": Value::Null,
+            "deliveryError": delivery_error,
             "retryable": true,
             "messageId": message_id,
             "readAt": read_at,

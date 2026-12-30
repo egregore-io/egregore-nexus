@@ -1560,3 +1560,90 @@ async fn notification_feed_tied_failures_mixed_kinds_older_agent_and_cap_exhaust
         "failure for message_id with existing notification must remain deduped on page 2"
     );
 }
+
+#[tokio::test]
+async fn notification_feed_projects_per_recipient_bounded_delivery_errors_and_durable_dm_body() {
+    let state = make_state().await;
+    let long_reason = format!("transport\n\tclosed\x00unexpectedly {}", "q".repeat(400));
+    let long_err_json = serde_json::json!({ "code": "target_unreachable", "reason": long_reason })
+        .to_string();
+    let short_err_json = serde_json::json!({ "code": "provider_limit", "reason": "quota exhausted" })
+        .to_string();
+    let dm_err_json = serde_json::json!({ "code": "target_dead", "reason": "session exited\r\nbefore delivery" })
+        .to_string();
+
+    state
+        .store
+        .identity_conn()
+        .execute_batch(
+            "INSERT INTO agents (agent_id, project, name, created_at, updated_at) VALUES
+              ('a_first', 'default', 'first', 1, 1),
+              ('a_second', 'default', 'second', 1, 1);
+            INSERT INTO gateway_notifications
+              (notification_id, message_id, source, target_json, summary, body, created_at)
+            VALUES
+              ('n_first', 'm_shared', 'dispatch', '{\"kind\":\"agent\",\"agentId\":\"a_first\"}', 'Shared', 'Body', 100),
+              ('n_second', 'm_shared', 'dispatch', '{\"kind\":\"agent\",\"name\":\"second\"}', 'Shared', 'Body', 100);
+            INSERT INTO core_non_thread_messages
+              (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
+            VALUES
+              ('m_dm_durable', 'dm', 'operator', 'a_operator', 'first', 'a_first', 'Durable DM original body', '{}', 200);",
+        )
+        .await
+        .unwrap();
+
+    for (mid, aid, rid, st, err, ts) in [
+        ("m_shared", "a_first", "s_first", "error", Some(long_err_json.as_str()), 101i64),
+        ("m_shared", "a_second", "s_second", "error", Some(short_err_json.as_str()), 102i64),
+        ("m_dm_durable", "a_first", "s_first", "error", Some(dm_err_json.as_str()), 201i64),
+        ("m_dm_durable", "a_second", "s_second", "unknown", None, 202i64),
+    ] {
+        state
+            .store
+            .identity_conn()
+            .execute(
+                "INSERT INTO delivery_obligations
+                  (message_id, recipient_agent_id, recipient_runtime_id, payload_json, dedupe_key, state, error_json, attempt, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, '{}', ?4, ?5, ?6, 1, ?7, ?7)",
+                libsql::params![mid, aid, rid, format!("dk_{mid}_{aid}"), st, err, ts],
+            )
+            .await
+            .unwrap();
+    }
+
+    let resp = call_query(
+        &state,
+        Some(local_operator_caller()),
+        "notification.feed",
+        json!({ "limit": 20 }),
+    )
+    .await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    let body = resp.result.unwrap();
+    let items = body["items"].as_array().unwrap();
+
+    let n_first = items.iter().find(|i| i["id"] == "n_first").unwrap();
+    let first_err = n_first["deliveryError"].as_str().unwrap();
+    assert!(first_err.starts_with("transport closed unexpectedly "));
+    assert!(first_err.chars().count() <= 300);
+    assert!(!first_err.chars().any(|c| c.is_control()));
+
+    let n_second = items.iter().find(|i| i["id"] == "n_second").unwrap();
+    assert_eq!(n_second["deliveryError"], "quota exhausted");
+
+    let dm_first = items
+        .iter()
+        .find(|i| i["id"] == "df:m_dm_durable:a_first")
+        .unwrap();
+    assert_eq!(dm_first["body"], "Durable DM original body");
+    assert_eq!(dm_first["deliveryState"], "error");
+    assert_eq!(dm_first["deliveryError"], "session exited before delivery");
+
+    let dm_second = items
+        .iter()
+        .find(|i| i["id"] == "df:m_dm_durable:a_second")
+        .unwrap();
+    assert_eq!(dm_second["body"], "Durable DM original body");
+    assert_eq!(dm_second["deliveryState"], "unknown");
+    assert!(dm_second["deliveryError"].is_null());
+}
