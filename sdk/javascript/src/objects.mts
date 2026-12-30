@@ -12,6 +12,26 @@ export {
 } from './job.mjs';
 import { Account, permitsAccount } from './account.mjs';
 import { Program, permitsProgram } from './harness.mjs';
+import { ToolRight, permitsToolRight } from './tool-right.mjs';
+export {
+  ToolRight,
+  permitsToolRight,
+  type ToolRightAuditEntry,
+  type ToolRightAuditResult,
+  type ToolRightEffect,
+  type ToolRightEffectiveProvider,
+  type ToolRightEffectiveResult,
+  type ToolRightEffectiveTool,
+  type ToolRightEntry,
+  type ToolRightGlobalProvider,
+  type ToolRightGlobalResult,
+  type ToolRightGlobalTool,
+  type ToolRightListResult,
+  type ToolRightMutationResult,
+  type ToolRightPermitScope,
+  type ToolRightResetResult,
+  type ToolRightSetGlobalResult,
+} from './tool-right.mjs';
 export {
   Account,
   permitsAccount,
@@ -84,6 +104,7 @@ type Scope = { capabilities: readonly string[]; lookup(kind: string, id: string)
 export function permits(call: unknown, scope: Scope): boolean {
   if (permitsMe(call) || permitsScriptIdentity(call)) return true;
   if (permitsAccount(call) || permitsProgram(call)) return true;
+  if (permitsToolRight(call, scope)) return true;
   if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
   const target = call.params;
   if (call.method === Agent.roster) return exact(target);
