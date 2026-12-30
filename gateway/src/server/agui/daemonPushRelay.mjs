@@ -502,7 +502,11 @@ class DaemonPushConnection {
             protocolVersion: 1,
             generation: hooks?.generation ?? "agent-hook",
             events: [...new Set([...(hooks?.events ?? []), "agent.output",
-              ...(helloAgentHook.purpose === "observer" ? ["agent.output.observeOnly"] : [])])],
+              ...(helloAgentHook.purpose === "observer"
+                ? ["agent.output.observeOnly"]
+                : helloAgentHook.purpose === "probe"
+                  ? ["agent.output.observeOnly", "agent.output.probeOwner"]
+                  : [])])],
           } } : hooks ? { hooks } : {}),
         });
       });
@@ -564,7 +568,27 @@ class DaemonPushConnection {
           helloAgentHook.onReady(); return true;
         }
         if (frame?.t === "error" && !protocolReady) {
-          const error = new Error(frame.message || frame.code || "daemon push handshake rejected");
+          const error = Object.assign(
+            new Error(frame.message || frame.code || "daemon push handshake rejected"),
+            typeof frame.code === "string" ? { code: frame.code } : {},
+          );
+          if (
+            frame.code === "agent_hook_owned_by_daemon"
+            && helloAgentHook
+            && this.#agentHook === helloAgentHook
+          ) {
+            // Core daemon owns PACT recording: drop agent.output from hello and immediately
+            // renegotiate so the live push relay stays connected instead of error-looping.
+            this.#agentHook = undefined;
+            this.#agentHookSocket = undefined;
+            clearTimeout(this.#agentHookTimer);
+            helloAgentHook.onError(error);
+            if (!this.#closed) {
+              this.#renegotiatingSocket = socket;
+              socket.destroy();
+              return true;
+            }
+          }
           this.#broadcastError(error);
           reject(error);
           socket.destroy();

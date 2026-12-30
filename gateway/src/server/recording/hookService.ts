@@ -1102,6 +1102,151 @@ export function resolveHookRunnerDaemonIpcEndpoint(
   return join(resolveNexusHome(env), "daemon-ipc-endpoint.json");
 }
 
+export function isDaemonOwnedRecorder(env: NodeJS.ProcessEnv = globalThis.process.env): boolean {
+  return env.NEXUS_DAEMON_PACT_RECORDER?.trim() === "1";
+}
+
+function isOwnedByDaemonError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "agent_hook_owned_by_daemon") return true;
+  return error instanceof Error && error.message === "agent_hook_owned_by_daemon";
+}
+
+/**
+ * Read-only Gateway recording service used when the Nexus daemon itself owns PACT writing.
+ * Never acquires `.gateway-owner.fence`, never spawns `hook-runner`, never registers a
+ * HotCacheStore consumer, and never claims `agent.output` via `registerAgentHook`.
+ */
+export async function createReadOnlyHookRecordingService(
+  config: RecordingConfig,
+  gateway: string,
+): Promise<RecordingReader & { stop(): Promise<void> }> {
+  const reader = await createDirectRecordingReader(
+    deriveVerifiedRecordingConfig(config, { gatewayUrl: gateway }),
+    { identity: "nexus-agent-hook", generation },
+    (binding) => {
+      if (binding.gateway !== gateway) throw new RecordingError("recording_binding_invalid", 400);
+      return { binding, state: "waiting", error: null };
+    },
+    { mode: "hook", maxReaders: 4 },
+  );
+  let stopping: Promise<void> | undefined;
+  return {
+    gateway,
+    status: (binding) => reader.status(binding),
+    history: (binding, query, signal) => reader.history(binding, query, signal),
+    stop: () => stopping ??= reader.close(),
+  };
+}
+
+/**
+ * Probe `agent.output` ownership on the live daemon stream BEFORE touching `.gateway-owner.fence`,
+ * `HotCacheStore`, or `hook-runner`. Never deadlocks on old/unreachable daemons: any non-daemon-owned
+ * error/timeout falls through to the existing old-Nexus path.
+ */
+export async function probeAgentHookOwnership(
+  connection: DaemonPushConnection,
+  timeoutMs = 1_500,
+): Promise<
+  | { kind: "owned_by_daemon" }
+  | { kind: "probe_unavailable"; code: string }
+  | {
+      kind: "available";
+      isOwnedByDaemon(): boolean;
+      registerAgentHook?: NonNullable<DaemonPushConnection["registerAgentHook"]>;
+      release(): void;
+    }
+> {
+  if (!connection.registerAgentHook) {
+    return { kind: "available", isOwnedByDaemon: () => false, release: () => {} };
+  }
+  let earlyErrors: unknown[] = [];
+  let readyFired = false;
+  let ownedAfterResolve = false;
+  let resolved = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let resolveProbe!: (owned: boolean) => void;
+  const probeDone = new Promise<boolean>((resolve) => {
+    resolveProbe = (owned) => {
+      if (resolved) return;
+      resolved = true;
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      resolve(owned);
+    };
+  });
+  let detach: (() => void) | undefined;
+  try {
+    detach = connection.registerAgentHook(
+      // Discard non-recording `"probe"` (`observeOnly` + `probeOwner`) events synchronously
+      // so SQLite owns them and the relay's pending slots are released immediately.
+      () => undefined,
+      (error) => {
+        if (isOwnedByDaemonError(error)) {
+          if (!resolved) {
+            resolveProbe(true);
+            return;
+          }
+          ownedAfterResolve = true;
+          earlyErrors.push(error);
+          return;
+        }
+        const isRenegotiateDisconnect =
+          error instanceof Error && error.message === "agent_hook_disconnected";
+        earlyErrors.push(error);
+        // Connected relays emit `agent_hook_disconnected` while renegotiating our own
+        // `registerAgentHook` hello. Keep waiting for the replacement handshake to report
+        // either `agent_hook_owned_by_daemon` or `agent.hook.ready` (or timeout).
+        if (!readyFired && !isRenegotiateDisconnect) {
+          resolveProbe(false);
+        }
+      },
+      () => {
+        readyFired = true;
+        // Discard pre-ready renegotiation disconnects once the replacement socket is ready.
+        earlyErrors = earlyErrors.filter(isOwnedByDaemonError);
+        resolveProbe(false);
+      },
+      "probe",
+    );
+  } catch (error) {
+    // Busy/invalid shared relay slot gives zero ownership proof — never proceed to the fence.
+    const code = error instanceof Error && error.message ? error.message : "agent_hook_probe_unavailable";
+    return { kind: "probe_unavailable", code };
+  }
+  timer = setTimeout(() => resolveProbe(false), timeoutMs);
+  timer.unref?.();
+  const ownedByDaemon = await probeDone;
+  if (ownedByDaemon) {
+    detach?.();
+    detach = undefined;
+    return { kind: "owned_by_daemon" };
+  }
+  return {
+    kind: "available",
+    isOwnedByDaemon: () => ownedAfterResolve,
+    registerAgentHook: (onEvent, onError, onReady = () => {}) => {
+      const pendingErrors = earlyErrors;
+      earlyErrors = [];
+      if (ownedAfterResolve) {
+        detach?.();
+        detach = undefined;
+        for (const err of pendingErrors.filter(isOwnedByDaemonError)) onError(err);
+        return () => {};
+      }
+      // Detach the non-recording `"observer"` probe and upgrade to `"recorder"` only now
+      // that fence, hook-runner, health, and reader are all ready.
+      detach?.();
+      detach = undefined;
+      return connection.registerAgentHook!(onEvent, onError, onReady, "recorder");
+    },
+    release: () => {
+      detach?.();
+      detach = undefined;
+    },
+  };
+}
+
 export async function createHookRecordingService(
   config: RecordingConfig,
   gateway: string,
@@ -1113,9 +1258,12 @@ export async function createHookRecordingService(
     flushIntervalMs?: number;
     minRetryDelayMs?: number;
     daemonIpcEndpoint?: string;
+    onOwnedByDaemon?: () => void;
+    registerAgentHookOverride?: NonNullable<DaemonPushConnection["registerAgentHook"]>;
   } = {},
 ): Promise<RecordingReader & { hotCache: HotCacheStore; stop(): Promise<void> }> {
-  if (!connection.registerAgentHook) throw new RecordingError("recording_hook_transport_unavailable");
+  const registerAgentHook = options.registerAgentHookOverride ?? connection.registerAgentHook?.bind(connection);
+  if (!registerAgentHook) throw new RecordingError("recording_hook_transport_unavailable");
   const owner = await acquireRecordingRoot(config.root, gateway, config.python, undefined, config.binary, config);
   const ownsHotCache = !options.hotCacheStore;
   let hotCache: HotCacheStore | undefined = options.hotCacheStore;
@@ -1220,7 +1368,23 @@ export async function createHookRecordingService(
     reader = await createDirectRecordingReader(deriveVerifiedRecordingConfig(config, { gatewayUrl: gateway }),
       { identity: "nexus-agent-hook", generation }, binding => health!.status(binding), { mode: "hook", maxReaders: 4 });
     health.resumePending();
-    detach = connection.registerAgentHook(event => health!.enqueue(event), error => health!.report(error), () => health!.ready(), "recorder");
+    let ownedByDaemonNotified = false;
+    detach = registerAgentHook(
+      event => health!.enqueue(event),
+      error => {
+        if (isOwnedByDaemonError(error) && options.onOwnedByDaemon) {
+          if (!ownedByDaemonNotified) {
+            ownedByDaemonNotified = true;
+            health?.disconnected(new Error("agent_hook_owned_by_daemon"));
+            queueMicrotask(() => options.onOwnedByDaemon?.());
+          }
+          return;
+        }
+        health!.report(error);
+      },
+      () => health!.ready(),
+      "recorder",
+    );
     void owner.lost.then(() => { health?.disconnected(new Error("agent_hook_owner_lost")); void stop().catch(() => undefined); });
     return { gateway, hotCache, status: binding => reader!.status(binding),
       history: (binding, query, signal) => reader!.history(binding, query, signal), stop };
@@ -1239,14 +1403,51 @@ export function attachGatewayHookRecording(server: Server,
     cursorStore?: HotCacheCursorStore;
     db?: () => Promise<Client>;
     transportRetryMs?: number;
+    probeTimeoutMs?: number;
   } = {}): { stop(): Promise<void> } {
   let stopped = false; let pending: Promise<void> = Promise.resolve();
-  let service: Awaited<ReturnType<typeof createHookRecordingService>> | undefined;
+  let service: { gateway: string; status(binding: RecordingBinding): Promise<unknown>; history(binding: RecordingBinding, query: import("./registry").HistoryQuery, signal?: AbortSignal): Promise<unknown>; stop(): Promise<void> } | undefined;
+  let switchedToReadOnly = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retryAttempt = 0;
   const owner = {}; const registry = recordingRegistry();
   const clearRetry = () => {
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = undefined; }
+  };
+  const attachReadOnly = async (
+    hookConfig: NonNullable<Awaited<ReturnType<typeof recordingConfig>>>,
+    gateway: string,
+    previous?: typeof service,
+  ): Promise<void> => {
+    if (previous) {
+      await previous.stop().catch(() => undefined);
+    }
+    if (stopped || (registry.owner && registry.owner !== owner)) return;
+    // The probe/writer slot is already free here: release GatewayHookService's recorder
+    // reservation BEFORE reader creation so tool observation keeps working even if the
+    // read-only hooks directory is missing or fails to open.
+    void import("../hooks/service")
+      .then((m) => {
+        if (stopped || (registry.owner && registry.owner !== owner)) return;
+        (m as { releaseGatewayRecorderAgentHookOwnership?: () => void }).releaseGatewayRecorderAgentHookOwnership?.();
+      })
+      .catch(() => undefined);
+    const readOnly = await createReadOnlyHookRecordingService(hookConfig, gateway);
+    if (stopped || (registry.owner && registry.owner !== owner)) {
+      await readOnly.stop();
+      return;
+    }
+    service = readOnly;
+    delete registry.error;
+    registry.reader = readOnly;
+    process.stderr.write("[gateway:recording] daemon owns PACT recording; running read-only\n");
+    emitGatewayLog({
+      level: "info",
+      component: "gateway.recording",
+      event: "recording.readonly_daemon_owned",
+      summary: "PACT recording is owned by Nexus daemon; Gateway running read-only",
+      outcome: "ok",
+    });
   };
   const attemptConnect = async (
     hookConfig: NonNullable<Awaited<ReturnType<typeof recordingConfig>>>,
@@ -1255,6 +1456,11 @@ export function attachGatewayHookRecording(server: Server,
   ): Promise<void> => {
     if (stopped || (registry.owner && registry.owner !== owner)) return;
     try {
+      if (isDaemonOwnedRecorder(env)) {
+        switchedToReadOnly = true;
+        await attachReadOnly(hookConfig, gateway);
+        return;
+      }
       const connection = sharedDaemonPushConnector();
       if (!connection) {
         if (!registry.owner || registry.owner === owner) {
@@ -1281,12 +1487,98 @@ export function attachGatewayHookRecording(server: Server,
       const cursorStore = options.cursorStore
         ?? new GatewayHotCacheCursorRepo(await (options.db ?? (() => getGatewayStore(env)))());
       if (stopped || (registry.owner && registry.owner !== owner)) return;
-      const created = await createHookRecordingService(hookConfig, gateway, connection, {
-        ...(sharedHotCache ? { hotCacheStore: sharedHotCache } : {}),
-        cursorStore,
-        daemonIpcEndpoint: resolveHookRunnerDaemonIpcEndpoint(env),
-      });
+      const probe = await probeAgentHookOwnership(connection, options.probeTimeoutMs);
       if (stopped || (registry.owner && registry.owner !== owner)) {
+        if (probe.kind === "available") probe.release();
+        return;
+      }
+      if (probe.kind === "probe_unavailable") {
+        // Shared relay slot is busy or unavailable: never touch hooks/ or .gateway-owner.fence
+        // without ownership proof. Surface the error and retry cleanly.
+        if (!registry.owner || registry.owner === owner) {
+          Object.assign(registry, { owner, gateway, error: probe.code });
+        }
+        const baseMs = Math.max(10, options.transportRetryMs ?? TRANSPORT_RETRY_BASE_MS);
+        const maxMs = Math.max(baseMs, TRANSPORT_RETRY_MAX_MS);
+        const delay = Math.min(baseMs * (2 ** Math.min(retryAttempt, 2)), maxMs);
+        retryAttempt += 1;
+        clearRetry();
+        if (!stopped && !switchedToReadOnly) {
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined;
+            if (!stopped && !switchedToReadOnly) pending = attemptConnect(hookConfig, gateway, env);
+          }, delay);
+          retryTimer.unref?.();
+        }
+        return;
+      }
+      if (probe.kind === "owned_by_daemon" || probe.isOwnedByDaemon()) {
+        if (probe.kind === "available") probe.release();
+        switchedToReadOnly = true;
+        clearRetry();
+        await attachReadOnly(hookConfig, gateway);
+        return;
+      }
+      let probeReleased = false;
+      const releaseProbe = () => {
+        if (!probeReleased) {
+          probeReleased = true;
+          probe.release();
+        }
+      };
+      let created: Awaited<ReturnType<typeof createHookRecordingService>>;
+      try {
+        // Only create `hooks/` for the legacy Gateway-owned writer path after ownership is confirmed.
+        const writerBaseConfig = env.NEXUS_AGENT_OUTPUT_HOOK === undefined
+          ? (await recordingConfig(env, { ensureSubdirs: ["hooks"] })) ?? hookConfig
+          : hookConfig;
+        const writerHookConfig = writerBaseConfig === hookConfig
+          ? hookConfig
+          : deriveVerifiedRecordingConfig(writerBaseConfig, {
+              root: join(writerBaseConfig.root, "hooks"),
+              gatewayUrl: gateway,
+            });
+        if (probe.isOwnedByDaemon() || stopped || switchedToReadOnly || (registry.owner && registry.owner !== owner)) {
+          releaseProbe();
+          if (probe.isOwnedByDaemon() && !stopped && !switchedToReadOnly && (!registry.owner || registry.owner === owner)) {
+            switchedToReadOnly = true;
+            clearRetry();
+            await attachReadOnly(hookConfig, gateway);
+          }
+          return;
+        }
+        created = await createHookRecordingService(writerHookConfig, gateway, connection, {
+          ...(sharedHotCache ? { hotCacheStore: sharedHotCache } : {}),
+          cursorStore,
+          daemonIpcEndpoint: resolveHookRunnerDaemonIpcEndpoint(env),
+          ...(probe.registerAgentHook ? { registerAgentHookOverride: probe.registerAgentHook } : {}),
+          onOwnedByDaemon: () => {
+            if (stopped || switchedToReadOnly || (registry.owner && registry.owner !== owner)) return;
+            switchedToReadOnly = true;
+            clearRetry();
+            const previous = service;
+            service = undefined;
+            pending = attachReadOnly(hookConfig, gateway, previous).catch((error) => {
+              const code = error instanceof RecordingError ? error.code : "recording_hook_unavailable";
+              if (!registry.owner || registry.owner === owner) Object.assign(registry, { owner, error: code });
+              process.stderr.write(`[gateway:recording] ${code}\n`);
+            });
+          },
+        });
+        probeReleased = true;
+      } catch (error) {
+        releaseProbe();
+        if (probe.isOwnedByDaemon() || isOwnedByDaemonError(error)) {
+          if (!stopped && !switchedToReadOnly && (!registry.owner || registry.owner === owner)) {
+            switchedToReadOnly = true;
+            clearRetry();
+            await attachReadOnly(hookConfig, gateway);
+          }
+          return;
+        }
+        throw error;
+      }
+      if (stopped || switchedToReadOnly || (registry.owner && registry.owner !== owner)) {
         await created.stop();
         return;
       }
@@ -1302,9 +1594,7 @@ export function attachGatewayHookRecording(server: Server,
   const listening = () => { pending = (async () => {
     try {
       const env = options.env ?? process.env;
-      const config = await recordingConfig(env, {
-        ensureSubdirs: env.NEXUS_AGENT_OUTPUT_HOOK === undefined ? ["hooks"] : [],
-      });
+      const config = await recordingConfig(env, { ensureSubdirs: [] });
       if (stopped) return;
       if (!config) {
         const reason = recordingDisabledReason(env);

@@ -1,5 +1,6 @@
 // @vitest-environment node
 import childProcess, { type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
@@ -8,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { attachGatewayRecording } from "../gateway/headless";
-import { attachGatewayHookRecording, HookRecordingHealth } from "./hookService";
+import { attachGatewayHookRecording, createReadOnlyHookRecordingService, HookRecordingHealth, isDaemonOwnedRecorder, probeAgentHookOwnership } from "./hookService";
 import { acquireRecordingRoot } from "./config";
 import { gatewayRecordingReader, recordingRegistry } from "./registry";
 import { AgentEventHook } from "../hooks/agentEventHook";
@@ -561,4 +562,608 @@ it("retries past recording_hook_transport_unavailable once gateway-stream-endpoi
     await attachment.stop();
     expect(recordingRegistry()).toEqual({});
   } finally { await f.close(); }
+});
+
+it("starts read-only without fence, hook-runner, or registerAgentHook when NEXUS_DAEMON_PACT_RECORDER=1", async () => {
+  expect(isDaemonOwnedRecorder({ NEXUS_DAEMON_PACT_RECORDER: "1" })).toBe(true);
+  expect(isDaemonOwnedRecorder({ NEXUS_DAEMON_PACT_RECORDER: "0" })).toBe(false);
+  expect(isDaemonOwnedRecorder({})).toBe(false);
+
+  const spawn = vi.spyOn(childProcess, "spawn");
+  syncBuiltinESMExports();
+  const f = await fixture();
+  const fakePython = join(f.directory, "fake-python");
+  await writeFile(fakePython, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  await mkdir(join(f.root, "hooks"), { recursive: true, mode: 0o700 });
+  try {
+    await f.listen();
+    await writeFile(
+      join(f.root, "hooks", ".gateway-recording.json"),
+      JSON.stringify({ version: 1, gateway: f.gateway }),
+      { mode: 0o600 },
+    );
+    const attachment = f.attach({
+      NEXUS_RECORDING_PYTHON: fakePython,
+      NEXUS_RECORDING_ROOT: f.root,
+      NEXUS_HOME: f.directory,
+      NEXUS_DAEMON_PACT_RECORDER: "1",
+    });
+    const binding = { gateway: f.gateway, agentId: "a_daemon_owned", sessionId: "s_daemon_owned" };
+    await vi.waitFor(async () => {
+      expect(await gatewayRecordingReader()?.status(binding)).toMatchObject({
+        mode: "hook", state: "waiting", error: null,
+      });
+    }, { timeout: 5_000 });
+    expect(spawn).not.toHaveBeenCalled();
+    expect(f.frames).toEqual([]);
+    await attachment.stop();
+    expect(recordingRegistry()).toEqual({});
+  } finally { await f.close(); }
+});
+
+it("drops agent.output and notifies onError with code when daemon replies agent_hook_owned_by_daemon", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "nexus-hook-daemon-owned-"));
+  const sockPath = join(directory, "core.sock");
+  const sockets = new Set<Socket>();
+  const hellos: Array<Record<string, any>> = [];
+  const core = createSocketServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    let buffer: Buffer = Buffer.alloc(0);
+    socket.on("data", (data) => {
+      buffer = Buffer.concat([buffer, data]);
+      while (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32BE(0)) {
+        const length = buffer.readUInt32BE(0);
+        const frame = JSON.parse(buffer.subarray(4, 4 + length).toString());
+        buffer = buffer.subarray(4 + length);
+        if (frame.t === "hello") {
+          hellos.push(frame);
+          const wantsAgentOutput = Boolean(frame.hooks?.events?.includes("agent.output"));
+          if (wantsAgentOutput) {
+            socket.write(encode({
+              t: "error",
+              code: "agent_hook_owned_by_daemon",
+              message: "agent hook recording is owned by nexus daemon",
+            }));
+          } else {
+            socket.write(encode({ t: "ready", version: 1, daemonBootId: "owned-by-daemon" }));
+          }
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => core.listen(sockPath, resolve));
+  await writeFile(join(directory, "gateway-stream-endpoint.json"), JSON.stringify({
+    path: sockPath, token: "private-fixture-token", daemonBootId: "owned-by-daemon",
+  }), { mode: 0o600 });
+  const prevHome = process.env.NEXUS_HOME;
+  process.env.NEXUS_HOME = directory;
+  resetSharedDaemonPushConnectorForTests();
+  try {
+    const connector = sharedDaemonPushConnector()!;
+    const errors: unknown[] = [];
+    const onReady = vi.fn();
+    const detach = connector.registerAgentHook!(() => undefined, (err) => errors.push(err), onReady);
+    await vi.waitFor(() => {
+      expect(errors).toHaveLength(1);
+      expect(hellos.length).toBeGreaterThanOrEqual(2);
+    }, { timeout: 5_000 });
+    expect((errors[0] as { code?: string }).code).toBe("agent_hook_owned_by_daemon");
+    expect(hellos[0]?.hooks?.events).toContain("agent.output");
+    expect(hellos.at(-1)?.hooks?.events ?? []).not.toContain("agent.output");
+    expect(onReady).not.toHaveBeenCalled();
+    await connector.ready;
+    detach();
+  } finally {
+    resetSharedDaemonPushConnectorForTests();
+    if (prevHome === undefined) delete process.env.NEXUS_HOME;
+    else process.env.NEXUS_HOME = prevHome;
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => core.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("yields to read-only with zero fence, zero hook-runner, and zero retry loop when daemon replies agent_hook_owned_by_daemon", async () => {
+  const spawn = vi.spyOn(childProcess, "spawn");
+  syncBuiltinESMExports();
+  const directory = await mkdtemp(join(tmpdir(), "nexus-hook-yield-ro-"));
+  const root = join(directory, "recordings");
+  const sockPath = join(directory, "core.sock");
+  const sockets = new Set<Socket>();
+  const hellos: Array<Record<string, any>> = [];
+  const core = createSocketServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    let buffer: Buffer = Buffer.alloc(0);
+    socket.on("data", (data) => {
+      buffer = Buffer.concat([buffer, data]);
+      while (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32BE(0)) {
+        const length = buffer.readUInt32BE(0);
+        const frame = JSON.parse(buffer.subarray(4, 4 + length).toString());
+        buffer = buffer.subarray(4 + length);
+        if (frame.t === "hello") {
+          hellos.push(frame);
+          if (frame.hooks?.events?.includes("agent.output")) {
+            socket.write(encode({
+              t: "error",
+              code: "agent_hook_owned_by_daemon",
+              message: "agent hook recording is owned by nexus daemon",
+            }));
+          } else {
+            socket.write(encode({ t: "ready", version: 1, daemonBootId: "yield-ro" }));
+          }
+        }
+      }
+    });
+  });
+  const server = createHttpServer((_req, res) => { res.writeHead(404); res.end(); });
+  await new Promise<void>((resolve) => core.listen(sockPath, resolve));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const gateway = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const fakePython = join(directory, "fake-python");
+  await writeFile(fakePython, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  await writeFile(join(directory, "gateway-stream-endpoint.json"), JSON.stringify({
+    path: sockPath, token: "private-fixture-token", daemonBootId: "yield-ro",
+  }), { mode: 0o600 });
+  const prevHome = process.env.NEXUS_HOME;
+  process.env.NEXUS_HOME = directory;
+  resetSharedDaemonPushConnectorForTests();
+  const dbSpy = vi.fn().mockResolvedValue({});
+  try {
+    // Establish an already-connected relay FIRST so registerAgentHook triggers renegotiation
+    // (emitting agent_hook_disconnected on the old socket before the replacement hello replies).
+    const preConnector = sharedDaemonPushConnector()!;
+    await preConnector.ready;
+    expect(hellos).toHaveLength(1);
+    expect(hellos[0]?.hooks?.events ?? []).not.toContain("agent.output");
+
+    const attachment = attachGatewayHookRecording(server, {
+      env: { NEXUS_RECORDING_PYTHON: fakePython, NEXUS_RECORDING_ROOT: root, NEXUS_HOME: directory },
+      db: dbSpy,
+    });
+    await vi.waitFor(() => {
+      expect(recordingRegistry().error).toBe("recording_configuration_invalid");
+    }, { timeout: 5_000 });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(spawn).not.toHaveBeenCalled();
+    expect(hellos).toHaveLength(3);
+    expect(hellos[1]?.hooks?.events).toContain("agent.output");
+    expect(hellos[2]?.hooks?.events ?? []).not.toContain("agent.output");
+    // Must not even create <root>/hooks or .gateway-owner.fence when daemon owns recording and flag is unset.
+    expect(existsSync(join(root, "hooks"))).toBe(false);
+    expect(existsSync(join(root, ".gateway-owner.fence"))).toBe(false);
+    expect(await readdir(root)).toEqual([]);
+    await attachment.stop();
+    expect(recordingRegistry()).toEqual({});
+
+    // Now simulate the daemon having already created <root>/hooks with .gateway-recording.json:
+    // connected renegotiation still yields cleanly to a live read-only reader with zero spawns.
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    await mkdir(join(root, "hooks"), { mode: 0o700 });
+    await writeFile(
+      join(root, "hooks", ".gateway-recording.json"),
+      JSON.stringify({ version: 1, gateway }),
+      { mode: 0o600 },
+    );
+    resetSharedDaemonPushConnectorForTests();
+    hellos.length = 0;
+    const preConnector2 = sharedDaemonPushConnector()!;
+    await preConnector2.ready;
+    expect(hellos).toHaveLength(1);
+    const attachment2 = attachGatewayHookRecording(server, {
+      env: { NEXUS_RECORDING_PYTHON: fakePython, NEXUS_RECORDING_ROOT: root, NEXUS_HOME: directory },
+      db: dbSpy,
+    });
+    const binding = { gateway, agentId: "a_yield_ro", sessionId: "s_yield_ro" };
+    await vi.waitFor(async () => {
+      expect(await gatewayRecordingReader()?.status(binding)).toMatchObject({
+        mode: "hook", state: "waiting", error: null,
+      });
+    }, { timeout: 5_000 });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(spawn).not.toHaveBeenCalled();
+    expect(hellos).toHaveLength(3);
+    expect(hellos[1]?.hooks?.events).toContain("agent.output");
+    expect(hellos[2]?.hooks?.events ?? []).not.toContain("agent.output");
+    await attachment2.stop();
+    expect(recordingRegistry()).toEqual({});
+  } finally {
+    resetSharedDaemonPushConnectorForTests();
+    if (prevHome === undefined) delete process.env.NEXUS_HOME;
+    else process.env.NEXUS_HOME = prevHome;
+    for (const socket of sockets) socket.destroy();
+    await Promise.all([
+      new Promise<void>((resolve) => core.close(() => resolve())),
+      new Promise<void>((resolve) => server.close(() => resolve())),
+    ]);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("keeps ownership decision through agent_hook_disconnected and late agent_hook_owned_by_daemon after timeout", async () => {
+  let emitError!: (err: unknown) => void;
+  const purposes: unknown[] = [];
+  const fakeConnection = {
+    registerAgentHook(_onEvent: unknown, onError: (err: unknown) => void, _onReady?: () => void, purpose?: unknown) {
+      purposes.push(purpose);
+      emitError = onError;
+      return () => {};
+    },
+  } as unknown as Parameters<typeof probeAgentHookOwnership>[0];
+
+  // Case 1: agent_hook_disconnected during renegotiation must NOT resolve available before agent_hook_owned_by_daemon.
+  const renegotiateProbe = probeAgentHookOwnership(fakeConnection, 500);
+  emitError(new Error("agent_hook_disconnected"));
+  emitError(Object.assign(new Error("agent hook recording is owned by nexus daemon"), { code: "agent_hook_owned_by_daemon" }));
+  expect(await renegotiateProbe).toEqual({ kind: "owned_by_daemon" });
+  expect(purposes).toEqual(["probe"]);
+
+  // Case 2: if probe times out before ownership arrives, late agent_hook_owned_by_daemon while unbound must NOT be swallowed
+  // and must never upgrade to "recorder".
+  const lateProbe = await probeAgentHookOwnership(fakeConnection, 20);
+  expect(purposes).toEqual(["probe", "probe"]);
+  expect(lateProbe.kind).toBe("available");
+  if (lateProbe.kind !== "available") throw new Error("unreachable");
+  const lateErr = Object.assign(new Error("agent hook recording is owned by nexus daemon"), { code: "agent_hook_owned_by_daemon" });
+  emitError(lateErr);
+  expect(lateProbe.isOwnedByDaemon()).toBe(true);
+  const forwarded: unknown[] = [];
+  const detach = lateProbe.registerAgentHook!(() => undefined, (err) => forwarded.push(err));
+  expect(forwarded).toEqual([lateErr]);
+  expect(purposes).toEqual(["probe", "probe"]);
+  detach();
+});
+
+it("keeps probe as observer until handoff, drops pre-handoff observer events, and records only post-handoff turns once", async () => {
+  const calls: Array<{ purpose: unknown; detached: number }> = [];
+  const handlers: Array<(ev: unknown) => Promise<void> | void> = [];
+  const fakeConnection = {
+    registerAgentHook(onEvent: (ev: unknown) => Promise<void> | void, _onError: unknown, _onReady?: () => void, purpose?: unknown) {
+      const rec = { purpose, detached: 0 };
+      calls.push(rec);
+      handlers.push(onEvent);
+      return () => { rec.detached += 1; };
+    },
+  } as unknown as Parameters<typeof probeAgentHookOwnership>[0];
+
+  const probe = await probeAgentHookOwnership(fakeConnection, 20);
+  expect(probe.kind).toBe("available");
+  if (probe.kind !== "available") throw new Error("unreachable");
+  expect(calls.map((c) => c.purpose)).toEqual(["probe"]);
+
+  // Event arriving while probe is still "probe" is discarded synchronously (SQLite owns it).
+  expect(handlers[0]!({ id: "pre-handoff-turn" })).toBeUndefined();
+
+  // Once writer is ready, probe detaches "probe" and upgrades to "recorder".
+  const receivedByWriter: unknown[] = [];
+  const detachWriter = probe.registerAgentHook!(
+    (ev) => { receivedByWriter.push(ev); },
+    () => undefined,
+  );
+  expect(calls.map((c) => c.purpose)).toEqual(["probe", "recorder"]);
+  expect(calls[0]!.detached).toBe(1);
+  expect(calls[1]!.detached).toBe(0);
+  expect(receivedByWriter).toEqual([]);
+
+  // Next turn after successful handoff is delivered once to "recorder".
+  await handlers[1]!({ id: "post-handoff-turn" });
+  expect(receivedByWriter).toEqual([{ id: "post-handoff-turn" }]);
+  detachWriter();
+  expect(calls[1]!.detached).toBe(1);
+});
+
+it("refuses fence acquisition on busy probe slot, retries, yields read-only on daemon refusal, and stops retrying", async () => {
+  const f = await fixture();
+  const fakePython = join(f.directory, "busy-slot-python");
+  await writeFile(fakePython, "#!/bin/sh\necho fence-should-not-run >&2\nexit 1\n", { mode: 0o700 });
+  const recordingConfigModule = await import("./config");
+  const acquireSpy = vi.spyOn(recordingConfigModule, "acquireRecordingRoot");
+  const realConnector = sharedDaemonPushConnector()!;
+  let attempts = 0;
+  let detached = 0;
+  const registerSpy = vi.spyOn(realConnector, "registerAgentHook").mockImplementation(
+    (_onEvent: unknown, onError: (err: unknown) => void) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("agent_hook_registration_invalid");
+      }
+      queueMicrotask(() => {
+        onError(Object.assign(new Error("agent hook recording is owned by nexus daemon"), {
+          code: "agent_hook_owned_by_daemon",
+        }));
+      });
+      return () => { detached += 1; };
+    },
+  );
+  const dbSpy = vi.fn().mockResolvedValue({});
+  let attachment: ReturnType<typeof attachGatewayHookRecording> | undefined;
+  try {
+    await f.listen();
+    // Model an already-initialized daemon-owned hooks directory AFTER f.listen() so f.gateway has the real port.
+    await mkdir(f.root, { mode: 0o700 });
+    await mkdir(join(f.root, "hooks"), { mode: 0o700 });
+    await writeFile(
+      join(f.root, "hooks", ".gateway-recording.json"),
+      JSON.stringify({ version: 1, gateway: f.gateway }),
+      { mode: 0o600 },
+    );
+    attachment = attachGatewayHookRecording(f.server, {
+      env: { NEXUS_RECORDING_PYTHON: fakePython, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
+      db: dbSpy,
+      transportRetryMs: 10,
+    });
+    const binding = { gateway: f.gateway, agentId: "a_busy_then_daemon", sessionId: "s_busy_then_daemon" };
+    await vi.waitFor(async () => {
+      expect(await gatewayRecordingReader()?.status(binding)).toMatchObject({
+        mode: "hook", state: "waiting", error: null,
+      });
+    }, { timeout: 5_000 });
+    expect(attempts).toBe(2);
+    expect(detached).toBe(1);
+    expect(acquireSpy).not.toHaveBeenCalled();
+    expect(recordingRegistry().error ?? null).toBeNull();
+    expect(existsSync(join(f.root, "hooks", ".gateway-owner.fence"))).toBe(false);
+    expect(existsSync(join(f.root, ".gateway-owner.fence"))).toBe(false);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(attempts).toBe(2);
+    await attachment.stop();
+    attachment = undefined;
+    expect(recordingRegistry()).toEqual({});
+  } finally {
+    registerSpy.mockRestore();
+    acquireSpy.mockRestore();
+    await attachment?.stop();
+    await f.close();
+  }
+});
+
+it("attaches read-only when daemon refusal arrives while fence acquisition fails after probe timeout", async () => {
+  const f = await fixture();
+  const fakePython = join(f.directory, "slow-fence-python");
+  // Wait briefly so the daemon refusal lands while acquireRecordingRoot is in flight, then fail busy.
+  await writeFile(fakePython, "#!/bin/sh\nsleep 0.15\nexit 1\n", { mode: 0o700 });
+  await mkdir(f.root, { mode: 0o700 });
+  await mkdir(join(f.root, "hooks"), { mode: 0o700 });
+  const realConnector = sharedDaemonPushConnector()!;
+  let emitError!: (err: unknown) => void;
+  let detached = 0;
+  const registerSpy = vi.spyOn(realConnector, "registerAgentHook").mockImplementation(
+    (_onEvent: unknown, onError: (err: unknown) => void) => {
+      emitError = onError;
+      // Deliver refusal while createHookRecordingService awaits acquireRecordingRoot (after probeTimeoutMs).
+      const t = setTimeout(() => {
+        emitError(Object.assign(new Error("agent hook recording is owned by nexus daemon"), { code: "agent_hook_owned_by_daemon" }));
+      }, 60);
+      t.unref?.();
+      return () => { detached += 1; };
+    },
+  );
+  const dbSpy = vi.fn().mockResolvedValue({});
+  try {
+    await f.listen();
+    await writeFile(
+      join(f.root, "hooks", ".gateway-recording.json"),
+      JSON.stringify({ version: 1, gateway: f.gateway }),
+      { mode: 0o600 },
+    );
+    const attachment = attachGatewayHookRecording(f.server, {
+      env: { NEXUS_RECORDING_PYTHON: fakePython, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
+      db: dbSpy,
+      probeTimeoutMs: 20,
+    });
+    const binding = { gateway: f.gateway, agentId: "a_timeout_refusal", sessionId: "s_timeout_refusal" };
+    await vi.waitFor(async () => {
+      expect(await gatewayRecordingReader()?.status(binding)).toMatchObject({
+        mode: "hook", state: "waiting", error: null,
+      });
+    }, { timeout: 5_000 });
+    expect(detached).toBe(1);
+    await attachment.stop();
+    expect(recordingRegistry()).toEqual({});
+  } finally { registerSpy.mockRestore(); await f.close(); }
+});
+
+it("releases ownership probe when second recordingConfig({ensureSubdirs:['hooks']}) throws after agent.hook.ready", async () => {
+  const f = await fixture();
+  const fakePython = join(f.directory, "fake-python");
+  await writeFile(fakePython, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  // Make <root>/hooks unsafe (world-writable) so the second recordingConfig call throws after ready.
+  await mkdir(f.root, { mode: 0o700 });
+  await mkdir(join(f.root, "hooks"), { mode: 0o700 });
+  const { chmod } = await import("node:fs/promises");
+  await chmod(join(f.root, "hooks"), 0o777);
+  const realConnector = sharedDaemonPushConnector()!;
+  const purposes: unknown[] = [];
+  let detached = 0;
+  const registerSpy = vi.spyOn(realConnector, "registerAgentHook").mockImplementation(
+    (_onEvent: unknown, _onError: unknown, onReady?: () => void, purpose?: unknown) => {
+      purposes.push(purpose);
+      queueMicrotask(() => onReady?.());
+      return () => { detached += 1; };
+    },
+  );
+  const dbSpy = vi.fn().mockResolvedValue({});
+  try {
+    await f.listen();
+    const attachment = attachGatewayHookRecording(f.server, {
+      env: { NEXUS_RECORDING_PYTHON: fakePython, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
+      db: dbSpy,
+    });
+    await vi.waitFor(() => {
+      expect(recordingRegistry().error).toBeDefined();
+    }, { timeout: 5_000 });
+    expect(purposes).toEqual(["probe"]);
+    expect(detached).toBe(1);
+    await attachment.stop();
+    expect(detached).toBe(1);
+    expect(recordingRegistry()).toEqual({});
+  } finally { registerSpy.mockRestore(); await f.close(); }
+});
+
+describe.skipIf(!python)("daemon-owned read-only PACT history reader", () => {
+  it("reads saved PACT turns while an external owner holds .gateway-owner.fence", async () => {
+    const f = await fixture();
+    await mkdir(f.root, { mode: 0o700 });
+    try {
+      const attachment = f.attach({ NEXUS_RECORDING_PYTHON: python!, NEXUS_RECORDING_ROOT: f.root });
+      await f.listen();
+      const binding = { gateway: f.gateway, agentId: "a_ro_owned", sessionId: "s_ro_owned" };
+      await vi.waitFor(async () => expect(await gatewayRecordingReader()?.status(binding)).toMatchObject({
+        mode: "hook", state: "waiting", error: null,
+      }), { timeout: 10_000 });
+      const event = {
+        protocol: "nexus.agent-hook/v1",
+        invocationId: "ro-saved-event-1",
+        binding: { agentId: binding.agentId, runtimeId: binding.sessionId, sessionId: binding.sessionId },
+        document: { kind: "text", data: { text: "saved before daemon takeover" } },
+      };
+      f.emit(event);
+      await vi.waitFor(async () => {
+        const page = await gatewayRecordingReader()!.history(binding, query) as any;
+        expect(page.records).toHaveLength(1);
+      }, { timeout: 15_000 });
+      await attachment.stop();
+
+      // Simulate Nexus daemon holding .gateway-owner.fence exclusively.
+      const daemonFence = await acquireRecordingRoot(join(f.root, "hooks"), f.gateway, python!);
+      daemonFence.assertHeld();
+      const ro = await createReadOnlyHookRecordingService(
+        { python: python!, root: join(f.root, "hooks"), gatewayUrl: f.gateway },
+        f.gateway,
+      );
+      try {
+        expect(await ro.status(binding)).toMatchObject({ mode: "hook", state: "waiting", error: null });
+        const page = await ro.history(binding, query) as any;
+        expect(page.records).toHaveLength(1);
+        expect(page.records[0].record.payload.event.invocationId).toBe("ro-saved-event-1");
+        daemonFence.assertHeld();
+      } finally {
+        await ro.stop();
+        daemonFence.assertHeld();
+        await daemonFence();
+      }
+    } finally { await f.close(); }
+  }, 30_000);
+
+  it("stops hook-runner, releases .gateway-owner.fence, and stays read-only on reconnect agent_hook_owned_by_daemon", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "nexus-hook-reconnect-takeover-"));
+    const root = join(directory, "recordings");
+    const sockPath = join(directory, "core.sock");
+    const sockets = new Set<Socket>();
+    const hellos: Array<Record<string, any>> = [];
+    let daemonOwnsRecording = false;
+    let hookPeer: Socket | undefined;
+    const core = createSocketServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      let buffer: Buffer = Buffer.alloc(0);
+      socket.on("data", (data) => {
+        buffer = Buffer.concat([buffer, data]);
+        while (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32BE(0)) {
+          const length = buffer.readUInt32BE(0);
+          const frame = JSON.parse(buffer.subarray(4, 4 + length).toString());
+          buffer = buffer.subarray(4 + length);
+          if (frame.t === "hello") {
+            hellos.push(frame);
+            const wantsAgentOutput = Boolean(frame.hooks?.events?.includes("agent.output"));
+            if (daemonOwnsRecording && wantsAgentOutput) {
+              socket.write(encode({
+                t: "error",
+                code: "agent_hook_owned_by_daemon",
+                message: "agent hook recording is owned by nexus daemon",
+              }));
+            } else {
+              socket.write(encode({ t: "ready", version: 1, daemonBootId: daemonOwnsRecording ? "new-daemon" : "old-daemon" }));
+              if (!daemonOwnsRecording && wantsAgentOutput) {
+                hookPeer = socket;
+                socket.write(encode({ t: "agent.hook.ready", protocol: "nexus.agent-hook/v1" }));
+              }
+            }
+          }
+        }
+      });
+    });
+    const server = createHttpServer((_req, res) => { res.writeHead(404); res.end(); });
+    await new Promise<void>((resolve) => core.listen(sockPath, resolve));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const gateway = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    await mkdir(root, { mode: 0o700 });
+    await writeFile(join(directory, "gateway-stream-endpoint.json"), JSON.stringify({
+      path: sockPath, token: "private-fixture-token", daemonBootId: "old-daemon",
+    }), { mode: 0o600 });
+    const prevHome = process.env.NEXUS_HOME;
+    process.env.NEXUS_HOME = directory;
+    resetSharedDaemonPushConnectorForTests();
+    let attachment: ReturnType<typeof attachGatewayRecording> | undefined;
+    try {
+      attachment = attachGatewayRecording(server, {
+        env: { NEXUS_RECORDING_PYTHON: python!, NEXUS_RECORDING_ROOT: root, NEXUS_HOME: directory },
+      });
+      const binding = { gateway, agentId: "a_takeover", sessionId: "s_takeover" };
+      await vi.waitFor(async () => expect(await gatewayRecordingReader()?.status(binding)).toMatchObject({
+        mode: "hook", state: "waiting", error: null,
+      }), { timeout: 10_000 });
+      // Save one event under old-Nexus writer ownership and confirm Gateway holds .gateway-owner.fence.
+      hookPeer!.write(encode({
+        t: "agent.hook",
+        event: {
+          protocol: "nexus.agent-hook/v1",
+          invocationId: "before-takeover-1",
+          binding: { agentId: binding.agentId, runtimeId: binding.sessionId, sessionId: binding.sessionId },
+          document: { kind: "text", data: { text: "written by old-nexus gateway writer" } },
+        },
+      }));
+      await vi.waitFor(async () => {
+        const page = await gatewayRecordingReader()!.history(binding, query) as any;
+        expect(page.records).toHaveLength(1);
+      }, { timeout: 15_000 });
+      await expect(acquireRecordingRoot(join(root, "hooks"), gateway, python!)).rejects.toThrow(/recording_root_already_owned|owner/i);
+
+      // Simulate daemon restart as new Nexus owning PACT recording.
+      daemonOwnsRecording = true;
+      await writeFile(join(directory, "gateway-stream-endpoint.json"), JSON.stringify({
+        path: sockPath, token: "private-fixture-token", daemonBootId: "new-daemon",
+      }), { mode: 0o600 });
+      for (const socket of sockets) socket.destroy();
+
+      // Gateway must release .gateway-owner.fence so Nexus's reacquisition loop can acquire it,
+      // drop agent.output on reconnect, and keep reading saved PACT history read-only.
+      let daemonFence: Awaited<ReturnType<typeof acquireRecordingRoot>> | undefined;
+      await vi.waitFor(async () => {
+        daemonFence = await acquireRecordingRoot(join(root, "hooks"), gateway, python!);
+      }, { timeout: 15_000, interval: 100 });
+      try {
+        daemonFence!.assertHeld();
+        await vi.waitFor(() => {
+          expect(hellos.at(-1)?.hooks?.events ?? []).not.toContain("agent.output");
+        }, { timeout: 5_000 });
+        await vi.waitFor(async () => {
+          expect(await gatewayRecordingReader()?.status(binding)).toMatchObject({
+            mode: "hook", state: "waiting", error: null,
+          });
+        }, { timeout: 5_000 });
+        const page = await gatewayRecordingReader()!.history(binding, query) as any;
+        expect(page.records).toHaveLength(1);
+        expect(page.records[0].record.payload.event.invocationId).toBe("before-takeover-1");
+        daemonFence!.assertHeld();
+      } finally {
+        await daemonFence?.();
+      }
+      await attachment.stop();
+      expect(recordingRegistry()).toEqual({});
+    } finally {
+      await Promise.allSettled([attachment?.stop()]);
+      resetSharedDaemonPushConnectorForTests();
+      await store.closeGatewayStore().catch(() => undefined);
+      if (prevHome === undefined) delete process.env.NEXUS_HOME;
+      else process.env.NEXUS_HOME = prevHome;
+      for (const socket of sockets) socket.destroy();
+      await Promise.all([
+        new Promise<void>((resolve) => core.close(() => resolve())),
+        new Promise<void>((resolve) => server.close(() => resolve())),
+      ]);
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
