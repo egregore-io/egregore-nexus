@@ -15,8 +15,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nexus_common::input_receipt::{
     carries_expected_ids, exact_normalized_match, matches_input_with_kind, normalize_line_endings,
-    queue_carries_expected_ids, queue_preview_prefix, record_ids, row_is_fresh_for_pending,
-    sha256_hex_parts, unique_queue_prefix, InputReceiptKind, RowIdentityFence, RowTimestamp,
+    queue_carries_expected_ids, queue_preview_prefix, record_ids,
+    refresh_transcript_fence_at_enter, row_is_fresh_for_pending, sha256_hex_parts,
+    unique_queue_prefix, InputReceiptKind, RowIdentityFence, RowTimestamp,
 };
 use nexus_common::NexusError;
 use nexus_contracts::ids::SessionId;
@@ -1976,20 +1977,8 @@ impl AntigravityTurnCompletion {
         let accepted = Arc::new(AtomicBool::new(false));
         let terminal = Arc::new(AtomicBool::new(false));
         let registered_at_ns = nexus_common::time::now_ns();
-        let (transcript_after_offset, transcript_file_id) = {
-            let source = self.transcript_source.lock().unwrap().clone();
-            match source {
-                Some((path, cached_id, cached_len)) => match std::fs::symlink_metadata(&path) {
-                    Ok(meta) if meta.file_type().is_file() => {
-                        (meta.len(), Some(file_identity(&meta)))
-                    }
-                    Ok(_) => (cached_len, cached_id),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
-                    Err(_) => (cached_len, cached_id),
-                },
-                None => (0, None),
-            }
-        };
+        let (transcript_after_offset, transcript_file_id) =
+            self.snapshot_transcript_tail_for_registration();
         let state = self.activity.lock().unwrap();
         let after_offset = self
             .hook_log
@@ -2038,6 +2027,19 @@ impl AntigravityTurnCompletion {
         }
     }
 
+    fn snapshot_transcript_tail_for_registration(&self) -> (u64, Option<String>) {
+        let source = self.transcript_source.lock().unwrap().clone();
+        match source {
+            Some((path, cached_id, cached_len)) => match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_file() => (meta.len(), Some(file_identity(&meta))),
+                Ok(_) => (cached_len, cached_id),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+                Err(_) => (cached_len, cached_id),
+            },
+            None => (0, None),
+        }
+    }
+
     /// The composer driver is about to paste `written`: no receipt binds to its registration
     /// until [`release_receipts_after_enter`](Self::release_receipts_after_enter).
     pub(crate) fn hold_receipts_until_enter(
@@ -2054,9 +2056,12 @@ impl AntigravityTurnCompletion {
     }
 
     /// The composer driver is about to press its first Enter for `written`: from now on a
-    /// receipt recorded after this moment may bind (hook log offset and transcript time move up
-    /// to now), never an identical submit that was already under way.
+    /// receipt recorded after this moment may bind (hook log offset, transcript file identity/EOF,
+    /// and wall-clock time move up to now), never an identical submit that was already under way
+    /// or appended during paste before Enter.
     pub(crate) fn release_receipts_after_enter(&self, written: &str) {
+        let (transcript_after_offset, transcript_file_id) =
+            self.snapshot_transcript_tail_for_registration();
         let state = self.activity.lock().unwrap();
         let offset = self
             .hook_log
@@ -2072,6 +2077,12 @@ impl AntigravityTurnCompletion {
                 pending.stop_queue_entered = true;
                 pending.after_offset = pending.after_offset.max(offset);
                 pending.registered_at_ns = pending.registered_at_ns.max(now_ns);
+                refresh_transcript_fence_at_enter(
+                    &mut pending.transcript_file_id,
+                    &mut pending.transcript_after_offset,
+                    transcript_file_id.as_deref(),
+                    transcript_after_offset,
+                );
             }
         });
         self.receipt_poll_wake.notify_waiters();

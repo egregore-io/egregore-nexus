@@ -1004,3 +1004,389 @@ async fn claude_operator_and_bus_share_mid_turn_admission_without_short_idle_tim
         "idle bus submit confirmed by transcript must return Submitted (None), not NativeQueued"
     );
 }
+
+#[tokio::test]
+async fn claude_enter_boundary_refreshes_transcript_eof_blocking_pre_enter_same_ms_rows() {
+    use nexus_harness_claude::native::forwarder::{file_identity, ClaudeHookObservationSink};
+    use nexus_harness_claude::native::transcript::{
+        TranscriptQueueOperation, TranscriptQueueOperationKind, TranscriptUserInput,
+    };
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript_path = tmp.path().join("session.jsonl");
+    std::fs::write(&transcript_path, "{\"type\":\"user\",\"seed\":1}\n").unwrap();
+    let meta0 = std::fs::symlink_metadata(&transcript_path).unwrap();
+    let fid = file_identity(&meta0);
+    let initial_len = meta0.len();
+
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    ClaudeHookObservationSink::observe_transcript_source(
+        &*completion,
+        &transcript_path,
+        Some(&fid),
+        initial_len,
+    );
+
+    let prompt = "same millisecond fence check";
+    let reg = completion.register_accepted_input(prompt.to_string(), Arc::new(NoopBusAcceptance));
+    completion.hold_receipts_until_enter(prompt, Arc::new(|| false));
+
+    // Append matching pre-Enter content during paste before Enter is pressed.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(f, "{{\"type\":\"user\",\"pre_enter\":\"{prompt}\"}}").unwrap();
+        f.flush().unwrap();
+    }
+    let pre_enter_eof = std::fs::symlink_metadata(&transcript_path).unwrap().len();
+    assert!(pre_enter_eof > initial_len);
+
+    // Release at the Enter boundary: refreshes transcript EOF to `pre_enter_eof` and captures
+    // `now_ns`. Grab the same millisecond immediately after Enter.
+    completion.release_receipts_after_enter(prompt);
+    let enter_ms = u64::try_from(nexus_common::time::now_ns().div_euclid(1_000_000)).unwrap();
+
+    // Pre-Enter matching enqueue and user rows at `pre_enter_eof` in the same millisecond must be
+    // rejected because `end_offset <= refreshed_after_offset`.
+    completion.observe_queue_operations(&[TranscriptQueueOperation {
+        kind: TranscriptQueueOperationKind::Enqueue,
+        content: Some(prompt.to_string()),
+        session_id: Some("native".into()),
+        at_ms: Some(enter_ms),
+        end_offset: pre_enter_eof,
+    }]);
+    assert!(
+        !reg.is_queued_in_active_turn(),
+        "pre-Enter same-ms queue-operation enqueue must be rejected after Enter EOF refresh"
+    );
+    completion
+        .accept_transcript_inputs(&[TranscriptUserInput {
+            session_id: Some("native".into()),
+            text: prompt.to_string(),
+            at_ms: Some(enter_ms),
+            end_offset: pre_enter_eof,
+        }])
+        .await;
+    assert!(
+        !reg.was_accepted(),
+        "pre-Enter same-ms transcript input must be rejected after Enter EOF refresh"
+    );
+
+    // A genuine post-Enter append strictly past `pre_enter_eof` in the same millisecond must be
+    // accepted.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(f, "{{\"type\":\"user\",\"post_enter\":\"{prompt}\"}}").unwrap();
+        f.flush().unwrap();
+    }
+    let post_enter_eof = std::fs::symlink_metadata(&transcript_path).unwrap().len();
+    assert!(post_enter_eof > pre_enter_eof);
+    completion
+        .accept_transcript_inputs(&[TranscriptUserInput {
+            session_id: Some("native".into()),
+            text: prompt.to_string(),
+            at_ms: Some(enter_ms),
+            end_offset: post_enter_eof,
+        }])
+        .await;
+    assert!(
+        reg.was_accepted(),
+        "post-Enter same-ms same-file append must be accepted"
+    );
+}
+
+#[tokio::test]
+async fn claude_transcript_credit_dominates_late_submit_hook_driver_return_and_preserves_reply_stop()
+{
+    use nexus_harness_claude::native::transcript::parse_hook_record;
+    use nexus_harness_claude::native::transcript::TranscriptUserInput;
+
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+
+    // Seed an active foreground turn so `active_turn_before_hook` is true when late hooks arrive.
+    let active_hook = parse_hook_record(
+        &serde_json::json!({
+            "event": "UserPromptSubmit",
+            "session_id": "native",
+            "prompt_id": "active-pid",
+            "prompt": "initial running work"
+        }),
+        20,
+    );
+    completion.observe_hooks(&[active_hook], Some(20), true);
+    assert!(completion.has_open_turn());
+
+    let prompt = "credited before late submit hook";
+    let reg = completion.register_accepted_input(prompt.to_string(), Arc::new(NoopBusAcceptance));
+    completion.hold_receipts_until_enter(prompt, Arc::new(|| false));
+    completion.release_receipts_after_enter(prompt);
+
+    // Transcript credits the prompt before the submit hook or driver return lands.
+    let credit_ms = u64::try_from(nexus_common::time::now_ns().div_euclid(1_000_000)).unwrap();
+    completion
+        .accept_transcript_inputs(&[TranscriptUserInput {
+            session_id: Some("native".into()),
+            text: prompt.to_string(),
+            at_ms: Some(credit_ms),
+            end_offset: 512,
+        }])
+        .await;
+    assert!(reg.was_accepted());
+    assert!(
+        !reg.is_queued_in_active_turn(),
+        "transcript credit must clear queued_in_active_turn"
+    );
+
+    // Late UserPromptSubmit arrives while the turn is still open: registration stays alive for
+    // hook absorption, binds `prompt_id`, and MUST NOT re-assert either queue flag.
+    let late_hook = parse_hook_record(
+        &serde_json::json!({
+            "event": "UserPromptSubmit",
+            "at": credit_ms + 5,
+            "session_id": "native",
+            "prompt_id": "late-credited-pid",
+            "prompt": prompt
+        }),
+        60,
+    );
+    completion.observe_hooks(std::slice::from_ref(&late_hook), Some(60), true);
+    assert!(
+        !reg.is_queued_in_active_turn(),
+        "late submit hook after transcript credit must not re-assert queued_in_active_turn"
+    );
+    assert!(
+        completion.accept_native_user_input(&late_hook).await,
+        "late submit hook absorption must remain preserved after transcript credit"
+    );
+
+    // Late driver return attempting to mark native-queued must not override transcript credit.
+    reg.mark_delivered_to_tui(true);
+    {
+        let state = completion.activity.lock().unwrap();
+        let tracked = state
+            .interrupted
+            .prompts
+            .iter()
+            .rev()
+            .find(|t| t.pending_id == reg.id)
+            .expect("tracked prompt present");
+        assert!(tracked.transcript_credited);
+        assert!(
+            !tracked.was_native_queued,
+            "credit must dominate tracked.was_native_queued across late hook and driver return"
+        );
+        assert_eq!(tracked.prompt_id.as_deref(), Some("late-credited-pid"));
+    }
+
+    // Subsequent tool activity must attribute reply (`interrupted_prompt.rs:643`) and Stop must
+    // keep the replied prompt un-interrupted (`interrupted_prompt.rs:750`).
+    let reply_hook = parse_hook_record(
+        &serde_json::json!({
+            "event": "PreToolUse",
+            "at": credit_ms + 10,
+            "session_id": "native",
+            "prompt_id": "late-credited-pid",
+            "tool_name": "Read"
+        }),
+        90,
+    );
+    completion.observe_hooks(&[reply_hook], Some(90), true);
+    let stop_hook = parse_hook_record(
+        &serde_json::json!({
+            "event": "Stop",
+            "at": credit_ms + 20,
+            "session_id": "native",
+            "prompt_id": "late-credited-pid"
+        }),
+        120,
+    );
+    completion.observe_hooks(&[stop_hook], Some(120), true);
+    {
+        let state = completion.activity.lock().unwrap();
+        let tracked = state
+            .interrupted
+            .prompts
+            .iter()
+            .rev()
+            .find(|t| t.pending_id == reg.id)
+            .expect("tracked prompt still recorded");
+        assert!(
+            tracked.replied,
+            "credited prompt must receive reply attribution"
+        );
+        assert!(
+            !tracked.interrupted,
+            "replied credited prompt must not be marked interrupted on Stop"
+        );
+    }
+
+    // Also prove Stop without a reply attributes interruption (`interrupted_prompt.rs:750`) to a
+    // credited prompt even after a late submit hook during an open turn and late driver return.
+    let active_hook2 = parse_hook_record(
+        &serde_json::json!({
+            "event": "UserPromptSubmit",
+            "at": credit_ms + 30,
+            "session_id": "native",
+            "prompt_id": "active-pid-2",
+            "prompt": "second running work"
+        }),
+        150,
+    );
+    completion.observe_hooks(&[active_hook2], Some(150), true);
+    assert!(completion.has_open_turn());
+
+    let prompt2 = "credited before late submit hook then stopped without reply";
+    let reg2 =
+        completion.register_accepted_input(prompt2.to_string(), Arc::new(NoopBusAcceptance));
+    completion.hold_receipts_until_enter(prompt2, Arc::new(|| false));
+    completion.release_receipts_after_enter(prompt2);
+
+    let credit_ms2 = u64::try_from(nexus_common::time::now_ns().div_euclid(1_000_000)).unwrap();
+    completion
+        .accept_transcript_inputs(&[TranscriptUserInput {
+            session_id: Some("native".into()),
+            text: prompt2.to_string(),
+            at_ms: Some(credit_ms2),
+            end_offset: 1024,
+        }])
+        .await;
+    assert!(reg2.was_accepted());
+    assert!(!reg2.is_queued_in_active_turn());
+
+    let late_hook2 = parse_hook_record(
+        &serde_json::json!({
+            "event": "UserPromptSubmit",
+            "at": credit_ms2 + 5,
+            "session_id": "native",
+            "prompt_id": "late-stopped-pid",
+            "prompt": prompt2
+        }),
+        190,
+    );
+    completion.observe_hooks(std::slice::from_ref(&late_hook2), Some(190), true);
+    assert!(completion.accept_native_user_input(&late_hook2).await);
+    reg2.mark_delivered_to_tui(true);
+
+    let stop_hook2 = parse_hook_record(
+        &serde_json::json!({
+            "event": "Stop",
+            "at": credit_ms2 + 15,
+            "session_id": "native",
+            "prompt_id": "late-stopped-pid"
+        }),
+        220,
+    );
+    completion.observe_hooks(&[stop_hook2], Some(220), true);
+    let state = completion.activity.lock().unwrap();
+    let tracked2 = state
+        .interrupted
+        .prompts
+        .iter()
+        .rev()
+        .find(|t| t.pending_id == reg2.id)
+        .expect("second tracked prompt recorded");
+    assert!(tracked2.transcript_credited);
+    assert!(!tracked2.was_native_queued);
+    assert!(!tracked2.replied);
+    assert!(
+        tracked2.interrupted,
+        "Stop without reply must attribute interruption to the credited prompt rather than skipping it"
+    );
+}
+
+#[tokio::test]
+async fn claude_fresh_enqueue_evidence_survives_idle_submit_hook_until_credit() {
+    use nexus_harness_claude::native::transcript::parse_hook_record;
+    use nexus_harness_claude::native::transcript::{
+        TranscriptQueueOperation, TranscriptQueueOperationKind, TranscriptUserInput,
+    };
+
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    assert!(!completion.has_open_turn());
+
+    let prompt = "enqueue arrives before idle hook";
+    let reg = completion.register_accepted_input(prompt.to_string(), Arc::new(NoopBusAcceptance));
+    completion.hold_receipts_until_enter(prompt, Arc::new(|| false));
+    completion.release_receipts_after_enter(prompt);
+
+    let now_ms = u64::try_from(nexus_common::time::now_ns().div_euclid(1_000_000)).unwrap();
+    completion.observe_queue_operations(&[TranscriptQueueOperation {
+        kind: TranscriptQueueOperationKind::Enqueue,
+        content: Some(prompt.to_string()),
+        session_id: Some("native".into()),
+        at_ms: Some(now_ms),
+        end_offset: 256,
+    }]);
+    assert!(reg.is_queued_in_active_turn());
+    {
+        let state = completion.activity.lock().unwrap();
+        let tracked = state
+            .interrupted
+            .prompts
+            .iter()
+            .rev()
+            .find(|t| t.pending_id == reg.id)
+            .unwrap();
+        assert!(tracked.was_native_queued);
+    }
+
+    // An idle UserPromptSubmit hook (`active_turn_before_hook == false`) arrives before credit:
+    // fresh enqueue evidence must remain preserved until transcript credit.
+    let idle_hook = parse_hook_record(
+        &serde_json::json!({
+            "event": "UserPromptSubmit",
+            "at": now_ms + 5,
+            "session_id": "native",
+            "prompt_id": "idle-after-enqueue-pid",
+            "prompt": prompt
+        }),
+        40,
+    );
+    completion.observe_hooks(&[idle_hook], Some(40), true);
+    assert!(
+        reg.is_queued_in_active_turn(),
+        "idle submit hook must preserve fresh enqueue evidence until credit"
+    );
+    {
+        let state = completion.activity.lock().unwrap();
+        let tracked = state
+            .interrupted
+            .prompts
+            .iter()
+            .rev()
+            .find(|t| t.pending_id == reg.id)
+            .unwrap();
+        assert!(
+            tracked.was_native_queued,
+            "idle submit hook must not clear tracked.was_native_queued before credit"
+        );
+    }
+
+    // Transcript credit clears both queue flags cleanly.
+    completion
+        .accept_transcript_inputs(&[TranscriptUserInput {
+            session_id: Some("native".into()),
+            text: prompt.to_string(),
+            at_ms: Some(now_ms + 10),
+            end_offset: 512,
+        }])
+        .await;
+    assert!(reg.was_accepted());
+    assert!(!reg.is_queued_in_active_turn());
+    let state = completion.activity.lock().unwrap();
+    let tracked = state
+        .interrupted
+        .prompts
+        .iter()
+        .rev()
+        .find(|t| t.pending_id == reg.id)
+        .unwrap();
+    assert!(tracked.transcript_credited);
+    assert!(!tracked.was_native_queued);
+}

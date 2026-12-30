@@ -2485,6 +2485,78 @@ fn in_flight_receipt_wait_excludes_pre_enter_holds_and_retained_queue() {
 }
 
 #[tokio::test]
+async fn antigravity_enter_boundary_refreshes_transcript_eof_blocking_pre_enter_same_ms_row() {
+    use nexus_harness_antigravity::native::forwarder::file_identity;
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript_path = tmp.path().join("transcript_full.jsonl");
+    std::fs::write(&transcript_path, "{\"seed\":1}\n").unwrap();
+    let meta0 = std::fs::symlink_metadata(&transcript_path).unwrap();
+    let fid = file_identity(&meta0);
+    let initial_len = meta0.len();
+
+    let agy = Arc::new(AntigravityTurnCompletion::new(Some(CONV.into()), None));
+    AntigravityHookObservationSink::observe_transcript_source(
+        &*agy,
+        &transcript_path,
+        Some(&fid),
+        initial_len,
+    );
+
+    let prompt = "antigravity same-ms pre-enter fence";
+    let reg = agy.register_accepted_input(prompt, Arc::new(CountAcceptance::default()));
+    agy.hold_receipts_until_enter(prompt, Arc::new(|| false));
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(f, "{{\"pre_enter\":\"{prompt}\"}}").unwrap();
+        f.flush().unwrap();
+    }
+    let pre_enter_eof = std::fs::symlink_metadata(&transcript_path).unwrap().len();
+    assert!(pre_enter_eof > initial_len);
+
+    agy.release_receipts_after_enter(prompt);
+    let enter_ms = u64::try_from(nexus_common::time::now_ns().div_euclid(1_000_000)).unwrap();
+
+    agy.credit_transcript_user_input_rows_with_offsets(&[(
+        prompt.to_string(),
+        Some(enter_ms),
+        pre_enter_eof,
+    )]);
+    agy.accept_drained_inputs().await;
+    assert!(
+        !reg.was_accepted(),
+        "pre-Enter same-ms Antigravity transcript row must be rejected after Enter EOF refresh"
+    );
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(f, "{{\"post_enter\":\"{prompt}\"}}").unwrap();
+        f.flush().unwrap();
+    }
+    let post_enter_eof = std::fs::symlink_metadata(&transcript_path).unwrap().len();
+    assert!(post_enter_eof > pre_enter_eof);
+
+    agy.credit_transcript_user_input_rows_with_offsets(&[(
+        prompt.to_string(),
+        Some(enter_ms),
+        post_enter_eof,
+    )]);
+    agy.accept_drained_inputs().await;
+    assert!(
+        reg.was_accepted(),
+        "post-Enter same-ms Antigravity same-file append must be accepted"
+    );
+}
+
+#[tokio::test]
 async fn agy_declares_its_native_composer_queue_without_bus_interrupt_authority() {
     let rig = agy_rig(true, &[]).await;
     assert!(rig.completion.has_open_turn());

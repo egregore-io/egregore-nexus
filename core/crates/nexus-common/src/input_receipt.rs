@@ -405,6 +405,35 @@ pub fn row_is_fresh_for_pending(
     }
 }
 
+/// Advance a pending input's transcript file identity and byte EOF fence at the Enter boundary
+/// right before releasing receipts:
+/// - Same file identity: advance `pending_after_offset` monotonically (`max`) so any matching row
+///   appended during paste (even in the same millisecond as Enter) is excluded by byte offset.
+/// - New or rotated file identity: pin the new file identity and its pre-Enter EOF, preserving
+///   strict rotation checks if the file rotates again after Enter.
+/// - Missing or unobserved file (`None`): clear any stale file identity and offset so a post-Enter
+///   file must satisfy strict `>` timestamp freshness.
+pub fn refresh_transcript_fence_at_enter(
+    pending_file_id: &mut Option<String>,
+    pending_after_offset: &mut u64,
+    current_file_id: Option<&str>,
+    current_eof: u64,
+) {
+    match (pending_file_id.as_deref(), current_file_id) {
+        (Some(prev_id), Some(curr_id)) if prev_id == curr_id => {
+            *pending_after_offset = (*pending_after_offset).max(current_eof);
+        }
+        (_, Some(curr_id)) => {
+            *pending_file_id = Some(curr_id.to_owned());
+            *pending_after_offset = current_eof;
+        }
+        (_, None) => {
+            *pending_file_id = None;
+            *pending_after_offset = 0;
+        }
+    }
+}
+
 /// Collision-free SHA-256 hex digest of length-framed parts for persistent row identities.
 pub fn sha256_hex_parts(parts: &[&str]) -> String {
     let mut hasher = Sha256::new();

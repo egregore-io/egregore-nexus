@@ -203,7 +203,7 @@ impl InterruptedPromptTracker {
         {
             tracked.delivered_to_tui = true;
             tracked.delivered_at_ms.get_or_insert_with(delivered_now_ms);
-            if was_native_queued {
+            if was_native_queued && !tracked.transcript_credited {
                 tracked.was_native_queued = true;
             }
         }
@@ -284,7 +284,10 @@ impl InterruptedPromptTracker {
         }
         let now = Instant::now();
         for tracked in self.prompts.iter_mut() {
-            if !tracked.replied && pending_ids.contains(&tracked.pending_id) {
+            if !tracked.replied
+                && !tracked.transcript_credited
+                && pending_ids.contains(&tracked.pending_id)
+            {
                 tracked.was_native_queued = true;
                 mark_tracked_interrupted(tracked, key_mark, now, false);
             }

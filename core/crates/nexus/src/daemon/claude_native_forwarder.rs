@@ -29,8 +29,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nexus_common::input_receipt::{
     carries_expected_ids, normalize_line_endings, queue_carries_expected_ids, queue_preview_prefix,
-    record_ids, row_is_fresh_for_pending, sha256_hex_parts, unique_queue_prefix, InputReceiptKind,
-    RowIdentityFence, RowTimestamp,
+    record_ids, refresh_transcript_fence_at_enter, row_is_fresh_for_pending, sha256_hex_parts,
+    unique_queue_prefix, InputReceiptKind, RowIdentityFence, RowTimestamp,
 };
 use nexus_common::NexusError;
 use nexus_contracts::ids::SessionId;
@@ -660,7 +660,7 @@ impl ClaudeAcceptedInputRegistration {
         let Some(pending) = pending.filter(|_| state.valid_owner) else {
             return Err("native binding was replaced".into());
         };
-        if self.was_accepted() {
+        if self.was_accepted() || pending.transcript_credited || pending.accepting {
             state.interrupted.mark_delivered_to_tui(self.id, false);
             return Ok(OperatorPromptAdmission::Submitted);
         }
@@ -2558,17 +2558,14 @@ impl ClaudeTurnCompletion {
     }
 
     /// The composer driver is about to press its first Enter for `written`: from now on a
-    /// receipt may bind, but only one recorded after this moment (hook log offset and transcript
-    /// time move up to now), never an identical submit that was already under way.
+    /// receipt may bind, but only one recorded after this moment (hook log offset, transcript
+    /// file identity/EOF, and wall-clock time move up to now), never an identical submit that was
+    /// already under way or appended during paste before Enter.
     pub(crate) fn release_receipts_after_enter(&self, written: &str) {
+        let (transcript_after_offset, transcript_file_id) =
+            self.snapshot_transcript_tail_for_registration();
         let state = self.activity.lock().unwrap();
-        let offset = self
-            .hook_log
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map_or(state.offset, |m| m.len().max(state.offset));
+        let offset = self.current_hook_offset(&state);
         let now_ns = nexus_common::time::now_ns();
         drop(state);
         let mut driven_id = None;
@@ -2578,6 +2575,12 @@ impl ClaudeTurnCompletion {
                 pending.stop_queue_entered = true;
                 pending.after_offset = pending.after_offset.max(offset);
                 pending.registered_at_ns = pending.registered_at_ns.max(now_ns);
+                refresh_transcript_fence_at_enter(
+                    &mut pending.transcript_file_id,
+                    &mut pending.transcript_after_offset,
+                    transcript_file_id.as_deref(),
+                    transcript_after_offset,
+                );
             }
         });
         if let Some(id) = driven_id {
@@ -2810,6 +2813,7 @@ impl ClaudeTurnCompletion {
                         pending.log_receipt("transcript", pass);
                         pending.transcript_credited = true;
                         pending.accepting = true;
+                        pending.queued_in_active_turn.store(false, Ordering::SeqCst);
                         if local {
                             pending.hook_absorbed = true;
                         }
@@ -2898,6 +2902,7 @@ impl ClaudeTurnCompletion {
                         || pending.superseded_by_redelivery
                         || pending.transcript_credited
                         || pending.accepting
+                        || pending.accepted.load(Ordering::SeqCst)
                         || pending.awaits_our_enter()
                         || pending.queued_in_active_turn.load(Ordering::SeqCst)
                     {
@@ -2946,7 +2951,7 @@ impl ClaudeTurnCompletion {
                         .rev()
                         .find(|tracked| tracked.pending_id == pending.id)
                     {
-                        if !tracked.replied && !tracked.settled {
+                        if !tracked.replied && !tracked.settled && !tracked.transcript_credited {
                             tracked.was_native_queued = true;
                         }
                     }
@@ -3642,7 +3647,19 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                                     pending.log_receipt("hook", pass);
                                     pending.receipt = Some(record.clone());
                                     pending.receipt_bound.store(true, Ordering::SeqCst);
-                                    if active_turn_before_hook {
+                                    let is_credited = pending.transcript_credited
+                                        || pending.accepting
+                                        || pending.accepted.load(Ordering::SeqCst);
+                                    let preserve_queued = !is_credited
+                                        && (active_turn_before_hook
+                                            || pending
+                                                .queued_in_active_turn
+                                                .load(Ordering::SeqCst));
+                                    if is_credited {
+                                        pending
+                                            .queued_in_active_turn
+                                            .store(false, Ordering::SeqCst);
+                                    } else if preserve_queued {
                                         pending
                                             .queued_in_active_turn
                                             .store(true, Ordering::SeqCst);
@@ -3656,7 +3673,11 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                                     {
                                         tracked.prompt_id = record.prompt_id.clone();
                                         tracked.delivered_to_tui = true;
-                                        tracked.was_native_queued = active_turn_before_hook;
+                                        if tracked.transcript_credited || is_credited {
+                                            tracked.was_native_queued = false;
+                                        } else if preserve_queued {
+                                            tracked.was_native_queued = true;
+                                        }
                                         if tracked.native_session.is_none() {
                                             tracked.native_session = record.session_id.clone();
                                         }

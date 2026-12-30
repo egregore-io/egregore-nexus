@@ -1,8 +1,8 @@
 use nexus_common::input_receipt::{
     exact_normalized_match, exact_normalized_with_optional_trailing_lf, matches_input_with_kind,
     normalize_line_endings, parse_rfc3339_timestamp, queue_carries_expected_ids,
-    queue_preview_prefix, record_ids, row_is_fresh_for_pending, unique_queue_prefix, InputId,
-    InputReceiptKind, RowIdentityFence, RowTimestamp,
+    queue_preview_prefix, record_ids, refresh_transcript_fence_at_enter, row_is_fresh_for_pending,
+    unique_queue_prefix, InputId, InputReceiptKind, RowIdentityFence, RowTimestamp,
 };
 
 #[test]
@@ -412,4 +412,77 @@ fn millisecond_rfc3339_timestamp_truncation_admits_same_ms_same_file_append() {
     assert_eq!(same_ns.precision_ns, 1);
     assert!(!same_ns.is_not_before_for_same_file_append(base_ns));
     assert!(same_ns.is_not_before_for_same_file_append(base_ns - 1));
+}
+
+#[test]
+fn enter_fence_refresh_blocks_pre_enter_same_ms_append_and_preserves_rotation() {
+    let base_ns = parse_rfc3339_timestamp("2026-11-29T12:00:00.717450000Z")
+        .unwrap()
+        .unix_ns;
+    let same_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.717Z").unwrap();
+
+    // Registration saw fid-1 at offset 100; a matching row appended during paste moved EOF to 220
+    // before Enter. Refreshing at Enter advances the monotonic offset to 220 so the pre-Enter
+    // same-ms row at offset 220 is rejected while a post-Enter same-ms row at 340 is accepted.
+    let mut file_id = Some("fid-1".to_string());
+    let mut after_offset = 100u64;
+    refresh_transcript_fence_at_enter(&mut file_id, &mut after_offset, Some("fid-1"), 220);
+    assert_eq!(file_id.as_deref(), Some("fid-1"));
+    assert_eq!(after_offset, 220);
+    assert!(!row_is_fresh_for_pending(
+        file_id.as_deref(),
+        after_offset,
+        base_ns,
+        Some("fid-1"),
+        220,
+        Some(same_ms),
+    ));
+    assert!(row_is_fresh_for_pending(
+        file_id.as_deref(),
+        after_offset,
+        base_ns,
+        Some("fid-1"),
+        340,
+        Some(same_ms),
+    ));
+
+    // Same-file truncation must never move the fence backwards.
+    refresh_transcript_fence_at_enter(&mut file_id, &mut after_offset, Some("fid-1"), 150);
+    assert_eq!(after_offset, 220);
+
+    // Rotation before Enter pins the new file identity and its pre-Enter EOF, while a subsequent
+    // post-Enter rotation to fid-3 still requires strict `>` timestamp freshness.
+    refresh_transcript_fence_at_enter(&mut file_id, &mut after_offset, Some("fid-2"), 90);
+    assert_eq!(file_id.as_deref(), Some("fid-2"));
+    assert_eq!(after_offset, 90);
+    assert!(!row_is_fresh_for_pending(
+        file_id.as_deref(),
+        after_offset,
+        base_ns,
+        Some("fid-2"),
+        90,
+        Some(same_ms),
+    ));
+    assert!(!row_is_fresh_for_pending(
+        file_id.as_deref(),
+        after_offset,
+        base_ns,
+        Some("fid-3"),
+        120,
+        Some(same_ms),
+    ));
+
+    // Missing file at Enter clears stale identity/offset so any newly created post-Enter file
+    // enforces strict `>` timestamp freshness.
+    refresh_transcript_fence_at_enter(&mut file_id, &mut after_offset, None, 0);
+    assert_eq!(file_id, None);
+    assert_eq!(after_offset, 0);
+    assert!(!row_is_fresh_for_pending(
+        file_id.as_deref(),
+        after_offset,
+        base_ns,
+        Some("fid-4"),
+        50,
+        Some(same_ms),
+    ));
 }
