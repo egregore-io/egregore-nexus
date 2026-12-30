@@ -449,7 +449,7 @@ impl PluginWorkerPool {
         let Some(program) = self.programs.read().unwrap_or_else(|p| p.into_inner()).get(&pid).cloned() else {
             return Ok(None);
         };
-        if !matches!(program.id.as_str(), "accounts" | "lens" | "gateway" | "proxy") {
+        if !matches!(program.id.as_str(), "accounts" | "identities" | "lens" | "gateway" | "proxy") {
             return Ok(None);
         }
         let start = program.start.ok_or("missing plugin process start")?;

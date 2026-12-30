@@ -190,6 +190,26 @@ fn operation_name(operation: &str, answered: bool) -> &str {
             | "plugin.db.execute"
             | "plugin.db.batch"
             | "plugin.db.tables"
+            | "plugin.db.table_digest"
+            | "plugin.db.whoami"
+            | "plugin.db.capability_token"
+            | "plugin.retry"
+            | "plugin.legacy.export_proxy_grants"
+            | "plugin.legacy.export_accounts"
+            | "plugin.legacy.export_identities"
+            | "plugin.legacy.export_gateway_store"
+            | "plugin.proxy.evaluate_request"
+            | "plugin.proxy.evaluate_response"
+            | "proxy.event"
+            | "proxy.mode.get"
+            | "proxy.raw_stream.ingest"
+            | "whoami"
+            | "live.subscribe"
+            | "live.command"
+            | "live.command.status"
+            | "local.operator.proof.verify"
+            | "account_binding.get"
+            | "account_binding.list"
             | "plugin.mcp.list_tools"
             | "plugin.mcp.call"
             | "local.operator.token"
@@ -254,5 +274,17 @@ impl PluginRequest<'_> {
             Ended::Done => line!(info),
             _ => line!(warn),
         }
+    }
+}
+
+#[cfg(test)]
+mod operation_tests {
+    #[test]
+    fn migration_refusals_name_the_method_without_logging_arbitrary_input() {
+        for method in ["plugin.legacy.export_proxy_grants", "plugin.legacy.export_accounts",
+            "plugin.legacy.export_identities", "plugin.legacy.export_gateway_store"] {
+            assert_eq!(super::operation_name(method, false), method);
+        }
+        assert_eq!(super::operation_name("unknown.caller.content", false), "other");
     }
 }

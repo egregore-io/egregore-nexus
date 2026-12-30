@@ -606,20 +606,6 @@ async fn run_daemon(
             }
         })
     };
-    // One-time T-1926 upgrade binding parity via the enabled accounts.provider plugin API
-    // (before proxy/agent launch so no agent silently switches Antigravity accounts on upgrade).
-    if let Err(error) =
-        nexus::daemon::account_launch::reconcile_upgrade_binding_parity_via_provider(
-            state.nexus_home_path(),
-            &state.store,
-        )
-        .await
-    {
-        tracing::warn!(
-            %error,
-            "T-1926 upgrade binding parity reconcile via accounts.provider encountered an error"
-        );
-    }
     // Start the proxy supervisor BEFORE slow plugin `on-enable` hooks and run `boot_reconcile()`
     // concurrently with initial proxy readiness so a slow `gateway` `on-enable` hook never blocks
     // proxy startup or triggers headed-session respawns on binary upgrade (8.3.71.1).
@@ -672,6 +658,20 @@ async fn run_daemon(
                     "post-IPC plugin boot reconciliation encountered an error"
                 );
             }
+        }
+        // Use the activated provider credential before releasing the launch fence.
+        if let Err(error) =
+            nexus::daemon::account_launch::reconcile_upgrade_binding_parity_via_provider(
+                state.nexus_home_path(),
+                &state.store,
+                &state.plugin_manager,
+            )
+            .await
+        {
+            tracing::warn!(
+                %error,
+                "upgrade binding parity reconcile via accounts.provider encountered an error"
+            );
         }
     };
     let (proxy_supervisor, ()) = tokio::join!(proxy_boot_fut, plugin_reconcile_fut);
