@@ -619,8 +619,10 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
     assert_eq!(clean_msg.body, "clean deploy notice", "manually registered unchanged script must have no warning envelope");
     assert_eq!(clean_msg.provenance.kind, Kind::System);
 
-    // Modify the script on disk -> daemon flags `contentChanged: true` and wraps body with `content_changed="true"`.
-    std::fs::write(&script_file, "#!/bin/bash\n# modified\nnexus dm triage \"tampered\"\n").unwrap();
+    // Modify the script on disk -> with enforce_script_identity on, daemon flags `contentChanged: true`
+    // and refuses sends until the operator re-approves the updated script content.
+    let updated_script = "#!/bin/bash\n# modified\nnexus dm triage \"tampered\"\n";
+    std::fs::write(&script_file, updated_script).unwrap();
     let changed_resp = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
@@ -631,10 +633,18 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         None,
     )
     .await;
-    assert!(changed_resp.error.is_none());
-    let changed_id = MessageId(changed_resp.result.unwrap()["messageId"].as_str().unwrap().into());
-    let changed_msg = Messages::new(&state.store).get("default", &changed_id).await.unwrap().unwrap();
-    assert!(changed_msg.body.contains("content_changed=\"true\""), "modified script must trigger content_changed warning: {}", changed_msg.body);
+    assert_eq!(
+        changed_resp.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN),
+        "modified script must be refused while enforce_script_identity is on: {changed_resp:?}"
+    );
+    assert!(
+        changed_resp
+            .error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("content changed")),
+        "refusal message must explain content changed: {changed_resp:?}"
+    );
 
     let show_changed = daemon_ipc::handle_request_with_key_proof(
         &state,
@@ -647,6 +657,68 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
     )
     .await;
     assert_eq!(show_changed.result.as_ref().unwrap()["contentChanged"], true);
+
+    // With enforce_script_identity off, the existing report-only behavior stays intact (not refused).
+    {
+        let mut p = state.process_identity_policy.write().unwrap();
+        p.enforce_script_identity = false;
+    }
+    let off_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        dm_command_req("manual-changed-send-off", "soak notice", None),
+        &script_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(
+        off_resp.error.is_none(),
+        "enforcement off must not refuse previously accepted caller: {off_resp:?}"
+    );
+    {
+        let mut p = state.process_identity_policy.write().unwrap();
+        p.enforce_script_identity = true;
+    }
+
+    // Re-approve the updated script hash via local.system.refresh -> sends succeed cleanly again.
+    let updated_sha = nexus_common::sha256_hex(updated_script.as_bytes());
+    let refresh_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "manual-refresh",
+            "local.system.refresh",
+            json!({
+                "name": script_path_str,
+                "fingerprint": { "path": script_path_str, "sha256": updated_sha }
+            }),
+        ),
+        &operator_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(refresh_resp.error.is_none(), "operator refresh must succeed: {refresh_resp:?}");
+    assert_eq!(refresh_resp.result.as_ref().unwrap()["contentChanged"], false);
+
+    let reapproved_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        dm_command_req("manual-reapproved-send", "reapproved deploy notice", None),
+        &script_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(reapproved_resp.error.is_none(), "re-approved script must send again: {reapproved_resp:?}");
+    let reapproved_id = MessageId(reapproved_resp.result.unwrap()["messageId"].as_str().unwrap().into());
+    let reapproved_msg = Messages::new(&state.store).get("default", &reapproved_id).await.unwrap().unwrap();
+    assert_eq!(reapproved_msg.body, "reapproved deploy notice");
+    assert_eq!(reapproved_msg.provenance.kind, Kind::System);
 
     // === 4. REVOKING SCRIPT DENIES SUBSEQUENT SENDS FAIL-CLOSED ===
     let revoke_resp = daemon_ipc::handle_request_with_key_proof(

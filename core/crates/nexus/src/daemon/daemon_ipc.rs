@@ -1703,6 +1703,14 @@ async fn verify_request_process_identity(
                             let needs_envelope = policy.enforce_script_envelope
                                 && (!manually_registered || content_changed);
                             if policy.enforce_script_identity {
+                                if content_changed {
+                                    return Err((
+                                        codes::FORBIDDEN,
+                                        format!(
+                                            "registered script '{name}' content changed; re-approve it before calling Nexus"
+                                        ),
+                                    ));
+                                }
                                 if let Some(caller) = request.caller.as_mut() {
                                     caller.name = Some(name.clone());
                                     caller.agent_id = Some(agent_id.clone());
@@ -2139,7 +2147,13 @@ async fn verify_request_process_identity(
                             }
                         }
                     }
-                    let _ = system_service_content_changed;
+                    if policy.enforce_script_identity && system_service_content_changed {
+                        return Err((
+                            codes::FORBIDDEN,
+                            "registered script content changed; re-approve it before calling Nexus"
+                                .to_string(),
+                        ));
+                    }
                 }
                 if session_is_system {
                     if let Some(agent_id) = sess.agent_id.as_deref() {
