@@ -311,6 +311,9 @@ where
                 done=operations.next(),if !operations.is_empty()=>{
                     match done.expect("nonempty operations") {
                         Done::Replay(key,accepted)=>{
+                            // A retry never owns the original turn or its cancellation.
+                            let owner=prompt_owner.take().filter(|owner|owner.key==key).ok_or_else(invalid)?;
+                            owner.admission.send_replace(Some(false));
                             let origin=pending.remove(&key).ok_or_else(invalid)?;
                             let reply=if accepted {written(&origin.original)?} else {rejection(&origin.original,-32603)?};
                             enqueue(&egress,&egress_bytes,reply)?;
@@ -479,50 +482,42 @@ where
                         }.boxed());
                         continue;
                     }
-                    let mut receipt=None;
+                    let keyed=prompt && attachment.profile().backend==nexus_contracts::AcpSessionBackend::NativeAcp
+                        && forwarded.value().pointer("/params/_meta/nexus/clientMessageId").is_some();
                     if message.kind()==AcpMessageKind::Request {
                         let retained=charge(&outbound_bytes,&message)?;
                         let original=Arc::new(Original {message,_bytes:retained});
-                        if prompt && attachment.profile().backend==nexus_contracts::AcpSessionBackend::NativeAcp {
-                            let params=&original.value()["params"];
-                            if let Some(id)=params.pointer("/_meta/nexus/clientMessageId") {
-                                let gate=live_boundary(&authority,&retired,true).await?;
-                                let claim=authority.claim_prompt(id.as_str().unwrap_or_default(),params);
-                                drop(gate);
-                                match claim {
-                                    PromptClaim::Refuse=>{
-                                        enqueue(&egress,&egress_bytes,rejection(&original,-32602)?)?;
-                                        continue;
-                                    }
-                                    PromptClaim::Replay(mut rx)=>{
-                                        // A retry never owns the original turn or its cancellation.
-                                        pending.insert(key.clone(),Pending {original,promoting:false,keyed:false});
-                                        operations.push(async move {
-                                            let accepted=rx.wait_for(Option::is_some).await.is_ok_and(|v|*v==Some(true));
-                                            Done::Replay(key,accepted)
-                                        }.boxed());
-                                        continue;
-                                    }
-                                    PromptClaim::First(tx)=>receipt=Some(tx),
-                                }
-                            }
-                        }
                         if prompt {
                             let (admission,_)=tokio::sync::watch::channel(None);
                             prompt_owner=Some(PromptOwner {key:key.clone(),original:original.clone(),admission,finished:false,dependents:0});
                         }
-                        pending.insert(key.clone(),Pending {original,promoting:false,keyed:receipt.is_some()});
+                        pending.insert(key.clone(),Pending {original,promoting:false,keyed});
                     }
                     let authority=authority.clone();let sender=sender.clone();
                     operations.push(async move {
                         let _bytes=bytes;
                         let Ok(gate)=authority.boundary(write).await else {return Done::Send(key,Err(nexus_contracts::AcpPortError::StaleBinding));};
+                        // Claim under the same authorization as dispatch. Never block the
+                        // dispatcher behind another operation waiting on this lifecycle gate.
+                        let receipt=if keyed {
+                            let params=&forwarded.value()["params"];
+                            let id=params["_meta"]["nexus"]["clientMessageId"].as_str().unwrap_or_default();
+                            match authority.claim_prompt(id,params) {
+                                PromptClaim::Refuse=>return Done::Replay(key,false),
+                                PromptClaim::Replay(mut rx)=>{
+                                    drop(gate);
+                                    let accepted=rx.wait_for(Option::is_some).await.is_ok_and(|v|*v==Some(true));
+                                    return Done::Replay(key,accepted);
+                                }
+                                PromptClaim::First(tx)=>Some(tx),
+                            }
+                        } else {None};
                         let mut send=Box::pin(sender.send(forwarded));
                         let first=futures::poll!(send.as_mut());
                         drop(gate);
                         let result=match first {std::task::Poll::Ready(result)=>result,std::task::Poll::Pending=>send.await};
                         // Native send completes after stdin write and flush. Record it
-                        // before egress, even if the phone has already disconnected.
+                        // before attempting the receipt on the public socket.
                         if let Some(tx)=receipt {tx.send_replace(Some(result.is_ok()));}
                         Done::Send(key,result)
                     }.boxed());
