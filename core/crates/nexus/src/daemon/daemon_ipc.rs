@@ -5115,20 +5115,23 @@ async fn handle_session_turn_saved(
             "session.turn_saved requires non-empty sessionId",
         );
     }
-    let agent_id = match req
+    let authoritative_agent_id =
+        super::session_views::resolve_agent_id_for_session(&state.store, &session_id).await;
+    if let Some(req_aid) = req
         .agent_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(aid) => Some(aid.to_string()),
-        None => Sessions::new(&state.store)
-            .find_by_session_id(&SessionId(session_id.clone()))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|row| row.agent_id),
-    };
+        if authoritative_agent_id.as_deref() != Some(req_aid) {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "session.turn_saved agentId does not match authoritative session owner",
+            );
+        }
+    }
+    let agent_id = authoritative_agent_id;
     let helper_id = req
         .helper_id
         .as_deref()
@@ -5190,8 +5193,10 @@ async fn handle_session_turn_saved(
         );
     };
 
-    let result = match crate::daemon::pact_history::check_pact_turn_saved(
+    let result = match crate::daemon::pact_history::check_pact_turn_saved_with_active(
         std::path::Path::new(state.nexus_home()),
+        state.active_pact_read_binding(),
+        state.active_pact_hooks_root(),
         &resolved_agent_id,
         &session_id,
         &query,

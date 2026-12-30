@@ -296,7 +296,7 @@ pub(crate) async fn settle_pact_turn_complete(
 }
 
 use super::pact_history::{
-    fetch_pact_turns_page, is_recorder_unavailable_error, resolve_pact_reader_config,
+    fetch_pact_turns_page, is_recorder_unavailable_error, resolve_pact_reader_config_with_active,
     PactPageCursor, SeamContext,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -437,9 +437,12 @@ async fn legacy_replaced(store: &Store, sid: &str, turn: &Value) -> Result<bool,
 }
 
 /// The cursor advances one source at a time. A plain page never opens PACT.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn page(
     store: &Store,
     home: &Path,
+    active_binding: Option<(Option<std::path::PathBuf>, super::pact_recorder::ReadGrantIssuer)>,
+    active_hooks_root: Option<std::path::PathBuf>,
     sid: &str,
     aid: Option<&str>,
     before: Option<&str>,
@@ -527,6 +530,7 @@ pub(super) async fn page(
         if !more
             && !cursor.pact_exhausted
             && (cursor.pact.is_some()
+                || active_hooks_root.is_some()
                 || home.join("recordings/hooks").exists()
                 || super::pact_history::configured_root(home).map_or(true, |p| p.is_some()))
         {
@@ -540,7 +544,7 @@ pub(super) async fn page(
         let fallback_plain = |reason: &str| -> Result<(Option<String>, &'static str), RpcError> {
             Ok((Some(reason.to_string()), "plain"))
         };
-        let cfg_res = resolve_pact_reader_config(home);
+        let cfg_res = resolve_pact_reader_config_with_active(home, active_binding, active_hooks_root);
         let cfg_opt = match cfg_res {
             Ok(Some(c)) => Ok(Some(c)),
             Ok(None) => {

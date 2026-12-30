@@ -272,6 +272,7 @@ impl Drop for FakeReadServerGuard {
 #[cfg(unix)]
 fn start_fake_read_server(
     hooks_root: &Path,
+    grant_issuer: nexus::daemon::pact_recorder::ReadGrantIssuer,
     kill_mid_read: Arc<AtomicBool>,
     read_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     read_started: Option<Arc<AtomicBool>>,
@@ -294,7 +295,6 @@ fn start_fake_read_server(
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
     listener.set_nonblocking(true).unwrap();
 
-    let token = format!("tok-{}", uuid::Uuid::new_v4().simple());
     let endpoint_path = hooks_root.join(nexus::daemon::pact_history::RECORDER_READ_ENDPOINT_FILENAME);
     fs::write(
         &endpoint_path,
@@ -302,8 +302,7 @@ fn start_fake_read_server(
             "version": 1,
             "transport": "unix",
             "address": sock_path.to_string_lossy(),
-            "token": token,
-            "generation": "gen-fake",
+            "generation": grant_issuer.generation(),
             "pid": std::process::id(),
         }))
         .unwrap(),
@@ -314,7 +313,7 @@ fn start_fake_read_server(
     let shutdown = Arc::new(AtomicBool::new(false));
     let shut_bg = Arc::clone(&shutdown);
     let root_bg = hooks_root.to_path_buf();
-    let tok_bg = token;
+    let seen_nonces = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
     let handle = std::thread::spawn(move || {
         while !shut_bg.load(Ordering::Acquire) {
             match listener.accept() {
@@ -322,7 +321,8 @@ fn start_fake_read_server(
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let root_w = root_bg.clone();
-                    let tok_w = tok_bg.clone();
+                    let verifier_w = grant_issuer.clone();
+                    let nonces_w = Arc::clone(&seen_nonces);
                     let shut_w = Arc::clone(&shut_bg);
                     let kill_w = Arc::clone(&kill_mid_read);
                     let delay_w = Arc::clone(&read_delay_ms);
@@ -384,7 +384,23 @@ fn start_fake_read_server(
                             let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
                                 break;
                             };
-                            let resp = if req["token"].as_str() != Some(tok_w.as_str()) {
+                            let gw = req["binding"]["gateway"].as_str().unwrap_or("");
+                            let aid = req["binding"]["agentId"].as_str().unwrap_or("");
+                            let sid = req["binding"]["sessionId"].as_str().unwrap_or("");
+                            let op = req["op"].as_str().unwrap_or("");
+                            let rid = req["request_id"].as_str().unwrap_or("");
+                            let auth_ok = match verifier_w.verify_grant_for_request(
+                                &req["grant"],
+                                gw,
+                                aid,
+                                sid,
+                                op,
+                                rid,
+                            ) {
+                                Ok(nonce) => nonces_w.lock().unwrap().insert(nonce),
+                                Err(_) => false,
+                            };
+                            let resp = if !auth_ok {
                                 json!({
                                     "version": 1,
                                     "request_id": req["request_id"],
@@ -423,6 +439,7 @@ struct PactTestFixture {
     hooks_root: PathBuf,
     bin_sha: String,
     plugin_dir: PathBuf,
+    grant_issuer: nexus::daemon::pact_recorder::ReadGrantIssuer,
     kill_mid_read: Arc<AtomicBool>,
     read_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     read_server: Option<FakeReadServerGuard>,
@@ -451,11 +468,16 @@ impl PactTestFixture {
             fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let bin_sha = hex_sha256(&bin_path);
+        let grant_issuer = nexus::daemon::pact_recorder::ReadGrantIssuer::new(
+            format!("gen-fake-{}", uuid::Uuid::new_v4().simple()),
+            [0x2au8; 32],
+        );
         let kill_mid_read = Arc::new(AtomicBool::new(false));
         let read_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         #[cfg(unix)]
         let read_server = Some(start_fake_read_server(
             &hooks_root,
+            grant_issuer.clone(),
             Arc::clone(&kill_mid_read),
             Arc::clone(&read_delay_ms),
             None,
@@ -470,6 +492,7 @@ impl PactTestFixture {
             hooks_root,
             bin_sha,
             plugin_dir,
+            grant_issuer,
             kill_mid_read,
             read_delay_ms,
             read_server,
@@ -525,6 +548,7 @@ impl PactTestFixture {
         self.read_server.take();
         self.read_server = Some(start_fake_read_server(
             &self.hooks_root,
+            self.grant_issuer.clone(),
             Arc::clone(&self.kill_mid_read),
             Arc::clone(&self.read_delay_ms),
             read_started,
@@ -551,6 +575,7 @@ impl PactTestFixture {
     fn state_with(&self, store: Arc<Store>) -> AppState {
         AppState::wire(store, &Config::default())
             .with_nexus_home(self.nexus_home.to_string_lossy().into_owned())
+            .with_pact_read_grant_issuer(None, self.grant_issuer.clone())
     }
 }
 
@@ -2783,6 +2808,7 @@ fn randomized_multi_source_paging_emits_exact_set_once_in_order_or_fails() {
                         item_idx: idx,
                         turn_id: item.turn_id.as_deref(),
                         complete: item.complete,
+                        continues_before: false,
                         started_at: item.started_at,
                         last_step: item.last_step,
                         cids: &item.cids,
@@ -4399,4 +4425,619 @@ async fn cancelled_session_history_ipc_request_stops_reading_immediately() {
     );
 
     ipc_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn history_and_steps_enforce_authoritative_session_owner_before_reading() {
+    use nexus_contracts::codes;
+
+    let fx = PactTestFixture::create();
+    let store = migrated().await;
+    insert_session(&store, "sess_owner_a", "ag_owner_a", "worker_a").await;
+    insert_session(&store, "sess_owner_b", "ag_owner_b", "worker_b").await;
+
+    let msg_repo = AgentSessionMessages::new(&store);
+    msg_repo
+        .upsert_message(NewAgentSessionMessage {
+            id: "msg_b_1".into(),
+            session_id: "sess_owner_b".into(),
+            turn_id: "turn_sql_b_1".into(),
+            ordinal: 0,
+            role: "assistant".into(),
+            author: None,
+            content_json: json!({
+                "schema": 1,
+                "blocks": [{ "type": "text", "text": "confidential beta reply" }]
+            })
+            .to_string(),
+            status: "finalized".into(),
+            first_stream_event_id: 1,
+            last_stream_event_id: 1,
+            created_at: 2000,
+            updated_at: 2005,
+            finalized_at: Some(2005),
+        })
+        .await
+        .unwrap();
+    msg_repo
+        .upsert_message(NewAgentSessionMessage {
+            id: "msg_a_1".into(),
+            session_id: "sess_owner_a".into(),
+            turn_id: "turn_sql_a_1".into(),
+            ordinal: 0,
+            role: "assistant".into(),
+            author: None,
+            content_json: json!({
+                "schema": 1,
+                "blocks": [{ "type": "text", "text": "alpha own reply" }]
+            })
+            .to_string(),
+            status: "finalized".into(),
+            first_stream_event_id: 1,
+            last_stream_event_id: 1,
+            created_at: 2000,
+            updated_at: 2005,
+            finalized_at: Some(2005),
+        })
+        .await
+        .unwrap();
+
+    fx.write_pact_rows(
+        "ag_owner_b",
+        "sess_owner_b",
+        &[
+            mk_row(
+                1,
+                0,
+                "rec_iso_b_1",
+                "user_input",
+                json!({ "turnId": "turn-b-1", "pieceSeq": 1, "text": "secret beta prompt" }),
+            ),
+            mk_row(
+                1,
+                1,
+                "rec_iso_b_2",
+                "turn_end",
+                json!({ "turnId": "turn-b-1", "pieceSeq": 2, "pieceCount": 2, "ok": true }),
+            ),
+        ],
+    );
+
+    let state = fx.state_with(store);
+    state.core_events.publish_live_piece(
+        Some("ag_owner_b".into()),
+        "sess_owner_b",
+        None,
+        None,
+        Some("claude".into()),
+        "text",
+        Some(1),
+        Some("sid_b_live".into()),
+        Some("turn_b_live".into()),
+        Some(1),
+        3000,
+        json!({ "text": "live secret prompt on beta" }),
+    );
+
+    let ordinary_agent_a = Caller {
+        agent_id: Some(AgentId("ag_owner_a".into())),
+        session: SessionId("sess_owner_a".into()),
+        name: "worker_a".into(),
+        project: "default".into(),
+        tier: Tier::Agent,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    let privileged_agent_a = Caller {
+        tier: Tier::Admin,
+        ..ordinary_agent_a.clone()
+    };
+    let local_program_reader = Caller {
+        agent_id: Some(AgentId("sys_reader".into())),
+        session: SessionId("sys:reader".into()),
+        name: "reader-tool".into(),
+        project: "default".into(),
+        tier: Tier::System,
+        locality: nexus_contracts::Locality::Local,
+        access: Some("system:local_program_read".into()),
+        principal_id: None,
+    };
+    let gateway_owner = Caller {
+        agent_id: None,
+        session: SessionId("dvs_owner_session".into()),
+        name: "owner".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: nexus_contracts::Locality::Trusted,
+        access: Some("owner".into()),
+        principal_id: Some("owner:primary".into()),
+    };
+
+    let call_as = |caller: Caller, method: &str, params: Value| {
+        let state = state.clone();
+        let method = method.to_string();
+        async move {
+            route_request(
+                &state,
+                Some(caller),
+                Request {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: None,
+                    method,
+                    params: Some(params),
+                },
+            )
+            .await
+        }
+    };
+
+    for caller in [ordinary_agent_a.clone(), privileged_agent_a.clone(), local_program_reader] {
+        for (method, params) in [
+            (
+                "session.history",
+                json!({ "sessionId": "sess_owner_b", "agentId": "ag_owner_a" }),
+            ),
+            ("session.history", json!({ "sessionId": "sess_owner_b" })),
+            ("session.history", json!({ "name": "worker_b" })),
+            ("session.history", json!({ "agentId": "ag_owner_b" })),
+            (
+                "session.history",
+                json!({ "sessionId": "sess_unknown_owner", "agentId": "ag_owner_a" }),
+            ),
+            ("session.history", json!({ "sessionId": "sess_unknown_owner" })),
+            (
+                "session.history.block",
+                json!({ "sessionId": "sess_owner_b", "blockId": "msg_b_1:0" }),
+            ),
+            (
+                "conversation.steps.list",
+                json!({ "sessionId": "sess_owner_b" }),
+            ),
+            (
+                "conversation.steps.helpers",
+                json!({ "sessionId": "sess_owner_b" }),
+            ),
+        ] {
+            let resp = call_as(caller.clone(), method, params.clone()).await;
+            let err = resp.error.unwrap_or_else(|| {
+                panic!("expected FORBIDDEN for {method} {params} by {:?}", caller.name)
+            });
+            assert_eq!(err.code, codes::FORBIDDEN);
+            assert!(resp.result.is_none());
+        }
+    }
+    assert!(
+        fx.read_query_log().is_empty(),
+        "unauthorized history reads must never reach the PACT reader"
+    );
+
+    for caller in [ordinary_agent_a, privileged_agent_a] {
+        for (method, params) in [
+            (
+                "session.history",
+                json!({ "sessionId": "sess_owner_a", "agentId": "ag_owner_a" }),
+            ),
+            ("session.history", json!({ "sessionId": "sess_owner_a" })),
+            ("session.history", json!({ "name": "worker_a" })),
+            (
+                "session.history.block",
+                json!({ "sessionId": "sess_owner_a", "blockId": "msg_a_1:0" }),
+            ),
+            (
+                "conversation.steps.list",
+                json!({ "sessionId": "sess_owner_a" }),
+            ),
+        ] {
+            let resp = call_as(caller.clone(), method, params.clone()).await;
+            assert!(resp.error.is_none(), "self-read failed: {:?}", resp.error);
+        }
+    }
+
+    for op in [operator_caller(), gateway_owner] {
+        let mismatch = call_as(
+            op.clone(),
+            "session.history",
+            json!({ "sessionId": "sess_owner_b", "agentId": "ag_owner_a" }),
+        )
+        .await;
+        assert_eq!(mismatch.error.expect("mismatch error").code, codes::FORBIDDEN);
+
+        let hist = call_as(op.clone(), "session.history", json!({ "sessionId": "sess_owner_b" })).await;
+        assert!(hist.error.is_none());
+        assert_eq!(hist.result.unwrap()["agentId"], "ag_owner_b");
+
+        let blk = call_as(
+            op.clone(),
+            "session.history.block",
+            json!({ "sessionId": "sess_owner_b", "blockId": "msg_b_1:0" }),
+        )
+        .await;
+        assert!(blk.error.is_none());
+        assert_eq!(blk.result.unwrap()["block"]["text"], "confidential beta reply");
+
+        let steps = call_as(
+            op,
+            "conversation.steps.list",
+            json!({ "sessionId": "sess_owner_b" }),
+        )
+        .await;
+        assert!(steps.error.is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_newest_then_older_pact_disable_before_page_two_never_repeats_sqlite() {
+    let fx = PactTestFixture::create();
+    let store = migrated().await;
+    insert_session(&store, "sess_sql_dis", "ag_sql_dis", "sqldis").await;
+
+    // Seed newest turn S in SQLite (created_at = 2_000_000_000_000) and older turn P in PACT.
+    let msg_repo = AgentSessionMessages::new(&store);
+    msg_repo
+        .upsert_message(NewAgentSessionMessage {
+            id: "msg_sql_s_u".into(),
+            session_id: "sess_sql_dis".into(),
+            turn_id: "turn_sql_s".into(),
+            ordinal: 0,
+            role: "user".into(),
+            author: Some("operator".into()),
+            content_json: json!({
+                "schema": 1,
+                "blocks": [{ "type": "text", "text": "newest sqlite prompt S" }]
+            })
+            .to_string(),
+            status: "finalized".into(),
+            first_stream_event_id: 1,
+            last_stream_event_id: 1,
+            created_at: 2_000_000_000_000,
+            updated_at: 2_000_000_000_001,
+            finalized_at: Some(2_000_000_000_001),
+        })
+        .await
+        .unwrap();
+    msg_repo
+        .upsert_message(NewAgentSessionMessage {
+            id: "msg_sql_s_a".into(),
+            session_id: "sess_sql_dis".into(),
+            turn_id: "turn_sql_s".into(),
+            ordinal: 1,
+            role: "assistant".into(),
+            author: None,
+            content_json: json!({
+                "schema": 1,
+                "blocks": [{ "type": "text", "text": "newest sqlite reply S" }]
+            })
+            .to_string(),
+            status: "finalized".into(),
+            first_stream_event_id: 2,
+            last_stream_event_id: 2,
+            created_at: 2_000_000_000_010,
+            updated_at: 2_000_000_000_011,
+            finalized_at: Some(2_000_000_000_011),
+        })
+        .await
+        .unwrap();
+
+    fx.write_pact_rows(
+        "ag_sql_dis",
+        "sess_sql_dis",
+        &[
+            mk_row(
+                1,
+                0,
+                "rec_p_1",
+                "user_input",
+                json!({ "turnId": "turn-pact-p", "pieceSeq": 1, "text": "older pact prompt P" }),
+            ),
+            mk_row(
+                1,
+                1,
+                "rec_p_2",
+                "text",
+                json!({ "turnId": "turn-pact-p", "pieceSeq": 2, "text": "older pact reply P" }),
+            ),
+            mk_row(
+                1,
+                2,
+                "rec_p_3",
+                "turn_end",
+                json!({ "turnId": "turn-pact-p", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
+            ),
+        ],
+    );
+
+    let state = fx.state_with(store);
+
+    // Page 1 with limitTurns = 1 returns newest SQLite turn S, with nextBefore pointing to older PACT.
+    let p1 = call_rpc(
+        &state,
+        "session.history",
+        json!({ "sessionId": "sess_sql_dis", "limitTurns": 1 }),
+    )
+    .await;
+    assert_eq!(p1["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(p1["turns"][0]["turnId"], "turn_sql_s");
+    assert_eq!(p1["hasMore"], true);
+    let cursor1 = p1["nextBefore"].as_str().expect("nextBefore cursor").to_string();
+
+    // Disable recorder plugin before Page 2 -> Page 2 must NOT restart exhausted SQLite from None!
+    fx.set_plugin_enabled(false);
+    let p2_disabled = call_rpc(
+        &state,
+        "session.history",
+        json!({ "sessionId": "sess_sql_dis", "limitTurns": 1, "before": cursor1 }),
+    )
+    .await;
+    assert_eq!(p2_disabled["historySource"], "plain");
+    assert_eq!(p2_disabled["historySourceReason"], "recorder_disabled");
+    assert!(
+        p2_disabled["turns"].as_array().unwrap().is_empty(),
+        "disabling recorder before page 2 must never repeat exhausted SQLite turn S: {p2_disabled}"
+    );
+    assert_eq!(p2_disabled["hasMore"], false);
+
+    // Re-enable recorder, then simulate recorder outage (kill server) before Page 2 -> STILL never repeat S!
+    fx.set_plugin_enabled(true);
+    let mut fx_mut = fx;
+    fx_mut.stop_read_server();
+    let p2_outage = call_rpc(
+        &state,
+        "session.history",
+        json!({ "sessionId": "sess_sql_dis", "limitTurns": 1, "before": cursor1 }),
+    )
+    .await;
+    assert_eq!(p2_outage["historySource"], "plain");
+    assert!(
+        p2_outage["turns"].as_array().unwrap().is_empty(),
+        "recorder outage before page 2 must never repeat exhausted SQLite turn S: {p2_outage}"
+    );
+    assert_eq!(p2_outage["hasMore"], false);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_recorder_root_pins_reads_until_restart_despite_config_change() {
+    let fx = PactTestFixture::create();
+    let store = migrated().await;
+    insert_session(&store, "sess_pin_root", "ag_pin_root", "pinroot").await;
+    fx.write_pact_rows(
+        "ag_pin_root",
+        "sess_pin_root",
+        &[
+            mk_row(
+                1,
+                0,
+                "rec_pin_1",
+                "user_input",
+                json!({ "turnId": "turn-pinned-1", "pieceSeq": 1, "text": "live pinned turn" }),
+            ),
+            mk_row(
+                1,
+                1,
+                "rec_pin_2",
+                "turn_end",
+                json!({ "turnId": "turn-pinned-1", "pieceSeq": 2, "pieceCount": 2, "ok": true }),
+            ),
+        ],
+    );
+
+    // Pin the running recorder's active hooks_root on AppState (matching startup-only lifecycle).
+    let state = AppState::wire(store, &Config::default())
+        .with_nexus_home(fx.nexus_home.to_string_lossy().into_owned())
+        .with_pact_read_grant_issuer(Some(fx.hooks_root.clone()), fx.grant_issuer.clone());
+
+    // Change `[recording] root` in nexus.toml to a brand new empty directory B while running.
+    let new_root = fx.nexus_home.join("recordings-next");
+    fs::create_dir_all(new_root.join("hooks")).unwrap();
+    fs::write(
+        fx.nexus_home.join("nexus.toml"),
+        format!("[recording]\nroot = {}\n", json!(new_root)),
+    )
+    .unwrap();
+
+    // Reads must stay bound to the active running recorder's root until daemon restart.
+    let res = call_rpc(
+        &state,
+        "session.history",
+        json!({ "sessionId": "sess_pin_root", "limitTurns": 5 }),
+    )
+    .await;
+    assert_eq!(res["historySource"], "recorder");
+    assert_eq!(res["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(res["turns"][0]["turnId"], "turn-pinned-1");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recorder_read_grants_stay_off_disk_and_reject_mismatched_or_missing_issuer() {
+    let fx = PactTestFixture::create();
+    // Endpoint file on disk must never contain any token or secret.
+    let ep_raw = fs::read_to_string(
+        fx.hooks_root
+            .join(nexus::daemon::pact_history::RECORDER_READ_ENDPOINT_FILENAME),
+    )
+    .unwrap();
+    let ep_json: Value = serde_json::from_str(&ep_raw).unwrap();
+    assert!(ep_json.get("token").is_none());
+    assert!(ep_json.get("secret").is_none());
+    assert!(ep_json.get("secretHex").is_none());
+
+    let store = migrated().await;
+    insert_session(&store, "sess_grant_check", "ag_grant_check", "grantcheck").await;
+    fx.write_pact_rows(
+        "ag_grant_check",
+        "sess_grant_check",
+        &[
+            mk_row(
+                1,
+                0,
+                "rec_g_1",
+                "user_input",
+                json!({ "turnId": "turn-grant-1", "pieceSeq": 1, "text": "protected" }),
+            ),
+            mk_row(
+                1,
+                1,
+                "rec_g_2",
+                "turn_end",
+                json!({ "turnId": "turn-grant-1", "pieceSeq": 2, "pieceCount": 2, "ok": true }),
+            ),
+        ],
+    );
+
+    // 1. State without an active off-disk ReadGrantIssuer fails closed to plain history.
+    let state_no_issuer = AppState::wire(store.clone(), &Config::default())
+        .with_nexus_home(fx.nexus_home.to_string_lossy().into_owned());
+    let res_no = call_rpc(
+        &state_no_issuer,
+        "session.history",
+        json!({ "sessionId": "sess_grant_check", "limitTurns": 5 }),
+    )
+    .await;
+    assert_eq!(res_no["historySource"], "plain");
+    assert_eq!(res_no["historySourceReason"], "recorder_not_running");
+    assert!(res_no["turns"].as_array().unwrap().is_empty());
+
+    // 2. State with a mismatched secret fails closed on the recorder's HMAC verification.
+    let wrong_secret_issuer = nexus::daemon::pact_recorder::ReadGrantIssuer::new(
+        fx.grant_issuer.generation().to_string(),
+        [0x99u8; 32],
+    );
+    let state_wrong = AppState::wire(store.clone(), &Config::default())
+        .with_nexus_home(fx.nexus_home.to_string_lossy().into_owned())
+        .with_pact_read_grant_issuer(None, wrong_secret_issuer);
+    let res_wrong = call_rpc(
+        &state_wrong,
+        "session.history",
+        json!({ "sessionId": "sess_grant_check", "limitTurns": 5 }),
+    )
+    .await;
+    assert_eq!(res_wrong["historySource"], "plain");
+    assert_eq!(res_wrong["historySourceReason"], "recorder_unavailable");
+    assert!(res_wrong["turns"].as_array().unwrap().is_empty());
+
+    // 3. State with the matching off-disk issuer succeeds cleanly.
+    let state_ok = fx.state_with(store);
+    let res_ok = call_rpc(
+        &state_ok,
+        "session.history",
+        json!({ "sessionId": "sess_grant_check", "limitTurns": 5 }),
+    )
+    .await;
+    assert_eq!(res_ok["historySource"], "recorder");
+    assert_eq!(res_ok["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(res_ok["turns"][0]["turnId"], "turn-grant-1");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mixed_sqlite_and_sliced_pact_turn_preserves_all_older_pieces_once() {
+    let fx = PactTestFixture::create();
+    let store = migrated().await;
+    insert_session(&store, "sess_mix_slice", "ag_mix_slice", "mixslice").await;
+
+    // Seed a newer complete SQLite turn S plus a 400-piece PACT turn A (larger than one page
+    // chunk budget of 240 rows) so page 1 merges SQLite S + PACT A's newest slice (`continuesBefore: true`),
+    // and page 2 must still deliver every older piece of A down to `pieceSeq == 1`!
+    let msg_repo = AgentSessionMessages::new(&store);
+    msg_repo
+        .upsert_message(NewAgentSessionMessage {
+            id: "msg_mix_s".into(),
+            session_id: "sess_mix_slice".into(),
+            turn_id: "turn_mix_sql".into(),
+            ordinal: 0,
+            role: "assistant".into(),
+            author: None,
+            content_json: json!({
+                "schema": 1,
+                "blocks": [{ "type": "text", "text": "newest sql turn" }]
+            })
+            .to_string(),
+            status: "finalized".into(),
+            first_stream_event_id: 1,
+            last_stream_event_id: 1,
+            created_at: 2_000_000_000_000,
+            updated_at: 2_000_000_000_001,
+            finalized_at: Some(2_000_000_000_001),
+        })
+        .await
+        .unwrap();
+
+    let total_pieces = 400u64;
+    let mut rows = Vec::with_capacity(total_pieces as usize);
+    for seq in 1..=total_pieces {
+        let kind = if seq == 1 {
+            "user_input"
+        } else if seq == total_pieces {
+            "turn_end"
+        } else {
+            "text"
+        };
+        let data = if seq == 1 {
+            json!({ "turnId": "turn-mix-giant", "pieceSeq": 1, "text": "giant start" })
+        } else if seq == total_pieces {
+            json!({ "turnId": "turn-mix-giant", "pieceSeq": seq, "pieceCount": total_pieces, "ok": true })
+        } else {
+            json!({ "turnId": "turn-mix-giant", "pieceSeq": seq, "text": format!("seg-{seq}") })
+        };
+        rows.push(mk_row(seq, 0, &format!("rmix_{seq}"), kind, data));
+    }
+    fx.write_pact_rows("ag_mix_slice", "sess_mix_slice", &rows);
+
+    let state = fx.state_with(store);
+    let mut before: Option<String> = None;
+    let mut sql_seen = 0usize;
+    let mut pact_piece_counts: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
+    let mut pages = 0usize;
+    loop {
+        let params = match before.as_deref() {
+            Some(c) => json!({ "sessionId": "sess_mix_slice", "limitTurns": 2, "before": c }),
+            None => json!({ "sessionId": "sess_mix_slice", "limitTurns": 2 }),
+        };
+        let res = call_rpc(&state, "session.history", params).await;
+        pages += 1;
+        assert!(pages <= 20, "mixed pagination did not terminate");
+        for turn in res["turns"].as_array().unwrap() {
+            match turn["turnId"].as_str().unwrap_or("") {
+                "turn_mix_sql" => sql_seen += 1,
+                "turn-mix-giant" => {
+                    for msg in turn["messages"].as_array().into_iter().flatten() {
+                        for blk in msg["blocks"].as_array().into_iter().flatten() {
+                            if let Some(arr) = blk.get("pieceSeqs").and_then(Value::as_array) {
+                                for v in arr {
+                                    if let Some(s) = v.as_u64() {
+                                        *pact_piece_counts.entry(s).or_insert(0) += 1;
+                                    }
+                                }
+                            } else if let Some(s) = blk.get("pieceSeq").and_then(Value::as_u64) {
+                                *pact_piece_counts.entry(s).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+                other => panic!("unexpected turnId: {other}"),
+            }
+        }
+        if res["hasMore"].as_bool() != Some(true) {
+            break;
+        }
+        before = res["nextBefore"].as_str().map(str::to_string);
+        assert!(before.is_some());
+    }
+    assert_eq!(sql_seen, 1, "SQLite turn must appear exactly once");
+    assert_eq!(
+        pact_piece_counts.len(),
+        (total_pieces - 1) as usize,
+        "all 399 content pieces of sliced PACT turn must survive mixed SQL+PACT pagination"
+    );
+    for seq in 1..total_pieces {
+        assert_eq!(
+            pact_piece_counts.get(&seq).copied().unwrap_or(0),
+            1,
+            "pieceSeq {seq} must appear exactly once across mixed SQL+PACT pages"
+        );
+    }
 }

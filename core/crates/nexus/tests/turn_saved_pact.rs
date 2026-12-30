@@ -238,7 +238,13 @@ async fn send_query(
     daemon_ipc::read_response_frame(&mut stream).await.unwrap()
 }
 
-fn install_fake_recorder(nexus_home: &Path) -> (PathBuf, ReadServerGuard) {
+fn install_fake_recorder(
+    nexus_home: &Path,
+) -> (
+    PathBuf,
+    ReadServerGuard,
+    nexus::daemon::pact_recorder::ReadGrantIssuer,
+) {
     let root = nexus_home.join("existing chat archive");
     fs::write(
         nexus_home.join("nexus.toml"),
@@ -298,7 +304,10 @@ fn install_fake_recorder(nexus_home: &Path) -> (PathBuf, ReadServerGuard) {
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
     listener.set_nonblocking(true).unwrap();
 
-    let token = format!("tok-{}", uuid::Uuid::new_v4().simple());
+    let grant_issuer = nexus::daemon::pact_recorder::ReadGrantIssuer::new(
+        "gen-turn-saved".to_string(),
+        [0x33u8; 32],
+    );
     let endpoint_path = hooks_root.join(nexus::daemon::pact_history::RECORDER_READ_ENDPOINT_FILENAME);
     fs::write(
         &endpoint_path,
@@ -306,7 +315,6 @@ fn install_fake_recorder(nexus_home: &Path) -> (PathBuf, ReadServerGuard) {
             "version": 1,
             "transport": "unix",
             "address": sock_path.to_string_lossy(),
-            "token": token,
             "generation": "gen-turn-saved",
             "pid": std::process::id(),
         }))
@@ -318,7 +326,8 @@ fn install_fake_recorder(nexus_home: &Path) -> (PathBuf, ReadServerGuard) {
     let shutdown = Arc::new(AtomicBool::new(false));
     let shut_bg = Arc::clone(&shutdown);
     let root_bg = hooks_root.clone();
-    let tok_bg = token;
+    let verifier_bg = grant_issuer.clone();
+    let seen_nonces = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
     let handle = std::thread::spawn(move || {
         while !shut_bg.load(Ordering::Acquire) {
             match listener.accept() {
@@ -326,7 +335,8 @@ fn install_fake_recorder(nexus_home: &Path) -> (PathBuf, ReadServerGuard) {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let root_w = root_bg.clone();
-                    let tok_w = tok_bg.clone();
+                    let ver_w = verifier_bg.clone();
+                    let nonces_w = Arc::clone(&seen_nonces);
                     let shut_w = Arc::clone(&shut_bg);
                     std::thread::spawn(move || {
                         let mut writer = stream.try_clone().unwrap();
@@ -346,7 +356,23 @@ fn install_fake_recorder(nexus_home: &Path) -> (PathBuf, ReadServerGuard) {
                             let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
                                 break;
                             };
-                            let resp = if req["token"].as_str() != Some(tok_w.as_str()) {
+                            let gw = req["binding"]["gateway"].as_str().unwrap_or("");
+                            let aid = req["binding"]["agentId"].as_str().unwrap_or("");
+                            let sid = req["binding"]["sessionId"].as_str().unwrap_or("");
+                            let op = req["op"].as_str().unwrap_or("");
+                            let rid = req["request_id"].as_str().unwrap_or("");
+                            let auth_ok = match ver_w.verify_grant_for_request(
+                                &req["grant"],
+                                gw,
+                                aid,
+                                sid,
+                                op,
+                                rid,
+                            ) {
+                                Ok(nonce) => nonces_w.lock().unwrap().insert(nonce),
+                                Err(_) => false,
+                            };
+                            let resp = if !auth_ok {
                                 json!({ "version": 1, "request_id": req["request_id"], "ok": false, "error": { "code": "unauthorized" } })
                             } else {
                                 handle_turn_saved_read_request(&root_w, &req)
@@ -372,18 +398,19 @@ fn install_fake_recorder(nexus_home: &Path) -> (PathBuf, ReadServerGuard) {
         sock_path,
         endpoint_path,
     };
-    (hooks_root, guard)
+    (hooks_root, guard, grant_issuer)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_turn_saved_verifies_finalized_turns_and_fails_closed() {
     let home = tempfile::tempdir().unwrap();
-    let (hooks_root, _read_server) = install_fake_recorder(home.path());
+    let (hooks_root, _read_server, grant_issuer) = install_fake_recorder(home.path());
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
 
     let state = AppState::wire(store.clone(), &Config::default())
-        .with_nexus_home(home.path().to_string_lossy().into_owned());
+        .with_nexus_home(home.path().to_string_lossy().into_owned())
+        .with_pact_read_grant_issuer(None, grant_issuer);
     state
         .wait_for_runtime_identity_ready()
         .await

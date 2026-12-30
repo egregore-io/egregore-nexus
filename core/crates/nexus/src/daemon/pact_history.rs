@@ -58,7 +58,7 @@ type RecorderReadStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 struct PooledReadConn {
     address: String,
-    token: String,
+    generation: String,
     stream: RecorderReadStream,
     last_used: Instant,
 }
@@ -75,9 +75,7 @@ struct RecorderReadEndpoint {
     version: u32,
     transport: String,
     address: String,
-    token: String,
     #[serde(default)]
-    #[allow(dead_code)]
     generation: String,
 }
 
@@ -131,6 +129,7 @@ pub(crate) struct PactReaderConfig {
     pub binary: PathBuf,
     pub hooks_root: PathBuf,
     pub gateway_origin: String,
+    pub grant_issuer: Option<crate::daemon::pact_recorder::ReadGrantIssuer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +165,8 @@ pub(crate) struct PactPageCursor {
     pub sup_parents: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub continued_turn_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continued_turn_floors: Vec<(String, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continued_legacy_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -325,6 +326,8 @@ pub(crate) struct PactTurnItem {
     pub turn_json: Value,
     pub canonical_turn_id: Option<String>,
     pub complete: bool,
+    pub first_piece_seq: Option<u64>,
+    pub max_piece_seq: Option<u64>,
     pub started_at: i64,
     pub last_step: Option<u64>,
     pub finished_main_steps: Vec<u64>,
@@ -385,6 +388,7 @@ pub(crate) fn initial_pact_cursor_from_seam(seam: &SeamContext) -> PactPageCurso
         sup_ids: Vec::new(),
         sup_parents: Vec::new(),
         continued_turn_ids: Vec::new(),
+        continued_turn_floors: Vec::new(),
         continued_legacy_turn_id: None,
         multi_origins: Vec::new(),
     }
@@ -566,7 +570,43 @@ pub(crate) fn discover_plugin_recorder_binary(
     None
 }
 
-pub(crate) fn resolve_pact_reader_config(nexus_home: &Path) -> Result<Option<PactReaderConfig>, RpcError> {
+pub(crate) fn resolve_pact_reader_config(
+    nexus_home: &Path,
+) -> Result<Option<PactReaderConfig>, RpcError> {
+    resolve_pact_reader_config_with_active(nexus_home, None, None)
+}
+
+/// Resolve the active PACT reader configuration. When the daemon has an active running PACT
+/// recorder attached, binds reads to that running recorder's `hooks_root` and off-disk
+/// `ReadGrantIssuer` until restart so `nexus.toml` root changes cannot hide live writes.
+pub(crate) fn resolve_pact_reader_config_with_active(
+    nexus_home: &Path,
+    active_binding: Option<(Option<PathBuf>, crate::daemon::pact_recorder::ReadGrantIssuer)>,
+    active_hooks_root: Option<PathBuf>,
+) -> Result<Option<PactReaderConfig>, RpcError> {
+    let (binding_root, grant_issuer) = match active_binding {
+        Some((r, issuer)) => (r, Some(issuer)),
+        None => (None, None),
+    };
+    let pinned_hooks_root = active_hooks_root.or(binding_root);
+    if let Some(hooks_root) = pinned_hooks_root {
+        if !std::fs::symlink_metadata(&hooks_root).is_ok_and(|m| m.is_dir())
+            || std::fs::read_dir(&hooks_root).is_err()
+        {
+            return Err(recorder_unavailable_error(
+                "recorder_not_running",
+                "active history recorder directory is missing or unreadable",
+            ));
+        }
+        let gateway_origin = resolve_gateway_origin(&hooks_root);
+        return Ok(Some(PactReaderConfig {
+            binary: PathBuf::new(),
+            hooks_root,
+            gateway_origin,
+            grant_issuer,
+        }));
+    }
+
     let configured = configured_root(nexus_home)?;
     let registry = load_registry(nexus_home)
         .map_err(|_| recording_error("cannot read the recorder registry"))?;
@@ -607,6 +647,7 @@ pub(crate) fn resolve_pact_reader_config(nexus_home: &Path) -> Result<Option<Pac
         binary,
         hooks_root,
         gateway_origin,
+        grant_issuer,
     }))
 }
 
@@ -785,7 +826,7 @@ fn load_recorder_read_endpoint(hooks_root: &Path) -> Result<RecorderReadEndpoint
             format!("invalid recorder read endpoint JSON: {err}"),
         )
     })?;
-    if ep.version != 1 || ep.address.trim().is_empty() || ep.token.trim().is_empty() {
+    if ep.version != 1 || ep.address.trim().is_empty() || ep.generation.trim().is_empty() {
         return Err(recorder_unavailable_error(
             "recorder_unavailable",
             "incomplete recorder read endpoint descriptor",
@@ -845,7 +886,7 @@ async fn take_pooled_read_conn(ep: &RecorderReadEndpoint) -> Option<RecorderRead
     pool.retain(|c| now.duration_since(c.last_used) < POOLED_READ_CONN_IDLE_TTL);
     if let Some(pos) = pool
         .iter()
-        .position(|c| c.address == ep.address && c.token == ep.token)
+        .position(|c| c.address == ep.address && c.generation == ep.generation)
     {
         Some(pool.swap_remove(pos).stream)
     } else {
@@ -860,7 +901,7 @@ async fn return_pooled_read_conn(ep: &RecorderReadEndpoint, stream: RecorderRead
     if pool.len() < MAX_CONCURRENT_PACT_READERS {
         pool.push(PooledReadConn {
             address: ep.address.clone(),
-            token: ep.token.clone(),
+            generation: ep.generation.clone(),
             stream,
             last_used: now,
         });
@@ -916,12 +957,32 @@ async fn query_hook_service_page_on_semaphore(
         None => None,
     };
 
-    let req_id = format!("core_hist_{}", uuid::Uuid::new_v4().simple());
-    let build_line = |token: &str| -> Result<Vec<u8>, RpcError> {
+    let Some(grant_issuer) = cfg.grant_issuer.as_ref() else {
+        return Err(recorder_unavailable_error(
+            "recorder_not_running",
+            "history recorder read authorization is not active",
+        ));
+    };
+
+    let build_line = |ep: &RecorderReadEndpoint| -> Result<Vec<u8>, RpcError> {
+        if ep.generation != grant_issuer.generation() {
+            return Err(recorder_unavailable_error(
+                "recorder_unavailable",
+                "history recorder generation mismatch",
+            ));
+        }
+        let req_id = format!("core_hist_{}", uuid::Uuid::new_v4().simple());
+        let grant = grant_issuer.issue_grant(
+            gateway_origin,
+            agent_id,
+            session_id,
+            "history",
+            &req_id,
+        );
         let request = json!({
             "version": 1,
             "request_id": req_id,
-            "token": token,
+            "grant": grant,
             "op": "history",
             "binding": {
                 "gateway": gateway_origin,
@@ -949,7 +1010,7 @@ async fn query_hook_service_page_on_semaphore(
             Some(s) => (s, true),
             None => (connect_recorder_read_stream(&ep).await?, false),
         };
-        let line = build_line(&ep.token)?;
+        let line = build_line(&ep)?;
         let resp_line = match send_read_request_on_stream(&mut stream, &line).await {
             Ok(resp) => {
                 return_pooled_read_conn(&ep, stream).await;
@@ -957,11 +1018,11 @@ async fn query_hook_service_page_on_semaphore(
             }
             Err(_io_err) if reused => {
                 // Reused idle connection went stale (e.g. recorder restarted or idle timeout):
-                // reload descriptor and retry once on a fresh connection.
+                // reload descriptor and retry once on a fresh connection with a new single-use grant.
                 drop(stream);
                 ep = load_recorder_read_endpoint(&cfg.hooks_root)?;
                 let mut fresh = connect_recorder_read_stream(&ep).await?;
-                let fresh_line = build_line(&ep.token)?;
+                let fresh_line = build_line(&ep)?;
                 let resp = send_read_request_on_stream(&mut fresh, &fresh_line)
                     .await
                     .map_err(|e| {
@@ -1350,6 +1411,10 @@ struct BuiltPactTurn {
     /// True when this turn slice did not reach its beginning (`pieceSeq > 1` or non-user start)
     /// and earlier records exist in the recorder.
     continues_before: bool,
+    /// Lowest positive `pieceSeq` observed in this slice (if stamped).
+    first_piece_seq: Option<u64>,
+    /// Highest positive `pieceSeq` observed in this slice (if stamped).
+    max_piece_seq: Option<u64>,
     /// First (oldest) raw PACT row belonging to this turn, used to construct the exact `nextBefore`
     /// cursor when this turn is the oldest turn returned on a page.
     first_row: Value,
@@ -2223,11 +2288,15 @@ fn group_pact_rows_into_turns(
             turn_obj["missingPieces"] = json!(missing_pieces);
         }
 
+        let first_piece_seq = seen_seq_payloads.keys().copied().min();
+        let max_piece_seq = seen_seq_payloads.keys().copied().max();
         built_turns.push(BuiltPactTurn {
             turn_json: turn_obj,
             canonical_turn_id,
             complete: turn_complete,
             continues_before: false,
+            first_piece_seq,
+            max_piece_seq,
             first_row,
             last_raw_idx,
             finished_main_steps,
@@ -2349,6 +2418,7 @@ pub struct MergeStreamEntry<'a> {
     pub item_idx: usize,
     pub turn_id: Option<&'a str>,
     pub complete: bool,
+    pub continues_before: bool,
     pub started_at: i64,
     pub last_step: Option<u64>,
     pub cids: &'a [String],
@@ -2363,6 +2433,10 @@ pub struct MergeStreamEntry<'a> {
 /// Stamped turns (`turn_id.is_some()`) deduplicate strictly by `turn_id`, always preferring a
 /// `complete: true` recording over an incomplete one (never unioning holes across files). Legacy
 /// pre-turnId rows fall back to positive `(clientMessageId, stepId, stepNumber)` identity.
+///
+/// Unfinished slices (`continues_before: true`) deduplicate against same-page twins via
+/// page-local sets but are NOT persisted into carried `seen_*` sets until their beginning is
+/// reached, so older slices on subsequent pages are never discarded.
 ///
 /// Returns `(emitted_positions, contiguous_consumed_per_stream)` where each stream cursor may ONLY
 /// advance across its contiguous consumed prefix (`0..contiguous_consumed_per_stream[s]`), so a
@@ -2388,7 +2462,7 @@ pub fn merge_k_way_page<'a>(
     let mut complete_key_by_turn: HashMap<String, (i64, Option<u64>)> = HashMap::new();
     for c in &candidates {
         if let Some(tid) = c.turn_id {
-            if c.complete {
+            if c.complete && !c.continues_before {
                 complete_key_by_turn
                     .entry(tid.to_string())
                     .or_insert((c.started_at, c.last_step));
@@ -2419,10 +2493,14 @@ pub fn merge_k_way_page<'a>(
         .map(|s| vec![false; stream_lens.get(s).copied().unwrap_or(0)])
         .collect();
     let mut emitted: Vec<(usize, usize)> = Vec::with_capacity(limit);
+    let mut page_seen_turn_ids: HashSet<String> = HashSet::new();
+    let mut page_seen_cids: HashSet<String> = HashSet::new();
+    let mut page_seen_step_ids: HashSet<(String, String)> = HashSet::new();
+    let mut page_seen_step_nums: HashSet<(String, u64)> = HashSet::new();
 
     for cand in candidates {
         let is_dup = if let Some(tid) = cand.turn_id {
-            seen_turn_ids.contains(tid)
+            seen_turn_ids.contains(tid) || page_seen_turn_ids.contains(tid)
         } else {
             item_overlaps_positive_identity(
                 cand.cids,
@@ -2431,6 +2509,13 @@ pub fn merge_k_way_page<'a>(
                 seen_cids,
                 seen_step_ids,
                 seen_step_nums,
+            ) || item_overlaps_positive_identity(
+                cand.cids,
+                cand.step_ids,
+                cand.step_nums,
+                &page_seen_cids,
+                &page_seen_step_ids,
+                &page_seen_step_nums,
             )
         };
         if is_dup {
@@ -2441,16 +2526,30 @@ pub fn merge_k_way_page<'a>(
             continue;
         }
         if let Some(tid) = cand.turn_id {
-            push_bounded_recent(seen_turn_ids_order, seen_turn_ids, tid.to_string(), cap);
+            page_seen_turn_ids.insert(tid.to_string());
         }
         for cid in cand.cids {
-            push_bounded_recent(seen_cids_order, seen_cids, cid.clone(), cap);
+            page_seen_cids.insert(cid.clone());
         }
         for k in cand.step_ids {
-            push_bounded_recent(seen_step_ids_order, seen_step_ids, k.clone(), cap);
+            page_seen_step_ids.insert(k.clone());
         }
         for k in cand.step_nums {
-            push_bounded_recent(seen_step_nums_order, seen_step_nums, k.clone(), cap);
+            page_seen_step_nums.insert(k.clone());
+        }
+        if !cand.continues_before {
+            if let Some(tid) = cand.turn_id {
+                push_bounded_recent(seen_turn_ids_order, seen_turn_ids, tid.to_string(), cap);
+            }
+            for cid in cand.cids {
+                push_bounded_recent(seen_cids_order, seen_cids, cid.clone(), cap);
+            }
+            for k in cand.step_ids {
+                push_bounded_recent(seen_step_ids_order, seen_step_ids, k.clone(), cap);
+            }
+            for k in cand.step_nums {
+                push_bounded_recent(seen_step_nums_order, seen_step_nums, k.clone(), cap);
+            }
         }
         consumed[cand.stream_idx][cand.item_idx] = true;
         emitted.push((cand.stream_idx, cand.item_idx));
@@ -2577,6 +2676,7 @@ pub(crate) async fn fetch_pact_turns_page(
             limit_turns,
             Some(c),
             seam,
+            false,
         )
         .await;
     }
@@ -2608,8 +2708,17 @@ pub(crate) async fn fetch_pact_turns_page(
         .into_iter()
         .next()
         .unwrap_or_else(|| cfg.gateway_origin.clone());
-    fetch_pact_turns_page_single_origin(cfg, &gw, agent_id, session_id, limit_turns, None, seam)
-        .await
+    fetch_pact_turns_page_single_origin(
+        cfg,
+        &gw,
+        agent_id,
+        session_id,
+        limit_turns,
+        None,
+        seam,
+        false,
+    )
+    .await
 }
 
 async fn fetch_pact_turns_page_multi_origin(
@@ -2630,6 +2739,8 @@ async fn fetch_pact_turns_page_multi_origin(
     let mut seen_step_ids_order: Vec<(String, String)> = Vec::new();
     let mut seen_step_nums: HashSet<(String, u64)> = HashSet::new();
     let mut seen_step_nums_order: Vec<(String, u64)> = Vec::new();
+    let mut parent_continued_turn_ids: Vec<String> = Vec::new();
+    let mut parent_continued_turn_floors: HashMap<String, u64> = HashMap::new();
 
     for tid in &seam.seen_turn_ids {
         push_bounded_recent(&mut seen_turn_ids_order, &mut seen_turn_ids, tid.clone(), MAX_CARRIED_SEAM_ITEMS);
@@ -2660,11 +2771,24 @@ async fn fetch_pact_turns_page_multi_origin(
             combined_seam.seen_step_nums.insert(pair.clone());
             push_bounded_recent(&mut seen_step_nums_order, &mut seen_step_nums, pair.clone(), MAX_CARRIED_SEAM_ITEMS);
         }
+        for tid in c.continued_turn_ids.iter().take(MAX_CARRIED_SEAM_ITEMS) {
+            if !parent_continued_turn_ids.iter().any(|existing| existing == tid) {
+                parent_continued_turn_ids.push(tid.clone());
+            }
+        }
+        for (tid, floor) in c.continued_turn_floors.iter().take(MAX_CARRIED_SEAM_ITEMS) {
+            parent_continued_turn_floors
+                .entry(tid.clone())
+                .and_modify(|f| *f = (*f).min(*floor))
+                .or_insert(*floor);
+        }
     }
 
     struct OriginCandidate {
         origin_idx: usize,
         item_idx: usize,
+        sort_started_at: i64,
+        sort_last_step: Option<u64>,
         item: PactTurnItem,
     }
 
@@ -2673,19 +2797,57 @@ async fn fetch_pact_turns_page_multi_origin(
     let mut per_origin_consumed: Vec<Vec<bool>> =
         (0..origin_states.len()).map(|_| Vec::new()).collect();
     let mut candidates: Vec<OriginCandidate> = Vec::new();
+    let active_origin_flags: Vec<bool> = origin_states.iter().map(|e| !e.exhausted).collect();
 
     for (origin_idx, entry) in origin_states.iter_mut().enumerate() {
         if entry.exhausted {
             continue;
         }
+        let other_origins_unexhausted = active_origin_flags
+            .iter()
+            .enumerate()
+            .any(|(i, &active)| i != origin_idx && active);
+        let child_cursor_owned: Option<PactPageCursor> = if entry.cursor.is_some()
+            || !parent_continued_turn_ids.is_empty()
+            || !parent_continued_turn_floors.is_empty()
+        {
+            let mut cur = entry
+                .cursor
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| PactPageCursor {
+                    gw: Some(entry.gw.clone()),
+                    ..Default::default()
+                });
+            for tid in &parent_continued_turn_ids {
+                if !cur.continued_turn_ids.iter().any(|existing| existing == tid) {
+                    cur.continued_turn_ids.push(tid.clone());
+                }
+            }
+            let mut merged_floors: HashMap<String, u64> =
+                cur.continued_turn_floors.iter().cloned().collect();
+            for (tid, &floor) in &parent_continued_turn_floors {
+                merged_floors
+                    .entry(tid.clone())
+                    .and_modify(|f| *f = (*f).min(floor))
+                    .or_insert(floor);
+            }
+            let mut floor_vec: Vec<(String, u64)> = merged_floors.into_iter().collect();
+            floor_vec.sort_by(|a, b| a.0.cmp(&b.0));
+            cur.continued_turn_floors = floor_vec;
+            Some(cur)
+        } else {
+            None
+        };
         let page = fetch_pact_turns_page_single_origin(
             cfg,
             &entry.gw,
             agent_id,
             session_id,
             limit_turns,
-            entry.cursor.as_deref(),
+            child_cursor_owned.as_ref(),
             &combined_seam,
+            other_origins_unexhausted,
         )
         .await?;
         if page.turn_items.is_empty() && !page.has_more {
@@ -2697,6 +2859,8 @@ async fn fetch_pact_turns_page_multi_origin(
                 candidates.push(OriginCandidate {
                     origin_idx,
                     item_idx,
+                    sort_started_at: item.started_at,
+                    sort_last_step: item.last_step,
                     item,
                 });
             }
@@ -2704,36 +2868,80 @@ async fn fetch_pact_turns_page_multi_origin(
         }
     }
 
-    // If a complete recording exists for a stamped `turnId`, align any incomplete twin's sort
-    // key to it so the complete recording always sorts first and wins (never unioning holes).
-    let mut complete_key_by_turn: HashMap<String, (i64, Option<u64>)> = HashMap::new();
-    for c in &candidates {
-        if let Some(ref tid) = c.item.canonical_turn_id {
-            if c.item.complete {
-                complete_key_by_turn
-                    .entry(tid.clone())
-                    .or_insert((c.item.started_at, c.item.last_step));
-            }
-        }
-    }
-    for c in &mut candidates {
-        if !c.item.complete {
-            if let Some(ref tid) = c.item.canonical_turn_id {
-                if let Some(&(ts, step)) = complete_key_by_turn.get(tid) {
-                    c.item.started_at = ts;
-                    c.item.last_step = step;
+    // If an origin reached EOF on a partial slice only because another origin was unexhausted
+    // before the query, clear `continues_before` if all other origins turned out exhausted too.
+    for cand in &mut candidates {
+        if cand.item.continues_before && !cand.item.has_older {
+            let other_has_data = origin_states
+                .iter()
+                .enumerate()
+                .any(|(i, e)| i != cand.origin_idx && !e.exhausted);
+            if !other_has_data {
+                cand.item.continues_before = false;
+                if let Some(obj) = cand.item.turn_json.as_object_mut() {
+                    obj.remove("continuesBefore");
                 }
             }
         }
     }
 
-    // Sort newest-first; prefer `complete: true` over `complete: false`, then deterministic origin order.
+    // If a complete recording exists for a stamped `turnId`, align any incomplete twin's sort
+    // key to it so the complete recording always sorts first and wins (never unioning holes).
+    // For sliced twins of the same stamped turn across multiple origins, align the highest
+    // `max_piece_seq` slice to the maximum timestamp among its twins so newer pieces always
+    // emit before older pieces even under cross-origin clock skew (while keeping the sort
+    // comparator strictly transitive).
+    let mut complete_key_by_turn: HashMap<String, (i64, Option<u64>)> = HashMap::new();
+    let mut sliced_top_by_turn: HashMap<String, (i64, u64)> = HashMap::new();
+    for c in &candidates {
+        if let Some(ref tid) = c.item.canonical_turn_id {
+            if c.item.complete && !c.item.continues_before {
+                complete_key_by_turn
+                    .entry(tid.clone())
+                    .or_insert((c.item.started_at, c.item.last_step));
+            } else {
+                let seq = c.item.max_piece_seq.unwrap_or(0);
+                sliced_top_by_turn
+                    .entry(tid.clone())
+                    .and_modify(|(max_ts, max_seq)| {
+                        *max_ts = (*max_ts).max(c.item.started_at);
+                        *max_seq = (*max_seq).max(seq);
+                    })
+                    .or_insert((c.item.started_at, seq));
+            }
+        }
+    }
+    for c in &mut candidates {
+        if let Some(ref tid) = c.item.canonical_turn_id {
+            if !c.item.complete {
+                if let Some(&(ts, step)) = complete_key_by_turn.get(tid) {
+                    c.sort_started_at = ts;
+                    c.sort_last_step = step;
+                } else if let Some(&(max_ts, max_seq)) = sliced_top_by_turn.get(tid) {
+                    if c.item.max_piece_seq.unwrap_or(0) == max_seq {
+                        c.sort_started_at = max_ts;
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort newest-first; prefer `complete: true`, then higher `max_piece_seq`, then origin order.
     candidates.sort_by(|a, b| {
-        b.item
-            .started_at
-            .cmp(&a.item.started_at)
-            .then_with(|| b.item.last_step.unwrap_or(0).cmp(&a.item.last_step.unwrap_or(0)))
+        b.sort_started_at
+            .cmp(&a.sort_started_at)
+            .then_with(|| {
+                b.sort_last_step
+                    .unwrap_or(0)
+                    .cmp(&a.sort_last_step.unwrap_or(0))
+            })
             .then_with(|| b.item.complete.cmp(&a.item.complete))
+            .then_with(|| {
+                b.item
+                    .max_piece_seq
+                    .unwrap_or(0)
+                    .cmp(&a.item.max_piece_seq.unwrap_or(0))
+            })
             .then_with(|| a.origin_idx.cmp(&b.origin_idx))
             .then_with(|| a.item_idx.cmp(&b.item_idx))
     });
@@ -2773,65 +2981,96 @@ async fn fetch_pact_turns_page_multi_origin(
     };
 
     let mut selected_items: Vec<PactTurnItem> = Vec::with_capacity(limit_turns);
+    let mut page_emitted_sliced_turns: HashSet<String> = HashSet::new();
     let mut emitted_states_after: Vec<(
         Vec<OriginCursorEntry>,
         Vec<String>,
         Vec<String>,
         Vec<(String, String)>,
         Vec<(String, u64)>,
+        Vec<String>,
+        Vec<(String, u64)>,
     )> = Vec::new();
 
     for cand in candidates {
-        let is_dup = if let Some(ref tid) = cand.item.canonical_turn_id {
-            seen_turn_ids.contains(tid)
-        } else {
-            item_overlaps_positive_identity(
-                &cand.item.client_message_ids,
-                &cand.item.step_id_keys,
-                &cand.item.step_num_keys,
-                &seen_cids,
-                &seen_step_ids,
-                &seen_step_nums,
-            )
-        };
-        if is_dup {
-            // Mark this slot consumed; cursor only advances across contiguous consumed prefixes
-            // so un-emitted earlier turns in the same origin are never jumped over.
+        if let Some(ref tid) = cand.item.canonical_turn_id {
+            if seen_turn_ids.contains(tid) {
+                per_origin_consumed[cand.origin_idx][cand.item_idx] = true;
+                continue;
+            }
+            if page_emitted_sliced_turns.contains(tid) {
+                // Leave older slices of a turn already sliced on this page unconsumed in their
+                // origin so the next page emits them in chronological reverse order with the
+                // updated `continued_turn_floors` boundary.
+                continue;
+            }
+        } else if item_overlaps_positive_identity(
+            &cand.item.client_message_ids,
+            &cand.item.step_id_keys,
+            &cand.item.step_num_keys,
+            &seen_cids,
+            &seen_step_ids,
+            &seen_step_nums,
+        ) {
             per_origin_consumed[cand.origin_idx][cand.item_idx] = true;
             continue;
         }
         if selected_items.len() >= limit_turns {
             continue;
         }
-        if let Some(ref tid) = cand.item.canonical_turn_id {
-            push_bounded_recent(
-                &mut seen_turn_ids_order,
-                &mut seen_turn_ids,
-                tid.clone(),
-                MAX_CARRIED_SEAM_ITEMS,
+        if cand.item.continues_before {
+            if let Some(ref tid) = cand.item.canonical_turn_id {
+                page_emitted_sliced_turns.insert(tid.clone());
+                if !parent_continued_turn_ids.iter().any(|existing| existing == tid) {
+                    parent_continued_turn_ids.push(tid.clone());
+                }
+                if let Some(first_seq) = cand.item.first_piece_seq {
+                    parent_continued_turn_floors
+                        .entry(tid.clone())
+                        .and_modify(|f| *f = (*f).min(first_seq))
+                        .or_insert(first_seq);
+                }
+            }
+        } else {
+            if let Some(ref tid) = cand.item.canonical_turn_id {
+                push_bounded_recent(
+                    &mut seen_turn_ids_order,
+                    &mut seen_turn_ids,
+                    tid.clone(),
+                    MAX_CARRIED_SEAM_ITEMS,
+                );
+                parent_continued_turn_ids.retain(|existing| existing != tid);
+                parent_continued_turn_floors.remove(tid);
+            }
+            record_positive_identity_ordered(
+                &cand.item.client_message_ids,
+                &cand.item.step_id_keys,
+                &cand.item.step_num_keys,
+                &mut seen_cids,
+                &mut seen_cids_order,
+                &mut seen_step_ids,
+                &mut seen_step_ids_order,
+                &mut seen_step_nums,
+                &mut seen_step_nums_order,
             );
         }
-        record_positive_identity_ordered(
-            &cand.item.client_message_ids,
-            &cand.item.step_id_keys,
-            &cand.item.step_num_keys,
-            &mut seen_cids,
-            &mut seen_cids_order,
-            &mut seen_step_ids,
-            &mut seen_step_ids_order,
-            &mut seen_step_nums,
-            &mut seen_step_nums_order,
-        );
         per_origin_consumed[cand.origin_idx][cand.item_idx] = true;
         selected_items.push(cand.item);
 
         let snap = compute_snapshot(&origin_states, &per_origin_consumed, &per_origin_pages);
+        let mut floors_snap: Vec<(String, u64)> = parent_continued_turn_floors
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        floors_snap.sort_by(|a, b| a.0.cmp(&b.0));
         emitted_states_after.push((
             snap,
             seen_turn_ids_order.clone(),
             seen_cids_order.clone(),
             seen_step_ids_order.clone(),
             seen_step_nums_order.clone(),
+            parent_continued_turn_ids.clone(),
+            floors_snap,
         ));
     }
 
@@ -2839,7 +3078,9 @@ async fn fetch_pact_turns_page_multi_origin(
 
     // Attach accurate multi-origin before_cursor to each selected item.
     for (idx, item) in selected_items.iter_mut().enumerate() {
-        if let Some((snap, st, sc, ssi, ssn)) = emitted_states_after.get(idx) {
+        if let Some((snap, st, sc, ssi, ssn, cont_ids, cont_floors)) =
+            emitted_states_after.get(idx)
+        {
             let any_more = snap.iter().any(|e| !e.exhausted);
             item.has_older = any_more;
             item.before_cursor = if any_more {
@@ -2853,7 +3094,8 @@ async fn fetch_pact_turns_page_multi_origin(
                     seam_step_nums: ssn.clone(),
                     sup_ids: Vec::new(),
                     sup_parents: Vec::new(),
-                    continued_turn_ids: Vec::new(),
+                    continued_turn_ids: cont_ids.clone(),
+                    continued_turn_floors: cont_floors.clone(),
                     continued_legacy_turn_id: None,
                     multi_origins: snap.clone(),
                 })
@@ -2864,6 +3106,8 @@ async fn fetch_pact_turns_page_multi_origin(
     }
 
     let has_more = origin_states.iter().any(|e| !e.exhausted);
+    let mut final_floors: Vec<(String, u64)> = parent_continued_turn_floors.into_iter().collect();
+    final_floors.sort_by(|a, b| a.0.cmp(&b.0));
     let next_cursor = if has_more {
         Some(PactPageCursor {
             c: None,
@@ -2875,7 +3119,8 @@ async fn fetch_pact_turns_page_multi_origin(
             seam_step_nums: seen_step_nums_order,
             sup_ids: Vec::new(),
             sup_parents: Vec::new(),
-            continued_turn_ids: Vec::new(),
+            continued_turn_ids: parent_continued_turn_ids,
+            continued_turn_floors: final_floors,
             continued_legacy_turn_id: None,
             multi_origins: origin_states,
         })
@@ -2903,6 +3148,34 @@ async fn fetch_pact_turns_page_multi_origin(
     })
 }
 
+fn filter_indices_below_continued_floors(
+    rows: &[Value],
+    kept_indices: &[usize],
+    floors: &HashMap<String, u64>,
+) -> Vec<usize> {
+    if floors.is_empty() {
+        return kept_indices.to_vec();
+    }
+    kept_indices
+        .iter()
+        .copied()
+        .filter(|&idx| {
+            let row = &rows[idx];
+            if let Some(tid) = extract_stamped_turn_id(row) {
+                if let Some(&floor) = floors.get(&tid) {
+                    if let Some(seq) = extract_piece_seq(row) {
+                        if seq >= floor {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn fetch_pact_turns_page_single_origin(
     cfg: &PactReaderConfig,
     resolved_gateway: &str,
@@ -2911,11 +3184,13 @@ async fn fetch_pact_turns_page_single_origin(
     limit_turns: usize,
     cursor: Option<&PactPageCursor>,
     seam: &SeamContext,
+    allow_cross_origin_continuation: bool,
 ) -> Result<PactHistoryPageResult, RpcError> {
     let mut combined_seam = seam.clone();
     let mut carried_sup_ids: Vec<String> = Vec::new();
     let mut carried_sup_parents: Vec<String> = Vec::new();
     let mut incoming_continued_turn_ids: HashSet<String> = HashSet::new();
+    let mut incoming_continued_floors: HashMap<String, u64> = HashMap::new();
     let mut incoming_continued_legacy_turn_id: Option<String> = None;
     let mut next_raw_cursor: Option<String> = None;
 
@@ -2956,6 +3231,12 @@ async fn fetch_pact_turns_page_single_origin(
             .collect();
         for tid in c.continued_turn_ids.iter().take(MAX_CARRIED_SEAM_ITEMS) {
             incoming_continued_turn_ids.insert(tid.clone());
+        }
+        for (tid, floor) in c.continued_turn_floors.iter().take(MAX_CARRIED_SEAM_ITEMS) {
+            incoming_continued_floors
+                .entry(tid.clone())
+                .and_modify(|f| *f = (*f).min(*floor))
+                .or_insert(*floor);
         }
         incoming_continued_legacy_turn_id = c.continued_legacy_turn_id.clone();
     }
@@ -3033,6 +3314,11 @@ async fn fetch_pact_turns_page_single_origin(
                 &carried_sup_ids,
                 &carried_sup_parents,
                 newest_successor.as_ref(),
+            );
+            let kept_idx = filter_indices_below_continued_floors(
+                &probe_rows,
+                &kept_idx,
+                &incoming_continued_floors,
             );
             let grouped = group_pact_rows_into_turns(
                 &probe_rows,
@@ -3175,6 +3461,10 @@ async fn fetch_pact_turns_page_single_origin(
                         sup_ids: carried_sup_ids.clone(),
                         sup_parents: carried_sup_parents.clone(),
                         continued_turn_ids: incoming_continued_turn_ids.iter().cloned().collect(),
+                        continued_turn_floors: incoming_continued_floors
+                            .iter()
+                            .map(|(k, &v)| (k.clone(), v))
+                            .collect(),
                         continued_legacy_turn_id: incoming_continued_legacy_turn_id.clone(),
                         multi_origins: Vec::new(),
                     });
@@ -3222,6 +3512,10 @@ async fn fetch_pact_turns_page_single_origin(
                 sup_ids: carried_sup_ids,
                 sup_parents: carried_sup_parents,
                 continued_turn_ids: incoming_continued_turn_ids.iter().cloned().collect(),
+                continued_turn_floors: incoming_continued_floors
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect(),
                 continued_legacy_turn_id: incoming_continued_legacy_turn_id.clone(),
                 multi_origins: Vec::new(),
             })
@@ -3244,6 +3538,11 @@ async fn fetch_pact_turns_page_single_origin(
         &carried_sup_ids,
         &carried_sup_parents,
         newest_successor.as_ref(),
+    );
+    let kept_indices = filter_indices_below_continued_floors(
+        &chronological,
+        &kept_indices,
+        &incoming_continued_floors,
     );
 
     let has_newer_turns = cursor.is_some()
@@ -3268,7 +3567,7 @@ async fn fetch_pact_turns_page_single_origin(
     if file_has_before && grouped_complete.len() > limit_turns {
         let leading_incomplete = grouped_complete.first().is_some_and(|t| {
             if t.canonical_turn_id.is_some() {
-                extract_piece_seq(&t.first_row).is_some_and(|s| s > 1)
+                t.first_piece_seq.is_some_and(|s| s > 1)
             } else {
                 !is_user_input_row(&t.first_row)
             }
@@ -3291,13 +3590,15 @@ async fn fetch_pact_turns_page_single_origin(
                 }
             }
         }
-        let is_missing_start = file_has_before
-            && idx == 0
-            && if turn.canonical_turn_id.is_some() {
-                extract_piece_seq(&turn.first_row).is_some_and(|s| s > 1)
-            } else {
-                !is_user_input_row(&turn.first_row)
-            };
+        // Check EVERY stamped turn (not just `idx == 0`), because a short nested helper turn B
+        // finishing before giant foreground turn A sorts at `idx == 0` while A sits at `idx == 1`
+        // with `first_piece_seq > 1`.
+        let is_missing_start = if turn.canonical_turn_id.is_some() {
+            (file_has_before || allow_cross_origin_continuation)
+                && turn.first_piece_seq.is_some_and(|s| s > 1)
+        } else {
+            file_has_before && idx == 0 && !is_user_input_row(&turn.first_row)
+        };
         let turn_id_str = turn
             .canonical_turn_id
             .as_deref()
@@ -3370,6 +3671,12 @@ async fn fetch_pact_turns_page_single_origin(
      -> Option<PactPageCursor> {
         let anchor_row: Option<&Value> = prev_unemitted
             .and_then(|older| chronological.get(older.last_raw_idx + 1))
+            .or_else(|| {
+                emitted_prefix
+                    .iter()
+                    .map(|t| &t.first_row)
+                    .min_by_key(|r| row_rev_ord(r))
+            })
             .or_else(|| cutoff_turn.map(|oldest| &oldest.first_row));
         let cutoff_key = anchor_row.map(row_rev_ord);
         let mut next_sup_id_set: HashSet<String> = carried_sup_ids.iter().cloned().collect();
@@ -3430,7 +3737,9 @@ async fn fetch_pact_turns_page_single_origin(
         let mut next_seam_turn_ids = carried_seam_turn_ids.clone();
         let mut next_seam_turn_set: HashSet<String> =
             next_seam_turn_ids.iter().cloned().collect();
-        let mut next_continued_turn_ids: Vec<String> = Vec::new();
+        let mut next_continued_turn_ids: Vec<String> =
+            incoming_continued_turn_ids.iter().cloned().collect();
+        let mut next_continued_floors: HashMap<String, u64> = incoming_continued_floors.clone();
         let mut next_continued_legacy_turn_id: Option<String> = None;
         for t in emitted_prefix {
             if t.continues_before {
@@ -3438,10 +3747,18 @@ async fn fetch_pact_turns_page_single_origin(
                     if !next_continued_turn_ids.iter().any(|existing| existing == tid) {
                         next_continued_turn_ids.push(tid.clone());
                     }
+                    if let Some(first_seq) = t.first_piece_seq {
+                        next_continued_floors
+                            .entry(tid.clone())
+                            .and_modify(|f| *f = (*f).min(first_seq))
+                            .or_insert(first_seq);
+                    }
                 } else if let Some(tid) = t.turn_json.get("turnId").and_then(Value::as_str) {
                     next_continued_legacy_turn_id = Some(tid.to_string());
                 }
             } else if let Some(ref tid) = t.canonical_turn_id {
+                next_continued_turn_ids.retain(|existing| existing != tid);
+                next_continued_floors.remove(tid);
                 push_bounded_recent(
                     &mut next_seam_turn_ids,
                     &mut next_seam_turn_set,
@@ -3450,6 +3767,10 @@ async fn fetch_pact_turns_page_single_origin(
                 );
             }
         }
+        next_continued_turn_ids.sort();
+        let mut next_continued_floors_vec: Vec<(String, u64)> =
+            next_continued_floors.into_iter().collect();
+        next_continued_floors_vec.sort_by(|a, b| a.0.cmp(&b.0));
 
         anchor_cursor.map(|c| PactPageCursor {
             c: Some(c),
@@ -3462,6 +3783,7 @@ async fn fetch_pact_turns_page_single_origin(
             sup_ids: next_sup_ids,
             sup_parents: next_sup_parents,
             continued_turn_ids: next_continued_turn_ids,
+            continued_turn_floors: next_continued_floors_vec,
             continued_legacy_turn_id: next_continued_legacy_turn_id,
             multi_origins: Vec::new(),
         })
@@ -3495,6 +3817,8 @@ async fn fetch_pact_turns_page_single_origin(
             turn_json: t.turn_json.clone(),
             canonical_turn_id: t.canonical_turn_id.clone(),
             complete: t.complete,
+            first_piece_seq: t.first_piece_seq,
+            max_piece_seq: t.max_piece_seq,
             started_at,
             last_step,
             finished_main_steps: t.finished_main_steps.clone(),
@@ -4129,7 +4453,22 @@ pub(crate) async fn check_pact_turn_saved(
     session_id: &str,
     query: &TurnSavedQuery,
 ) -> Result<TurnSavedResult, RpcError> {
-    let Some(cfg) = resolve_pact_reader_config(nexus_home)? else {
+    check_pact_turn_saved_with_active(nexus_home, None, None, agent_id, session_id, query).await
+}
+
+pub(crate) async fn check_pact_turn_saved_with_active(
+    nexus_home: &Path,
+    active_binding: Option<(Option<PathBuf>, crate::daemon::pact_recorder::ReadGrantIssuer)>,
+    active_hooks_root: Option<PathBuf>,
+    agent_id: &str,
+    session_id: &str,
+    query: &TurnSavedQuery,
+) -> Result<TurnSavedResult, RpcError> {
+    let Some(cfg) = resolve_pact_reader_config_with_active(
+        nexus_home,
+        active_binding,
+        active_hooks_root,
+    )? else {
         let target_turn_id = clean_opt_token(query.turn_id.as_deref());
         let missing_id = target_turn_id.is_none();
         return Ok(TurnSavedResult {
@@ -4667,7 +5006,11 @@ mod tests {
         );
 
         let sock_path = hooks_root.join("recorder-read.sock");
-        let token = "test-storm-token-1234567890abcdef".to_string();
+        let grant_secret = [0x42u8; 32];
+        let grant_issuer = crate::daemon::pact_recorder::ReadGrantIssuer::new(
+            "gen-storm".to_string(),
+            grant_secret,
+        );
         let ep_path = hooks_root.join(RECORDER_READ_ENDPOINT_FILENAME);
         std::fs::write(
             &ep_path,
@@ -4675,7 +5018,6 @@ mod tests {
                 "version": 1,
                 "transport": "unix",
                 "address": sock_path.to_string_lossy(),
-                "token": token,
                 "generation": "gen-storm",
                 "pid": std::process::id(),
             }))
@@ -4687,10 +5029,14 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
         let storm_pages = std::sync::Arc::new(storm_pages);
         let bound_row = std::sync::Arc::new(bound_row);
+        let verifier = grant_issuer.clone();
+        let seen_nonces = std::sync::Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
         let server_task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let pages = std::sync::Arc::clone(&storm_pages);
                 let brow = std::sync::Arc::clone(&bound_row);
+                let ver = verifier.clone();
+                let nonces = std::sync::Arc::clone(&seen_nonces);
                 tokio::spawn(async move {
                     let (r, mut w) = tokio::io::split(stream);
                     let mut reader = BufReader::new(r);
@@ -4706,9 +5052,26 @@ mod tests {
                         let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
                             break;
                         };
+                        let gw = req["binding"]["gateway"].as_str().unwrap_or("");
+                        let aid = req["binding"]["agentId"].as_str().unwrap_or("");
                         let sid = req["binding"]["sessionId"].as_str().unwrap_or("");
+                        let op = req["op"].as_str().unwrap_or("");
+                        let rid = req["request_id"].as_str().unwrap_or("");
+                        let auth_ok = match ver.verify_grant_for_request(
+                            &req["grant"],
+                            gw,
+                            aid,
+                            sid,
+                            op,
+                            rid,
+                        ) {
+                            Ok(nonce) => nonces.lock().unwrap().insert(nonce),
+                            Err(_) => false,
+                        };
                         let cur = req["query"]["cursor"].as_str().unwrap_or("");
-                        let resp = if sid == "s_error" {
+                        let resp = if !auth_ok {
+                            json!({"ok": false, "error": {"code": "unauthorized"}})
+                        } else if sid == "s_error" {
                             json!({"ok": false, "error": {"code": "io_error"}})
                         } else if sid == "s_bound" {
                             let idx: u64 = cur
@@ -4747,6 +5110,7 @@ mod tests {
             binary: PathBuf::from("/bin/true"),
             hooks_root,
             gateway_origin: DEFAULT_GATEWAY_ORIGIN.to_string(),
+            grant_issuer: Some(grant_issuer),
         };
 
         // 1. 20 concurrent turn_saved calls scanning 300 turns must NOT starve interactive history.
@@ -4917,7 +5281,10 @@ mod tests {
         };
 
         let sock_path = hooks_root.join("recorder-read.sock");
-        let token = "giant-turn-read-token-abcdef".to_string();
+        let grant_issuer = crate::daemon::pact_recorder::ReadGrantIssuer::new(
+            "gen-giant".to_string(),
+            [0x55u8; 32],
+        );
         let ep_path = hooks_root.join(RECORDER_READ_ENDPOINT_FILENAME);
         std::fs::write(
             &ep_path,
@@ -4925,7 +5292,6 @@ mod tests {
                 "version": 1,
                 "transport": "unix",
                 "address": sock_path.to_string_lossy(),
-                "token": token,
                 "generation": "gen-giant",
                 "pid": std::process::id(),
             }))
@@ -4940,11 +5306,15 @@ mod tests {
         let query_count_srv = std::sync::Arc::clone(&query_count);
         let server_dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_dead_srv = std::sync::Arc::clone(&server_dead);
+        let verifier = grant_issuer.clone();
+        let seen_nonces = std::sync::Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
         let server_task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let rows_c = std::sync::Arc::clone(&rows_srv);
                 let qc = std::sync::Arc::clone(&query_count_srv);
                 let dead_c = std::sync::Arc::clone(&server_dead_srv);
+                let ver = verifier.clone();
+                let nonces = std::sync::Arc::clone(&seen_nonces);
                 tokio::spawn(async move {
                     let (r, mut w) = tokio::io::split(stream);
                     let mut reader = BufReader::new(r);
@@ -4960,6 +5330,33 @@ mod tests {
                         let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
                             break;
                         };
+                        let gw = req["binding"]["gateway"].as_str().unwrap_or("");
+                        let aid = req["binding"]["agentId"].as_str().unwrap_or("");
+                        let sid = req["binding"]["sessionId"].as_str().unwrap_or("");
+                        let op = req["op"].as_str().unwrap_or("");
+                        let rid = req["request_id"].as_str().unwrap_or("");
+                        let auth_ok = match ver.verify_grant_for_request(
+                            &req["grant"],
+                            gw,
+                            aid,
+                            sid,
+                            op,
+                            rid,
+                        ) {
+                            Ok(nonce) => nonces.lock().unwrap().insert(nonce),
+                            Err(_) => false,
+                        };
+                        if !auth_ok {
+                            let mut out = serde_json::to_vec(&json!({
+                                "ok": false,
+                                "error": { "code": "unauthorized" }
+                            }))
+                            .unwrap();
+                            out.push(b'\n');
+                            let _ = w.write_all(&out).await;
+                            let _ = w.flush().await;
+                            continue;
+                        }
                         qc.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         let limit = req["query"]["limit"].as_u64().unwrap_or(60) as usize;
                         let cursor = req["query"]["cursor"].as_str();
@@ -5000,6 +5397,7 @@ mod tests {
             binary: PathBuf::from("/bin/true"),
             hooks_root,
             gateway_origin: DEFAULT_GATEWAY_ORIGIN.to_string(),
+            grant_issuer: Some(grant_issuer),
         };
 
         let t0 = std::time::Instant::now();
@@ -5126,5 +5524,537 @@ mod tests {
             is_recorder_unavailable_error(&err).is_some(),
             "killed recorder error must be tagged recorderUnavailable, got {err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    fn collect_turn_piece_seqs(turn: &Value) -> Vec<u64> {
+        let mut seqs = Vec::new();
+        for msg in turn["messages"].as_array().into_iter().flatten() {
+            for blk in msg["blocks"].as_array().into_iter().flatten() {
+                if let Some(arr) = blk.get("pieceSeqs").and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(s) = v.as_u64() {
+                            seqs.push(s);
+                        }
+                    }
+                } else if let Some(s) = blk.get("pieceSeq").and_then(Value::as_u64) {
+                    seqs.push(s);
+                }
+            }
+        }
+        seqs
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ten_thousand_record_single_turn_split_across_two_origins_pages_every_piece_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_root = dir.path().join("hooks");
+        std::fs::create_dir_all(&hooks_root).unwrap();
+        std::fs::set_permissions(&hooks_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let origin_new = "http://127.0.0.1:4101";
+        let origin_old = "http://127.0.0.1:4102";
+        for (idx, gw) in [origin_new, origin_old].iter().enumerate() {
+            let d = hooks_root.join(format!("nexus_agent_multi_{idx}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join("manifest.json"),
+                serde_json::to_vec(&json!({
+                    "agent_id": "a_multi_10k",
+                    "gateway": gw,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
+        let total_records: u64 = 10_000;
+        let mk_piece_row = |rev: u64, seq: u64| -> Value {
+            let kind = if seq == 1 {
+                "user_input"
+            } else if seq == total_records {
+                "turn_end"
+            } else {
+                "text"
+            };
+            let data = if seq == 1 {
+                json!({
+                    "turnId": "turn-cross-origin",
+                    "pieceSeq": seq,
+                    "text": "initial multi-origin prompt",
+                    "ts": 1_700_000_000_000i64 + (seq as i64) * 10
+                })
+            } else if seq == total_records {
+                json!({
+                    "turnId": "turn-cross-origin",
+                    "pieceSeq": seq,
+                    "pieceCount": total_records,
+                    "ok": true,
+                    "ts": 1_700_000_000_000i64 + (seq as i64) * 10
+                })
+            } else {
+                json!({
+                    "turnId": "turn-cross-origin",
+                    "pieceSeq": seq,
+                    "text": format!("p{seq}"),
+                    "ts": 1_700_000_000_000i64 + (seq as i64) * 10
+                })
+            };
+            mk_hook_row(rev, 0, &format!("rec_{seq:05}_{rev}"), kind, data)
+        };
+
+        // Origin 1 holds pieces 5001..=10000; Origin 2 holds pieces 1..=5005 (5 overlapping boundary pieces).
+        let rows_new: Vec<Value> = (5001..=total_records)
+            .enumerate()
+            .map(|(i, seq)| mk_piece_row((i as u64) + 1, seq))
+            .collect();
+        let rows_old: Vec<Value> = (1..=5005u64)
+            .enumerate()
+            .map(|(i, seq)| mk_piece_row((i as u64) + 1, seq))
+            .collect();
+
+        let mut by_origin: HashMap<String, Vec<Value>> = HashMap::new();
+        by_origin.insert(origin_new.to_string(), rows_new);
+        by_origin.insert(origin_old.to_string(), rows_old);
+        let by_origin = std::sync::Arc::new(by_origin);
+
+        let sock_path = hooks_root.join("recorder-read.sock");
+        let grant_issuer = crate::daemon::pact_recorder::ReadGrantIssuer::new(
+            "gen-multi-10k".to_string(),
+            [0x66u8; 32],
+        );
+        let ep_path = hooks_root.join(RECORDER_READ_ENDPOINT_FILENAME);
+        std::fs::write(
+            &ep_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "transport": "unix",
+                "address": sock_path.to_string_lossy(),
+                "generation": "gen-multi-10k",
+                "pid": std::process::id(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ep_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let verifier = grant_issuer.clone();
+        let seen_nonces = std::sync::Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let origins_c = std::sync::Arc::clone(&by_origin);
+                let ver = verifier.clone();
+                let nonces = std::sync::Arc::clone(&seen_nonces);
+                tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            break;
+                        };
+                        let gw = req["binding"]["gateway"].as_str().unwrap_or("");
+                        let aid = req["binding"]["agentId"].as_str().unwrap_or("");
+                        let sid = req["binding"]["sessionId"].as_str().unwrap_or("");
+                        let op = req["op"].as_str().unwrap_or("");
+                        let rid = req["request_id"].as_str().unwrap_or("");
+                        let auth_ok = match ver.verify_grant_for_request(
+                            &req["grant"],
+                            gw,
+                            aid,
+                            sid,
+                            op,
+                            rid,
+                        ) {
+                            Ok(nonce) => nonces.lock().unwrap().insert(nonce),
+                            Err(_) => false,
+                        };
+                        if !auth_ok {
+                            let mut out = serde_json::to_vec(&json!({
+                                "ok": false,
+                                "error": { "code": "unauthorized" }
+                            }))
+                            .unwrap();
+                            out.push(b'\n');
+                            let _ = w.write_all(&out).await;
+                            let _ = w.flush().await;
+                            continue;
+                        }
+                        let rows_c = origins_c.get(gw).map(Vec::as_slice).unwrap_or(&[]);
+                        let limit = req["query"]["limit"].as_u64().unwrap_or(60) as usize;
+                        let cursor = req["query"]["cursor"].as_str();
+                        let end_idx = match cursor {
+                            None => rows_c.len(),
+                            Some(c_b64) => {
+                                let raw = URL_SAFE_NO_PAD.decode(c_b64.as_bytes()).unwrap();
+                                let v: Value = serde_json::from_slice(&raw).unwrap();
+                                let rev = v["cursor"]["revision"].as_u64().unwrap() as usize;
+                                rev.saturating_sub(1).min(rows_c.len())
+                            }
+                        };
+                        let start_idx = end_idx.saturating_sub(limit);
+                        let slice = &rows_c[start_idx..end_idx];
+                        let snap = rows_c.len() as u64;
+                        let enc = |row: &Value| -> String {
+                            let payload = json!({
+                                "cursor": {
+                                    "ordinal": row["ordinal"],
+                                    "record_id": row["record"]["record_id"],
+                                    "revision": row["revision"],
+                                },
+                                "identity": format!("id_{gw}"),
+                                "snapshot": snap,
+                                "source": format!("src_{gw}"),
+                                "version": 1,
+                            });
+                            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
+                        };
+                        let resp = json!({
+                            "ok": true,
+                            "result": {
+                                "records": slice,
+                                "before": slice.first().map(enc),
+                                "after": slice.last().map(enc),
+                                "has_before": start_idx > 0,
+                                "has_after": end_idx < rows_c.len(),
+                            }
+                        });
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        if w.write_all(&out).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = PactReaderConfig {
+            binary: PathBuf::from("/bin/true"),
+            hooks_root,
+            gateway_origin: origin_new.to_string(),
+            grant_issuer: Some(grant_issuer),
+        };
+
+        let mut cursor: Option<PactPageCursor> = None;
+        let mut seen_piece_counts: HashMap<u64, usize> = HashMap::new();
+        let mut seen_msg_ids: HashSet<String> = HashSet::new();
+        let mut pages_loaded = 0usize;
+        let mut user_input_pages = 0usize;
+        let t0 = std::time::Instant::now();
+        loop {
+            let page = fetch_pact_turns_page(
+                &cfg,
+                "a_multi_10k",
+                "s_multi_10k",
+                20,
+                cursor.as_ref(),
+                &SeamContext::default(),
+            )
+            .await
+            .expect("multi-origin page");
+            if pages_loaded == 0 {
+                let first_elapsed = t0.elapsed();
+                assert!(
+                    first_elapsed < Duration::from_millis(100),
+                    "multi-origin 10k first page took {:?}",
+                    first_elapsed
+                );
+            }
+            pages_loaded += 1;
+            assert!(pages_loaded <= 100, "pagination loop did not terminate");
+            for turn in &page.turns {
+                assert_eq!(turn["turnId"], "turn-cross-origin");
+                for msg in turn["messages"].as_array().into_iter().flatten() {
+                    let mid = msg["id"].as_str().expect("message id").to_string();
+                    assert!(
+                        seen_msg_ids.insert(mid.clone()),
+                        "duplicate message id across pages: {mid}"
+                    );
+                    if msg["role"] == "user" {
+                        user_input_pages += 1;
+                    }
+                }
+                for seq in collect_turn_piece_seqs(turn) {
+                    *seen_piece_counts.entry(seq).or_insert(0) += 1;
+                }
+            }
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_cursor;
+            assert!(cursor.is_some(), "has_more true must supply next_cursor");
+        }
+        server_task.abort();
+
+        assert_eq!(user_input_pages, 1, "user input must appear in exactly one slice");
+        assert_eq!(
+            seen_piece_counts.len(),
+            (total_records - 1) as usize,
+            "must cover all 9,999 content pieces (1..=9999) across both origins"
+        );
+        for seq in 1..total_records {
+            assert_eq!(
+                seen_piece_counts.get(&seq).copied().unwrap_or(0),
+                1,
+                "pieceSeq {seq} must appear exactly once across all multi-origin pages"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn short_nested_helper_finishing_before_giant_turn_never_truncates_or_duplicates() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_root = dir.path().join("hooks");
+        std::fs::create_dir_all(&hooks_root).unwrap();
+        std::fs::set_permissions(&hooks_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Build chronological rows:
+        // - Giant turn A: pieceSeq 1..=300
+        // - Short nested helper B: pieceSeq 1..=3 (finishes inside giant A)
+        // - Giant turn A: pieceSeq 301..=600 (turn_end at 600)
+        let mut raw_rows: Vec<Value> = Vec::new();
+        let mut rev = 1u64;
+        for seq in 1..=300u64 {
+            let kind = if seq == 1 { "user_input" } else { "text" };
+            raw_rows.push(mk_hook_row(
+                rev,
+                0,
+                &format!("ra_{seq}"),
+                kind,
+                json!({
+                    "turnId": "turn-giant-a",
+                    "pieceSeq": seq,
+                    "text": format!("a{seq}"),
+                }),
+            ));
+            rev += 1;
+        }
+        raw_rows.push(mk_hook_row(
+            rev,
+            0,
+            "rb_1",
+            "user_input",
+            json!({ "turnId": "turn-helper-b", "helperId": "helper-1", "pieceSeq": 1, "text": "helper prompt" }),
+        ));
+        rev += 1;
+        raw_rows.push(mk_hook_row(
+            rev,
+            0,
+            "rb_2",
+            "text",
+            json!({ "turnId": "turn-helper-b", "helperId": "helper-1", "pieceSeq": 2, "text": "helper reply" }),
+        ));
+        rev += 1;
+        raw_rows.push(mk_hook_row(
+            rev,
+            0,
+            "rb_3",
+            "turn_end",
+            json!({ "turnId": "turn-helper-b", "helperId": "helper-1", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
+        ));
+        rev += 1;
+        for seq in 301..=600u64 {
+            let kind = if seq == 600 { "turn_end" } else { "text" };
+            let data = if seq == 600 {
+                json!({ "turnId": "turn-giant-a", "pieceSeq": 600, "pieceCount": 600, "ok": true })
+            } else {
+                json!({ "turnId": "turn-giant-a", "pieceSeq": seq, "text": format!("a{seq}") })
+            };
+            raw_rows.push(mk_hook_row(rev, 0, &format!("ra_{seq}"), kind, data));
+            rev += 1;
+        }
+
+        let rows_arc = std::sync::Arc::new(raw_rows);
+        let sock_path = hooks_root.join("recorder-read.sock");
+        let grant_issuer = crate::daemon::pact_recorder::ReadGrantIssuer::new(
+            "gen-nested".to_string(),
+            [0x77u8; 32],
+        );
+        let ep_path = hooks_root.join(RECORDER_READ_ENDPOINT_FILENAME);
+        std::fs::write(
+            &ep_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "transport": "unix",
+                "address": sock_path.to_string_lossy(),
+                "generation": "gen-nested",
+                "pid": std::process::id(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ep_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let verifier = grant_issuer.clone();
+        let seen_nonces = std::sync::Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let rows_c = std::sync::Arc::clone(&rows_arc);
+                let ver = verifier.clone();
+                let nonces = std::sync::Arc::clone(&seen_nonces);
+                tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            break;
+                        };
+                        let gw = req["binding"]["gateway"].as_str().unwrap_or("");
+                        let aid = req["binding"]["agentId"].as_str().unwrap_or("");
+                        let sid = req["binding"]["sessionId"].as_str().unwrap_or("");
+                        let op = req["op"].as_str().unwrap_or("");
+                        let rid = req["request_id"].as_str().unwrap_or("");
+                        let auth_ok = match ver.verify_grant_for_request(
+                            &req["grant"],
+                            gw,
+                            aid,
+                            sid,
+                            op,
+                            rid,
+                        ) {
+                            Ok(nonce) => nonces.lock().unwrap().insert(nonce),
+                            Err(_) => false,
+                        };
+                        if !auth_ok {
+                            let mut out = serde_json::to_vec(&json!({
+                                "ok": false,
+                                "error": { "code": "unauthorized" }
+                            }))
+                            .unwrap();
+                            out.push(b'\n');
+                            let _ = w.write_all(&out).await;
+                            let _ = w.flush().await;
+                            continue;
+                        }
+                        let limit = req["query"]["limit"].as_u64().unwrap_or(60) as usize;
+                        let cursor = req["query"]["cursor"].as_str();
+                        let end_idx = match cursor {
+                            None => rows_c.len(),
+                            Some(c_b64) => {
+                                let raw = URL_SAFE_NO_PAD.decode(c_b64.as_bytes()).unwrap();
+                                let v: Value = serde_json::from_slice(&raw).unwrap();
+                                let rev = v["cursor"]["revision"].as_u64().unwrap() as usize;
+                                rev.saturating_sub(1).min(rows_c.len())
+                            }
+                        };
+                        let start_idx = end_idx.saturating_sub(limit);
+                        let slice = &rows_c[start_idx..end_idx];
+                        let snap = rows_c.len() as u64;
+                        let enc = |row: &Value| -> String {
+                            let payload = json!({
+                                "cursor": {
+                                    "ordinal": row["ordinal"],
+                                    "record_id": row["record"]["record_id"],
+                                    "revision": row["revision"],
+                                },
+                                "identity": "id_nested",
+                                "snapshot": snap,
+                                "source": "src_nested",
+                                "version": 1,
+                            });
+                            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
+                        };
+                        let resp = json!({
+                            "ok": true,
+                            "result": {
+                                "records": slice,
+                                "before": slice.first().map(enc),
+                                "after": slice.last().map(enc),
+                                "has_before": start_idx > 0,
+                                "has_after": end_idx < rows_c.len(),
+                            }
+                        });
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        if w.write_all(&out).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = PactReaderConfig {
+            binary: PathBuf::from("/bin/true"),
+            hooks_root,
+            gateway_origin: DEFAULT_GATEWAY_ORIGIN.to_string(),
+            grant_issuer: Some(grant_issuer),
+        };
+
+        for limit_turns in [20usize, 1usize] {
+            let mut cursor: Option<PactPageCursor> = None;
+            let mut giant_counts: HashMap<u64, usize> = HashMap::new();
+            let mut helper_counts: HashMap<u64, usize> = HashMap::new();
+            let mut pages = 0usize;
+            loop {
+                let page = fetch_pact_turns_page(
+                    &cfg,
+                    "a_nested",
+                    "s_nested",
+                    limit_turns,
+                    cursor.as_ref(),
+                    &SeamContext::default(),
+                )
+                .await
+                .expect("nested helper page");
+                pages += 1;
+                assert!(pages <= 50, "pagination loop did not terminate");
+                for turn in &page.turns {
+                    let tid = turn["turnId"].as_str().unwrap_or("");
+                    for seq in collect_turn_piece_seqs(turn) {
+                        if tid == "turn-giant-a" {
+                            *giant_counts.entry(seq).or_insert(0) += 1;
+                        } else if tid == "turn-helper-b" {
+                            *helper_counts.entry(seq).or_insert(0) += 1;
+                        } else {
+                            panic!("unexpected turnId: {tid}");
+                        }
+                    }
+                }
+                if !page.has_more {
+                    break;
+                }
+                cursor = page.next_cursor;
+            }
+            for seq in 1..600u64 {
+                assert_eq!(
+                    giant_counts.get(&seq).copied().unwrap_or(0),
+                    1,
+                    "limit={limit_turns}: giant turn pieceSeq {seq} must appear exactly once"
+                );
+            }
+            for seq in 1..=2u64 {
+                assert_eq!(
+                    helper_counts.get(&seq).copied().unwrap_or(0),
+                    1,
+                    "limit={limit_turns}: nested helper pieceSeq {seq} must appear exactly once"
+                );
+            }
+        }
+        server_task.abort();
     }
 }

@@ -734,6 +734,182 @@ struct PendingRpcMap {
     closed_reason: Option<String>,
 }
 
+const READ_AUTH_PROTOCOL: &str = "nexus.recording.read_auth/v1";
+const READ_GRANT_DOMAIN: &[u8] = b"nexus.pact.read_grant.v1\0";
+const READ_GRANT_TTL_MS: u64 = 30_000;
+
+/// Off-disk HMAC-SHA256 issuer for single-use, expiring, per-request PACT read grants bound to
+/// `(generation, gateway, agentId, sessionId, op, requestId)`. The 32-byte secret is delivered
+/// exclusively over the private inherited stdin pipe to `hook-runner` and never written to disk.
+#[derive(Clone)]
+pub struct ReadGrantIssuer {
+    generation: String,
+    secret: Arc<[u8; 32]>,
+}
+
+impl std::fmt::Debug for ReadGrantIssuer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadGrantIssuer")
+            .field("generation", &self.generation)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
+impl ReadGrantIssuer {
+    pub fn new(generation: String, secret: [u8; 32]) -> Self {
+        Self {
+            generation,
+            secret: Arc::new(secret),
+        }
+    }
+
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    pub fn issue_grant(
+        &self,
+        gateway: &str,
+        agent_id: &str,
+        session_id: &str,
+        op: &str,
+        request_id: &str,
+    ) -> Value {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let exp_ms = now_ms.saturating_add(READ_GRANT_TTL_MS);
+        let nonce = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let exp_str = exp_ms.to_string();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&*self.secret)
+            .expect("HMAC-SHA256 accepts any 32-byte key");
+        mac.update(READ_GRANT_DOMAIN);
+        for field in [
+            self.generation.as_str(),
+            gateway,
+            agent_id,
+            session_id,
+            op,
+            request_id,
+            exp_str.as_str(),
+            nonce.as_str(),
+        ] {
+            mac.update(field.as_bytes());
+            mac.update(&[0u8]);
+        }
+        let mac_hex = hex::encode(mac.finalize().into_bytes());
+        json!({
+            "version": 1,
+            "generation": self.generation,
+            "gateway": gateway,
+            "agentId": agent_id,
+            "sessionId": session_id,
+            "op": op,
+            "requestId": request_id,
+            "expMs": exp_ms,
+            "nonce": nonce,
+            "mac": mac_hex,
+        })
+    }
+
+    /// Verify a grant payload against this issuer's secret, binding fields, expiry, and MAC,
+    /// returning the single-use `nonce` on success (used by recorder-protocol tests).
+    #[doc(hidden)]
+    pub fn verify_grant_for_request(
+        &self,
+        grant: &Value,
+        expected_gateway: &str,
+        expected_agent_id: &str,
+        expected_session_id: &str,
+        expected_op: &str,
+        expected_request_id: &str,
+    ) -> Result<String, &'static str> {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        if grant.get("version").and_then(Value::as_u64) != Some(1) {
+            return Err("invalid_grant_version");
+        }
+        let gen = grant
+            .get("generation")
+            .and_then(Value::as_str)
+            .ok_or("missing_generation")?;
+        if gen != self.generation {
+            return Err("generation_mismatch");
+        }
+        let gw = grant
+            .get("gateway")
+            .and_then(Value::as_str)
+            .ok_or("missing_gateway")?;
+        let aid = grant
+            .get("agentId")
+            .and_then(Value::as_str)
+            .ok_or("missing_agent_id")?;
+        let sid = grant
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or("missing_session_id")?;
+        let op = grant
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or("missing_op")?;
+        let req_id = grant
+            .get("requestId")
+            .and_then(Value::as_str)
+            .ok_or("missing_request_id")?;
+        let exp_ms = grant
+            .get("expMs")
+            .and_then(Value::as_u64)
+            .ok_or("missing_exp")?;
+        let nonce = grant
+            .get("nonce")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing_nonce")?;
+        let mac_hex = grant
+            .get("mac")
+            .and_then(Value::as_str)
+            .ok_or("missing_mac")?;
+
+        if gw != expected_gateway
+            || aid != expected_agent_id
+            || sid != expected_session_id
+            || op != expected_op
+            || req_id != expected_request_id
+        {
+            return Err("grant_binding_mismatch");
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if exp_ms < now_ms {
+            return Err("grant_expired");
+        }
+        let provided_mac = hex::decode(mac_hex).map_err(|_| "invalid_mac_hex")?;
+        let exp_str = exp_ms.to_string();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&*self.secret)
+            .expect("HMAC-SHA256 accepts any 32-byte key");
+        mac.update(READ_GRANT_DOMAIN);
+        for field in [gen, gw, aid, sid, op, req_id, exp_str.as_str(), nonce] {
+            mac.update(field.as_bytes());
+            mac.update(&[0u8]);
+        }
+        mac.verify_slice(&provided_mac)
+            .map_err(|_| "invalid_mac")?;
+        Ok(nonce.to_string())
+    }
+}
+
 /// Persistent `nexus-pact-recorder hook-runner` child process with strict stdout RPC correlation
 /// and out-of-band `compact.finished` demultiplexing.
 pub struct HookRunnerProcess {
@@ -745,6 +921,7 @@ pub struct HookRunnerProcess {
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     child: Arc<AsyncMutex<Option<Child>>>,
     stdout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    read_grant_issuer: Mutex<Option<ReadGrantIssuer>>,
 }
 
 impl HookRunnerProcess {
@@ -854,7 +1031,60 @@ impl HookRunnerProcess {
             stderr_tail,
             child: Arc::new(AsyncMutex::new(Some(child))),
             stdout_task: Mutex::new(Some(stdout_task)),
+            read_grant_issuer: Mutex::new(None),
         })
+    }
+
+    /// Privately deliver an off-disk CSPRNG 32-byte HMAC secret over `hook-runner`'s inherited
+    /// stdin pipe so the child's read server verifies daemon-issued per-read grants without ever
+    /// writing a bearer secret to disk.
+    pub async fn init_read_auth(&self) {
+        let mut secret = [0u8; 32];
+        let u1 = uuid::Uuid::new_v4();
+        let u2 = uuid::Uuid::new_v4();
+        secret[..16].copy_from_slice(u1.as_bytes());
+        secret[16..].copy_from_slice(u2.as_bytes());
+
+        let req_id = format!("read-auth-{}", uuid::Uuid::new_v4().simple());
+        let payload = json!({
+            "protocol": READ_AUTH_PROTOCOL,
+            "requestId": req_id,
+            "generation": self.generation,
+            "secretHex": hex::encode(secret),
+        });
+        match self
+            .send_rpc(&req_id, &payload, Duration::from_secs(5))
+            .await
+        {
+            Ok(reply) if reply["result"]["ok"] == true => {
+                let issuer = ReadGrantIssuer::new(self.generation.clone(), secret);
+                *self
+                    .read_grant_issuer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(issuer);
+            }
+            Ok(reply) => {
+                tracing::debug!(
+                    target: "nexus::pact_recorder",
+                    reply = %reply,
+                    "hook-runner did not enable persistent read auth; reads remain fail-closed"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(
+                    target: "nexus::pact_recorder",
+                    %err,
+                    "hook-runner read_auth init unavailable; reads remain fail-closed"
+                );
+            }
+        }
+    }
+
+    pub fn read_grant_issuer(&self) -> Option<ReadGrantIssuer> {
+        self.read_grant_issuer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn is_alive(&self) -> bool {
@@ -1468,6 +1698,7 @@ impl PactRecorderSupervisor {
                 return Err(err);
             }
         };
+        runner.init_read_auth().await;
         let (compact_tx, _) = broadcast::channel(COMPACT_EVENT_CHANNEL_CAPACITY);
         let relay = spawn_compact_relay(&runner, compact_tx.clone());
         let compact_forwarder = Arc::new(Mutex::new(Some(relay)));
@@ -1515,6 +1746,14 @@ impl PactRecorderSupervisor {
             fence_lost,
             fence: Mutex::new(Some(fence)),
         })
+    }
+
+    pub fn read_grant_issuer(&self) -> Option<ReadGrantIssuer> {
+        self.runner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|r| r.read_grant_issuer())
     }
 
     pub fn config(&self) -> &PactWriterConfig {
@@ -1595,6 +1834,7 @@ impl PactRecorderSupervisor {
             HookRunnerProcess::spawn(&self.config)
                 .map_err(|err| RecorderWriteError::Unavailable(err.to_string()))?,
         );
+        fresh.init_read_auth().await;
         if let Some(err) = self.terminal_error() {
             fresh.force_shutdown().await;
             return Err(err);
@@ -1971,6 +2211,18 @@ impl PactRecorderFeeder {
             && self.spool.accepts_new_turns()
     }
 
+    pub fn read_grant_issuer(&self) -> Option<ReadGrantIssuer> {
+        self.supervisor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|sup| sup.read_grant_issuer())
+    }
+
+    pub fn active_hooks_root(&self) -> PathBuf {
+        self.config.hooks_root.clone()
+    }
+
     pub fn spool(&self) -> &PactWaystationSpool {
         &self.spool
     }
@@ -1985,6 +2237,14 @@ impl PactRecorderFeeder {
 
     pub fn tracked_open_turn_count(&self) -> usize {
         self.spool.open_turn_count()
+    }
+
+    pub fn read_grant_issuer(&self) -> Option<ReadGrantIssuer> {
+        self.runner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|r| r.read_grant_issuer())
     }
 
     pub fn config(&self) -> &PactWriterConfig {

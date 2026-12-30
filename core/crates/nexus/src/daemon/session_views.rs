@@ -18,8 +18,8 @@ use serde_json::{json, Map, Value};
 
 use crate::daemon::pact_history::{
     fetch_pact_history_block, fetch_pact_turns_page, is_recorder_unavailable_error,
-    merge_k_way_page, resolve_pact_reader_config, trim_seam_vecs_to_budget, trim_vec_back_quarter,
-    MergeStreamEntry, PactPageCursor, SeamContext,
+    merge_k_way_page, resolve_pact_reader_config_with_active, trim_seam_vecs_to_budget,
+    trim_vec_back_quarter, MergeStreamEntry, PactPageCursor, SeamContext,
 };
 use crate::daemon::AppState;
 
@@ -71,26 +71,38 @@ fn require_operator_or_admin(caller: &Caller, method: &str) -> Result<(), RpcErr
     })
 }
 
-fn require_history_access(
+/// Returns `true` strictly for a genuine verified human operator (local operator, including the
+/// supervised local `live.stream` Lens bridge acting on the operator's behalf over daemon IPC, a
+/// verified Gateway owner passkey session, or a verified owner peer link). Never admits ordinary
+/// or privileged (`Tier::Admin`) agents, `Tier::System` / local-program-read callers, or remote
+/// devices.
+pub(crate) fn is_history_operator_caller(caller: &Caller) -> bool {
+    super::routing::is_local_operator_caller(caller)
+        || super::device_authority::is_verified_gateway_owner_caller(caller)
+        || super::device_authority::is_verified_owner_peer_caller(caller)
+}
+
+pub(crate) fn require_history_access(
     caller: &Caller,
     target_session_id: &str,
-    target_agent_id: Option<&str>,
+    authoritative_agent_id: Option<&str>,
     method: &str,
 ) -> Result<(), RpcError> {
-    if caller.tier == Tier::Admin {
+    if is_history_operator_caller(caller) {
         return Ok(());
     }
-    if caller.session.0 == target_session_id {
-        return Ok(());
-    }
-    if let (Some(c_aid), Some(t_aid)) = (caller.agent_id.as_ref(), target_agent_id) {
+    // Non-operator callers (including privileged `Tier::Admin` agents and `Tier::System` callers)
+    // must match the authoritative session owner resolved from Nexus's own store. Unknown session
+    // ownership is denied fail-closed.
+    if let (Some(c_aid), Some(t_aid)) = (caller.agent_id.as_ref(), authoritative_agent_id) {
         if c_aid.0 == t_aid {
             return Ok(());
         }
     }
+    let _ = target_session_id;
     Err(RpcError {
         code: nexus_contracts::codes::FORBIDDEN,
-        message: format!("{method} requires operator authority or matching agent identity"),
+        message: format!("{method} requires operator authority or matching verified session owner"),
         data: None,
     })
 }
@@ -473,12 +485,16 @@ pub async fn handle_session_history(
         .unwrap_or(DEFAULT_HISTORY_LIMIT_TURNS)
         .clamp(1, MAX_HISTORY_LIMIT_TURNS);
 
+    let active_read_binding = state.active_pact_read_binding();
+    let active_hooks_root = state.active_pact_hooks_root();
     let ((boot_id, live_seq), open_turn, open_steps) = state
         .core_events
         .open_turn_snapshot_for_session(&session_id);
     if let Some(page) = super::chat_history::page(
         &state.store,
         Path::new(state.nexus_home()),
+        active_read_binding.clone(),
+        active_hooks_root.clone(),
         &session_id,
         agent_id.as_deref(),
         req.before.as_deref(),
@@ -544,7 +560,11 @@ pub async fn handle_session_history(
     let mut history_source: &'static str = "plain";
     let mut history_source_reason: Option<String> = None;
 
-    let pact_cfg = match resolve_pact_reader_config(Path::new(state.nexus_home())) {
+    let pact_cfg = match resolve_pact_reader_config_with_active(
+        Path::new(state.nexus_home()),
+        active_read_binding,
+        active_hooks_root,
+    ) {
         Ok(Some(cfg)) => Some(cfg),
         Ok(None) => {
             history_source_reason = Some("recorder_not_installed".to_string());
@@ -648,7 +668,6 @@ pub async fn handle_session_history(
 
         // 1. Query the running history recorder plugin first. If it is not running or gets killed
         // mid-read, fall back immediately to plain SQLite history with an explicit neutral reason.
-        let mut recorder_unavailable_fallback = false;
         let pact_page_opt = if pact_exhausted_in {
             None
         } else {
@@ -671,7 +690,6 @@ pub async fn handle_session_history(
                     if let Some(reason) = is_recorder_unavailable_error(&err) {
                         history_source = "plain";
                         history_source_reason = Some(reason.to_string());
-                        recorder_unavailable_fallback = true;
                         None
                     } else {
                         return Err(err);
@@ -681,7 +699,9 @@ pub async fn handle_session_history(
         };
 
         // 2. Read legacy SQL rows (read-only; empty on split stores unless pre-existing rows).
-        let (sql_items, sql_has_more) = if sql_exhausted_in && !recorder_unavailable_fallback {
+        // Never restart an already-exhausted SQL stream from `None` when the recorder goes down
+        // mid-pagination; doing so would repeat newest SQL turns after page 1.
+        let (sql_items, sql_has_more) = if sql_exhausted_in {
             (Vec::new(), false)
         } else {
             let sql_before_ref = sql_cursor_in
@@ -714,6 +734,7 @@ pub async fn handle_session_history(
                     item_idx: idx,
                     turn_id: item.canonical_turn_id.as_deref(),
                     complete: item.complete,
+                    continues_before: item.continues_before,
                     started_at: item.started_at,
                     last_step: item.last_step,
                     cids: &item.client_message_ids,
@@ -746,6 +767,7 @@ pub async fn handle_session_history(
                     item_idx: idx,
                     turn_id: None,
                     complete: false,
+                    continues_before: false,
                     started_at: sort_started_at,
                     last_step: sort_last_step,
                     cids: &item.client_message_ids,
@@ -853,30 +875,39 @@ pub async fn handle_session_history(
         }
     } else {
         // No configured or installed PACT recorder: SQLite-only read path.
-        let sql_before_ref = match &before_cursor {
-            Some(HistoryCursor::Sql {
-                started_at,
-                first_ev,
-                turn_id,
-            }) => Some((*started_at, *first_ev, turn_id.as_str())),
-            Some(HistoryCursor::Merged(mc)) => mc
-                .sql
-                .as_ref()
-                .map(|c| (c.started_at, c.first_ev, c.turn_id.as_str())),
-            _ => None,
+        // Never restart an already-exhausted SQL stream from `None` if the recorder was disabled
+        // or went offline between page 1 and page 2.
+        let sql_already_exhausted = match &before_cursor {
+            Some(HistoryCursor::Pact(_)) => true,
+            Some(HistoryCursor::Merged(mc)) => mc.sql_exhausted,
+            _ => false,
         };
-        let (sql_items, sql_has_more) =
-            load_sql_turns_page(&state.store, &session_id, sql_before_ref, limit_turns).await?;
-        for item in &sql_items {
-            finished_main_steps.extend_from_slice(&item.finished_main_steps);
-            unfinished_main_steps.extend_from_slice(&item.unfinished_main_steps);
-            turn_values.push(item.turn_json.clone());
-        }
-        if sql_has_more {
-            has_more = true;
-            next_before = sql_items
-                .last()
-                .map(|t| encode_turn_cursor(t.started_at, t.first_ev, &t.turn_id));
+        if !sql_already_exhausted {
+            let sql_before_ref = match &before_cursor {
+                Some(HistoryCursor::Sql {
+                    started_at,
+                    first_ev,
+                    turn_id,
+                }) => Some((*started_at, *first_ev, turn_id.as_str())),
+                Some(HistoryCursor::Merged(mc)) => mc
+                    .sql
+                    .as_ref()
+                    .map(|c| (c.started_at, c.first_ev, c.turn_id.as_str())),
+                _ => None,
+            };
+            let (sql_items, sql_has_more) =
+                load_sql_turns_page(&state.store, &session_id, sql_before_ref, limit_turns).await?;
+            for item in &sql_items {
+                finished_main_steps.extend_from_slice(&item.finished_main_steps);
+                unfinished_main_steps.extend_from_slice(&item.unfinished_main_steps);
+                turn_values.push(item.turn_json.clone());
+            }
+            if sql_has_more {
+                has_more = true;
+                next_before = sql_items
+                    .last()
+                    .map(|t| encode_turn_cursor(t.started_at, t.first_ev, &t.turn_id));
+            }
         }
     }
 
@@ -935,6 +966,13 @@ pub async fn handle_session_history_block(
     };
 
     let sid = req.session_id.trim();
+    if sid.is_empty() {
+        return Err(RpcError {
+            code: nexus_contracts::codes::INVALID_PARAMS,
+            message: "session.history.block requires non-empty sessionId".to_string(),
+            data: None,
+        });
+    }
     let target_agent_id = resolve_agent_id_for_session(&state.store, sid).await;
     require_history_access(
         caller,
@@ -948,12 +986,17 @@ pub async fn handle_session_history_block(
         return Ok(json!({"sessionId":sid,"blockId":req.block_id,"block":block}));
     }
     if req.block_id.starts_with("pact:") {
-        let cfg = resolve_pact_reader_config(Path::new(state.nexus_home()))?.ok_or_else(|| {
-            RpcError {
-                code: nexus_contracts::codes::NOT_FOUND,
-                message: "PACT history reader is unavailable".to_string(),
-                data: None,
-            }
+        let active_read_binding = state.active_pact_read_binding();
+        let active_hooks_root = state.active_pact_hooks_root();
+        let cfg = resolve_pact_reader_config_with_active(
+            Path::new(state.nexus_home()),
+            active_read_binding,
+            active_hooks_root,
+        )?
+        .ok_or_else(|| RpcError {
+            code: nexus_contracts::codes::NOT_FOUND,
+            message: "PACT history reader is unavailable".to_string(),
+            data: None,
         })?;
         let full_block = fetch_pact_history_block(
             &cfg,
@@ -1011,7 +1054,7 @@ pub async fn handle_session_history_block(
     }))
 }
 
-async fn resolve_agent_id_for_session(
+pub(crate) async fn resolve_agent_id_for_session(
     store: &nexus_store::Store,
     sid: &str,
 ) -> Option<String> {
@@ -1043,18 +1086,29 @@ async fn resolve_history_target(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let agent_id = req
+        let authoritative_agent_id = resolve_agent_id_for_session(&state.store, sid).await;
+        if let Some(req_aid) = req
             .agent_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let resolved_agent_id = if agent_id.is_some() {
-            agent_id
-        } else {
-            resolve_agent_id_for_session(&state.store, sid).await
-        };
-        return Ok((sid.to_string(), resolved_agent_id));
+        {
+            if authoritative_agent_id.as_deref() != Some(req_aid) {
+                return Err(RpcError {
+                    code: nexus_contracts::codes::FORBIDDEN,
+                    message: "session.history agentId does not match authoritative session owner"
+                        .to_string(),
+                    data: None,
+                });
+            }
+        }
+        require_history_access(
+            caller,
+            sid,
+            authoritative_agent_id.as_deref(),
+            "session.history",
+        )?;
+        return Ok((sid.to_string(), authoritative_agent_id));
     }
 
     let agents_repo = Agents::new(&state.store);
@@ -1087,12 +1141,22 @@ async fn resolve_history_target(
     };
 
     let Some(row) = agent_row else {
+        if !is_history_operator_caller(caller) {
+            return Err(RpcError {
+                code: nexus_contracts::codes::FORBIDDEN,
+                message: "session.history requires operator authority or matching verified session owner"
+                    .to_string(),
+                data: None,
+            });
+        }
         return Err(RpcError {
             code: nexus_contracts::codes::NOT_FOUND,
             message: "agent not found".to_string(),
             data: None,
         });
     };
+
+    require_history_access(caller, "", Some(&row.agent_id), "session.history")?;
 
     let runtimes = AgentRuntimes::new(&state.store);
     let rt = if let Some(active) = runtimes.active_for_agent(&row.agent_id).await.ok().flatten() {
