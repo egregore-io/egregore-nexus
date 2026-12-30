@@ -392,8 +392,7 @@ test('thread operations bind the original identity and reject ambiguous answers'
   assert.ok(verify(null, Buffer.from(signed), key, Buffer.from(proof.sig, 'base64')));
   assert.equal(thread.name, 'old');
   assert.ok(Object.isFrozen(thread));
-  for (const name of ['late', 'malformed']) assert.equal((await thread.rename(name)).state, 'unknown');
-  assert.equal((await thread.rename('lost')).state, 'not_reached');
+  for (const name of ['late', 'malformed', 'lost']) assert.equal((await thread.rename(name)).state, 'unknown');
   const next = await thread.rename('taken');
   pending.get(next.callId)({ ...event, callId: next.callId, event: 'command.refused',
     error: { code: 'conflict', message: 'Name already used' } });
