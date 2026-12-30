@@ -1,6 +1,10 @@
 import { NexusObject, type Answer, type ObjectBinding } from '../src/object.mjs';
 import { Me, permitsMe } from './me.mjs';
 import { ScriptIdentity, permitsScriptIdentity } from './job.mjs';
+import { Account, permitsAccount } from './account.mjs';
+import { Program, permitsProgram } from './harness.mjs';
+import { permitsMessage } from './message.mjs';
+import { permitsQuestion } from './question.mjs';
 export { NexusObject, Refusal, type Answer, type Completion, type ObjectBinding } from '../src/object.mjs';
 export { Me, permitsMe, type OwnerMetadata, type OwnerProfileSnapshot, type OwnerProfileSummary } from './me.mjs';
 export {
@@ -10,8 +14,6 @@ export {
   type ScriptIdentityActivity,
   type ScriptIdentitySnapshot,
 } from './job.mjs';
-import { Account, permitsAccount } from './account.mjs';
-import { Program, permitsProgram } from './harness.mjs';
 export {
   Account,
   permitsAccount,
@@ -32,6 +34,25 @@ export {
   type ProgramModelOption,
   type ProgramModelsResult,
 } from './harness.mjs';
+export {
+  Message,
+  permitsMessage,
+  type DmRecencyPeer,
+  type DmRecencyResult,
+  type MessageEntry,
+  type MessagePage,
+  type MessageReceipt,
+  type MessageSearchResult,
+  type SeenResult,
+  type UnreadScope,
+} from './message.mjs';
+export {
+  Question,
+  permitsQuestion,
+  type PendingQuestionsResult,
+  type QuestionAnswerPayload,
+  type QuestionSnapshot,
+} from './question.mjs';
 
 type Data = Record<string, unknown>;
 const record = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -85,6 +106,7 @@ export function permits(call: unknown, scope: Scope): boolean {
   if (permitsMe(call) || permitsScriptIdentity(call)) return true;
   if (permitsAccount(call) || permitsProgram(call)) return true;
   if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
+  if (permitsMessage(call, scope) || permitsQuestion(call, scope)) return true;
   const target = call.params;
   if (call.method === Agent.roster) return exact(target);
   if (call.method !== 'live.command' || !exact(target, 'callId', 'method', 'params') || !text(target.callId)) return false;
