@@ -156,6 +156,12 @@ async fn delivery_stalled_clears_once_stalled_message_is_delivered() {
         "expected deliveryStalled=true while stalled message is still pending"
     );
 
+    assert_eq!(while_pending.agents[0].pending_deliveries, 1);
+    assert_eq!(
+        while_pending.agents[0].oldest_pending_age_ms,
+        Some(while_pending.checked_at_ms - (now_ms - 5_000))
+    );
+
     // A verified read-only local program can see the warning, without admin
     // authority or access to doctor details.
     let reader = nexus_contracts::Caller {

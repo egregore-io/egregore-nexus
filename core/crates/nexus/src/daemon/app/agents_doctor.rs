@@ -612,10 +612,11 @@ impl AppState {
             .store
             .conn
             .query(
-                "SELECT state, COUNT(*), MIN(created_at) FROM in_flight \
-                 WHERE (recipient_session = ?1 OR (?2 IS NOT NULL AND recipient_agent_id = ?2)) \
-                   AND state IN ('pending', 'notified', 'injecting') \
-                 GROUP BY state",
+                "SELECT f.state, COUNT(*), MIN(m.created_at) FROM in_flight f \
+                 LEFT JOIN messages m ON m.message_id = f.message_id \
+                 WHERE (f.recipient_session = ?1 OR (?2 IS NOT NULL AND f.recipient_agent_id = ?2)) \
+                   AND f.state IN ('pending', 'notified', 'injecting') \
+                 GROUP BY f.state",
                 libsql::params![sid.0.clone(), aid_param],
             )
             .await
