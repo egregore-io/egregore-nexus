@@ -117,7 +117,23 @@ const receipt = (value: unknown) => {
 import { Thread } from './thread.mjs';
 export { Thread };
 
-export type AgentSnapshot = Data & { agentId: string; name: string; sessionId?: string | null };
+const healthReasons = [
+  'delivery_stalled', 'quota_exhausted', 'process_dead', 'external_holder',
+  'backend_unavailable', 'input_unresponsive', 'prompt_not_ready', 'inconsistent_state',
+] as const;
+
+export type AgentHealthReason = typeof healthReasons[number];
+export type AgentHealth = Readonly<{
+  state: 'healthy' | 'unhealthy' | 'unknown';
+  reasons: readonly AgentHealthReason[];
+  pendingDeliveries?: number;
+  previousBuild?: boolean;
+}>;
+export type AgentSnapshot = Data & {
+  agentId: string; name: string; sessionId?: string | null; health?: AgentHealth;
+};
+export type AgentRoster = Data & { agents: (AgentSnapshot & { health: AgentHealth })[] };
+const unknownHealth: AgentHealth = Object.freeze({ state: 'unknown', reasons: Object.freeze([]) });
 export type AgentStart = {
   kind: string; name?: string; cwd?: string; project?: string; role?: string;
   initialPrompt?: string; headless?: boolean; returnWhenStarting?: boolean;
@@ -149,23 +165,49 @@ export class Agent extends NexusObject {
   static readonly stopMethod = 'agent.stop';
   readonly sessionId: string | null;
   readonly name: string;
+  readonly health: AgentHealth;
   constructor(binding: ObjectBinding, snapshot: AgentSnapshot) {
     super(binding, snapshot.agentId);
     this.sessionId = snapshot.sessionId ?? null;
     this.name = snapshot.name;
+    this.health = Agent.decodeHealth(snapshot.health);
     Object.freeze(this);
   }
-  static list(binding: ObjectBinding): Promise<Answer<Data & { agents: AgentSnapshot[] }>> {
+  /** Decode the health field on a roster row or live.agent_health update.
+   * Older daemons omit it. Unknown never means a successful health check. */
+  static decodeHealth(value: unknown): AgentHealth {
+    if (!record(value)) return unknownHealth;
+    const { state, reasons, pendingDeliveries, previousBuild } = value;
+    if ((state !== 'healthy' && state !== 'unhealthy') ||
+        !Array.isArray(reasons) || reasons.length > healthReasons.length ||
+        (state === 'healthy') !== (reasons.length === 0) ||
+        !reasons.every(reason => healthReasons.includes(reason)) ||
+        new Set(reasons).size !== reasons.length) return unknownHealth;
+    if (pendingDeliveries !== undefined &&
+        (!reasons.includes('delivery_stalled') || typeof pendingDeliveries !== 'number' ||
+         !Number.isSafeInteger(pendingDeliveries) || pendingDeliveries < 0)) return unknownHealth;
+    if (previousBuild !== undefined && typeof previousBuild !== 'boolean') return unknownHealth;
+    return Object.freeze({
+      state,
+      reasons: Object.freeze([...reasons]),
+      ...(pendingDeliveries !== undefined ? { pendingDeliveries } : {}),
+      ...(previousBuild !== undefined ? { previousBuild } : {}),
+    });
+  }
+  static list(binding: ObjectBinding): Promise<Answer<AgentRoster>> {
     const collection = new Agent(binding, { agentId: binding.daemonBootId, name: '' });
     return collection.call(Agent.roster, {}, Agent.decodeRoster, { query: true });
   }
-  static decodeRoster(value: unknown): Data & { agents: AgentSnapshot[] } {
+  static decodeRoster(value: unknown): AgentRoster {
     // The live stream has its own epoch. The transport independently fences the IPC boot.
     if (!record(value) || !text(value.daemonBootId) || !record(value.livePosition) ||
         value.livePosition.bootId !== value.daemonBootId || !Array.isArray(value.agents) ||
         !value.agents.every(row => record(row) && text(row.agentId) && typeof row.name === 'string' &&
           (row.sessionId == null || text(row.sessionId)))) throw new TypeError('Invalid roster');
-    return { ...value, agents: value.agents };
+    return {
+      ...value,
+      agents: value.agents.map(row => ({ ...row, health: Agent.decodeHealth(row.health) })),
+    };
   }
   static start(binding: ObjectBinding, input: AgentStart, callId: string = crypto.randomUUID()): Promise<Answer<Data>> {
     const params = { ...input, ...(input.name !== undefined ? { identityPolicy: 'freshName' } : {}) };
