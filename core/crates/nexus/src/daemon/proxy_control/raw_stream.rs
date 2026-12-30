@@ -32,14 +32,16 @@ pub const STREAM_PROOF_HEADER: &str = "x-nexus-stream-proof";
 /// its stream cursor cleanly when the proxy restarts without guessing.
 pub const STREAM_INSTANCE_HEADER: &str = "x-nexus-stream-instance";
 
-use crate::daemon::delivery_confirmation::DeliveryConfirmationInput;
+use crate::daemon::delivery_confirmation::{DeliveryConfirmationInput, DeliveryLifecycleMeta};
 use crate::daemon::AppState;
+use nexus_harness_core::wire::{
+    detect_wire_format, response_chunk_has_visible_text_delta, RequestPromptScanner, WireFormat,
+};
 
 const UNKNOWN: &str = "unknown";
 const MAX_RING_RECORDS: usize = 4_096;
 const MAX_RING_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ACTIVE_EXCHANGES: usize = 1_024;
-const MAX_REQUEST_MATCH_BYTES: usize = 512 * 1024;
 const DEFAULT_READ_LIMIT: usize = 256;
 const MAX_READ_LIMIT: usize = 1_024;
 const MAX_WAIT_MS: u64 = 10_000;
@@ -383,15 +385,35 @@ pub struct RouteBindingMeta {
     pub labels: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ActiveExchange {
     caller: RawStreamCaller,
     session_id: Option<String>,
     agent_id: Option<String>,
     headed: bool,
-    request_buf: Vec<u8>,
-    matched_delivery: bool,
+    path: String,
+    headers: Vec<(String, String)>,
+    wire_format: WireFormat,
+    request_stopped: bool,
+    prompt_scanner: RequestPromptScanner,
+    delivery_evaluated: bool,
+    bound_client_message_ids: Vec<String>,
+    seen_by_proxy_at_ms: Option<i64>,
+    answer_begun_at_ms: Option<i64>,
+    response_line_tail: Vec<u8>,
+    response_status: Option<u16>,
     step: Option<StepStamp>,
+}
+
+fn hook_changes_stopped_request(
+    hook_changes: &[crate::daemon::plugin_runtime::ProxyHookChange],
+) -> bool {
+    hook_changes.iter().any(|change| {
+        matches!(
+            change.action.trim().to_ascii_lowercase().as_str(),
+            "stop" | "stopped" | "block" | "blocked" | "deny" | "denied" | "reject" | "rejected"
+        )
+    })
 }
 
 struct StoredRecord {
@@ -583,13 +605,16 @@ impl RawStreamHub {
                 exchange_id,
                 binding_id,
                 ts,
+                path,
                 headers,
                 caller,
                 step: existing_step,
+                hook_changes,
                 ..
             } => {
                 let (resolved_caller, session_id, agent_id, headed) =
                     self.resolve_caller(state, binding_id, caller.as_ref()).await;
+                let request_stopped = hook_changes_stopped_request(hook_changes);
                 let stamped = if let Some(stamp) = existing_step.clone() {
                     Some(stamp)
                 } else if let Some(ref sid) = session_id {
@@ -627,8 +652,17 @@ impl RawStreamHub {
                             session_id,
                             agent_id,
                             headed,
-                            request_buf: Vec::new(),
-                            matched_delivery: false,
+                            path: path.clone(),
+                            headers: headers.clone(),
+                            wire_format: detect_wire_format(path),
+                            request_stopped,
+                            prompt_scanner: RequestPromptScanner::new(),
+                            delivery_evaluated: false,
+                            bound_client_message_ids: Vec::new(),
+                            seen_by_proxy_at_ms: None,
+                            answer_begun_at_ms: None,
+                            response_line_tail: Vec::new(),
+                            response_status: None,
                             step: stamped.clone(),
                         },
                     );
@@ -647,50 +681,65 @@ impl RawStreamHub {
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(data.as_bytes())
                     .unwrap_or_default();
-                let mut existing = self
+                let mut existing_meta = self
                     .exchanges
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(exchange_id)
-                    .cloned();
-                if existing.is_none() {
+                    .map(|e| (e.caller.clone(), e.step.clone()));
+                if existing_meta.is_none() {
                     let (resolved_caller, session_id, agent_id, headed) =
                         self.resolve_caller(state, binding_id, caller.as_ref()).await;
-                    let created = ActiveExchange {
-                        caller: resolved_caller,
-                        session_id,
-                        agent_id,
-                        headed,
-                        request_buf: Vec::new(),
-                        matched_delivery: false,
-                        step: None,
-                    };
+                    existing_meta = Some((resolved_caller.clone(), None));
                     self.exchanges
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(exchange_id.clone(), created.clone());
-                    existing = Some(created);
+                        .insert(
+                            exchange_id.clone(),
+                            ActiveExchange {
+                                caller: resolved_caller,
+                                session_id,
+                                agent_id,
+                                headed,
+                                path: "/v1/messages".into(),
+                                headers: Vec::new(),
+                                wire_format: WireFormat::Anthropic,
+                                request_stopped: false,
+                                prompt_scanner: RequestPromptScanner::new(),
+                                delivery_evaluated: false,
+                                bound_client_message_ids: Vec::new(),
+                                seen_by_proxy_at_ms: None,
+                                answer_begun_at_ms: None,
+                                response_line_tail: Vec::new(),
+                                response_status: None,
+                                step: None,
+                            },
+                        );
                 }
 
                 let check_target = {
                     let mut ex = self.exchanges.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = ex.get_mut(exchange_id) {
-                        if !entry.matched_delivery && !decoded.is_empty() {
-                            let room = MAX_REQUEST_MATCH_BYTES.saturating_sub(entry.request_buf.len());
-                            if room > 0 {
-                                entry
-                                    .request_buf
-                                    .extend_from_slice(&decoded[..decoded.len().min(room)]);
-                            }
+                        if !entry.request_stopped && !entry.delivery_evaluated && !decoded.is_empty()
+                        {
+                            entry.prompt_scanner.push_bytes(&decoded);
                         }
-                        if !entry.matched_delivery && !entry.request_buf.is_empty() {
+                        if !entry.request_stopped
+                            && !entry.delivery_evaluated
+                            && entry.prompt_scanner.is_complete()
+                        {
+                            entry.delivery_evaluated = true;
+                            let summary = entry.prompt_scanner.summary();
                             entry.session_id.clone().map(|sid| {
                                 (
                                     sid,
                                     entry.agent_id.clone(),
                                     entry.caller.program.clone(),
                                     entry.headed,
-                                    entry.request_buf.clone(),
+                                    entry.path.clone(),
+                                    entry.headers.clone(),
+                                    entry.step.clone(),
+                                    summary,
                                 )
                             })
                         } else {
@@ -701,47 +750,84 @@ impl RawStreamHub {
                     }
                 };
 
-                if let Some((session_id, agent_id, program, headed, buf)) = check_target {
+                if let Some((
+                    session_id,
+                    agent_id,
+                    program,
+                    headed,
+                    path,
+                    headers,
+                    step_stamp,
+                    scanned,
+                )) = check_target
+                {
                     let ts_ms = if *ts > 0 { *ts } else { nexus_common::now() };
-                    if let Some(cid) = state
+                    let matched = state
                         .delivery_confirmation
-                        .match_request_body_text(state, &session_id, &buf, ts_ms)
-                        .await
-                    {
+                        .match_scanned_request_prompts(
+                            state,
+                            &session_id,
+                            &path,
+                            &headers,
+                            &scanned,
+                        )
+                        .await;
+                    if !matched.is_empty() {
+                        let matched_ids: Vec<String> = matched
+                            .iter()
+                            .map(|m| m.client_message_id.clone())
+                            .collect();
                         if let Some(entry) = self
                             .exchanges
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .get_mut(exchange_id)
                         {
-                            entry.matched_delivery = true;
+                            entry.bound_client_message_ids = matched_ids.clone();
+                            entry.seen_by_proxy_at_ms = Some(ts_ms);
                         }
-                        let pos = state.delivery_confirmation.assign_proxy_position(
-                            &session_id,
-                            Some(&cid),
-                            None,
-                            ts_ms,
-                        );
-                        let input = DeliveryConfirmationInput {
-                            harness: &program,
-                            session_id: &session_id,
-                            agent_id: agent_id.as_deref(),
-                            client_message_id: Some(&cid),
-                            provider: None,
-                            proxy_routed: true,
-                            headed,
-                            proxy_input_seen: Some(pos),
-                            transcript_seen: None,
-                        };
-                        state
-                            .delivery_confirmation
-                            .confirm_and_emit(&state.ws, &input)
-                            .await;
+                        for item in &matched {
+                            let pos = state.delivery_confirmation.assign_proxy_position(
+                                &session_id,
+                                Some(&item.client_message_id),
+                                Some(
+                                    crate::daemon::delivery_confirmation::NativeDeliveryPosition {
+                                        index: Some(item.message_index as u64),
+                                        ts_ms: Some(ts_ms),
+                                    },
+                                ),
+                                ts_ms,
+                            );
+                            let input = DeliveryConfirmationInput {
+                                harness: &program,
+                                session_id: &session_id,
+                                agent_id: agent_id.as_deref(),
+                                client_message_id: Some(&item.client_message_id),
+                                provider: None,
+                                proxy_routed: true,
+                                headed,
+                                proxy_input_seen: Some(pos),
+                                transcript_seen: None,
+                            };
+                            let lifecycle = DeliveryLifecycleMeta {
+                                stage: "in_request",
+                                exchange_id: Some(exchange_id),
+                                client_message_ids: &matched_ids,
+                                sent_at_ms: Some(item.sent_at_ms),
+                                seen_by_proxy_at_ms: Some(ts_ms),
+                                step_number: step_stamp.as_ref().map(|s| s.step_number),
+                                step_id: step_stamp.as_ref().map(|s| s.step_id.as_str()),
+                            };
+                            state
+                                .delivery_confirmation
+                                .confirm_with_lifecycle(&state.ws, &input, None, lifecycle)
+                                .await;
+                        }
                     }
                 }
 
-                let (resolved_caller, resolved_step) = match existing {
-                    Some(e) => (e.caller, e.step),
+                let (resolved_caller, resolved_step) = match existing_meta {
+                    Some((c, s)) => (c, s),
                     None => (RawStreamCaller::default(), None),
                 };
                 record.set_caller(resolved_caller);
@@ -750,21 +836,109 @@ impl RawStreamHub {
             RawStreamRecord::ResponseHead {
                 exchange_id,
                 binding_id,
-                caller,
-                ..
-            }
-            | RawStreamRecord::ResponsePiece {
-                exchange_id,
-                binding_id,
+                status,
                 caller,
                 ..
             } => {
-                let cached = self
-                    .exchanges
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(exchange_id)
-                    .map(|e| (e.caller.clone(), e.step.clone()));
+                let cached = {
+                    let mut ex = self.exchanges.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = ex.get_mut(exchange_id) {
+                        entry.response_status = Some(*status);
+                        Some((entry.caller.clone(), entry.step.clone()))
+                    } else {
+                        None
+                    }
+                };
+                let (resolved_caller, resolved_step) = match cached {
+                    Some((c, s)) => (c, s),
+                    None => (
+                        self.resolve_caller(state, binding_id, caller.as_ref()).await.0,
+                        None,
+                    ),
+                };
+                record.set_caller(resolved_caller);
+                record.set_step(resolved_step);
+            }
+            RawStreamRecord::ResponsePiece {
+                exchange_id,
+                binding_id,
+                ts,
+                data,
+                caller,
+                ..
+            } => {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(data.as_bytes())
+                    .unwrap_or_default();
+                let (cached, first_answer_emit) = {
+                    let mut ex = self.exchanges.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = ex.get_mut(exchange_id) {
+                        let mut emit = None;
+                        let status_ok = entry
+                            .response_status
+                            .is_none_or(|s| (200..300).contains(&s));
+                        if status_ok
+                            && !entry.bound_client_message_ids.is_empty()
+                            && entry.answer_begun_at_ms.is_none()
+                            && !decoded.is_empty()
+                        {
+                            const MAX_RESPONSE_LINE_TAIL: usize = 64 * 1024;
+                            let mut combined =
+                                Vec::with_capacity(entry.response_line_tail.len() + decoded.len());
+                            combined.extend_from_slice(&entry.response_line_tail);
+                            combined.extend_from_slice(&decoded);
+                            let visible =
+                                response_chunk_has_visible_text_delta(entry.wire_format, &combined);
+                            if visible {
+                                entry.response_line_tail.clear();
+                                let ts_ms = if *ts > 0 { *ts } else { nexus_common::now() };
+                                entry.answer_begun_at_ms = Some(ts_ms);
+                                if let Some(sid) = entry.session_id.clone() {
+                                    emit = Some((
+                                        sid,
+                                        entry.agent_id.clone(),
+                                        entry.bound_client_message_ids.clone(),
+                                        ts_ms,
+                                        entry.step.clone(),
+                                    ));
+                                }
+                            } else {
+                                // Keep only the trailing partial line (bounded) so an SSE event
+                                // split across chunk boundaries is detected on the next piece.
+                                let tail_start = combined
+                                    .iter()
+                                    .rposition(|&b| b == b'\n')
+                                    .map(|idx| idx + 1)
+                                    .unwrap_or(0);
+                                let tail = &combined[tail_start..];
+                                entry.response_line_tail.clear();
+                                if tail.len() <= MAX_RESPONSE_LINE_TAIL {
+                                    entry.response_line_tail.extend_from_slice(tail);
+                                }
+                            }
+                        }
+                        (Some((entry.caller.clone(), entry.step.clone())), emit)
+                    } else {
+                        (None, None)
+                    }
+                };
+                if let Some((sid, aid, ids, begun_ms, step_stamp)) = first_answer_emit {
+                    state
+                        .delivery_confirmation
+                        .emit_exchange_answered(
+                            &state.ws,
+                            &sid,
+                            aid.as_deref(),
+                            exchange_id,
+                            &ids,
+                            Some(begun_ms),
+                            None,
+                            None,
+                            step_stamp.as_ref().map(|s| s.step_number),
+                            step_stamp.as_ref().map(|s| s.step_id.as_str()),
+                        )
+                        .await;
+                }
                 let (resolved_caller, resolved_step) = match cached {
                     Some((c, s)) => (c, s),
                     None => (
@@ -778,6 +952,10 @@ impl RawStreamHub {
             RawStreamRecord::End {
                 exchange_id,
                 binding_id,
+                ts,
+                ok,
+                status,
+                reason,
                 caller,
                 ..
             } => {
@@ -787,7 +965,51 @@ impl RawStreamHub {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(exchange_id);
                 let (resolved_caller, resolved_step) = match removed {
-                    Some(e) => (e.caller, e.step),
+                    Some(e) => {
+                        if !e.bound_client_message_ids.is_empty() {
+                            if let Some(ref sid) = e.session_id {
+                                let ts_ms = if *ts > 0 { *ts } else { nexus_common::now() };
+                                let effective_status = status.or(e.response_status);
+                                let succeeded = *ok
+                                    && effective_status.is_none_or(|s| (200..300).contains(&s));
+                                if succeeded {
+                                    state
+                                        .delivery_confirmation
+                                        .emit_exchange_answered(
+                                            &state.ws,
+                                            sid,
+                                            e.agent_id.as_deref(),
+                                            exchange_id,
+                                            &e.bound_client_message_ids,
+                                            e.answer_begun_at_ms,
+                                            Some(ts_ms),
+                                            reason.as_deref(),
+                                            e.step.as_ref().map(|s| s.step_number),
+                                            e.step.as_ref().map(|s| s.step_id.as_str()),
+                                        )
+                                        .await;
+                                } else {
+                                    let fail_reason = reason
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("exchange_failed");
+                                    state
+                                        .delivery_confirmation
+                                        .emit_exchange_failed(
+                                            &state.ws,
+                                            sid,
+                                            e.agent_id.as_deref(),
+                                            exchange_id,
+                                            &e.bound_client_message_ids,
+                                            fail_reason,
+                                            ts_ms,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                        (e.caller, e.step)
+                    }
                     None => (
                         self.resolve_caller(state, binding_id, caller.as_ref()).await.0,
                         None,
@@ -2572,5 +2794,663 @@ mod tests {
         assert_eq!(reencoded["beforeBodyBytes"], serde_json::json!(13_631_488));
         assert_eq!(reencoded["beforeBodySha256"], serde_json::json!(digest));
         assert!(reencoded.get("beforeBodyBase64").is_none());
+    }
+
+    async fn ingest_chunked_request(
+        state: &AppState,
+        exchange_id: &str,
+        binding_id: &str,
+        path: &str,
+        ts: i64,
+        hook_changes: Vec<crate::daemon::plugin_runtime::ProxyHookChange>,
+        payload_bytes: &[u8],
+    ) {
+        state
+            .proxy_raw_stream
+            .ingest(
+                state,
+                RawStreamRecord::Start {
+                    number: 0,
+                    exchange_id: exchange_id.into(),
+                    binding_id: binding_id.into(),
+                    ts,
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    caller: None,
+                    step: None,
+                    hook_changes,
+                    before_headers: None,
+                    before_body_base64: None,
+                    before_body_omitted: false,
+                    before_body_bytes: None,
+                    before_body_sha256: None,
+                },
+            )
+            .await;
+        for chunk in payload_bytes.chunks(64 * 1024) {
+            state
+                .proxy_raw_stream
+                .ingest(
+                    state,
+                    RawStreamRecord::RequestPiece {
+                        number: 0,
+                        exchange_id: exchange_id.into(),
+                        binding_id: binding_id.into(),
+                        ts,
+                        data: base64::engine::general_purpose::STANDARD.encode(chunk),
+                        caller: None,
+                        step: None,
+                    },
+                )
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn single_claude_proxy_proves_three_mid_turn_messages_and_duplicate_ok_over_five_mb_without_clocks()
+    {
+        use nexus_store::repos::{CommandIntents, NewCommandIntent, PromptCommandOutcome};
+
+        let state = test_state().await;
+        let session = "s_claude_midturn_5mb";
+        let binding_epoch = DaemonState::new(&state.store)
+            .runtime_binding_epoch(session)
+            .await
+            .unwrap();
+        let fence = state.stop_fence().epoch(session);
+        state
+            .delivery_confirmation
+            .set_session_proxy_routed(session, true);
+        state.proxy_raw_stream.register_binding(
+            "b_claude",
+            RouteBindingMeta {
+                agent_id: "a_claude".into(),
+                session_id: session.into(),
+                program: "claude".into(),
+                labels: BTreeMap::new(),
+            },
+        );
+
+        let repo = CommandIntents::new(&state.store);
+        let dispatches = [
+            ("cmd_init", "cm_init", "start the workspace build", 50_000_i64),
+            ("cmd_m1", "cm_m1", "first mid-turn instruction", 50_010_i64),
+            ("cmd_ok1", "cm_ok1", "ok", 50_020_i64),
+            ("cmd_ok2", "cm_ok2", "ok", 50_020_i64),
+            ("cmd_ok3", "cm_ok3", "ok", 50_020_i64),
+        ];
+        for (cmd_id, cm_id, text, sent_at) in &dispatches {
+            repo.insert_pending(NewCommandIntent {
+                command_id: (*cmd_id).into(),
+                kind: nexus_store::command_kinds::harness::PROMPT.into(),
+                project: "default".into(),
+                caller_name: "operator".into(),
+                caller_session_id: Some("local-operator".into()),
+                caller_agent_id: None,
+                caller_runtime_id: Some("local-operator".into()),
+                caller_client_key: None,
+                caller_principal_id: None,
+                caller_kind: Some("local.human".into()),
+                caller_tier: Some("admin".into()),
+                idempotency_key: Some((*cm_id).into()),
+                request_json: serde_json::json!({"text": text, "clientMessageId": cm_id})
+                    .to_string(),
+                created_at: *sent_at,
+            })
+            .await
+            .unwrap();
+            let claim = repo
+                .claim_next_kind(*sent_at, 60_000, nexus_store::command_kinds::harness::PROMPT)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(repo
+                .mark_prompt_started_for_claim(&claim, *sent_at)
+                .await
+                .unwrap());
+            let queued_receipt = serde_json::json!({
+                "accepted": true,
+                "delivered": false,
+                "receipt": "native_queued",
+                "sessionId": session,
+                "clientMessageId": cm_id
+            })
+            .to_string();
+            assert!(repo
+                .settle_prompt_claim(
+                    &claim,
+                    PromptCommandOutcome::AcceptedByTransport(&queued_receipt),
+                    *sent_at
+                )
+                .await
+                .unwrap());
+            state
+                .delivery_confirmation
+                .register_dispatch(
+                    &state,
+                    session,
+                    Some("a_claude"),
+                    Some(cm_id),
+                    Some(&((*cmd_id).into(), 1)),
+                    text,
+                    *sent_at,
+                    Some(&binding_epoch),
+                    crate::daemon::delivery_confirmation::Correlation::SingleClaude,
+                    fence,
+                )
+                .await;
+        }
+
+        let mut ws_rx = state.ws.subscribe();
+
+        // 1. Initial turn request with REVERSED proxy clock (ts=1_000 < sent_at=50_000).
+        let req1 = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 4096,
+            "system": "You are the primary coding agent for workspace alpha.",
+            "tools": [{ "name": "Bash", "description": "Run shell commands" }],
+            "messages": [
+                { "role": "user", "content": "start the workspace build" }
+            ]
+        }))
+        .unwrap();
+        ingest_chunked_request(&state, "ex_1", "b_claude", "/v1/messages", 1_000, vec![], &req1)
+            .await;
+        assert!(state.delivery_confirmation.was_confirmed(session, "cm_init"));
+        assert!(!state.delivery_confirmation.was_confirmed(session, "cm_m1"));
+        assert!(!state.delivery_confirmation.was_confirmed(session, "cm_ok1"));
+
+        // 2. Tool result printing raw "ok" MUST NOT false-confirm cm_ok1.
+        let req2 = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 4096,
+            "system": "You are the primary coding agent for workspace alpha.",
+            "tools": [{ "name": "Bash", "description": "Run shell commands" }],
+            "messages": [
+                { "role": "user", "content": "start the workspace build" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "tu_1", "name": "Bash", "input": { "command": "echo ok" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "tu_1", "content": "ok\n" }] }
+            ]
+        }))
+        .unwrap();
+        ingest_chunked_request(&state, "ex_2", "b_claude", "/v1/messages", 1_100, vec![], &req2)
+            .await;
+        assert!(!state.delivery_confirmation.was_confirmed(session, "cm_ok1"));
+
+        // 3. Helper call on the EXACT SAME model carrying "ok" with a foreign root & system prompt
+        //    MUST NOT confirm cm_ok1 or corrupt the main branch baseline.
+        let req_helper = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 1024,
+            "system": "You are a background helper checking build logs.",
+            "messages": [
+                { "role": "user", "content": "ok" }
+            ]
+        }))
+        .unwrap();
+        ingest_chunked_request(
+            &state,
+            "ex_helper",
+            "b_claude",
+            "/v1/messages",
+            1_200,
+            vec![],
+            &req_helper,
+        )
+        .await;
+        assert!(!state.delivery_confirmation.was_confirmed(session, "cm_ok1"));
+
+        // 4. Hook-stopped request carrying cm_m1 MUST NOT confirm delivery.
+        let req_stopped = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 4096,
+            "system": "You are the primary coding agent for workspace alpha.",
+            "tools": [{ "name": "Bash", "description": "Run shell commands" }],
+            "messages": [
+                { "role": "user", "content": "start the workspace build" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "tu_1", "name": "Bash", "input": {} }] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "tu_1", "content": "done\n<system-reminder>\nThe user sent a new message while you were working:\nfirst mid-turn instruction\n\nAddress this before completing your current task.\n</system-reminder>" }
+                ]}
+            ]
+        }))
+        .unwrap();
+        ingest_chunked_request(
+            &state,
+            "ex_stopped",
+            "b_claude",
+            "/v1/messages",
+            1_300,
+            vec![crate::daemon::plugin_runtime::ProxyHookChange {
+                plugin_id: "policy-hook".into(),
+                action: "stop".into(),
+                reason: Some("blocked".into()),
+                body_changed: false,
+                headers_changed: false,
+                upstream_changed: false,
+            }],
+            &req_stopped,
+        )
+        .await;
+        assert!(!state.delivery_confirmation.was_confirmed(session, "cm_m1"));
+
+        // 5. Real >5 MiB forwarded request carrying 3 new mid-turn prompts:
+        //    - cm_m1 inside `tool_result` `<system-reminder>` after >2 MiB of stdout containing "ok"
+        //    - cm_ok1 and cm_ok2 ("ok" twice!) as sibling `<system-reminder>` blocks
+        //    - with REVERSED proxy clock (ts=2_000 < sent_at=50_020).
+        let huge_system = format!(
+            "You are the primary coding agent for workspace alpha.\n{}",
+            "S".repeat(3 * 1024 * 1024)
+        );
+        let huge_tool_result = format!(
+            "{}ok\n<system-reminder>\nThe user sent a new message while you were working:\nfirst mid-turn instruction\n\nAddress this before completing your current task.\n</system-reminder>",
+            "T".repeat(2 * 1024 * 1024 + 200 * 1024)
+        );
+        let req5 = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 4096,
+            "system": huge_system,
+            "tools": [{ "name": "Bash", "description": "Run shell commands" }],
+            "messages": [
+                { "role": "user", "content": "start the workspace build" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "tu_1", "name": "Bash", "input": {} }] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "tu_1", "content": huge_tool_result },
+                    { "type": "text", "text": "<system-reminder>\nThe user sent a new message while you were working:\nok\n\nAddress this before completing your current task.\n</system-reminder>" },
+                    { "type": "text", "text": "<system-reminder>\nThe user sent a new message while you were working:\nok\n\nAddress this before completing your current task.\n</system-reminder>" }
+                ]}
+            ]
+        }))
+        .unwrap();
+        assert!(
+            req5.len() > 5 * 1024 * 1024,
+            "request must exceed 5 MiB (got {} bytes)",
+            req5.len()
+        );
+        ingest_chunked_request(&state, "ex_5", "b_claude", "/v1/messages", 2_000, vec![], &req5)
+            .await;
+
+        // All three included messages confirm immediately; the 3rd "ok" (cm_ok3) stays open!
+        assert!(state.delivery_confirmation.was_confirmed(session, "cm_m1"));
+        assert!(state.delivery_confirmation.was_confirmed(session, "cm_ok1"));
+        assert!(state.delivery_confirmation.was_confirmed(session, "cm_ok2"));
+        assert!(
+            !state.delivery_confirmation.was_confirmed(session, "cm_ok3"),
+            "third identical 'ok' not present in request must remain unconfirmed"
+        );
+        for cmd_id in ["cmd_m1", "cmd_ok1", "cmd_ok2"] {
+            let saved = repo.get(cmd_id).await.unwrap().unwrap().result_json.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&saved).unwrap()["delivered"],
+                true,
+                "{cmd_id} must settle to delivered: true"
+            );
+        }
+        let ok3_saved = repo.get("cmd_ok3").await.unwrap().unwrap().result_json.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&ok3_saved).unwrap()["delivered"],
+            false
+        );
+
+        // Response streaming on ex_5: thinking delta does NOT emit answered; first text_delta
+        // emits answered(answerBegunAtMs), End emits answered(answerEndedAtMs) scoped strictly
+        // to ["cm_m1", "cm_ok1", "cm_ok2"].
+        state
+            .proxy_raw_stream
+            .ingest(
+                &state,
+                RawStreamRecord::ResponseHead {
+                    number: 0,
+                    exchange_id: "ex_5".into(),
+                    binding_id: "b_claude".into(),
+                    ts: 2_050,
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                    caller: None,
+                    step: None,
+                },
+            )
+            .await;
+        let thinking_sse = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n";
+        state
+            .proxy_raw_stream
+            .ingest(
+                &state,
+                RawStreamRecord::ResponsePiece {
+                    number: 0,
+                    exchange_id: "ex_5".into(),
+                    binding_id: "b_claude".into(),
+                    ts: 2_060,
+                    data: base64::engine::general_purpose::STANDARD.encode(thinking_sse),
+                    caller: None,
+                    step: None,
+                },
+            )
+            .await;
+        let text_sse = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"On it.\"}}\n\n";
+        state
+            .proxy_raw_stream
+            .ingest(
+                &state,
+                RawStreamRecord::ResponsePiece {
+                    number: 0,
+                    exchange_id: "ex_5".into(),
+                    binding_id: "b_claude".into(),
+                    ts: 2_100,
+                    data: base64::engine::general_purpose::STANDARD.encode(text_sse),
+                    caller: None,
+                    step: None,
+                },
+            )
+            .await;
+        state
+            .proxy_raw_stream
+            .ingest(
+                &state,
+                RawStreamRecord::End {
+                    number: 0,
+                    exchange_id: "ex_5".into(),
+                    binding_id: "b_claude".into(),
+                    ts: 2_400,
+                    ok: true,
+                    status: Some(200),
+                    reason: Some("end_turn".into()),
+                    caller: None,
+                    step: None,
+                },
+            )
+            .await;
+
+        // Collect all emitted DeliveryStatus events and assert per-message lifecycle shape.
+        let mut events = Vec::new();
+        while let Ok(frame) = ws_rx.try_recv() {
+            if let Some(data) = frame.params.and_then(|p| p.get("data").cloned()) {
+                events.push(data);
+            }
+        }
+        let ex5_in_req: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["exchangeId"] == "ex_5" && e["stage"] == "in_request")
+            .collect();
+        assert_eq!(ex5_in_req.len(), 3);
+        assert_eq!(
+            ex5_in_req[0]["clientMessageIds"],
+            serde_json::json!(["cm_m1", "cm_ok1", "cm_ok2"])
+        );
+        assert_eq!(ex5_in_req[0]["seenByProxyAtMs"], 2_000);
+
+        let ex5_answered: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["exchangeId"] == "ex_5" && e["stage"] == "answered")
+            .collect();
+        assert_eq!(ex5_answered.len(), 2);
+        assert_eq!(
+            ex5_answered[0]["clientMessageIds"],
+            serde_json::json!(["cm_m1", "cm_ok1", "cm_ok2"])
+        );
+        assert_eq!(ex5_answered[0]["answerBegunAtMs"], 2_100);
+        assert!(ex5_answered[0].get("answerEndedAtMs").is_none());
+        assert_eq!(ex5_answered[1]["answerBegunAtMs"], 2_100);
+        assert_eq!(ex5_answered[1]["answerEndedAtMs"], 2_400);
+
+        // 6. Repeating history on ex_6 (no new user prompts) MUST NOT confirm cm_ok3!
+        let req6 = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 4096,
+            "system": "You are the primary coding agent for workspace alpha.",
+            "tools": [{ "name": "Bash", "description": "Run shell commands" }],
+            "messages": [
+                { "role": "user", "content": "start the workspace build" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "tu_1", "name": "Bash", "input": {} }] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "tu_1", "content": "done\n<system-reminder>\nThe user sent a new message while you were working:\nfirst mid-turn instruction\n\nAddress this before completing your current task.\n</system-reminder>" },
+                    { "type": "text", "text": "<system-reminder>\nThe user sent a new message while you were working:\nok\n</system-reminder>" },
+                    { "type": "text", "text": "<system-reminder>\nThe user sent a new message while you were working:\nok\n</system-reminder>" }
+                ]},
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "tu_2", "name": "Read", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "tu_2", "content": "ok" }] }
+            ]
+        }))
+        .unwrap();
+        ingest_chunked_request(&state, "ex_6", "b_claude", "/v1/messages", 3_000, vec![], &req6)
+            .await;
+        assert!(
+            !state.delivery_confirmation.was_confirmed(session, "cm_ok3"),
+            "repeated history in ex_6 must contribute zero new occurrences"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_matches_embedded_bus_ids_first_and_settles_multiple_ids_in_one_batch() {
+        let state = test_state().await;
+        let session = "s_bus_batch";
+        let binding_epoch = DaemonState::new(&state.store)
+            .runtime_binding_epoch(session)
+            .await
+            .unwrap();
+        let fence = state.stop_fence().epoch(session);
+        state
+            .delivery_confirmation
+            .set_session_proxy_routed(session, true);
+        state.proxy_raw_stream.register_binding(
+            "b_bus",
+            RouteBindingMeta {
+                agent_id: "a_bus".into(),
+                session_id: session.into(),
+                program: "claude".into(),
+                labels: BTreeMap::new(),
+            },
+        );
+
+        let bus_a = "<nexus id=\"m_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" from=\"peer\">first mail</nexus>";
+        let bus_b = "<nexus id=\"m_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" from=\"peer\">second mail</nexus>";
+        for (cm_id, text) in [
+            ("cm_plain", "unrelated operator note"),
+            ("cm_bus_a", bus_a),
+            ("cm_bus_b", bus_b),
+        ] {
+            state
+                .delivery_confirmation
+                .register_dispatch(
+                    &state,
+                    session,
+                    Some("a_bus"),
+                    Some(cm_id),
+                    Some(&(cm_id.into(), 1)),
+                    text,
+                    9_000,
+                    Some(&binding_epoch),
+                    crate::daemon::delivery_confirmation::Correlation::SingleClaude,
+                    fence,
+                )
+                .await;
+        }
+
+        let batch_req = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": format!("<nexus-batch>\n{bus_a}\n{bus_b}\n</nexus-batch>")
+            }]
+        }))
+        .unwrap();
+        ingest_chunked_request(
+            &state,
+            "ex_bus",
+            "b_bus",
+            "/v1/messages",
+            1_000,
+            vec![],
+            &batch_req,
+        )
+        .await;
+
+        assert!(state.delivery_confirmation.was_confirmed(session, "cm_bus_a"));
+        assert!(state.delivery_confirmation.was_confirmed(session, "cm_bus_b"));
+        assert!(!state.delivery_confirmation.was_confirmed(session, "cm_plain"));
+    }
+
+    #[tokio::test]
+    async fn cold_start_resumed_chat_never_false_confirms_older_history_and_split_sse_sets_answer_begun() {
+        let state = test_state().await;
+        let mut ws_rx = state.ws.subscribe();
+        let session = "s_cold_resume";
+        let binding_epoch = DaemonState::new(&state.store)
+            .runtime_binding_epoch(session)
+            .await
+            .unwrap();
+        let fence = state.stop_fence().epoch(session);
+        state
+            .delivery_confirmation
+            .set_session_proxy_routed(session, true);
+        state.proxy_raw_stream.register_binding(
+            "b_resume",
+            RouteBindingMeta {
+                agent_id: "a_resume".into(),
+                session_id: session.into(),
+                program: "claude".into(),
+                labels: BTreeMap::new(),
+            },
+        );
+
+        state
+            .delivery_confirmation
+            .register_dispatch(
+                &state,
+                session,
+                Some("a_resume"),
+                Some("cm_new_ok"),
+                Some(&("cmd_new_ok".into(), 1)),
+                "ok",
+                10_000,
+                Some(&binding_epoch),
+                crate::daemon::delivery_confirmation::Correlation::SingleClaude,
+                fence,
+            )
+            .await;
+
+        // First request seen after daemon restart: history contains an OLD "ok" at msg 0,
+        // while the latest user message (msg 2) is a bare tool_result without the new prompt yet.
+        let resumed_req1 = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 4096,
+            "system": "You are the primary coding agent.",
+            "tools": [{ "name": "Bash", "description": "Run shell commands" }],
+            "messages": [
+                { "role": "user", "content": "ok" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "tu_1", "name": "Bash", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "tu_1", "content": "ok" }] }
+            ]
+        }))
+        .unwrap();
+        ingest_chunked_request(
+            &state,
+            "ex_res_1",
+            "b_resume",
+            "/v1/messages",
+            1_000,
+            vec![],
+            &resumed_req1,
+        )
+        .await;
+        assert!(
+            !state.delivery_confirmation.was_confirmed(session, "cm_new_ok"),
+            "old history turn 'ok' on cold-start resumed chat must not false-confirm pending 'ok'"
+        );
+
+        // Next request actually injects the new "ok" mid-turn reminder -> must confirm now.
+        let resumed_req2 = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 4096,
+            "system": "You are the primary coding agent.",
+            "tools": [{ "name": "Bash", "description": "Run shell commands" }],
+            "messages": [
+                { "role": "user", "content": "ok" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "tu_1", "name": "Bash", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "tu_1", "content": "ok" }] },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "tu_2", "name": "Read", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "tu_2", "content": "file\n<system-reminder>\nThe user sent a new message while you were working:\nok\n</system-reminder>" }] }
+            ]
+        }))
+        .unwrap();
+        ingest_chunked_request(
+            &state,
+            "ex_res_2",
+            "b_resume",
+            "/v1/messages",
+            2_000,
+            vec![],
+            &resumed_req2,
+        )
+        .await;
+        assert!(state.delivery_confirmation.was_confirmed(session, "cm_new_ok"));
+
+        // Split the SSE visible text delta across two ResponsePiece chunks and verify answerBegunAtMs fires.
+        state
+            .proxy_raw_stream
+            .ingest(
+                &state,
+                RawStreamRecord::ResponseHead {
+                    number: 0,
+                    exchange_id: "ex_res_2".into(),
+                    binding_id: "b_resume".into(),
+                    ts: 2_050,
+                    status: 200,
+                    headers: vec![],
+                    caller: None,
+                    step: None,
+                },
+            )
+            .await;
+        let sse_prefix = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":";
+        let sse_suffix = b"{\"type\":\"text_delta\",\"text\":\"Done\"}}\n\n";
+        state
+            .proxy_raw_stream
+            .ingest(
+                &state,
+                RawStreamRecord::ResponsePiece {
+                    number: 0,
+                    exchange_id: "ex_res_2".into(),
+                    binding_id: "b_resume".into(),
+                    ts: 2_100,
+                    data: base64::engine::general_purpose::STANDARD.encode(sse_prefix),
+                    caller: None,
+                    step: None,
+                },
+            )
+            .await;
+        state
+            .proxy_raw_stream
+            .ingest(
+                &state,
+                RawStreamRecord::ResponsePiece {
+                    number: 0,
+                    exchange_id: "ex_res_2".into(),
+                    binding_id: "b_resume".into(),
+                    ts: 2_150,
+                    data: base64::engine::general_purpose::STANDARD.encode(sse_suffix),
+                    caller: None,
+                    step: None,
+                },
+            )
+            .await;
+
+        let mut saw_answer_begun = false;
+        while let Ok(frame) = ws_rx.try_recv() {
+            if let Some(data) = frame.params.and_then(|p| p.get("data").cloned()) {
+                if data["exchangeId"] == "ex_res_2"
+                    && data["stage"] == "answered"
+                    && data["answerBegunAtMs"] == 2_150
+                {
+                    saw_answer_begun = true;
+                }
+            }
+        }
+        assert!(
+            saw_answer_begun,
+            "SSE visible text delta split across ResponsePiece chunks must emit answerBegunAtMs"
+        );
     }
 }

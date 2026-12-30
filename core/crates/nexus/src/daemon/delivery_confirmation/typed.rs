@@ -161,6 +161,23 @@ impl DeliveryConfirmationTracker {
             })
     }
 
+    /// Mark the typed input carrying `id` (or matching embedded bus ID) as seen in a forwarded
+    /// proxy request so the terminal driver never re-types it.
+    pub(super) fn mark_typed_in_request_for_id(&self, session: &str, id: &str) {
+        let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
+        let bus_key = format!("bus:{id}");
+        for entry in typed.iter_mut() {
+            if entry.session == session
+                && entry
+                    .ids
+                    .iter()
+                    .any(|entry_id| entry_id == id || entry_id == &bus_key)
+            {
+                entry.in_request = true;
+            }
+        }
+    }
+
     /// Join one proxy sighting to the oldest typed input with its words. Returns whether this
     /// sighting is a new input at all.
     pub(super) fn sight_typed(&self, session: &str, digest: &str, index: Option<u64>) -> bool {

@@ -9,6 +9,7 @@ pub mod anthropic;
 pub mod decompress;
 pub mod google;
 pub mod openai;
+pub mod request_prompts;
 pub mod sse;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +37,11 @@ pub use openai::{
     limits_from_headers as openai_limits_from_headers, openai_refusal_body,
     openai_status_error_event, parse_openai_response_chunks, summarize_openai_request,
     OpenAiRequestSummary, OpenAiResponseParse, OpenAiStreamReader, OpenAiToolResult,
+};
+pub use request_prompts::{
+    classify_scanned_request, extract_mid_turn_reminders, parse_mid_turn_user_reminder_body,
+    response_chunk_has_visible_text_delta, RequestPromptScanner, ScannedRequestPrompts,
+    ScannedUserPrompt,
 };
 pub use sse::{safe_json, FramedItem, StreamFramer};
 
