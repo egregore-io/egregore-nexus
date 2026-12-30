@@ -1099,13 +1099,7 @@ impl WsSink {
                                 }
                             }
                         }
-                        if !decided
-                            && matches!(
-                                kind,
-                                nexus_contracts::AgentUpdateKind::ToolCall
-                                    | nexus_contracts::AgentUpdateKind::ToolResult
-                            )
-                        {
+                        if !decided && kind == nexus_contracts::AgentUpdateKind::ToolCall {
                             let tool_id = data
                                 .get("toolCallId")
                                 .or_else(|| data.get("tool_call_id"))

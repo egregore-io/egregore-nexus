@@ -655,7 +655,6 @@ pub struct DeliveredPromptRef {
 /// Shared daemon-owned tracker for per-session proxy routing, compaction-safe proxy position
 /// assignment, explicit transcript path hints, confirmation deduplication, and bounded
 /// direct-session transcript confirmation watches.
-#[derive(Default)]
 /// RAII guard for a provisional `recent_prompts` entry during prompt/steer admission.
 /// Automatically removes the entry if dispatch is rejected or returns an error before acceptance.
 pub struct DeliveredPromptGuard {
@@ -680,6 +679,7 @@ impl Drop for DeliveredPromptGuard {
     }
 }
 
+#[derive(Default)]
 pub struct DeliveryConfirmationTracker {
     proxy_routed: Mutex<HashMap<String, bool>>,
     transcript_paths: Mutex<HashMap<String, PathBuf>>,

@@ -1333,14 +1333,10 @@ pub fn deterministic_piece_invocation_id(
     match kind {
         AgentUpdateKind::ToolCall => {
             if let Some(tid) = extract_trimmed_str(data, &["toolCallId", "tool_call_id", "id"]) {
-                return format!("model_tool_call_{}", sha256_hex_parts(&["tool_call", &tid]));
-            }
-        }
-        AgentUpdateKind::ToolResult => {
-            if let Some(tid) = extract_trimmed_str(data, &["toolCallId", "tool_call_id", "id"]) {
+                let phase = extract_trimmed_str(data, &["status"]).unwrap_or_else(|| "call".into());
                 return format!(
-                    "model_tool_result_{}",
-                    sha256_hex_parts(&["tool_result", &tid])
+                    "model_tool_call_{}",
+                    sha256_hex_parts(&["tool_call", &tid, &phase])
                 );
             }
         }

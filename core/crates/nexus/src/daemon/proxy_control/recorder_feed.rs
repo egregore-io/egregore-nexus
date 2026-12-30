@@ -787,10 +787,7 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
             });
         let mut tool_call_ids = Vec::new();
         for piece in &pieces {
-            if matches!(
-                piece.kind,
-                AgentUpdateKind::ToolCall | AgentUpdateKind::ToolResult
-            ) {
+            if piece.kind == AgentUpdateKind::ToolCall {
                 if let Some(tid) = piece.data["toolCallId"]
                     .as_str()
                     .or_else(|| piece.data["tool_call_id"].as_str())
