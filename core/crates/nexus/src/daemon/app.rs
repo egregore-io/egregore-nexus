@@ -752,7 +752,7 @@ pub struct AppState {
     nexus_home: String,
     /// Optional test-only override for the persistent PACT read server binding (root + off-disk
     /// HMAC grant issuer) when tests run an in-process read server without a full feeder child.
-    test_pact_read_binding: Arc<std::sync::Mutex<Option<(Option<PathBuf>, crate::daemon::pact_recorder::ReadGrantIssuer)>>>,
+    test_pact_read_binding: Arc<std::sync::Mutex<Option<(Option<std::path::PathBuf>, crate::daemon::pact_recorder::ReadGrantIssuer)>>>,
     /// Heartbeat freshness window used by daemon presence reconciliation.
     heartbeat_ttl_ms: i64,
     /// Retention window for terminal command-intent queue rows.
