@@ -178,13 +178,8 @@ pub(crate) async fn check_strict_local_operator_provenance(
             format!("peer_pid_required: OS peer PID is required for {method}"),
         ));
     };
-    if live_command::is_managed_agent_process_tree(state, peer_pid, probe).await {
-        return Err((
-            codes::FORBIDDEN,
-            format!("agent_process_forbidden: managed agent processes cannot invoke {method}"),
-        ));
-    }
-    Ok(())
+    live_command::require_unmanaged(state, peer_pid, probe, method).await
+        .map_err(|reason| (codes::FORBIDDEN, reason))
 }
 
 /// Wire frame carrying [`DaemonIpcRequest`] plus optional T-1241 Ed25519 session key proof.
@@ -197,6 +192,8 @@ struct DaemonIpcWireRequest {
     request: DaemonIpcRequest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_proof: Option<SessionKeyProof>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    persistent: bool,
 }
 
 /// Maximum encoded local IPC frame. Accommodates a 16 MiB raw request body
@@ -680,7 +677,7 @@ pub async fn call_daemon_ipc(
                 now(),
             )
         });
-    let wire = DaemonIpcWireRequest { request, key_proof };
+    let wire = DaemonIpcWireRequest { request, key_proof, persistent: false };
     tokio::time::timeout(timeout, call_daemon_endpoint(&endpoint, &wire))
         .await
         .map_err(|_| {
@@ -759,7 +756,10 @@ fn write_daemon_ipc_endpoint(
     endpoint: &DaemonIpcEndpoint,
 ) -> std::io::Result<()> {
     let tmp = manifest_path.with_extension(format!("json.tmp-{}", std::process::id()));
-    let body = serde_json::to_string_pretty(endpoint).map_err(invalid_data)?;
+    let mut manifest = serde_json::to_value(endpoint).map_err(invalid_data)?;
+    manifest["commandEvents"] = Value::Bool(true);
+    manifest["capabilities"] = json!(["thread.rename.guarded.v1"]);
+    let body = serde_json::to_string_pretty(&manifest).map_err(invalid_data)?;
     std::fs::write(&tmp, format!("{body}\n"))?;
     #[cfg(unix)]
     {
@@ -1026,7 +1026,7 @@ where
                 &provenance,
                 probe.as_ref(),
                 boot_secrets.as_deref(),
-                key_proof.as_ref(),
+                key_proof.as_ref(), None,
             )
             .await;
             return write_connection_response(&mut stream, &state, &response).await;
@@ -1088,6 +1088,97 @@ where
             }
         };
     }
+    let persistent = wire.persistent;
+    let mut frame = DaemonIpcWireRequest { request, key_proof, persistent };
+    let mut reader = tokio::io::BufReader::with_capacity(128 * 1024, stream);
+    loop {
+        let mut admissions = Admissions::default();
+        let mut carry = None;
+        let (start, view): (_, Arc<dyn ProcessProvenanceProbe>) = if persistent {
+            let (peer, os) = (provenance.clone(), probe.clone());
+            tokio::task::spawn_blocking(move || (std::time::Instant::now(),
+                Arc::new(peer.ancestry(os.as_ref())) as Arc<dyn ProcessProvenanceProbe>)).await?
+        } else { (std::time::Instant::now(), probe.clone()) };
+        // A bad sibling or a lost refusal reply cannot cancel already verified orders.
+        let terminal: std::io::Result<()> = async {
+            let mut frame = frame;
+            for index in 1..=64 {
+                if persistent != frame.persistent || (persistent && !matches!(&frame.request.call,
+                    DaemonIpcCall::Query { method, .. } if matches!(method.as_str(), "live.command" | "local.operator.proof.register"))) {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                // Flush before any synchronous command can run ahead of buffered admissions.
+                let object = matches!(&frame.request.call, DaemonIpcCall::Query { method, params }
+                    if method == "live.command" && params["params"].get("expectedThreadId").is_some()
+                    && params["method"] == nexus_store::command_kinds::thread::RENAME);
+                if index > 1 && (!object || start.elapsed() >= std::time::Duration::from_millis(5)) {
+                    carry = Some(frame);
+                    break;
+                }
+                boxed_dispatch(|| serve_rpc(reader.get_mut(), &state, &expected_token, &provenance,
+                    view.as_ref(), boot_secrets.as_deref(), frame, &mut admissions)).await?;
+                if !persistent || !object { break; }
+                // Never wait for another byte while reusing this group's OS view.
+                let buf = reader.buffer();
+                if index == 64 || buf.len() < 4 ||
+                    u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize > buf.len() - 4 { break; }
+                frame = read_json_frame(&mut reader).await?;
+            }
+            Ok(())
+        }.await;
+        drop(view);
+        if let Some(secrets) = boot_secrets.as_ref().filter(|_| !admissions.rows.is_empty()) {
+            admissions.commit(&state, &secrets.daemon_boot_id).await;
+            for reply in admissions.replies {
+                write_connection_response(reader.get_mut(), &state, &reply).await?;
+            }
+        }
+        terminal?;
+        if !persistent { return Ok(()); }
+        if let Some(next) = carry { frame = next; continue; }
+        frame = tokio::select! {
+            next = read_json_frame(&mut reader) => next?,
+            _ = state.acp_channel_shutdown.cancelled() => return Ok(()),
+        };
+    }
+}
+
+#[derive(Default)]
+struct Admissions {
+    rows: Vec<NewCommandIntent>,
+    replies: Vec<DaemonIpcResponse>,
+}
+
+impl Admissions {
+    async fn commit(&mut self, state: &AppState, boot: &str) {
+        let _guard = state.store.write_lock().lock_owned().await;
+        let _identity = state.store.lock_split_identity_write().await;
+        let mut stored = if state.command_worker_is_shutting_down() {
+            Err("Nexus is shutting down".to_owned())
+        } else {
+            CommandIntents::new(&state.store).insert_validated_group(&mut self.rows, boot)
+                .await.map_err(|e| e.to_string())
+        };
+        for (row, reply) in self.rows.iter().zip(&mut self.replies) {
+            let (code, message) = match &mut stored {
+                Ok(ids) => {
+                    if ids.remove(&row.command_id) { continue; }
+                    (codes::CONFLICT, "duplicate callId")
+                }
+                Err(reason) => (codes::INTERNAL_ERROR, reason.as_str()),
+            };
+            tracing::warn!(target: "nexus::ipc", command_id = %row.command_id, code, "command admission failed");
+            *reply = failure(std::mem::take(&mut reply.request_id), code, message);
+        }
+    }
+}
+
+async fn serve_rpc<W: AsyncWrite + Unpin>(
+    writer: &mut W, state: &AppState, expected_token: &str, provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe, boot_secrets: Option<&DaemonIpcBootSecrets>, wire: DaemonIpcWireRequest,
+    admissions: &mut Admissions,
+) -> std::io::Result<()> {
+    let DaemonIpcWireRequest { request, key_proof, .. } = wire;
     let shutdown = matches!(&request.call, DaemonIpcCall::Query { method, .. }
         if method == "local.daemon.shutdown");
     let ipc_started = std::time::Instant::now();
@@ -1096,7 +1187,7 @@ where
         DaemonIpcCall::Command { kind, .. } => ("command", kind.clone()),
         DaemonIpcCall::Enqueue { kind, .. } => ("enqueue", kind.clone()),
     };
-    let plugin = requesting_plugin(&state, &request, &provenance, probe.as_ref());
+    let plugin = requesting_plugin(state, &request, provenance, probe);
     let trace_id = extract_ipc_trace_id(&request).unwrap_or_else(nexus_common::new_trace_id);
     let client_message_id =
         extract_ipc_param_str(&request, &["clientMessageId", "client_message_id"]);
@@ -1127,13 +1218,22 @@ where
         agent = shown(ipc_agent.as_deref()),
         session_id = shown(ipc_session.as_deref())
     );
+    let mut pending = None;
     let response = {
         use tracing::Instrument as _;
         tokio::select! {
-            response=handle_request_inner(&state,&expected_token,request,&provenance,probe.as_ref(),boot_secrets.as_deref(),key_proof.as_ref()).instrument(ipc_span.clone())=>response,
+            response = boxed_dispatch(|| handle_request_inner(
+                state, expected_token, request, provenance, probe, boot_secrets,
+                key_proof.as_ref(), boot_secrets.map(|_| &mut pending),
+            )).instrument(ipc_span.clone()) => response,
             _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
         }
     };
+    if let Some(row) = pending {
+        admissions.rows.push(row);
+        admissions.replies.push(response);
+        return Ok(());
+    }
     let duration_ms = ipc_started.elapsed().as_millis() as u64;
     let mut routine_query_to_record: Option<(&str, u64)> = None;
     {
@@ -1204,10 +1304,7 @@ where
         // never inherits the triggering request's trace_id, request_id, agent, or session_id.
         record_routine_ipc_query(op, dur_ms);
     }
-    let written = tokio::select! {
-        result=write_response_frame(&mut stream,&response)=>result,
-        _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
-    };
+    let written = write_connection_response(writer, state, &response).await;
     // Attempt the ACK before waking main, which drops the listening task. A lost ACK does not
     // revoke an admitted stop; the caller verifies actual process exit, never resends to a new PID.
     if shutdown && response.error.is_none() {
@@ -1370,7 +1467,7 @@ pub async fn handle_request_with_provenance(
         provenance,
         probe,
         None,
-        None,
+        None, None,
     )
     .await
 }
@@ -1397,7 +1494,7 @@ pub async fn handle_request_with_key_proof(
         provenance,
         probe,
         secrets.as_ref(),
-        key_proof,
+        key_proof, None,
     )
     .await
 }
@@ -2597,6 +2694,16 @@ fn requesting_plugin(
         })
 }
 
+// Construct large dispatch futures outside the caller's stack frame, including in debug builds.
+#[inline(never)]
+fn boxed_dispatch<'a, T: 'a, F>(make: impl FnOnce() -> F)
+    -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
+where
+    F: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 async fn handle_request_inner(
     state: &AppState,
     expected_token: &str,
@@ -2605,6 +2712,7 @@ async fn handle_request_inner(
     probe: &dyn ProcessProvenanceProbe,
     boot_secrets: Option<&DaemonIpcBootSecrets>,
     key_proof: Option<&SessionKeyProof>,
+    pending: Option<&mut Option<NewCommandIntent>>,
 ) -> DaemonIpcResponse {
     let request_id = request.request_id.clone();
     if request.version != DAEMON_IPC_PROTOCOL_VERSION {
@@ -2659,7 +2767,7 @@ async fn handle_request_inner(
             params,
             idempotency_key,
         } => {
-            handle_command_boxed(
+            boxed_dispatch(|| handle_command(
                 state,
                 request_id,
                 request.caller,
@@ -2669,7 +2777,7 @@ async fn handle_request_inner(
                 kind,
                 params,
                 idempotency_key,
-            )
+            ))
             .await
         }
         DaemonIpcCall::Enqueue {
@@ -2679,7 +2787,7 @@ async fn handle_request_inner(
             idempotency_key,
             retry_failed,
         } => {
-            handle_enqueue_boxed(
+            boxed_dispatch(|| handle_enqueue(
                 state,
                 request_id,
                 request.caller,
@@ -2690,11 +2798,11 @@ async fn handle_request_inner(
                 params,
                 idempotency_key,
                 retry_failed,
-            )
+            ))
             .await
         }
         DaemonIpcCall::Query { method, params } => {
-            handle_query_boxed(
+            boxed_dispatch(|| handle_query(
                 state,
                 request_id,
                 request.caller,
@@ -2703,94 +2811,13 @@ async fn handle_request_inner(
                 probe,
                 method,
                 params,
-                boot_secrets,
-            )
+                boot_secrets, pending,
+            ))
             .await
         }
     }
 }
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn handle_command_boxed<'a>(
-    state: &'a AppState,
-    request_id: String,
-    caller: Option<DaemonIpcCaller>,
-    provenance: &'a PeerProvenance,
-    verified_ctx: VerifiedIpcIdentityContext,
-    command_id: String,
-    kind: String,
-    params: Value,
-    idempotency_key: Option<String>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = DaemonIpcResponse> + Send + 'a>> {
-    Box::pin(handle_command(
-        state,
-        request_id,
-        caller,
-        provenance,
-        verified_ctx,
-        command_id,
-        kind,
-        params,
-        idempotency_key,
-    ))
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn handle_enqueue_boxed<'a>(
-    state: &'a AppState,
-    request_id: String,
-    caller: Option<DaemonIpcCaller>,
-    provenance: &'a PeerProvenance,
-    verified_ctx: VerifiedIpcIdentityContext,
-    command_id: String,
-    kind: String,
-    params: Value,
-    idempotency_key: Option<String>,
-    retry_failed: bool,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = DaemonIpcResponse> + Send + 'a>> {
-    Box::pin(handle_enqueue(
-        state,
-        request_id,
-        caller,
-        provenance,
-        verified_ctx,
-        command_id,
-        kind,
-        params,
-        idempotency_key,
-        retry_failed,
-    ))
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn handle_query_boxed<'a>(
-    state: &'a AppState,
-    request_id: String,
-    caller: Option<DaemonIpcCaller>,
-    daemon_stamped_system_caller: bool,
-    provenance: &'a PeerProvenance,
-    probe: &'a dyn ProcessProvenanceProbe,
-    method: String,
-    params: Value,
-    boot_secrets: Option<&'a DaemonIpcBootSecrets>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = DaemonIpcResponse> + Send + 'a>> {
-    Box::pin(handle_query(
-        state,
-        request_id,
-        caller,
-        daemon_stamped_system_caller,
-        provenance,
-        probe,
-        method,
-        params,
-        boot_secrets,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_enqueue(
     state: &AppState,
@@ -2863,6 +2890,19 @@ async fn handle_enqueue(
     )
 }
 
+fn operator_evidence(op_caller: &Caller) -> DaemonIpcCaller {
+    DaemonIpcCaller {
+        name: Some(op_caller.name.clone()),
+        project: op_caller.project.clone(),
+        session_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
+        runtime_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
+        kind: Kind::Human,
+        locality: Locality::Local,
+        tier: Tier::Admin,
+        ..anonymous_caller()
+    }
+}
+
 /// Enqueue a verified local-operator `harness.prompt` command intent onto the durable
 /// `command_worker` queue so headless ACP prompts enter `submit_prompt_for_acceptance`
 /// (live streaming) and headed prompts get full queue/delivery tracking.
@@ -2878,20 +2918,7 @@ pub(super) async fn enqueue_local_operator_harness_prompt(
     nexus_contracts::PromptRequest::validate_supported_options(&params)?;
     super::slash_commands::reject_queued_model_switch(&state.store, &kind, &params).await?;
 
-    let evidence = DaemonIpcCaller {
-        name: Some(op_caller.name.clone()),
-        project: op_caller.project.clone(),
-        session_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
-        agent_id: None,
-        runtime_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
-        client_key: None,
-        kind: Kind::Human,
-        locality: Locality::Local,
-        access: None,
-        principal_id: None,
-        tier: Tier::Admin,
-        device_authority: None,
-    };
+    let evidence = operator_evidence(op_caller);
     let row = command_row(
         Some(evidence),
         call_id.to_string(),
@@ -2931,6 +2958,7 @@ async fn handle_query(
     method: String,
     params: Value,
     boot_secrets: Option<&DaemonIpcBootSecrets>,
+    pending: Option<&mut Option<NewCommandIntent>>,
 ) -> DaemonIpcResponse {
     if method == "local.send.originProof" {
         let proof = calling_plugin(state, provenance, probe)
@@ -3509,14 +3537,14 @@ async fn handle_query(
             .await;
     }
     if method == "live.command" {
-        return Box::pin(live_command::handle_live_command(
+        return boxed_dispatch(|| live_command::handle_live_command(
             state,
             request_id,
             caller,
             provenance,
             probe,
             params,
-            boot_secrets,
+            boot_secrets, pending,
         ))
         .await;
     }
@@ -4834,12 +4862,8 @@ async fn handle_session_turn_saved(
     }
     let peer_creds = extract_peer_credentials(provenance, probe);
     if let Some(peer_pid) = peer_creds.pid {
-        if live_command::is_managed_agent_process_tree(state, peer_pid, probe).await {
-            return failure(
-                request_id,
-                codes::FORBIDDEN,
-                "agent_process_forbidden: managed agent processes cannot invoke session.turn_saved",
-            );
+        if let Err(reason) = live_command::require_unmanaged(state, peer_pid, probe, "session.turn_saved").await {
+            return failure(request_id, codes::FORBIDDEN, reason);
         }
     }
     let req: SessionTurnSavedRequest = match serde_json::from_value(params) {

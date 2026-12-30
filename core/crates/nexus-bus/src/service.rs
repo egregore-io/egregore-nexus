@@ -2393,10 +2393,14 @@ impl BusPort for Bus {
     /// Rename a thread by global name. Admin-only and collision-safe; the thread id and
     /// memberships stay intact, only the display name changes.
     async fn rename_thread(&self, caller: &Caller, req: RenameThreadRequest) -> PortResult<()> {
+        self.rename_thread_checked(caller, req, None).await
+    }
+
+    async fn rename_thread_checked(&self, caller: &Caller, req: RenameThreadRequest, expected: Option<String>) -> PortResult<()> {
         let result: Result<(), NexusError> = async {
             nexus_identity::permissions::authorize(caller, "thread.write")?;
 
-            if req.name == req.new_name {
+            if expected.is_none() && req.name == req.new_name {
                 return Ok(());
             }
 
@@ -2405,12 +2409,15 @@ impl BusPort for Bus {
                 .find_any_by_name(&req.name)
                 .await?
                 .ok_or_else(|| NexusError::NotFound(format!("thread:{}", req.name)))?;
+            if expected.is_some_and(|id| id != current.thread_id.0) {
+                return Err(NexusError::Conflict("thread identity changed".into()));
+            }
             if let Some(existing) = threads.find_any_by_name(&req.new_name).await? {
                 if existing.thread_id != current.thread_id {
                     return Err(NexusError::DuplicateName(req.new_name.clone()));
                 }
             }
-            threads.rename(&req.name, &req.new_name).await?;
+            threads.rename_checked(&current.thread_id, &req.name, &req.new_name).await?;
             self.append_action_best_effort(
                 &format!("sys.thread.{}", req.new_name),
                 "thread.rename",
@@ -2423,7 +2430,9 @@ impl BusPort for Bus {
                 }),
             )
             .await;
-            self.project_thread_state(&req.new_name).await?;
+            if let Err(error) = self.project_thread_state(&req.new_name).await {
+                tracing::error!(%error, "thread projection failed after committed rename");
+            }
             Ok(())
         }
         .await;

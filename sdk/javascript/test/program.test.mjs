@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -20,12 +20,14 @@ function startFakeDaemon(dir, handler) {
   fs.mkdirSync(home, { recursive: true });
   const sockPath = path.join(dir, 'daemon.sock');
   let bootId = 'boot_js_1';
+  let capabilities;
   const writeEndpoint = () => {
     fs.writeFileSync(
       path.join(home, 'daemon-ipc-endpoint.json'),
       JSON.stringify({
         version: 1,
         path: sockPath,
+        capabilities, commandEvents: Array.isArray(capabilities),
         token: 'tok_js_test',
         daemonBootId: bootId,
         createdAt: Date.now(),
@@ -33,33 +35,48 @@ function startFakeDaemon(dir, handler) {
     );
   };
   writeEndpoint();
-  const server = net.createServer((conn) => {
-    const chunks = [];
-    let total = 0;
-    conn.on('data', (chunk) => {
-      chunks.push(chunk);
-      total += chunk.length;
-      if (total < 4) return;
-      const buf = Buffer.concat(chunks, total);
-      const len = buf.readUInt32BE(0);
-      if (total < 4 + len) return;
-      const req = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
-      const resp = handler(req, bootId);
-      const out = Buffer.from(JSON.stringify(resp), 'utf8');
-      const hdr = Buffer.alloc(4);
-      hdr.writeUInt32BE(out.length, 0);
-      conn.end(Buffer.concat([hdr, out]));
+  const sockets = new Set();
+  let connections = 0;
+  const server = net.createServer(conn => {
+    sockets.add(conn);
+    connections++;
+    conn.once('close', () => sockets.delete(conn));
+    let buf = Buffer.alloc(0);
+    conn.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32BE()) {
+        const end = 4 + buf.readUInt32BE();
+        const req = JSON.parse(buf.subarray(4, end));
+        buf = buf.subarray(end);
+        const resp = handler(req, bootId);
+        if (resp === undefined) continue;
+        if (Buffer.isBuffer(resp)) return conn.end(resp);
+        const frames = (Array.isArray(resp) ? resp : [resp]).flatMap(item => {
+          const out = Buffer.from(JSON.stringify(item));
+          const hdr = Buffer.alloc(4);
+          hdr.writeUInt32BE(out.length);
+          return [hdr, out];
+        });
+        if (req.persistent && frames.length) conn.write(Buffer.concat(frames));
+        else return conn.end(Buffer.concat(frames));
+      }
     });
   });
   return new Promise((resolve) => {
     server.listen(sockPath, () => {
       resolve({
         home,
+        advertise(next) { capabilities = next; writeEndpoint(); },
         rotateBoot(next) {
           bootId = next;
           writeEndpoint();
         },
-        close: () => new Promise((r) => server.close(r)),
+        get connections() { return connections; },
+        get active() { return sockets.size; },
+        close() {
+          for (const socket of sockets) socket.destroy();
+          return new Promise(r => server.close(r));
+        },
       });
     });
   });
@@ -264,4 +281,335 @@ test('Lens store uses the minted program, preserves conflicts and stops at boot 
   daemon.rotateBoot('boot_js_2');
   await assert.rejects(program.lensStoreQuery('lens.store.read', {}), { code: 'wrong_boot' });
   assert.equal(seen.length, 4);
+});
+
+test('a local connection binds its boot, correlates replies and never replays an uncertain write', async t => {
+  const { Nexus } = await import('../src/connection.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-wire-'));
+  const calls = [];
+  const daemon = await startFakeDaemon(dir, req => {
+    calls.push(req);
+    return { version: 1, requestId: calls.length === 1 ? req.requestId : 'unrelated', result: { ok: true } };
+  });
+  t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const { transport } = await Nexus.connect({ nexusHome: daemon.home });
+  const request = Buffer.from(JSON.stringify({ mode: 'query', method: 'whoami', params: {} }));
+  const reply = await transport.write(request);
+  assert.deepEqual(JSON.parse(Buffer.from(reply)), { ok: true });
+  assert.deepEqual(calls[0].call, JSON.parse(request));
+  assert.equal(calls[0].token, 'tok_js_test');
+  await assert.rejects(transport.write(request), { state: 'unknown' });
+  daemon.rotateBoot('another_boot');
+  await assert.rejects(transport.write(request), { state: 'not_reached' });
+  assert.equal(calls.length, 2);
+});
+
+test('a retired source cannot write after signing or consume buffered events from its old stream', async t => {
+  const { Nexus } = await import('../src/connection.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-source-'));
+  let calls = 0;
+  const daemon = await startFakeDaemon(dir, req => {
+    calls++;
+    return [{ version: 1, requestId: req.requestId, result: { subscribed: true } }, { seq: 1 }, { seq: 2 }];
+  });
+  t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const { transport } = await Nexus.connect({ nexusHome: daemon.home });
+  let generation = 1;
+  const options = { current: () => generation === 1 };
+  const stream = transport.listen(Buffer.from('{"mode":"query","method":"live.stream"}'), options);
+  assert.deepEqual(JSON.parse((await stream.next()).value), { subscribed: true });
+  assert.deepEqual(JSON.parse((await stream.next()).value), { seq: 1 });
+  const pending = transport.write(Buffer.from('{"mode":"query","method":"whoami"}'), options);
+  generation++;
+  await assert.rejects(pending, { state: 'not_reached' });
+  await assert.rejects(stream.next(), { state: 'unknown' });
+  assert.equal(calls, 1);
+});
+
+test('thread operations bind the original identity and reject ambiguous answers', async t => {
+  const { Nexus } = await import('../src/connection.mjs');
+  const { Thread, permits } = await import('../dist/objects.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-object-'));
+  const requests = [];
+  let registrations = 0, retireOnRegistration = false;
+  const daemon = await startFakeDaemon(dir, req => {
+    if (req.call.method === 'local.operator.proof.register') {
+      registrations++;
+      if (retireOnRegistration) daemon.rotateBoot('new_boot');
+      const daemonBootId = 'boot_js_1';
+      return { version: 1, requestId: req.requestId, result: { ok: true, daemonBootId,
+        attestation: { daemonBootId, pubkey: req.call.params.pubkey, expiresAtMs: Date.now() + 60000, pid: process.pid } } };
+    }
+    const command = req.call.params;
+    requests.push(command);
+    const result = { callId: command.callId, accepted: true, target: 'original', generation: 'boot_js_1' };
+    if (requests.length === 2) result.callId = requests[0].callId;
+    if (requests.length === 3) result.target = 'replacement';
+    if (requests.length === 4) return [];
+    return { version: 1, requestId: req.requestId, result };
+  });
+  t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  let nexus = await Nexus.connect({ nexusHome: daemon.home });
+  const scope = {
+    lookup: () => ({ threadId: 'original', name: 'old' }) };
+  const transport = { write: (bytes, options) => nexus.transport.write(bytes, {
+    ...options, authorize: (call, capabilities) => options?.authorize?.(call, capabilities) && permits(call, { ...scope, capabilities }),
+  }) };
+  const pending = new Map();
+  const binding = { transport, current: () => true, capabilities: [], daemonBootId: nexus.daemonBootId,
+    signal: new AbortController().signal,
+    observe(id, receive) { pending.set(id, receive); return () => pending.delete(id); } };
+  const snapshot = { threadId: 'original', name: 'old' };
+
+  await assert.rejects(transport.write(Buffer.from('{"mode":"query","method":"whoami"}')), { state: 'not_reached' });
+  binding.capabilities.push(Thread.renameCapability);
+  const thread = new Thread(binding, snapshot);
+  assert.equal((await thread.rename('new')).state, 'not_reached');
+  assert.equal(registrations, 0);
+  daemon.advertise(binding.capabilities);
+  nexus = await Nexus.connect({ nexusHome: daemon.home });
+  assert.ok(Object.isFrozen(nexus.capabilities));
+  snapshot.threadId = 'replacement';
+  assert.equal((await thread.rename('')).state, 'refused');
+  const replacement = new Thread(binding, snapshot);
+  assert.equal((await replacement.rename('new')).state, 'not_reached');
+  assert.equal((await thread.rename('x'.repeat(1025))).state, 'not_reached');
+  assert.equal(requests.length, 0);
+  const answer = await thread.rename('new');
+  assert.equal(answer.state, 'accepted');
+  const event = { callId: requests[0].callId, target: 'original', generation: 'boot_js_1', event: 'command.done', result: null };
+  pending.get(answer.callId)({ ...event, generation: 'old', event: 'command.refused', error: { message: 'stale' } });
+  pending.get(answer.callId)({ ...event, event: 'command.progress' });
+  pending.get(answer.callId)(event);
+  assert.deepEqual(await answer.completion, { state: 'done', callId: requests[0].callId, value: undefined });
+  assert.equal(pending.size, 0);
+  assert.deepEqual(requests[0].params, { expectedThreadId: 'original', name: 'old', newName: 'new' });
+  const { operatorProof: proof, ...target } = requests[0];
+  assert.equal(proof.targetDigest, canonicalTargetDigest(target));
+  const key = createPublicKey({ type: 'spki', format: 'der', key: Buffer.concat([
+    Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(proof.attestation.pubkey, 'base64')]) });
+  const signed = ['nexus-operator-proof-v1', 'boot_js_1', 'live.command', proof.targetDigest, proof.nonce, proof.issuedAtMs].join('\n');
+  assert.ok(verify(null, Buffer.from(signed), key, Buffer.from(proof.sig, 'base64')));
+  assert.equal(thread.name, 'old');
+  assert.ok(Object.isFrozen(thread));
+  for (const name of ['late', 'malformed', 'lost']) assert.equal((await thread.rename(name)).state, 'unknown');
+  const next = await thread.rename('taken');
+  pending.get(next.callId)({ ...event, callId: next.callId, event: 'command.refused',
+    error: { code: 'conflict', message: 'Name already used' } });
+  assert.deepEqual(await next.completion, { state: 'refused', callId: next.callId, reason: 'Name already used' });
+  const archived = await thread.rename('other');
+  assert.equal(requests[5].method, 'thread.rename');
+  assert.deepEqual(requests[5].params, { expectedThreadId: 'original', name: 'old', newName: 'other' });
+  pending.get(archived.callId)({ ...event, callId: archived.callId, result: {} });
+  assert.equal((await archived.completion).state, 'unknown');
+  daemon.advertise([]);
+  assert.equal((await thread.rename('revoked')).state, 'not_reached');
+  daemon.advertise(binding.capabilities);
+  nexus = await Nexus.connect({ nexusHome: daemon.home });
+  retireOnRegistration = true;
+  assert.equal((await thread.rename('delayed')).state, 'not_reached');
+  assert.equal(registrations, 2);
+  assert.equal(requests.length, 6);
+  assert.equal(pending.size, 0);
+});
+
+test('a lost completion or a retired binding settles unknown and removes the listener', async () => {
+  const { NexusObject, invoke } = await import('../src/object.mjs');
+  for (const lost of [false, true]) {
+    let current = true, receive;
+    const target = new NexusObject({
+      daemonBootId: 'boot', capabilities: ['guard'], signal: new AbortController().signal,
+      current: () => current, completionTimeoutMs: 15,
+      observe(_, callback) { receive = callback; return () => { receive = undefined; }; },
+      transport: { async write(bytes) {
+        const { callId } = JSON.parse(new TextDecoder().decode(bytes)).params;
+        return Buffer.from(JSON.stringify({ accepted: true, callId, target: 'id', generation: 'boot' }));
+      } },
+    }, 'id');
+    const answer = await invoke(target, { capability: 'guard', fields: {} }, {});
+    assert.equal(answer.state, 'accepted');
+    if (!lost) {
+      current = false;
+      receive({ event: 'command.done', callId: answer.callId, target: 'id', generation: 'boot', result: null });
+    }
+    assert.equal((await answer.completion).state, 'unknown');
+    assert.equal(receive, undefined);
+  }
+});
+
+test('parallel commands share one socket, correlate reversed replies and never replay a broken batch', async t => {
+  const { Nexus } = await import('../src/connection.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-shared-'));
+  const calls = [], batch = [];
+  let registrations = 0;
+  const daemon = await startFakeDaemon(dir, ({ requestId, call }, daemonBootId) => {
+    if (call.method === 'local.operator.proof.register') {
+      registrations++;
+      return { version: 1, requestId, result: { ok: true, daemonBootId,
+        attestation: { daemonBootId, pubkey: call.params.pubkey, expiresAtMs: Date.now() + 60000, pid: process.pid } } };
+    }
+    calls.push(call.params);
+    batch.push({ version: 1, requestId, result: call.params.callId });
+    if (calls.length === 50 || calls.length === 57) return batch.splice(0).reverse();
+    if (calls.length > 50 && batch.length === 2) {
+      batch.length = 0;
+      if (calls.length === 52) return [];
+      if (calls.length === 54) return Buffer.from([0, 0, 0]);
+      return Buffer.from([0, 0, 0, 12, 123]);
+    }
+  });
+  t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  daemon.advertise(['thread.rename.guarded.v1']);
+  const { transport } = await Nexus.connect({ nexusHome: daemon.home });
+  const send = async id => JSON.parse(await transport.write(Buffer.from(JSON.stringify({
+    mode: 'query', method: 'live.command', params: { callId: String(id), method: 'thread.rename', params: {} },
+  })), { authorize: call => call.params.callId === String(id) }));
+  const ids = Array.from({ length: 50 }, (_, i) => String(i));
+  assert.deepEqual(await Promise.all(ids.map(send)), ids);
+  assert.equal(daemon.connections, 1);
+  assert.equal(registrations, 1);
+  assert.equal(new Set(calls.map(c => c.operatorProof.nonce)).size, 50);
+  for (const [round, first] of [50, 52, 54].entries()) {
+    await Promise.all([first, first + 1].map(id => assert.rejects(send(id), { state: 'unknown' })));
+    assert.equal(daemon.connections, round + 1);
+  }
+  assert.equal(await send(56), '56');
+  assert.equal(daemon.connections, 4);
+  assert.deepEqual(calls.map(c => c.callId), Array.from({ length: 57 }, (_, i) => String(i)));
+});
+
+test('losing one grant after write leaves its sibling intact and idle sockets retire', async t => {
+  const { Nexus } = await import('../src/connection.mjs');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-grants-'));
+  let current = true;
+  const daemon = await startFakeDaemon(dir, ({ requestId, call }, daemonBootId) => {
+    if (call.method === 'local.operator.proof.register') return { version: 1, requestId,
+      result: { ok: true, daemonBootId, attestation: {
+        daemonBootId, pubkey: call.params.pubkey, expiresAtMs: Date.now() + 60000, pid: process.pid,
+      } } };
+    if (call.params.callId === 'stale') current = false;
+    if (call.params.callId === 'bad') return { version: 1, requestId };
+    return { version: 1, requestId, result: call.params.callId };
+  });
+  t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  daemon.advertise(['thread.rename.guarded.v1']);
+  const { transport } = await Nexus.connect({ nexusHome: daemon.home, timeoutMs: 300 });
+  const send = async callId => JSON.parse(await transport.write(Buffer.from(JSON.stringify({
+    mode: 'query', method: 'live.command', params: { callId, method: 'thread.rename', params: {} },
+  })), { authorize: () => true, current: () => callId !== 'stale' || current }));
+  await Promise.all([assert.rejects(send('stale'), { state: 'unknown' }),
+    assert.rejects(send('bad'), { state: 'unknown' }), send('other').then(id => assert.equal(id, 'other'))]);
+  for (let connections = 1; connections <= 3; connections++) {
+    assert.equal(await send('next'), 'next');
+    assert.equal(daemon.connections, connections);
+    for (let n = 0; n < 100 && daemon.active; n++) await delay(20);
+    assert.equal(daemon.active, 0);
+  }
+});
+
+test('one-shot daemon receives no unguarded rename and accepts only signed, bound agent calls', async t => {
+  const { Nexus } = await import('../src/connection.mjs');
+  const { Thread, Agent, permits } = await import('../dist/objects.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-direct-'));
+  const agent = { agentId: 'a', sessionId: 's', name: 'worker' };
+  const thread = { threadId: 't', name: 'old' };
+  const seen = [];
+  let enforced = false, resumed = { sessionId: 's' };
+  const daemon = await startFakeDaemon(dir, ({ requestId, call, persistent, caller }, boot) => {
+    assert.equal(persistent, undefined);
+    const result = value => ({ version: 1, requestId, result: value });
+    if (call.method === 'local.operator.session.status') return result({ enforceOperatorLoginProof: enforced });
+    if (call.method === 'agents.roster') {
+      assert.equal(caller?.sessionId, 'local-operator');
+      return result({ daemonBootId: 'live', livePosition: { bootId: 'live', liveSeq: 0 }, agents: [agent] });
+    }
+    if (call.method === 'local.operator.proof.register') return result({ ok: true, daemonBootId: boot,
+      attestation: { daemonBootId: boot, pubkey: call.params.pubkey, expiresAtMs: Date.now()+60000, pid: process.pid } });
+    assert.ok(call.params.operatorProof.sig);
+    seen.push(call.params.method);
+    if (call.params.method === 'agent.spawn') assert.equal(call.params.params.identityPolicy, 'freshName');
+    return result({ callId: call.params.callId, ok: true, status: 'done',
+      result: call.params.method === 'chat.prompt' ? { commandId: 'receipt' } :
+        call.params.method === 'agent.spawn' ? { sessionId: 'new' } : call.params.method === 'agent.resume' ? resumed : null });
+  });
+  t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const nexus = await Nexus.connect({ nexusHome: daemon.home });
+  const binding = { ...nexus, signal: new AbortController().signal, current: () => true,
+    transport: { write: (bytes, options) => nexus.transport.write(bytes, { ...options,
+      authorize: call => permits(call, { capabilities: nexus.capabilities,
+        lookup: kind => kind === 'Thread' ? thread : kind === 'Program'
+          ? { kind: 'codex', installed: true, launchable: { headed: false, headless: true } } : agent }) }) } };
+  assert.equal((await new Thread(binding, thread).rename('next')).state, 'not_reached');
+  const roster = await Agent.list(binding);
+  const selected = new Agent(binding, roster.value.agents[0]);
+  assert.equal((await selected.send('hello')).value.commandId, 'receipt');
+  assert.equal((await selected.stop()).state, 'done');
+  assert.equal((await selected.resume()).state, 'done');
+  for (resumed of [null, { sessionId: 'replacement' }]) assert.equal((await selected.resume()).state, 'unknown');
+  assert.equal((await Agent.start(binding, { kind: 'codex', name: 'fresh', headless: true })).value.sessionId, 'new');
+  assert.equal((await Agent.start(binding, { kind: 'codex', name: 'a_existing', headless: true })).state, 'refused');
+  for (const identityPolicy of [undefined, 'explicitName', 'explicitAgentId']) {
+    const params = { kind: 'codex', name: 'worker', headless: true };
+    if (identityPolicy) params.identityPolicy = identityPolicy;
+    assert.equal(permits({mode: 'query', method: 'live.command', params: {callId: 'duplicate', method: 'agent.spawn', params}},
+      {capabilities: [], lookup: () => ({kind: 'codex', installed: true, launchable: {headless: true}})}), false);
+  }
+  assert.equal((await Agent.start(binding, { kind: 'codex' })).state, 'not_reached');
+  assert.equal((await Agent.start(binding, { kind: 'codex', headless: true, resume: 'other' })).state, 'refused');
+  agent.sessionId = 'other';
+  assert.equal((await selected.resume()).state, 'not_reached');
+  assert.equal((await selected.stop()).state, 'not_reached');
+  enforced = true;
+  assert.equal((await Agent.list(binding)).state, 'refused');
+  assert.deepEqual(seen, ['chat.prompt', 'agent.stop', 'agent.resume', 'agent.resume', 'agent.resume', 'agent.spawn']);
+});
+
+test('durable commands use the supplied delivery key and require verified local policy', async t => {
+  const { Nexus } = await import('../src/connection.mjs');
+  const { NexusObject } = await import('../src/object.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-command-'));
+  let policy = false;
+  const seen = [];
+  const daemon = await startFakeDaemon(dir, ({ requestId, call, caller }) => {
+    const result = value => ({ version: 1, requestId, result: value });
+    if (call.method === 'local.operator.session.status') return result({ enforceOperatorLoginProof: policy });
+    assert.equal(caller.sessionId, 'local-operator');
+    seen.push(call);
+    if (call.commandId === 'lost') return [];
+    return result({ delivered: true });
+  });
+  t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const nexus = await Nexus.connect({ nexusHome: daemon.home });
+  const target = new NexusObject({ ...nexus, current: () => true, signal: new AbortController().signal }, 'agent');
+  const send = () => target.call('notification.send', { message: 'test' }, row => row.delivered,
+    { command: true, callId: 'delivery-key' });
+  assert.deepEqual(await send(), { state: 'done', value: true, callId: 'delivery-key' });
+  for (policy of [true, undefined]) assert.equal((await send()).state, 'refused');
+  assert.deepEqual(seen, [{ mode: 'command', kind: 'notification.send', params: { message: 'test' },
+    commandId: 'delivery-key', idempotencyKey: 'delivery-key' }]);
+  policy = false;
+  const lost = await target.call('notification.send', { message: 'test' }, row => row.delivered,
+    { command: true, callId: 'lost' });
+  assert.deepEqual(lost, { state: 'unknown', callId: 'lost' });
+  assert.deepEqual(seen.map(call => call.commandId), ['delivery-key', 'lost']);
+});
+
+test('a correlated negative answer is refused and a mismatched reply is unknown', async () => {
+  const { NexusObject, Refusal } = await import('../dist/objects.mjs');
+  let reply;
+  const target = new NexusObject({ capabilities: [], current: () => true, signal: new AbortController().signal,
+    transport: { write: async () => Buffer.from(JSON.stringify(reply)) } }, 'request');
+  for (const status of ['already_settled', 'detached']) {
+    reply = { ok: false, status, callId: 'answer' };
+    const answer = () => target.call('question.answer', {}, value => value, { callId: 'answer' });
+    assert.deepEqual(await answer(), { state: 'refused', reason: status, callId: 'answer' });
+    reply.callId = 'another';
+    assert.equal((await answer()).state, 'unknown');
+  }
+  reply = { delivered: false, status: 'muted_for_agent' };
+  const delivery = await target.call('notification.send', {}, row => {
+    if (row.delivered === false) throw new Refusal(row.status);
+  }, { command: true, callId: 'notice' });
+  assert.deepEqual(delivery, { state: 'refused', reason: 'muted_for_agent', callId: 'notice' });
 });
