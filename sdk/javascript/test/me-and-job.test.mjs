@@ -144,6 +144,9 @@ test('ScriptIdentity.list and show read local.system.list / local.system.show ov
   const { ScriptIdentity, permits } = await import('../dist/objects.mjs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-jobs-'));
   const seen = [];
+  const longPath = '/opt/' + 'segment/'.repeat(160) + 'nightly-sync.sh';
+  assert.ok(Buffer.byteLength(longPath, 'utf8') > 1024 && Buffer.byteLength(longPath, 'utf8') <= 4096);
+  let showAgentId = 'a_script_1';
   const daemon = await startFakeDaemon(dir, ({ requestId, call, caller }) => {
     const ok = result => ({ version: 1, requestId, result });
     if (call.method === 'local.operator.session.status') {
@@ -158,7 +161,7 @@ test('ScriptIdentity.list and show read local.system.list / local.system.show ov
           name: 'nightly-sync',
           owner: 'operator',
           state: 'active',
-          fingerprint: { path: '/usr/local/bin/nightly-sync', sha256: 'abc12345' },
+          fingerprint: { path: longPath, sha256: 'abc12345' },
           lastSeenAt: 1798500001000,
           createdAt: 1798400000000,
         },
@@ -168,14 +171,18 @@ test('ScriptIdentity.list and show read local.system.list / local.system.show ov
       assert.equal(caller?.sessionId, 'local-operator');
       assert.deepEqual(call.params, { name: 'nightly-sync' });
       return ok({
-        agentId: 'a_script_1',
+        agentId: showAgentId,
         name: 'nightly-sync',
         owner: 'operator',
         state: 'active',
-        fingerprint: { path: '/usr/local/bin/nightly-sync', sha256: 'abc12345' },
+        fingerprint: { path: longPath, sha256: 'abc12345' },
         lastSeenAt: 1798500001000,
         createdAt: 1798400000000,
-        activity: [{ event: 'created', at: 1798400000000 }],
+        activity: [
+          { event: 'created', at: 1798400000000 },
+          { event: 'tier_set', at: 1798400001000, from: 'agent' },
+          { event: 'fingerprint_changed', at: 1798400002000, from: { path: longPath, sha256: 'old999' } },
+        ],
       });
     }
     return { version: 1, requestId, error: { code: -32601, message: 'unknown method' } };
@@ -205,14 +212,27 @@ test('ScriptIdentity.list and show read local.system.list / local.system.show ov
   assert.equal(permits({ mode: 'query', method: 'local.system.list', params: { extra: 1 } }, scope), false);
   assert.equal(permits({ mode: 'query', method: 'local.system.show', params: {} }, scope), false);
   assert.equal(permits({ mode: 'query', method: 'local.system.revoke', params: { name: 'nightly-sync' } }, scope), false);
+  assert.equal(permits({ mode: 'query', method: 'local.system.show', params: { name: longPath } }, scope), true);
+  assert.equal(permits({ mode: 'query', method: 'local.system.show', params: { name: '/' + 'x'.repeat(4096) } }, scope), false);
 
   const detailed = await ScriptIdentity.listDetailed(binding);
   assert.equal(detailed.state, 'done');
   assert.equal(detailed.value.length, 1);
   assert.equal(detailed.value[0].name, 'nightly-sync');
-  assert.deepEqual(detailed.value[0].activity, [{ event: 'created', at: 1798400000000 }]);
+  assert.equal(detailed.value[0].fingerprint?.path, longPath);
+  assert.deepEqual(detailed.value[0].activity, [
+    { event: 'created', at: 1798400000000 },
+    { event: 'tier_set', at: 1798400001000, from: 'agent' },
+    { event: 'fingerprint_changed', at: 1798400002000, from: { path: longPath, sha256: 'old999' } },
+  ]);
   assert.deepEqual(
     seen.map(entry => entry.method),
     ['local.system.list', 'local.system.show'],
   );
+
+  // Pinned agentId mismatch on show() fails closed as unknown.
+  showAgentId = 'a_script_replaced';
+  const pinned = new ScriptIdentity(binding, { name: 'nightly-sync', agentId: 'a_script_1' });
+  const mismatched = await pinned.show();
+  assert.equal(mismatched.state, 'unknown');
 });

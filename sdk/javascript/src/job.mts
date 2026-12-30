@@ -4,7 +4,10 @@ type Data = Record<string, unknown>;
 const record = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
 const exact = (v: unknown, ...keys: string[]): v is Data =>
   record(v) && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
+const utf8ByteLength = (v: string): number => new TextEncoder().encode(v).length;
 const text = (v: unknown): v is string => typeof v === 'string' && !!v.trim() && v.length <= 1024;
+const pathText = (v: unknown): v is string =>
+  typeof v === 'string' && !!v.trim() && utf8ByteLength(v) <= 4096;
 const nullableText = (v: unknown): string | null => {
   if (v === null || v === undefined) return null;
   if (typeof v !== 'string') throw new TypeError('Expected string or null');
@@ -25,7 +28,7 @@ export interface ScriptFingerprint {
 export interface ScriptIdentityActivity {
   readonly event: string;
   readonly at: number;
-  readonly from?: ScriptFingerprint;
+  readonly from?: ScriptFingerprint | string;
 }
 
 export interface ScriptIdentitySnapshot {
@@ -41,7 +44,7 @@ export interface ScriptIdentitySnapshot {
 
 function decodeFingerprint(value: unknown): ScriptFingerprint | null {
   if (value === null || value === undefined) return null;
-  if (!record(value) || !text(value.path) || !text(value.sha256)) {
+  if (!record(value) || !pathText(value.path) || !text(value.sha256)) {
     throw new TypeError('Invalid script fingerprint');
   }
   return Object.freeze({ path: value.path.trim(), sha256: value.sha256.trim() });
@@ -54,18 +57,34 @@ function decodeActivity(value: unknown): readonly ScriptIdentityActivity[] {
       if (!record(entry) || !text(entry.event) || typeof entry.at !== 'number' || !Number.isFinite(entry.at)) {
         throw new TypeError('Invalid script identity activity entry');
       }
-      const from = entry.from !== undefined && entry.from !== null ? decodeFingerprint(entry.from) : null;
+      const eventName = entry.event.trim();
+      let from: ScriptFingerprint | string | null = null;
+      if (entry.from !== undefined && entry.from !== null) {
+        if (eventName === 'fingerprint_changed') {
+          from = decodeFingerprint(entry.from);
+        } else if (typeof entry.from === 'string') {
+          const trimmed = entry.from.trim();
+          if (!trimmed || trimmed.length > 1024) {
+            throw new TypeError('Invalid script identity activity origin');
+          }
+          from = trimmed;
+        } else if (record(entry.from)) {
+          from = decodeFingerprint(entry.from);
+        } else {
+          throw new TypeError('Invalid script identity activity origin');
+        }
+      }
       return Object.freeze(
-        from
-          ? { event: entry.event.trim(), at: entry.at, from }
-          : { event: entry.event.trim(), at: entry.at },
+        from !== null
+          ? { event: eventName, at: entry.at, from }
+          : { event: eventName, at: entry.at },
       );
     }),
   );
 }
 
 function decodeScriptIdentity(value: unknown, requireActivity: boolean): ScriptIdentitySnapshot {
-  if (!record(value) || !text(value.name)) {
+  if (!record(value) || !pathText(value.name)) {
     throw new TypeError('Invalid script identity row');
   }
   if (value.state !== 'active' && value.state !== 'revoked') {
@@ -91,15 +110,18 @@ export class ScriptIdentity extends NexusObject {
   static readonly listMethod = 'local.system.list';
   static readonly showMethod = 'local.system.show';
   readonly name: string;
+  readonly agentId: string | null;
 
   constructor(binding: ObjectBinding, snapshot: Pick<ScriptIdentitySnapshot, 'name' | 'agentId'>) {
-    if (!text(snapshot.name)) {
+    if (!pathText(snapshot.name)) {
       throw new TypeError('Missing script identity name');
     }
     const cleanName = snapshot.name.trim();
-    const id = snapshot.agentId && snapshot.agentId.trim() ? snapshot.agentId.trim() : cleanName;
-    super(binding, id);
+    const pinnedAgentId =
+      snapshot.agentId && snapshot.agentId.trim() ? snapshot.agentId.trim() : null;
+    super(binding, pinnedAgentId ?? cleanName);
     this.name = cleanName;
+    this.agentId = pinnedAgentId;
     Object.freeze(this);
   }
 
@@ -124,6 +146,9 @@ export class ScriptIdentity extends NexusObject {
         const decoded = decodeScriptIdentity(value, true);
         if (decoded.name !== this.name) {
           throw new TypeError('Script identity name mismatch');
+        }
+        if (this.agentId !== null && decoded.agentId !== this.agentId) {
+          throw new TypeError('Script identity agentId mismatch');
         }
         return decoded;
       },
@@ -165,7 +190,7 @@ export function permitsScriptIdentity(call: unknown): boolean {
   if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
   if (call.method === ScriptIdentity.listMethod) return exact(call.params);
   if (call.method === ScriptIdentity.showMethod) {
-    return exact(call.params, 'name') && text(call.params.name);
+    return exact(call.params, 'name') && pathText(call.params.name);
   }
   return false;
 }
