@@ -103,6 +103,8 @@ impl CoreEventFilter {
             || self.events.contains(EVENT_LIVE_SETTLED)
             || self.events.contains(EVENT_LIVE_MESSAGE)
             || self.events.contains(EVENT_LIVE_THREAD)
+            || self.events.contains("command.done")
+            || self.events.contains("command.refused")
             || self.events.contains(EVENT_LIVE_UNREAD)
             || self.events.contains(EVENT_LIVE_ACCOUNTS)
             || self.events.contains(EVENT_LIVE_JOBS)
@@ -2476,6 +2478,10 @@ impl CoreEventHub {
 
     /// Publish a channel/thread lifecycle, membership, or metadata change onto `live.subscribe`.
     pub fn publish_thread_event(&self, data: Value, occurred_at: i64) {
+        self.publish_global(EVENT_LIVE_THREAD, data, occurred_at)
+    }
+
+    pub(super) fn publish_global(&self, event: &'static str, data: Value, occurred_at: i64) {
         let seq = {
             let mut state = lock(&self.live_state);
             let seq = self.live_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2487,7 +2493,7 @@ impl CoreEventHub {
         }
         let approx_bytes = data.to_string().len() + 128;
         self.fan_out(CoreEventFrame {
-            event: EVENT_LIVE_THREAD,
+            event,
             boot_id: self.boot_id.clone(),
             live_seq: seq,
             agent_id: None,

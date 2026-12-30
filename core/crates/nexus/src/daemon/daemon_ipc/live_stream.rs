@@ -106,6 +106,7 @@ fn is_supported_live_event(event: &str) -> bool {
             | EVENT_LIVE_SETTLED
             | EVENT_LIVE_MESSAGE
             | EVENT_LIVE_THREAD
+            | "command.done" | "command.refused"
             | EVENT_LIVE_UNREAD
             | EVENT_LIVE_ACCOUNTS
             | EVENT_LIVE_JOBS
@@ -275,10 +276,10 @@ fn allowed(
                 format!("unsupported event kind for {SUBSCRIBE}: {event}"),
             ));
         }
-        if event == EVENT_LIVE_ACCOUNTS && !accounts_allowed {
+        if matches!(event.as_str(), EVENT_LIVE_ACCOUNTS | "command.done" | "command.refused") && !accounts_allowed {
             return Err((
                 codes::FORBIDDEN,
-                format!("{EVENT_LIVE_ACCOUNTS} requires local human operator authority"),
+                format!("{event} requires local human operator authority"),
             ));
         }
     }

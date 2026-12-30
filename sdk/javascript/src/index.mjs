@@ -359,9 +359,16 @@ export {
   normalizeProviderRefusalEvent,
   parseResetDelayMs,
 } from './provider-limit-recovery.mjs';
+import { Nexus as LocalConnection } from './connection.mjs';
+import { Nexus as ProxyListener } from './proxy/listen.mjs';
+
+export class Nexus extends ProxyListener {
+  static connect = LocalConnection.connect;
+}
+
+export { NexusObject } from './object.mjs';
 
 export {
-  Nexus,
   PROXY_UNAVAILABLE_REASONS,
   ProxyNotAvailable,
   UnsupportedStopError,

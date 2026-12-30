@@ -63,6 +63,8 @@ impl<'a> Threads<'a> {
         project: &str,
         created_by: &str,
     ) -> Result<(), NexusError> {
+        let _transport = self.store.write_lock().lock_owned().await;
+        let _identity = self.store.lock_split_identity_write().await;
         self.store
             .conn
             .execute(
@@ -631,20 +633,43 @@ impl<'a> Threads<'a> {
             .find_any_by_name(name)
             .await?
             .ok_or_else(|| NexusError::NotFound(format!("thread:{name}")))?;
-        self.store
-            .conn
-            .execute(
-                "UPDATE threads SET name = ?2 WHERE thread_id = ?1",
-                params![row.thread_id.0.clone(), new_name],
-            )
-            .await
-            .map_err(store_err)?;
-        if self.store.has_split_authority() {
-            RoutingThreads::new(self.store)
-                .rename(&row.thread_id, new_name)
-                .await?;
+        self.rename_checked(&row.thread_id, name, new_name).await
+    }
+
+    pub async fn rename_checked(&self, id: &ThreadId, name: &str, new_name: &str) -> Result<(), NexusError> {
+        // StoreConnection clones share transaction state. Never leave a transaction
+        // open across authorities. The durable directory owns the name on split stores.
+        let _transport = self.store.write_lock().lock_owned().await;
+        let split = self.store.has_split_authority();
+        let _identity = self.store.lock_split_identity_write().await;
+        if split {
+            if self.find_any_by_name(name).await?.as_ref().map(|row| &row.thread_id) != Some(id) {
+                return Err(NexusError::Conflict("thread identity changed".into()));
+            }
+            if new_name != name && self.find_any_by_name(new_name).await?.is_some() {
+                return Err(NexusError::DuplicateName(new_name.into()));
+            }
+            let changed = self.store.identity_conn().execute(
+                "UPDATE routing_threads SET name = ?2, updated_at = ?3 WHERE thread_id = ?1 AND name = ?4",
+                params![id.0.clone(), new_name, now(), name],
+            ).await.map_err(store_err)?;
+            if changed != 1 {
+                return Err(NexusError::Conflict("thread routing identity changed".into()));
+            }
         }
-        Ok(())
+        let updated = self.store.conn.execute(
+            "UPDATE threads SET name = ?2 WHERE thread_id = ?1 AND name = ?3",
+            params![id.0.clone(), new_name, name],
+        ).await.map_err(store_err);
+        match updated {
+            Ok(1) => Ok(()),
+            outcome if split => {
+                tracing::error!(?outcome, "rename committed in routing, transport view needs recovery");
+                Ok(())
+            }
+            Ok(_) => Err(NexusError::Conflict("thread identity changed".into())),
+            Err(error) => Err(error),
+        }
     }
 
     /// Resolve an active thread by name and, when `expected_thread_id` is supplied, require an

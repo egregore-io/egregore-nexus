@@ -1613,3 +1613,347 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
 
     ipc.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guarded_rename_survives_restart_before_worker_and_refuses_reused_name() {
+    use nexus::daemon::command_worker;
+    use nexus_contracts::ids::ThreadId;
+    use nexus_store::repos::CommandIntents;
+
+    async fn status(endpoint: &daemon_ipc::DaemonIpcEndpoint, call: &str) -> Value {
+        let key = generate_signing_key();
+        let register = send_ipc_query(
+            &endpoint.path, &endpoint.token, Some(local_operator_caller()),
+            "local.operator.proof.register",
+            json!({"pubkey": B64_STD.encode(key.verifying_key().to_bytes())}),
+        ).await;
+        let mut proof = SignedOperatorProof {
+            daemon_boot_id: endpoint.daemon_boot_id.clone(),
+            action: "live.command.status".into(),
+            target_digest: canonical_target_digest(&json!({"callId":call})),
+            nonce: uuid::Uuid::new_v4().to_string(),
+            issued_at_ms: now(),
+            attestation: serde_json::from_value(register.result.unwrap()["attestation"].clone()).unwrap(),
+            sig: String::new(),
+        };
+        proof.sig = B64_STD.encode(key.sign(&proof.signing_bytes()).to_bytes());
+        let response = send_ipc_query(
+            &endpoint.path, &endpoint.token, Some(local_operator_caller()),
+            "live.command.status", json!({"callId":call, "operatorProof":proof}),
+        ).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["found"], true, "{result}");
+        let outcome = &result["outcome"];
+        assert_eq!(outcome["callId"], call);
+        assert_eq!(outcome["target"], "original");
+        assert_eq!(outcome["generation"], "first");
+        outcome.clone()
+    }
+
+    async fn frame(socket: &mut UnixStream) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = vec![0; socket.read_u32().await.unwrap() as usize];
+            socket.read_exact(&mut buf).await.unwrap();
+            serde_json::from_slice(&buf).unwrap()
+        }).await.unwrap()
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("nexus.db").to_string_lossy().into_owned();
+    let mut config = Config::default();
+    config.db_path = db.clone();
+    let store = Arc::new(nexus_store::daemon_store::DaemonStore::open(&db).await.unwrap().compatibility_store());
+    let state = AppState::wire(store.clone(), &config)
+        .with_nexus_home(home.path().to_string_lossy().into_owned());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let id = ThreadId("original".into());
+    Threads::new(&store).create(&id, "before", "default", "operator").await.unwrap();
+    let sibling = ThreadId("after".into());
+    Threads::new(&store).create(&sibling, "different", "default", "operator").await.unwrap();
+    Threads::new(&store).add_member(&sibling, "sibling-only").await.unwrap();
+    let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), "first".into(), home.path()).unwrap();
+    let node = std::process::Command::new("node")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sdk/javascript"))
+        .env("NEXUS_HOME", home.path())
+        .args(["--input-type=module", "-e", r#"
+            import { Thread } from './src/thread.mts';
+            import { Nexus } from './src/connection.mjs';
+            const binding = { ...await Nexus.connect(), observe: () => () => {}, current: () => true,
+                signal: new AbortController().signal };
+            const ids = [];
+            for (const [threadId, name, next] of [['original','before','after'], ['original','before','wrong']]) {
+                const thread = new Thread(binding, { threadId, name });
+                const answer = await thread.rename(next);
+                if (answer.state !== 'accepted') throw Error(JSON.stringify(answer));
+                ids.push(answer.callId);
+            }
+            process.stdout.write(JSON.stringify(ids), () => process.exit(0));
+        "#]).output().unwrap();
+    assert!(node.status.success(), "{}", String::from_utf8_lossy(&node.stderr));
+    let calls: Vec<String> = serde_json::from_slice(&node.stdout).unwrap();
+    assert_eq!(calls.len(), 2);
+    ipc.shutdown().await;
+    drop(state);
+    drop(store);
+
+    let store = Arc::new(nexus_store::daemon_store::DaemonStore::open(&db).await.unwrap().compatibility_store());
+    let state = AppState::wire(store.clone(), &config)
+        .with_nexus_home(home.path().to_string_lossy().into_owned());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), "second".into(), home.path()).unwrap();
+    let mut socket = UnixStream::connect(&ipc.endpoint().path).await.unwrap();
+    daemon_ipc::write_request_frame(&mut socket, &DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        token: ipc.endpoint().token.clone(),
+        request_id: "subscribe".into(),
+        caller: Some(local_operator_caller()),
+        call: DaemonIpcCall::Query {
+            method: "live.subscribe".into(),
+            params: json!({"events":["live.thread", "command.done", "command.refused"]}),
+        },
+    }).await.unwrap();
+    let ack = frame(&mut socket).await;
+    assert!(ack["error"].is_null(), "{ack}");
+    assert_eq!(frame(&mut socket).await["event"], "live.snapshot");
+    let replacement = ThreadId("replacement".into());
+    let threads = Threads::new(&store);
+    for (call, event) in [(&calls[0], "command.done"), (&calls[1], "command.refused")] {
+        // Both commands were valid at admission. Reuse the released name
+        // after the first commit, before the worker claims the second.
+        if event == "command.refused" {
+            threads.create(&replacement, "before", "default", "operator").await.unwrap();
+        }
+        let row = CommandIntents::new(&store).get(&format!("object:{call}")).await.unwrap().unwrap();
+        assert_eq!(status(ipc.endpoint(), call).await["status"], "running");
+        assert_eq!(row.status, "pending");
+        assert!(command_worker::process_next(&state).await.unwrap());
+        if event == "command.done" {
+            let lifecycle = frame(&mut socket).await;
+            assert_eq!(lifecycle["event"], "live.thread", "{lifecycle}");
+            assert_eq!(lifecycle["data"]["threadId"], "original");
+            assert_eq!(lifecycle["data"]["name"], "after");
+            assert_eq!(lifecycle["data"]["members"], json!([]));
+        }
+        let result = frame(&mut socket).await;
+        assert_eq!(result["event"], event, "{result}");
+        assert_eq!(result["data"]["callId"], call.as_str());
+        assert_eq!(result["data"]["generation"], "first");
+        assert_eq!(result["data"]["target"], id.0);
+    }
+    assert_eq!(threads.find_any_by_name("after").await.unwrap().unwrap().thread_id, id);
+    assert_eq!(threads.find_any_by_name("before").await.unwrap().unwrap().thread_id, replacement);
+    assert!(threads.find_any_by_name("wrong").await.unwrap().is_none());
+    let routes = nexus_store::repos::RoutingThreads::new(&store);
+    assert_eq!(routes.find_by_name("before").await.unwrap().unwrap().thread_id, replacement);
+    assert!(routes.find_by_name("wrong").await.unwrap().is_none());
+    drop(socket);
+    ipc.shutdown().await;
+    drop(state);
+    drop(store);
+
+    // A fresh client missed both terminal events. Resolve only by the original
+    // call IDs after restarting, without submitting a second write.
+    let store = Arc::new(nexus_store::daemon_store::DaemonStore::open(&db).await.unwrap().compatibility_store());
+    let state = AppState::wire(store.clone(), &config)
+        .with_nexus_home(home.path().to_string_lossy().into_owned());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), "third".into(), home.path()).unwrap();
+    let done = status(ipc.endpoint(), &calls[0]).await;
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["ok"], true);
+    assert_eq!(done.get("result"), Some(&Value::Null));
+    let refused = status(ipc.endpoint(), &calls[1]).await;
+    assert_eq!(refused["status"], "refused");
+    assert_eq!(refused["ok"], false);
+    assert!(refused["message"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(!command_worker::process_next(&state).await.unwrap());
+    assert_eq!(Threads::new(&store).find_any_by_name("before").await.unwrap().unwrap().thread_id, replacement);
+    ipc.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_socket_eof_drains_started_split_store_writes() {
+    use nexus_store::repos::{scheduled_jobs::LiveCommandOutcomes, RoutingThreads};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.db_path = home.path().join("nexus.db").to_string_lossy().into_owned();
+    let store = Arc::new(nexus_store::daemon_store::DaemonStore::open(&config.db_path)
+        .await.unwrap().compatibility_store());
+    let state = AppState::wire(store.clone(), &config)
+        .with_nexus_home(home.path().to_string_lossy().into_owned());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let ipc = daemon_ipc::spawn_daemon_ipc(state, "boot".into(), home.path()).unwrap();
+    let endpoint = ipc.endpoint();
+    let key = generate_signing_key();
+    let registration = send_ipc_query(&endpoint.path, &endpoint.token, Some(local_operator_caller()),
+        "local.operator.proof.register", json!({"pubkey": B64_STD.encode(key.verifying_key().to_bytes())})).await;
+    let attestation = serde_json::from_value(registration.result.unwrap()["attestation"].clone()).unwrap();
+    let mut target = json!({"callId":"create", "method":"thread.new", "params":{"name":"channel"}});
+    let mut proof = SignedOperatorProof {
+        daemon_boot_id: "boot".into(), action: "live.command".into(),
+        target_digest: canonical_target_digest(&target), nonce: uuid::Uuid::new_v4().to_string(),
+        issued_at_ms: now(), attestation, sig: String::new(),
+    };
+    proof.sig = B64_STD.encode(key.sign(&proof.signing_bytes()).to_bytes());
+    target["operatorProof"] = json!(proof);
+    let bytes = serde_json::to_vec(&json!({
+        "version":DAEMON_IPC_PROTOCOL_VERSION, "token":endpoint.token, "requestId":"one",
+        "persistent":true, "call":{"mode":"query","method":"live.command","params":target}
+    })).unwrap();
+    let fence = store.write_lock().lock_owned().await;
+    let mut stream = UnixStream::connect(&endpoint.path).await.unwrap();
+    stream.write_u32(bytes.len() as u32).await.unwrap();
+    stream.write_all(&bytes).await.unwrap();
+    // EOF follows a complete frame. No client remains to acknowledge or replay the order.
+    drop(stream);
+    drop(fence);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(row) = LiveCommandOutcomes::new(&store).get("create").await.unwrap() {
+                let outcome: Value = serde_json::from_str(&row.outcome_json).unwrap();
+                if outcome["status"] == "done" { break; }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("command did not finish after disconnect");
+    let thread = Threads::new(&store).find_any_by_name("channel").await.unwrap().unwrap();
+    let route = RoutingThreads::new(&store).find_by_name("channel").await.unwrap().unwrap();
+    assert_eq!(thread.thread_id, route.thread_id);
+    ipc.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_socket_rechecks_managed_scope_between_groups() {
+    use nexus::operator_provenance::{OsProcessProvenanceProbe, ProcessProvenanceProbe, ProcessSnapshot};
+    use nexus_store::repos::CommandIntents;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Peer(AtomicBool, AtomicBool);
+    impl ProcessProvenanceProbe for Peer {
+        fn current_euid(&self) -> Option<u32> { OsProcessProvenanceProbe.current_euid() }
+        fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
+            let managed = self.0.load(Ordering::SeqCst);
+            if self.1.swap(false, Ordering::SeqCst) {
+                self.0.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            Ok(ProcessSnapshot {
+                pid, ppid: None, comm: Some("node".into()), cmdline: vec!["node".into()],
+                cgroup_text: managed.then(|| "0::/user.slice/nexus-pty-worker.scope\n".into()),
+            })
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.db_path = home.path().join("nexus.db").to_string_lossy().into_owned();
+    let store = Arc::new(nexus_store::daemon_store::DaemonStore::open(&config.db_path)
+        .await.unwrap().compatibility_store());
+    let state = AppState::wire(store.clone(), &config)
+        .with_nexus_home(home.path().to_string_lossy().into_owned());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let peer = Arc::new(Peer(AtomicBool::new(false), AtomicBool::new(false)));
+    let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(state, "boot".into(), home.path(), peer.clone()).unwrap();
+    let endpoint = ipc.endpoint();
+    let key = generate_signing_key();
+    let reg = send_ipc_query(&endpoint.path, &endpoint.token, None, "local.operator.proof.register",
+        json!({"pubkey": B64_STD.encode(key.verifying_key().to_bytes())})).await;
+    let att: OperatorKeyAttestation = serde_json::from_value(reg.result.unwrap()["attestation"].clone()).unwrap();
+    let mut stream = UnixStream::connect(&endpoint.path).await.unwrap();
+    let frame = |id: &str| {
+        let call = if id == "duplicate" { "first" } else { id };
+        let mut target = json!({"callId":call, "method":"thread.rename",
+            "params":{"expectedThreadId":"channel", "name":"before", "newName":"after"}});
+        let mut proof = SignedOperatorProof {
+            daemon_boot_id: "boot".into(), action: "live.command".into(),
+            target_digest: canonical_target_digest(&target), nonce: uuid::Uuid::new_v4().to_string(),
+            issued_at_ms: now(), attestation: att.clone(), sig: String::new(),
+        };
+        proof.sig = B64_STD.encode(key.sign(&proof.signing_bytes()).to_bytes());
+        target["operatorProof"] = json!(proof);
+        if id == "invalid" { target["params"]["name"] = json!("changed"); }
+        let bytes = serde_json::to_vec(&json!({
+            "version":DAEMON_IPC_PROTOCOL_VERSION, "token":endpoint.token, "requestId":id,
+            "persistent":true, "call":{"mode":"query","method":"live.command","params":target}
+        })).unwrap();
+        [(bytes.len() as u32).to_be_bytes().as_slice(), &bytes].concat()
+    };
+    for (id, tail) in [("malformed", vec![0, 0, 0, 1, b'{']), ("envelope", {
+        let mut invalid = frame("wrong");
+        let mut body: Value = serde_json::from_slice(&invalid[4..]).unwrap();
+        body["persistent"] = json!(false);
+        let bytes = serde_json::to_vec(&body).unwrap();
+        invalid.clear();
+        invalid.extend((bytes.len() as u32).to_be_bytes());
+        invalid.extend(bytes);
+        invalid
+    })] {
+        stream.write_all(&frame(&format!("warm-{id}"))).await.unwrap();
+        assert!(daemon_ipc::read_response_frame(&mut stream).await.unwrap().error.is_none());
+        stream.write_all(&[frame(id), tail].concat()).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), daemon_ipc::read_response_frame(&mut stream))
+            .await.unwrap().unwrap();
+        assert_eq!(reply.request_id, id);
+        assert_eq!(reply.result.unwrap()["accepted"], true);
+        assert!(CommandIntents::new(&store).get(&format!("object:{id}")).await.unwrap().is_some());
+        assert!(daemon_ipc::read_response_frame(&mut stream).await.is_err());
+        stream = UnixStream::connect(&endpoint.path).await.unwrap();
+    }
+    // Warm the framed reader, then deliver a mixed group in a single socket write.
+    stream.write_all(&frame("warm")).await.unwrap();
+    assert_eq!(daemon_ipc::read_response_frame(&mut stream).await.unwrap().result.unwrap()["accepted"], true);
+    let mixed = ["first", "duplicate", "invalid", "last"];
+    stream.write_all(&mixed.map(frame).concat()).await.unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for _ in mixed {
+        let reply = tokio::time::timeout(Duration::from_secs(5), daemon_ipc::read_response_frame(&mut stream))
+            .await.unwrap().unwrap();
+        let id = reply.request_id.as_str();
+        assert!(mixed.contains(&id) && seen.insert(id.to_owned()));
+        match id {
+            "duplicate" => assert_eq!(reply.error.unwrap().code, nexus_contracts::codes::CONFLICT),
+            "invalid" => assert!(reply.error.is_some()),
+            _ => assert_eq!(reply.result.unwrap()["accepted"], true),
+        }
+        assert_eq!(CommandIntents::new(&store).get(&format!("object:{id}")).await.unwrap().is_some(),
+            matches!(id, "first" | "last"));
+    }
+    store.identity_conn().execute_batch("CREATE TRIGGER refuse_order BEFORE INSERT ON command_intents
+        WHEN new.command_id = 'object:blocked' BEGIN SELECT RAISE(ABORT, 'offline'); END;").await.unwrap();
+    stream.write_all(&frame("blocked")).await.unwrap();
+    let refused = daemon_ipc::read_response_frame(&mut stream).await.unwrap();
+    assert_eq!(refused.error.unwrap().code, nexus_contracts::codes::INTERNAL_ERROR);
+    assert!(CommandIntents::new(&store).get("object:blocked").await.unwrap().is_none());
+    for id in ["allowed", "revoked", "slow", "buffered", "unavailable"] {
+        match id {
+            "slow" => {
+                peer.0.store(false, Ordering::SeqCst);
+                peer.1.store(true, Ordering::SeqCst);
+                stream.write_all(&[frame(id), frame("buffered")].concat()).await.unwrap();
+            }
+            "buffered" => {} // Already queued when the preceding OS snapshot expired.
+            _ => {
+                peer.0.store(id == "revoked", Ordering::SeqCst);
+                if id == "unavailable" {
+                    store.identity_conn().execute("ALTER TABLE agent_runtimes RENAME TO unavailable", ()).await.unwrap();
+                }
+                stream.write_all(&frame(id)).await.unwrap();
+            }
+        }
+        let reply = tokio::time::timeout(Duration::from_secs(5), daemon_ipc::read_response_frame(&mut stream))
+            .await.unwrap().unwrap();
+        assert_eq!(reply.request_id, id);
+        let allowed = matches!(id, "allowed" | "slow");
+        if id == "unavailable" {
+            assert_eq!(reply.error.unwrap().code, nexus_contracts::codes::FORBIDDEN);
+        } else if !allowed {
+            assert_eq!(reply.error.unwrap().code, nexus_contracts::codes::UNAUTHORIZED);
+        } else {
+            assert_eq!(reply.result.unwrap()["accepted"], true);
+        }
+        assert_eq!(CommandIntents::new(&store).get(&format!("object:{id}")).await.unwrap().is_some(), allowed);
+    }
+    drop(stream);
+    ipc.shutdown().await;
+}

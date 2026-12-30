@@ -674,7 +674,7 @@ impl Store {
     /// Guard a split authority's implicit write through its RETURNING cursor's
     /// lifetime. Unified command workers already own this store's write gate;
     /// reacquiring that same mutex here would deadlock them.
-    pub(crate) async fn lock_split_identity_write(&self) -> Option<OwnedMutexGuard<()>> {
+    pub async fn lock_split_identity_write(&self) -> Option<OwnedMutexGuard<()>> {
         match self.identity_authority.as_ref() {
             Some(identity) => Some(identity.write_lock.clone().lock_owned().await),
             None => None,

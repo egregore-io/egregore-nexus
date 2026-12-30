@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Gateway-only exact-session HTTP configuration and owned partial native-primary ACP duplex client",
+  "description": "Local Nexus transport, exact-session HTTP configuration and owned partial native-primary ACP duplex client",
   "license": "Apache-2.0",
   "engines": {
     "node": ">=20"
@@ -12,6 +12,10 @@
     ".": {
       "types": "./src/index.d.mts",
       "import": "./src/index.mjs"
+    },
+    "./objects": {
+      "types": "./dist/objects.d.mts",
+      "import": "./dist/objects.mjs"
     },
     "./identities": {
       "types": "./src/identities.d.mts",
@@ -39,12 +43,18 @@
   },
   "files": [
     "src",
-    "README.md"
+    "README.md",
+    "dist"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "build": "tsc --strict --target es2022 --module nodenext --declaration --outDir dist src/objects.mts",
+    "prepack": "npm run build",
+    "test": "npm run build && node --test test/*.test.mjs"
   },
   "dependencies": {
     "ws": "8.22.0"
+  },
+  "devDependencies": {
+    "typescript": "5.6.3"
   }
 }

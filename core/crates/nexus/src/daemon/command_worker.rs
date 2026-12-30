@@ -1515,7 +1515,26 @@ async fn complete_claimed_row_with_fence(
         }
     }
     let row_for_defer = row.clone();
-    match execute_rpc_boxed(state, row, None).await {
+    let publish = |error: Option<&RpcError>| {
+        let Some(call_id) = command_id.strip_prefix("object:") else { return };
+        let Some(boot) = &row_for_defer.caller_validated_boot_epoch else { return };
+        if !is_local_operator(&row_for_defer) || row_for_defer.kind != command_kinds::thread::RENAME {
+            return;
+        }
+        let Ok(params) = serde_json::from_str::<Value>(&row_for_defer.request_json) else { return };
+        let mut data = serde_json::json!({"callId":call_id, "generation":boot,
+            "target":params["expectedThreadId"], "result":null});
+        let event = if let Some(err) = error {
+            data["error"] = serde_json::json!({"code":err.code, "message":err.message});
+            "command.refused"
+        } else { "command.done" };
+        state.core_events.publish_global(event, data, now());
+    };
+    let execution = execute_rpc_boxed(state, row, None).await;
+    let _settlement = if command_id.starts_with("object:") && is_local_operator(&row_for_defer) {
+        Some(state.store.lock_identity_write().await)
+    } else { None };
+    match execution {
         Ok(result) => {
             if let Some(claimed_at) = claimed_at {
                 if !repo
@@ -1527,11 +1546,13 @@ async fn complete_claimed_row_with_fence(
                         claimed_at,
                         "skipped stale command completion; claim was no longer current"
                     );
+                    return Ok(ClaimedRowDisposition::Continue);
                 }
             } else {
                 repo.mark_done(&command_id, &json_string(&result)?, now())
                     .await?;
             }
+            publish(None);
         }
         Err(error)
             if row_for_defer.kind == command_kinds::harness::COMPACT
@@ -1582,11 +1603,13 @@ async fn complete_claimed_row_with_fence(
                         claimed_at,
                         "skipped stale command error; claim was no longer current"
                     );
+                    return Ok(ClaimedRowDisposition::Continue);
                 }
             } else {
                 repo.mark_error(&command_id, &json_string(&error)?, now())
                     .await?;
             }
+            publish(Some(&error));
         }
     }
     Ok(ClaimedRowDisposition::Continue)
@@ -3108,7 +3131,7 @@ async fn resolve_device_authority_command_caller(
     Ok((verified.caller, Some(Kind::Human)))
 }
 
-fn is_local_operator(row: &CommandIntentRow) -> bool {
+pub(super) fn is_local_operator(row: &CommandIntentRow) -> bool {
     row.caller_device_authority_json.is_none()
         && row.caller_session_id.as_deref() == Some(LOCAL_OPERATOR_SESSION_ID)
         && matches!(

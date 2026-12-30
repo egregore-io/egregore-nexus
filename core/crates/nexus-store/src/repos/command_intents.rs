@@ -757,6 +757,38 @@ impl<'a> CommandIntents<'a> {
             .await
     }
 
+    /// Commit a group in one statement. Only returned IDs were newly admitted.
+    pub async fn insert_validated_group(&self, rows: &mut [NewCommandIntent], boot: &str)
+        -> Result<std::collections::HashSet<String>, NexusError>
+    {
+        let mut values = Vec::with_capacity(rows.len());
+        for row in rows {
+            normalize_caller_kind(row)?;
+            values.push(serde_json::json!([row.command_id, row.kind, row.project, row.caller_name,
+                row.caller_session_id, row.caller_agent_id, row.caller_runtime_id,
+                row.caller_client_key.as_deref().map(crate::client_key::to_stored),
+                row.caller_principal_id, row.caller_kind, row.caller_tier, row.idempotency_key,
+                row.request_json, row.created_at]));
+        }
+        let mut inserted = std::collections::HashSet::new();
+        let mut result = self.store.identity_conn().query(
+            "INSERT INTO command_intents (command_id, kind, status, project, caller_name,
+                caller_session_id, caller_agent_id, caller_runtime_id, caller_client_key,
+                caller_principal_id, caller_validated_boot_epoch, caller_kind, caller_tier,
+                idempotency_key, request_json, attempts, created_at)
+             SELECT value->>0, value->>1, 'pending', value->>2, value->>3, value->>4, value->>5,
+                value->>6, value->>7, value->>8, ?2, value->>9, value->>10, value->>11,
+                value->>12, 0, value->>13 FROM json_each(?1) WHERE true
+             ON CONFLICT(command_id) DO NOTHING RETURNING command_id",
+            params![serde_json::Value::Array(values).to_string(), boot]).await.map_err(store_err)?;
+        while let Some(row) = result.next().await.map_err(store_err)? {
+            inserted.insert(row.get::<String>(0).map_err(store_err)?);
+        }
+        drop(result);
+        if !inserted.is_empty() { self.store.events().command_intent_inserted().signal(); }
+        Ok(inserted)
+    }
+
     async fn insert_pending_with_caller_validation(
         &self,
         mut row: NewCommandIntent,

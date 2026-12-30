@@ -2179,3 +2179,87 @@ async fn non_thread_history_persists_on_commit_supports_merge_retention_and_sear
         .unwrap();
     assert_eq!(remaining_non_dm, 2, "topic and notification remain Keep::Always");
 }
+
+#[tokio::test]
+async fn rename_rolls_back_on_missing_stale_or_conflicting_route_and_recovers() {
+    use nexus_store::repos::RoutingThreads;
+    let daemon = DaemonStore::open(":memory:").await.unwrap();
+    let store = daemon.compatibility_store();
+    let threads = Threads::new(&store);
+    let routes = RoutingThreads::new(&store);
+    let id = ThreadId("original".into());
+    let other = ThreadId("other".into());
+    threads.create(&id, "before", "default", "operator").await.unwrap();
+    routes.delete(&id).await.unwrap();
+    for fault in ["missing", "stale", "collision"] {
+        if fault == "stale" {
+            routes.upsert_thread(&id, "different", "default", None, None).await.unwrap();
+        } else if fault == "collision" {
+            routes.rename(&id, "before").await.unwrap();
+            routes.upsert_thread(&other, "after", "default", None, None).await.unwrap();
+        }
+        assert!(threads.rename_checked(&id, "before", "after").await.is_err(), "{fault}");
+        assert_eq!(threads.find_any_by_name("before").await.unwrap().unwrap().thread_id, id);
+        assert!(threads.find_any_by_name("after").await.unwrap().is_none());
+    }
+    assert_eq!(routes.find_by_name("after").await.unwrap().unwrap().thread_id, other);
+    routes.delete(&other).await.unwrap();
+    threads.rename_checked(&id, "before", "after").await.unwrap();
+    assert_eq!(routes.find_by_name("after").await.unwrap().unwrap().thread_id, id);
+    assert_eq!(threads.find_any_by_name("after").await.unwrap().unwrap().thread_id, id);
+}
+
+#[tokio::test]
+async fn blocked_rename_never_exposes_a_tentative_name_or_rolls_back_another_create() {
+    use nexus_store::repos::RoutingThreads;
+    let daemon = DaemonStore::open(":memory:").await.unwrap();
+    let store = daemon.compatibility_store();
+    let threads = Threads::new(&store);
+    let id = ThreadId("first".into());
+    let other = ThreadId("second".into());
+    threads.create(&id, "before", "default", "operator").await.unwrap();
+    RoutingThreads::new(&store).rename(&id, "stale").await.unwrap();
+    let guard = store.lock_identity_write().await;
+    let rename = threads.rename_checked(&id, "before", "after");
+    tokio::pin!(rename);
+    tokio::select! {
+        biased;
+        result = &mut rename => panic!("expected rename to wait for identity, got {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert!(threads.find_any_by_name("after").await.unwrap().is_none());
+    let create = threads.create(&other, "unrelated", "default", "operator");
+    tokio::pin!(create);
+    tokio::select! {
+        biased;
+        result = &mut create => panic!("create bypassed the fence: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    drop(guard);
+    assert!(rename.await.is_err());
+    create.await.unwrap();
+    assert_eq!(threads.find_any_by_name("unrelated").await.unwrap().unwrap().thread_id, other);
+    assert_eq!(threads.find_any_by_name("before").await.unwrap().unwrap().thread_id, id);
+}
+
+#[tokio::test]
+async fn rename_and_create_cannot_both_claim_the_same_name() {
+    use nexus_store::repos::RoutingThreads;
+    let daemon = DaemonStore::open(":memory:").await.unwrap();
+    let store = daemon.compatibility_store();
+    let threads = Threads::new(&store);
+    let id = ThreadId("original".into());
+    let other = ThreadId("claimant".into());
+    threads.create(&id, "before", "default", "operator").await.unwrap();
+    let guard = store.lock_identity_write().await;
+    let (rename, create, _) = tokio::join!(
+        biased;
+        threads.rename_checked(&id, "before", "after"),
+        threads.create(&other, "after", "default", "operator"),
+        async { tokio::task::yield_now().await; drop(guard); }
+    );
+    rename.unwrap();
+    assert!(create.is_err());
+    assert_eq!(threads.find_any_by_name("after").await.unwrap().unwrap().thread_id, id);
+    assert_eq!(RoutingThreads::new(&store).find_by_name("after").await.unwrap().unwrap().thread_id, id);
+}

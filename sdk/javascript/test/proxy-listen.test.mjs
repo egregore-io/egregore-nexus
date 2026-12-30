@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Nexus, ProxyNotAvailable, UnsupportedStopError } from '../src/proxy/listen.mjs';
+import { Nexus, ProxyNotAvailable, UnsupportedStopError } from '@egregore/nexus-sdk';
 import { connectNexusRawStream, createRawStreamConsumer } from '../src/proxy/raw-stream.mjs';
 
 test('same listener handles Claude, Hermes (Codex format), Google, and unknown programs', () => {
