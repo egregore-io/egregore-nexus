@@ -51,18 +51,19 @@ fn run_node_gate(script_rel: &str) -> String {
 }
 
 #[test]
+#[ignore = "requires explicit NEXUS_PROXY_REPO_DIR checkout pointing at nexus-proxy"]
 fn isolated_switching_matrix_gate_passes_on_real_binary() {
     let out = run_node_gate("scripts/nexus-switching-matrix-gate.mjs");
     let parsed: Value = serde_json::from_str(&out).expect("valid JSON output from switching-matrix gate");
     assert_eq!(parsed["ok"], json!(true));
     assert_eq!(parsed["results"]["identityAndModeSwitch"], json!("pass"));
-    assert_eq!(parsed["results"]["harnessAndModelSwitch"], json!("pass"));
+    assert_eq!(parsed["results"]["proxyHarnessAndModelSwitch"], json!("pass"));
     assert_eq!(
-        parsed["results"]["accountSwitchAndConcurrentIsolation"],
+        parsed["results"]["proxyAccountSwitchAndConcurrentIsolation"],
         json!("pass")
     );
     assert_eq!(parsed["results"]["presenceBusAndDoctor"], json!("pass"));
-    assert_eq!(parsed["results"]["paidEgressCalls"], json!(0));
+    assert_eq!(parsed["results"]["loopbackRequestsObserved"], json!(7));
 }
 
 #[test]

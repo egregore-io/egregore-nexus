@@ -27,7 +27,18 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createFakeModelUpstream } from "./nexus-fake-model-upstream.mjs";
+import { parseListenMessages } from "./nexus-delivery-stress-gate.mjs";
 import { resolveNexusBinary, resolveProxyModelHttp } from "./nexus-zero-credit-soak.mjs";
+
+/**
+ * Assert exact per-agent account attribution sequences from proxy usage events.
+ */
+export function assertAccountIsolation(usageEvents, expectedByAgent) {
+  for (const [agentId, expectedAccounts] of Object.entries(expectedByAgent)) {
+    const actual = usageEvents.filter(e => e.agentId === agentId).map(e => e.accountRef);
+    assert.deepEqual(actual, expectedAccounts, `account attribution mismatch for ${agentId}`);
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -188,25 +199,12 @@ export async function runSwitchingMatrixGate({
 } = {}) {
   const nexusBin = resolveNexusBinary(binary);
   if (!nexusBin) throw new Error("Could not locate executable nexus binary");
-  let modelHttpPath = proxyModelHttp
+  const modelHttpPath = proxyModelHttp
     ? (fs.existsSync(proxyModelHttp) ? proxyModelHttp : null)
     : resolveProxyModelHttp(null);
-  if (!modelHttpPath && !proxyModelHttp) {
-    const parentDir = path.resolve(REPO_ROOT, "..");
-    try {
-      for (const entry of fs.readdirSync(parentDir, { withFileTypes: true })) {
-        if (!entry.isDirectory() || !entry.name.startsWith("nexus-proxy")) continue;
-        const cand = path.join(parentDir, entry.name, "src", "model-http.mjs");
-        if (fs.existsSync(cand)) {
-          modelHttpPath = cand;
-          break;
-        }
-      }
-    } catch {}
-  }
   if (!modelHttpPath) {
     throw new Error(
-      "switching-matrix requires real nexus-proxy src/model-http.mjs (fail-closed; pass env BQ_SIBLINGS=nexus-proxy@<40-hex-sha> or NEXUS_PROXY_REPO_DIR)",
+      "switching-matrix requires an explicit real nexus-proxy src/model-http.mjs (fail-closed; pass NEXUS_PROXY_REPO_DIR or proxyModelHttp)",
     );
   }
 
@@ -215,7 +213,7 @@ export async function runSwitchingMatrixGate({
   fs.mkdirSync(tmpHome, { recursive: true, mode: 0o700 });
   const env = cleanEnv(tmpRoot, tmpHome);
 
-  const snapshotScript = path.join(REPO_ROOT, "scripts", "nexus-v015-host-isolation-snapshot");
+  const snapshotScript = path.join(REPO_ROOT, "scripts", "nexus-host-isolation-snapshot");
   const snapBefore = path.join(tmpRoot, "host-before.json");
   const snapAfter = path.join(tmpRoot, "host-after.json");
   if (verifyHostIsolation && fs.existsSync(snapshotScript) && fs.existsSync(path.join(os.homedir(), ".nexus"))) {
@@ -285,13 +283,13 @@ export async function runSwitchingMatrixGate({
   const daemonHandle = spawnDaemon(nexusBin, env);
   const daemon = daemonHandle.child;
 
-  const results = {};
+  const results = { scope: "daemon-modes-and-proxy-routing", hostIsolation: "skipped" };
   try {
     await waitForDaemonHealthy(daemonHandle, tmpHome, 20_000);
     const rssBeforeKb = readRssKb(daemon.pid);
 
-    // 1. Create durable agent identities with real minted credentials and verify approval mode /
-    //    auto-reply switching.
+    // 1. Create durable agent identities with real minted credentials and verify persisted approval
+    //    mode and auto-reply updates.
     const alpha = await provisionAgent(nexusBin, env, "matrix-alpha", "claude", "switching");
     const beta = await provisionAgent(nexusBin, env, "matrix-beta", "agy", "switching");
     const stableAgentId = alpha.agentId;
@@ -303,16 +301,21 @@ export async function runSwitchingMatrixGate({
         env,
       );
       assert.equal(upd.code, 0, `agents update --mode ${mode} failed: ${upd.stderr || upd.stdout}`);
+      const showMode = await runCmd(nexusBin, ["agents", "show", "matrix-alpha", "--json"], env);
+      assert.equal(showMode.code, 0, `agents show after mode=${mode} failed: ${showMode.stderr || showMode.stdout}`);
+      const shownModeJson = JSON.parse(showMode.stdout);
+      const shownModeAgent = shownModeJson.agent || shownModeJson;
+      assert.equal(shownModeAgent.agentId || shownModeAgent.agent_id || shownModeAgent.id, stableAgentId,
+        "agentId must remain stable across updates");
+      assert.equal(shownModeAgent.defaultMode, mode,
+        `expected persisted defaultMode=${mode}, got ${shownModeAgent.defaultMode}`);
+      assert.equal(shownModeAgent.autoReply, "all",
+        `expected autoReply=all, got ${shownModeAgent.autoReply}`);
     }
-    const showRes = await runCmd(nexusBin, ["agents", "show", "matrix-alpha", "--json"], env);
-    assert.equal(showRes.code, 0, `agents show failed: ${showRes.stderr || showRes.stdout}`);
-    const shown = JSON.parse(showRes.stdout);
-    const shownAgent = shown.agent || shown;
-    assert.equal(shownAgent.agentId || shownAgent.agent_id || shownAgent.id, stableAgentId, "agentId must remain stable across updates");
-    assert.equal(shownAgent.autoReply, "all", `expected autoReply=all, got ${shownAgent.autoReply}`);
     results.identityAndModeSwitch = "pass";
 
-    // 2. Harness & model switching through real nexus-proxy (claude -> codex -> agy, model switch mid-session).
+    // 2. Proxy-layer harness & model switching through real nexus-proxy (local route table only;
+    //    does not claim daemon runtime-session continuity).
     if (proxyOrigin) {
       const rClaude1 = await fetch(`${proxyOrigin}/a/${tokenAlpha}/claude/v1/messages`, {
         method: "POST",
@@ -337,7 +340,7 @@ export async function runSwitchingMatrixGate({
       assert.equal(rClaude2.status, 200);
       await rClaude2.text();
 
-      // Switch harness claude -> codex -> agy on the same route identity
+      // Switch harness claude -> codex -> agy on the proxy route table entry
       routeTable.get(tokenAlpha).harness = "codex";
       const rCodex = await fetch(`${proxyOrigin}/a/${tokenAlpha}/codex/v1/responses`, {
         method: "POST",
@@ -355,10 +358,11 @@ export async function runSwitchingMatrixGate({
       });
       assert.equal(rAgy.status, 200);
       await rAgy.text();
-      results.harnessAndModelSwitch = "pass";
+      results.proxyHarnessAndModelSwitch = "pass";
 
-      // 3. Account switch (personal -> work -> personal) + concurrent multi-account isolation (no bleed).
+      // 3. Proxy-layer account switch + concurrent DISTINCT multi-account isolation (no bleed).
       routeTable.get(tokenAlpha).accountRef = "acc_work";
+      routeTable.get(tokenBeta).accountRef = "acc_personal";
       const [concA, concB] = await Promise.all([
         fetch(`${proxyOrigin}/a/${tokenAlpha}/antigravity/v1internal:streamGenerateContent?alt=sse`, {
           method: "POST",
@@ -368,7 +372,7 @@ export async function runSwitchingMatrixGate({
         fetch(`${proxyOrigin}/a/${tokenBeta}/antigravity/v1internal:streamGenerateContent?alt=sse`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ model: "gemini-4-hydrogen", request: { contents: [{ parts: [{ text: "beta-work" }] }] } }),
+          body: JSON.stringify({ model: "gemini-4-hydrogen", request: { contents: [{ parts: [{ text: "beta-personal" }] }] } }),
         }),
       ]);
       assert.equal(concA.status, 200);
@@ -386,13 +390,26 @@ export async function runSwitchingMatrixGate({
 
       const usageEvents = proxyEvents.filter(e => e.kind === "usage_observed");
       assert.equal(usageEvents.length, 7, `expected 7 usage_observed events, got ${usageEvents.length}`);
-      const alphaAccounts = usageEvents.filter(e => e.agentId === "a_alpha").map(e => e.accountRef);
-      const betaAccounts = usageEvents.filter(e => e.agentId === "a_beta").map(e => e.accountRef);
-      assert.deepEqual(alphaAccounts, [
-        "acc_personal", "acc_personal", "acc_personal", "acc_personal", "acc_work", "acc_personal",
-      ]);
-      assert.deepEqual(betaAccounts, ["acc_work"]);
-      results.accountSwitchAndConcurrentIsolation = "pass";
+      assertAccountIsolation(usageEvents, {
+        a_alpha: ["acc_personal", "acc_personal", "acc_personal", "acc_personal", "acc_work", "acc_personal"],
+        a_beta: ["acc_personal"],
+      });
+      assert.deepEqual(
+        usageEvents.filter(e => e.agentId === "a_alpha").map(e => e.model),
+        [
+          "claude-sonnet-4-5-20250929",
+          "claude-opus-4-6",
+          "gpt-5.4",
+          "gemini-model-a",
+          "gemini-model-a",
+          "gemini-model-a",
+        ],
+      );
+      assert.deepEqual(
+        usageEvents.filter(e => e.agentId === "a_beta").map(e => e.model),
+        ["gemini-4-hydrogen"],
+      );
+      results.proxyAccountSwitchAndConcurrentIsolation = "pass";
     }
 
     // 4. Presence + bus continuity + doctor cleanliness across switches.
@@ -400,9 +417,14 @@ export async function runSwitchingMatrixGate({
     const betaEnv = beta.env;
     const dmRes = await runCmd(nexusBin, ["msg", "dm", "matrix-beta", "-m", "post-switch-ping", "--json"], alphaEnv);
     assert.equal(dmRes.code, 0, `post-switch dm failed: ${dmRes.stderr || dmRes.stdout}`);
+    const dmId = JSON.parse(dmRes.stdout).messageId;
     const listenRes = await runCmd(nexusBin, ["msg", "listen", "--once", "--timeout-ms", "5000", "--json"], betaEnv);
     assert.equal(listenRes.code, 0, `post-switch listen failed: ${listenRes.stderr || listenRes.stdout}`);
-    assert.ok(listenRes.stdout.includes("post-switch-ping"), `expected post-switch-ping in listen output: ${listenRes.stdout}`);
+    const postSwitchMsgs = parseListenMessages(listenRes.stdout);
+    assert.equal(postSwitchMsgs.length, 1, `expected exactly 1 post-switch dm, got ${postSwitchMsgs.length}`);
+    assert.equal(postSwitchMsgs[0].id, dmId);
+    assert.equal(postSwitchMsgs[0].from, "matrix-alpha");
+    assert.equal(postSwitchMsgs[0].body, "post-switch-ping");
     const statusRes = await runCmd(nexusBin, ["status", "active", "--work", "switching-matrix-check", "--json"], alphaEnv);
     assert.equal(statusRes.code, 0, `status update failed: ${statusRes.stderr || statusRes.stdout}`);
 
@@ -420,13 +442,20 @@ export async function runSwitchingMatrixGate({
     assert.equal(docBeta.deliveryStalled, false, "matrix-beta must not be deliveryStalled");
     results.presenceBusAndDoctor = "pass";
 
-    // 6. Resource & zero-paid-egress invariants.
+    // 5. Measure loopback upstream requests & bounded daemon RSS (no hardcoded constant claims).
     const rssAfterKb = readRssKb(daemon.pid);
-    assert.equal(upstream?.stats?.paidEgressCalls ?? 0, 0, "paidEgressCalls must be 0");
+    assert.equal(upstream.stats.totalRequests, 7,
+      `expected all 7 proxy requests to arrive at loopback fake upstream, got ${upstream.stats.totalRequests}`);
+    assert.deepEqual(upstream.stats.byProvider, {
+      anthropic: 2,
+      openai: 1,
+      "google.cloudcode": 4,
+    });
     assert.ok(rssAfterKb < 512 * 1024, `daemon RSS unexpectedly high: ${rssAfterKb} kB`);
     results.rssBeforeMb = +(rssBeforeKb / 1024).toFixed(1);
     results.rssAfterMb = +(rssAfterKb / 1024).toFixed(1);
-    results.paidEgressCalls = 0;
+    results.loopbackRequestsObserved = upstream.stats.totalRequests;
+    results.loopbackByProvider = { ...upstream.stats.byProvider };
   } catch (err) {
     err.message = `${err.message}\n--- daemon logs ---\n${daemonHandle.getLogs()}`;
     throw err;
@@ -452,7 +481,7 @@ export async function runSwitchingMatrixGate({
         const rCmp = await runCmd("python3", [snapshotScript, "compare", snapBefore, snapAfter], process.env, 15_000);
         assert.equal(rCmp.code, 0, `HOST ISOLATION VIOLATION:\n${rCmp.stdout}\n${rCmp.stderr}`);
       }
-      results.hostIsolationVerified = true;
+      results.hostIsolation = "verified";
     }
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

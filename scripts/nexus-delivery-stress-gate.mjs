@@ -165,11 +165,91 @@ async function provisionAgent(nexusBin, baseEnv, name, harness = "claude", proje
   };
 }
 
-async function drainUntil(nexusBin, env, expectedSubstrings, timeoutMs = 10_000) {
+/**
+ * Parse JSON batch output from one or more `nexus msg listen --once --json` invocations.
+ * Rejects malformed output so substring errors cannot pass silently.
+ */
+export function parseListenMessages(rawStdout) {
+  const trimmed = String(rawStdout ?? "").trim();
+  if (!trimmed) return [];
+  const messages = [];
+  const lines = trimmed.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  let chunks = [];
+  try {
+    chunks = [JSON.parse(trimmed)];
+  } catch {
+    chunks = lines.map(line => {
+      try {
+        return JSON.parse(line);
+      } catch (err) {
+        throw new Error(`malformed listen --json output: ${err.message}\n${line.slice(0, 300)}`);
+      }
+    });
+  }
+  for (const batch of chunks) {
+    if (!batch || typeof batch !== "object" || !Array.isArray(batch.dms) || !Array.isArray(batch.threads)) {
+      throw new Error(`unexpected listen --json batch shape: ${JSON.stringify(batch).slice(0, 300)}`);
+    }
+    for (const msg of [...batch.dms, ...batch.threads]) {
+      assert.ok(msg && typeof msg.id === "string" && typeof msg.body === "string" && typeof msg.from === "string",
+        `invalid batch message entry: ${JSON.stringify(msg)}`);
+      messages.push({ id: msg.id, from: msg.from, body: msg.body });
+    }
+  }
+  return messages;
+}
+
+/**
+ * Assert that `received` contains every expected message exactly once (matching exact id, from,
+ * and body when provided) with zero missing, duplicate, or unexpected entries.
+ */
+export function assertExactDeliverySet(received, expected, label) {
+  const byBody = new Map();
+  const byId = new Map();
+  for (const msg of received) {
+    byBody.set(msg.body, (byBody.get(msg.body) || 0) + 1);
+    byId.set(msg.id, (byId.get(msg.id) || 0) + 1);
+  }
+  for (const [id, count] of byId.entries()) {
+    assert.equal(count, 1, `${label}: duplicate message id ${id} delivered ${count} times`);
+  }
+  for (const exp of expected) {
+    const matches = received.filter(msg => msg.body === exp.body);
+    assert.equal(matches.length, 1, `${label}: expected exact body "${exp.body}" once, saw ${matches.length}`);
+    const actual = matches[0];
+    if (exp.id !== undefined) {
+      assert.equal(actual.id, exp.id, `${label}: messageId mismatch for "${exp.body}"`);
+    }
+    if (exp.from !== undefined) {
+      assert.equal(actual.from, exp.from, `${label}: sender mismatch for "${exp.body}"`);
+    }
+  }
+  assert.equal(received.length, expected.length, `${label}: expected ${expected.length} messages, got ${received.length}`);
+}
+
+/**
+ * Assert strict FIFO ordering by exact message bodies in the parsed delivery sequence.
+ */
+export function assertStrictFifo(received, expectedBodies, label) {
+  assert.deepEqual(
+    received.map(msg => msg.body),
+    expectedBodies,
+    `${label}: FIFO sequence mismatch`,
+  );
+}
+
+function parseDmAckId(stdout, label) {
+  const parsed = JSON.parse(stdout);
+  assert.ok(parsed && typeof parsed.messageId === "string" && parsed.messageId.length > 0,
+    `${label}: missing messageId in dm ack: ${stdout}`);
+  return parsed.messageId;
+}
+
+async function drainMessages(nexusBin, env, expectedCount, timeoutMs = 10_000, quietPollMs = 500) {
   const deadline = Date.now() + timeoutMs;
-  let combined = "";
+  const collected = [];
   while (Date.now() < deadline) {
-    const remainingMs = Math.max(500, Math.min(2500, deadline - Date.now()));
+    const remainingMs = Math.max(300, Math.min(2500, deadline - Date.now()));
     const r = await runCmd(
       nexusBin,
       ["msg", "listen", "--once", "--max", "50", "--timeout-ms", String(remainingMs), "--json"],
@@ -177,12 +257,22 @@ async function drainUntil(nexusBin, env, expectedSubstrings, timeoutMs = 10_000)
       remainingMs + 5000,
     );
     assert.equal(r.code, 0, `msg listen --once failed: ${r.stderr || r.stdout}`);
-    combined += r.stdout;
-    if (expectedSubstrings.every(sub => combined.includes(sub))) {
-      return combined;
+    const batch = parseListenMessages(r.stdout);
+    collected.push(...batch);
+    if (expectedCount !== null && collected.length >= expectedCount) {
+      // One short follow-up poll catches delayed duplicates rather than stopping early.
+      const extra = await runCmd(
+        nexusBin,
+        ["msg", "listen", "--once", "--max", "50", "--timeout-ms", String(quietPollMs), "--json"],
+        env,
+        quietPollMs + 5000,
+      );
+      assert.equal(extra.code, 0, `msg listen follow-up failed: ${extra.stderr || extra.stdout}`);
+      collected.push(...parseListenMessages(extra.stdout));
+      return collected;
     }
   }
-  return combined;
+  return collected;
 }
 
 async function stopDaemon(daemon) {
@@ -206,10 +296,11 @@ export async function runDeliveryStressGate({
   fs.mkdirSync(tmpHome, { recursive: true, mode: 0o700 });
   const env = cleanEnv(tmpRoot, tmpHome);
 
-  const snapshotScript = path.join(REPO_ROOT, "scripts", "nexus-v015-host-isolation-snapshot");
+  const snapshotScript = path.join(REPO_ROOT, "scripts", "nexus-host-isolation-snapshot");
   const snapBefore = path.join(tmpRoot, "host-before.json");
   const snapAfter = path.join(tmpRoot, "host-after.json");
-  if (verifyHostIsolation && fs.existsSync(snapshotScript) && fs.existsSync(path.join(os.homedir(), ".nexus"))) {
+  const canSnapshotHost = verifyHostIsolation && fs.existsSync(snapshotScript) && fs.existsSync(path.join(os.homedir(), ".nexus"));
+  if (canSnapshotHost) {
     const r = await runCmd("python3", [snapshotScript, "snapshot"], process.env, 15_000);
     assert.equal(r.code, 0, `host snapshot before failed: ${r.stderr}`);
     fs.writeFileSync(snapBefore, r.stdout, "utf8");
@@ -217,7 +308,7 @@ export async function runDeliveryStressGate({
 
   let daemonHandle = spawnDaemon(nexusBin, env);
   let daemon = daemonHandle.child;
-  const results = {};
+  const results = { hostIsolation: "skipped" };
   try {
     await waitForDaemonHealthy(daemonHandle, tmpHome, 20_000);
 
@@ -233,39 +324,38 @@ export async function runDeliveryStressGate({
 
     // 1. Burst + same-second concurrent sends (18 DMs in 3 concurrent waves of 6 across two recipients, no deadlock).
     const burstStart = Date.now();
+    const expectedA = [];
+    const expectedB = [];
     for (let wave = 0; wave < 3; wave++) {
-      const wavePromises = [];
+      const waveSpecs = [];
       for (let j = 0; j < 6; j++) {
         const i = wave * 6 + j;
         const target = i % 2 === 0 ? "stress-recv-a" : "stress-recv-b";
-        wavePromises.push(
-          runCmd(nexusBin, ["msg", "dm", target, "-m", `burst-msg-${i}`, "--json"], senderEnv, 20_000),
-        );
+        waveSpecs.push({ target, body: `burst-msg-${i}` });
       }
-      const waveRes = await Promise.all(wavePromises);
-      for (const r of waveRes) {
+      const waveRes = await Promise.all(
+        waveSpecs.map(spec =>
+          runCmd(nexusBin, ["msg", "dm", spec.target, "-m", spec.body, "--json"], senderEnv, 20_000),
+        ),
+      );
+      for (let idx = 0; idx < waveRes.length; idx++) {
+        const r = waveRes[idx];
         assert.equal(r.code, 0, `burst dm failed: ${r.stderr || r.stdout}`);
+        const id = parseDmAckId(r.stdout, `burst ${waveSpecs[idx].body}`);
+        const rec = { id, from: "stress-sender", body: waveSpecs[idx].body };
+        (waveSpecs[idx].target === "stress-recv-a" ? expectedA : expectedB).push(rec);
       }
     }
     const burstElapsedMs = Date.now() - burstStart;
     results.burst18Ms = burstElapsedMs;
 
-    // Drain burst on both recipients cleanly.
-    const expectedA = [];
-    const expectedB = [];
-    for (let i = 0; i < 18; i++) {
-      (i % 2 === 0 ? expectedA : expectedB).push(`burst-msg-${i}`);
-    }
-    const [drainAOut, drainBOut] = await Promise.all([
-      drainUntil(nexusBin, recvAEnv, expectedA, 10_000),
-      drainUntil(nexusBin, recvBEnv, expectedB, 10_000),
+    // Drain burst on both recipients cleanly and verify exact id/from/body multiplicity (no lost/dup/extra).
+    const [drainA, drainB] = await Promise.all([
+      drainMessages(nexusBin, recvAEnv, expectedA.length, 10_000),
+      drainMessages(nexusBin, recvBEnv, expectedB.length, 10_000),
     ]);
-    for (const tag of expectedA) {
-      assert.ok(drainAOut.includes(tag), `missing ${tag} on stress-recv-a`);
-    }
-    for (const tag of expectedB) {
-      assert.ok(drainBOut.includes(tag), `missing ${tag} on stress-recv-b`);
-    }
+    assertExactDeliverySet(drainA, expectedA, "burst stress-recv-a");
+    assertExactDeliverySet(drainB, expectedB, "burst stress-recv-b");
     results.burstConcurrent = "pass";
 
     // 2. Exactly-once across concurrent retries + daemon restart (`--idempotency-key`).
@@ -276,9 +366,14 @@ export async function runDeliveryStressGate({
       runCmd(nexusBin, ["msg", "dm", "stress-recv-a", "-m", idemBody, "--idempotency-key", idemKey, "--json"], senderEnv),
       runCmd(nexusBin, ["msg", "dm", "stress-recv-a", "-m", idemBody, "--idempotency-key", idemKey, "--json"], senderEnv),
     ]);
+    const retryIds = [];
     for (const r of retryBatch) {
       assert.equal(r.code, 0, `idempotent send failed: ${r.stderr || r.stdout}`);
+      retryIds.push(parseDmAckId(r.stdout, "idempotent pre-restart"));
     }
+    const canonicalIdemId = retryIds[0];
+    assert.ok(retryIds.every(id => id === canonicalIdemId),
+      `pre-restart idempotency retries returned different ids: ${JSON.stringify(retryIds)}`);
 
     // Restart the isolated daemon and retry the SAME idempotency key once more.
     await stopDaemon(daemon);
@@ -292,69 +387,69 @@ export async function runDeliveryStressGate({
       senderEnv,
     );
     assert.equal(postRestartRetry.code, 0, `post-restart idempotent send failed: ${postRestartRetry.stderr}`);
+    const postRestartId = parseDmAckId(postRestartRetry.stdout, "idempotent post-restart");
+    assert.equal(postRestartId, canonicalIdemId, "post-restart idempotent retry must return the same messageId");
 
-    const idemListen = await runCmd(
-      nexusBin,
-      ["msg", "listen", "--once", "--max", "10", "--timeout-ms", "1500", "--json"],
-      recvAEnv,
+    const idemMsgs = await drainMessages(nexusBin, recvAEnv, 1, 5_000, 800);
+    assertExactDeliverySet(
+      idemMsgs,
+      [{ id: canonicalIdemId, from: "stress-sender", body: idemBody }],
+      "idempotency across restart",
     );
-    assert.equal(idemListen.code, 0, `idem listen failed: ${idemListen.stderr}`);
-    const occurrences = idemListen.stdout.split(idemBody).length - 1;
-    assert.equal(occurrences, 1, `expected exactly 1 delivery for idempotency key, saw ${occurrences}`);
     results.exactlyOnceAcrossRestart = "pass";
 
     // 3. Strict per-conversation FIFO ordering (15 sequential messages).
-    const fifoTags = [];
+    const fifoExpected = [];
     for (let i = 1; i <= 15; i++) {
       const tag = `fifo-seq-${String(i).padStart(2, "0")}`;
-      fifoTags.push(tag);
       const r = await runCmd(nexusBin, ["msg", "dm", "stress-recv-b", "-m", tag, "--json"], senderEnv);
       assert.equal(r.code, 0, `fifo send ${tag} failed: ${r.stderr}`);
+      fifoExpected.push({ id: parseDmAckId(r.stdout, `fifo ${tag}`), from: "stress-sender", body: tag });
     }
-    const fifoOut = await drainUntil(nexusBin, recvBEnv, fifoTags, 10_000);
-    let prevPos = -1;
-    for (const tag of fifoTags) {
-      const pos = fifoOut.indexOf(tag);
-      assert.ok(pos > prevPos, `FIFO ordering violated for ${tag} (pos=${pos}, prev=${prevPos})`);
-      prevPos = pos;
-    }
+    const fifoMsgs = await drainMessages(nexusBin, recvBEnv, fifoExpected.length, 10_000);
+    assertExactDeliverySet(fifoMsgs, fifoExpected, "fifo delivery set");
+    assertStrictFifo(fifoMsgs, fifoExpected.map(m => m.body), "fifo order");
     results.strictFifoOrdering = "pass";
 
     // 4. Dead/paused runtime with queued traffic NEVER blocks a live runtime.
-    await runCmd(nexusBin, ["status", "paused", "--json"], deadEnv);
-    const deadTags = [];
+    const pauseRes = await runCmd(nexusBin, ["status", "paused", "--json"], deadEnv);
+    assert.equal(pauseRes.code, 0, `status paused failed: ${pauseRes.stderr || pauseRes.stdout}`);
+    const deadExpected = [];
     for (let i = 0; i < 6; i++) {
       const tag = `dead-backlog-${i}`;
-      deadTags.push(tag);
       const r = await runCmd(nexusBin, ["msg", "dm", "stress-dead", "-m", tag, "--json"], senderEnv);
       assert.equal(r.code, 0, `dead backlog send failed: ${r.stderr}`);
+      deadExpected.push({ id: parseDmAckId(r.stdout, `dead ${tag}`), from: "stress-sender", body: tag });
     }
     const liveT0 = Date.now();
-    const liveTags = [];
+    const liveExpected = [];
     for (let i = 0; i < 6; i++) {
       const tag = `live-unblocked-${i}`;
-      liveTags.push(tag);
       const r = await runCmd(nexusBin, ["msg", "dm", "stress-recv-a", "-m", tag, "--json"], senderEnv);
       assert.equal(r.code, 0, `live send failed: ${r.stderr}`);
+      liveExpected.push({ id: parseDmAckId(r.stdout, `live ${tag}`), from: "stress-sender", body: tag });
     }
-    const liveOut = await drainUntil(nexusBin, recvAEnv, liveTags, 8_000);
+    const liveMsgs = await drainMessages(nexusBin, recvAEnv, liveExpected.length, 8_000);
     const liveLatencyMs = Date.now() - liveT0;
-    for (const tag of liveTags) {
-      assert.ok(liveOut.includes(tag), `missing ${tag}`);
-    }
+    assertExactDeliverySet(liveMsgs, liveExpected, "live unblocked delivery set");
     assert.ok(liveLatencyMs < 10_000, `live runtime blocked by dead peer: ${liveLatencyMs}ms`);
     results.deadNeverBlocksLiveMs = liveLatencyMs;
 
-    // 5. Offline agent wakes cleanly and drains backlog promptly.
-    const wakeOut = await drainUntil(nexusBin, deadEnv, deadTags, 8_000);
-    for (const tag of deadTags) {
-      assert.ok(wakeOut.includes(tag), `missing ${tag} on wake`);
-    }
+    // 5. Paused agent wakes cleanly and drains exact backlog promptly.
+    const wakeStatus = await runCmd(nexusBin, ["status", "active", "--json"], deadEnv);
+    assert.equal(wakeStatus.code, 0, `wake status active failed: ${wakeStatus.stderr || wakeStatus.stdout}`);
+    const wakeMsgs = await drainMessages(nexusBin, deadEnv, deadExpected.length, 8_000);
+    assertExactDeliverySet(wakeMsgs, deadExpected, "wake backlog delivery set");
+    assertStrictFifo(wakeMsgs, deadExpected.map(m => m.body), "wake backlog fifo");
     results.offlineWakeDrain = "pass";
 
-    // 6. DLQ operator surface responsive (`nexus admin dlq list --json`).
+    // 6. DLQ operator surface responsive and empty after clean run (`nexus admin dlq list --json`).
     const dlqList = await runCmd(nexusBin, ["admin", "dlq", "list", "--json"], env);
     assert.equal(dlqList.code, 0, `admin dlq list failed: ${dlqList.stderr || dlqList.stdout}`);
+    const dlqJson = JSON.parse(dlqList.stdout);
+    assert.ok(Array.isArray(dlqJson.rows), `expected dlq rows array: ${dlqList.stdout}`);
+    assert.equal(dlqJson.total, 0, `expected empty DLQ after clean run, got total=${dlqJson.total}`);
+    assert.equal(dlqJson.rows.length, 0, `expected 0 DLQ rows, got ${dlqJson.rows.length}`);
     results.dlqSurface = "pass";
   } catch (err) {
     err.message = `${err.message}\n--- daemon logs ---\n${daemonHandle.getLogs()}`;
@@ -375,7 +470,7 @@ export async function runDeliveryStressGate({
         const rCmp = await runCmd("python3", [snapshotScript, "compare", snapBefore, snapAfter], process.env, 15_000);
         assert.equal(rCmp.code, 0, `HOST ISOLATION VIOLATION:\n${rCmp.stdout}\n${rCmp.stderr}`);
       }
-      results.hostIsolationVerified = true;
+      results.hostIsolation = "verified";
     }
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
