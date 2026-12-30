@@ -1627,7 +1627,7 @@ mod tests {
                     agent_id: aid.into(),
                     project: "default".into(),
                     name: Some(aid.into()),
-                    default_harness: Some("claude".into()),
+                    default_harness: Some("test-harness".into()),
                     role: None,
                     tier: Some("agent".into()),
                     owner: None,
