@@ -2407,11 +2407,15 @@ async fn verify_request_process_identity(
                                 return Err((codes::UNAUTHORIZED, denied.message()));
                             }
                         }
-                    } else if key_proof.is_none() {
+                    } else {
                         audit.record_gate_event(
                             policy.enforce_session_key_proof,
                             "session_key_proof",
-                            "bare_client_key_without_session_proof",
+                            if key_proof.is_none() {
+                                "bare_client_key_without_session_proof"
+                            } else {
+                                "unregistered_session_key_with_proof"
+                            },
                             &method_label,
                             claimed_name.as_deref(),
                             claimed_kind,
@@ -2497,7 +2501,7 @@ async fn verify_request_process_identity(
                         return Err((
                             codes::UNAUTHORIZED,
                             format!(
-                                "session '{}' has no verified Nexus session mint",
+                                "session '{}' has no verified Nexus session mint; if this agent was started before upgrading Nexus, restart it to receive a verified session",
                                 sess.session_id.0
                             ),
                         ));
@@ -3513,10 +3517,17 @@ async fn handle_query(
             .process_identity_policy
             .read()
             .unwrap_or_else(|e| e.into_inner());
+        let report = super::process_identity::ProcessIdentityPolicy::load_persisted(
+            state.nexus_home_path(),
+        );
         return DaemonIpcResponse::success(
             request_id,
             json!({
                 "policy": policy,
+                "disabledGates": policy.disabled_gates(),
+                "legacyPolicyIgnored": report.legacy_policy_ignored,
+                "legacyDisabledGates": report.legacy_disabled_gates,
+                "unreadablePolicy": report.unreadable_policy,
                 "envOverrides": super::process_identity::ProcessIdentityPolicy::env_overrides(),
             }),
         );
@@ -3592,14 +3603,20 @@ async fn handle_query(
                 );
             }
         }
-        let updated = patch.apply(current);
-        if let Err(error) = updated.save_atomic(state.nexus_home_path()) {
+        let persisted_before = super::process_identity::ProcessIdentityPolicy::load_persisted(
+            state.nexus_home_path(),
+        )
+        .persisted;
+        let updated_persisted = patch.apply(persisted_before);
+        if let Err(error) = updated_persisted.save_atomic(state.nexus_home_path()) {
             return failure(
                 request_id,
                 codes::INTERNAL_ERROR,
                 format!("failed to persist process identity policy: {error}"),
             );
         }
+        let env_overrides = super::process_identity::ProcessIdentityPolicy::env_overrides();
+        let updated = env_overrides.apply(updated_persisted);
         {
             let mut guard = state
                 .process_identity_policy
@@ -3613,6 +3630,13 @@ async fn handle_query(
             enforce_session_key_proof = updated.enforce_session_key_proof,
             enforce_operator_tty = updated.enforce_operator_tty,
             enforce_provenance_kind = updated.enforce_provenance_kind,
+            enforce_script_identity = updated.enforce_script_identity,
+            enforce_script_envelope = updated.enforce_script_envelope,
+            enforce_session_mint = updated.enforce_session_mint,
+            enforce_session_succession = updated.enforce_session_succession,
+            enforce_fork_isolation = updated.enforce_fork_isolation,
+            enforce_workspace_cwd = updated.enforce_workspace_cwd,
+            disabled_gates = ?updated.disabled_gates(),
             "auth.identity.policy_changed"
         );
         return DaemonIpcResponse::success(
@@ -3621,7 +3645,8 @@ async fn handle_query(
                 "policy": updated,
                 "previous": current,
                 "persisted": true,
-                "envOverrides": super::process_identity::ProcessIdentityPolicy::env_overrides(),
+                "disabledGates": updated.disabled_gates(),
+                "envOverrides": env_overrides,
             }),
         );
     }

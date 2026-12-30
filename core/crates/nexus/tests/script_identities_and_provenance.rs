@@ -140,7 +140,7 @@ async fn test_state_with_worker() -> (AppState, tokio::task::JoinHandle<()>) {
         .wait_for_runtime_identity_ready()
         .await
         .expect("runtime identity ready");
-    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::log_only();
 
     // Seed recipient agent `triage`.
     Agents::new(&state.store)

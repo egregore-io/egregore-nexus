@@ -60,9 +60,10 @@ fn workspace_vs_process_cwd_tilde_symlink_guard_and_resume_fail_loud() {
     let canon_home = fs::canonicalize(&fake_home).unwrap();
     let canon_project_x = fs::canonicalize(&project_x).unwrap();
 
-    // 1. Default policy switch is OFF (log-only).
-    assert!(!ProcessIdentityPolicy::default().enforce_workspace_cwd);
-    assert!(!ProcessIdentityPolicy::load(&nexus_home).enforce_workspace_cwd);
+    // 1. Default policy switch is ON (enforced); log_only() keeps it OFF.
+    assert!(ProcessIdentityPolicy::default().enforce_workspace_cwd);
+    assert!(ProcessIdentityPolicy::load(&nexus_home).enforce_workspace_cwd);
+    assert!(!ProcessIdentityPolicy::log_only().enforce_workspace_cwd);
 
     // 2. Omitted folder vs explicitly picked $HOME are strictly distinct!
     let omitted = resolve_new_launch_cwd(

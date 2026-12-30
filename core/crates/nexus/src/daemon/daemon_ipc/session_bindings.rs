@@ -278,14 +278,24 @@ pub(super) async fn handle_query(
                 Tier::System => "system",
                 Tier::Agent => "agent",
             };
-            let _ = state
+            if let Err(error) = state
                 .store
                 .conn
                 .execute(
                     "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
                     libsql::params![effective_tier, outcome.binding.agent_id.clone()],
                 )
-                .await;
+                .await
+            {
+                return failure(
+                    request_id,
+                    codes::INTERNAL_ERROR,
+                    format!(
+                        "failed to synchronize live session tier for '{}': {error}",
+                        outcome.binding.agent_id
+                    ),
+                );
+            }
             // Sync live MCP Hub tokens on any tier change (upgrade or downgrade) or key revocation.
             if outcome.previous_tier != Some(outcome.binding.tier)
                 || !outcome.newly_revoked_keys.is_empty()

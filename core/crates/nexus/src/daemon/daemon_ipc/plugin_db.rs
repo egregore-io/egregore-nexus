@@ -25,6 +25,7 @@ pub(super) fn is_plugin_db_method(method: &str) -> bool {
             | "plugin.db.batch"
             | "plugin.db.tables"
             | "plugin.db.table_digest"
+            | "plugin.db.whoami"
     )
 }
 
@@ -242,6 +243,29 @@ pub(super) async fn handle_query(
             }
             match engine.plugin_batch(&token, statements, req.mode).await {
                 Ok(res) => DaemonIpcResponse::success(request_id, json!(res)),
+                Err(err) => plugin_db_failure(request_id, err),
+            }
+        }
+        "plugin.db.whoami" => {
+            let req = match serde_json::from_value::<PluginTablesRequest>(params) {
+                Ok(r) => r,
+                Err(err) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid plugin.db.whoami params: {err}"),
+                    );
+                }
+            };
+            let token = match resolve_plugin_token(req.plugin_token, caller.as_ref()) {
+                Ok(t) => t,
+                Err(msg) => return failure(request_id, codes::UNAUTHORIZED, msg),
+            };
+            match engine.authenticate(&token) {
+                Ok(policy) => DaemonIpcResponse::success(
+                    request_id,
+                    json!({ "pluginId": policy.plugin_id, "prefix": policy.prefix }),
+                ),
                 Err(err) => plugin_db_failure(request_id, err),
             }
         }

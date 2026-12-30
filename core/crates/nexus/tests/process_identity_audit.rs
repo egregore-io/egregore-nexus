@@ -130,8 +130,8 @@ async fn test_state() -> AppState {
         .wait_for_runtime_identity_ready()
         .await
         .expect("runtime identity ready");
-    // Ensure clean default all-OFF policy regardless of host environment.
-    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    // Ensure clean log-only policy regardless of host environment.
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::log_only();
     state
 }
 
@@ -263,7 +263,7 @@ async fn seed_agent_session(
 async fn default_policy_is_log_only_and_preserves_all_inventory_callers() {
     let state = test_state().await;
     let default_policy = *state.process_identity_policy.read().unwrap();
-    assert_eq!(default_policy, ProcessIdentityPolicy::default());
+    assert_eq!(default_policy, ProcessIdentityPolicy::log_only());
 
     // Register `build-queue` as an env-key service (from T-1225 inventory, no spawned runtime).
     seed_agent_session(

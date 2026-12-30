@@ -95,7 +95,7 @@ async fn test_state() -> AppState {
     store.migrate().await.unwrap();
     let state = AppState::wire(store, &Config::default());
     state.wait_for_runtime_identity_ready().await.unwrap();
-    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::log_only();
     state
 }
 

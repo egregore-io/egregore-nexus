@@ -135,20 +135,20 @@ impl HandleBindingDenied {
                 "session handle refused: unable to verify the calling process".to_string()
             }
             Self::BoundRootExited { root_pid } => format!(
-                "session handle refused: bound runtime root process {root_pid} is no longer alive"
+                "session handle refused: bound runtime root process {root_pid} is no longer alive; restart this agent to bind a new runtime"
             ),
             Self::RootPidReused {
                 root_pid,
                 expected_start_ticks,
                 actual_start_ticks,
             } => format!(
-                "session handle refused: runtime root pid {root_pid} was reused (expected start {expected_start_ticks}, actual {actual_start_ticks})"
+                "session handle refused: runtime root pid {root_pid} was reused (expected start {expected_start_ticks}, actual {actual_start_ticks}); restart this agent to bind a new runtime"
             ),
             Self::MissingOrStoppedRoot { session_id } => format!(
-                "session handle refused: managed session '{session_id}' has no active live runtime process"
+                "session handle refused: managed session '{session_id}' has no active live runtime process; restart this agent to bind a new runtime"
             ),
             Self::KeyProofMissing => {
-                "session handle refused: missing Ed25519 session key proof (bare NEXUS_CLIENT_KEY is not accepted)"
+                "session handle refused: missing Ed25519 session key proof (bare NEXUS_CLIENT_KEY is not accepted); if this agent was started before upgrading Nexus, restart it to receive a session key"
                     .to_string()
             }
             Self::KeyProofExpired => {
