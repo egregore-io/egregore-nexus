@@ -6,11 +6,14 @@
 //! The headless ACP behavior is identical to the former
 //! `nexus_agent::adapter::claude` module.
 
+pub mod exchange_adapter;
 pub mod harness;
 pub mod headed;
 pub mod native;
 pub mod skill;
 pub mod storage;
+
+pub use exchange_adapter::ClaudeExchangeAdapter;
 
 pub use harness::{
     adapter_declared_min_claude_version, claude_command, claude_command_in_context,
