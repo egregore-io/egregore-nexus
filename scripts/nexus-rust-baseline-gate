@@ -41,10 +41,14 @@ import time
 
 BASELINE_REL = ".github/ci-known-failures.json"
 FAILED_TEST_RE = re.compile(r"^test (\S+) \.\.\. FAILED$")
+RUNNING_TEST_RE = re.compile(r"^test (\S+) has been running for over \d+ seconds$")
+COMPLETED_TEST_RE = re.compile(r"^test (\S+) \.\.\. (?:ok|FAILED|ignored)\b")
+STARTED_TEST_RE = re.compile(r"^test (\S+) \.\.\.\s*$")
 LIBTEST_SUMMARY_RE = re.compile(
     r"^test result: (ok|FAILED)\. \d+ passed; (\d+) failed; \d+ ignored; \d+ measured; \d+ filtered out;"
 )
 MAX_UNSTEADY_ENTRIES = 3
+TIMEOUT_TAIL_LINES = 40
 
 
 def parse_failed_tests(output: str) -> list[str]:
@@ -58,6 +62,72 @@ def parse_failed_tests(output: str) -> list[str]:
                 seen_set.add(name)
                 seen.append(name)
     return seen
+
+
+def extract_running_tests(output: str) -> tuple[list[str], str]:
+    """Return (still_running_tests, last_completed_test) inferred from libtest output."""
+    completed: set[str] = set()
+    last_completed = ""
+    candidates: list[str] = []
+    candidates_set: set[str] = set()
+    for raw in output.splitlines():
+        line = raw.strip()
+        m_done = COMPLETED_TEST_RE.match(line)
+        if m_done:
+            name = m_done.group(1)
+            completed.add(name)
+            last_completed = name
+            continue
+        m_run = RUNNING_TEST_RE.match(line) or STARTED_TEST_RE.match(line)
+        if m_run:
+            name = m_run.group(1)
+            if name not in candidates_set:
+                candidates_set.add(name)
+                candidates.append(name)
+    still_running = [name for name in candidates if name not in completed]
+    return still_running, last_completed
+
+
+def format_timeout_diagnostics(
+    label: str, output: str, *, max_lines: int = TIMEOUT_TAIL_LINES
+) -> str:
+    """Format the running test summary plus the trailing output lines on timeout."""
+    running, last_completed = extract_running_tests(output)
+    parts: list[str] = []
+    tail = "\n".join(output.splitlines()[-max_lines:])
+    if tail.strip():
+        parts.append(tail)
+    if running:
+        parts.append(
+            f"rust-baseline-gate: {label} running test(s) at timeout: {', '.join(running)}"
+        )
+    elif last_completed:
+        parts.append(
+            f"rust-baseline-gate: {label} running test unknown (no >60s notice); last completed test: {last_completed}"
+        )
+    else:
+        parts.append(
+            f"rust-baseline-gate: {label} running test unknown (no libtest output captured before timeout)"
+        )
+    return "\n".join(parts)
+
+
+def extract_compiler_errors(json_output: str) -> str:
+    """Extract rendered compiler error diagnostics from cargo --message-format=json stdout."""
+    rendered: list[str] = []
+    for line in json_output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("reason") != "compiler-message":
+            continue
+        msg = obj.get("message") or {}
+        if msg.get("level") == "error" and msg.get("rendered"):
+            rendered.append(str(msg["rendered"]).rstrip())
+    return "\n".join(rendered)
 
 
 def find_libtest_summary(output: str) -> tuple[str, re.Match[str] | None]:
@@ -372,6 +442,9 @@ def run_suite(
                 check=False,
             )
             if build_phase.returncode != 0:
+                comp_errs = extract_compiler_errors(build_phase.stdout)
+                if comp_errs:
+                    print(comp_errs, file=sys.stderr, flush=True)
                 print(
                     f"rust-baseline-gate: FAIL ({label} build failed)",
                     file=sys.stderr,
@@ -397,9 +470,11 @@ def run_suite(
                 )
                 dt_phase = time.monotonic() - t_phase
                 if phase_to:
-                    tail = "\n".join(phase_out.splitlines()[-60:])
-                    if tail.strip():
-                        print(tail, file=sys.stderr, flush=True)
+                    print(
+                        format_timeout_diagnostics(f"{label} {exe_name}", phase_out),
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     print(
                         f"rust-baseline-gate: FAIL ({label} {exe_name} timed out after {dt_phase:.1f}s)",
                         file=sys.stderr,
@@ -442,9 +517,11 @@ def run_suite(
         )
         dt_doc = time.monotonic() - t_doc
         if doc_to:
-            tail = "\n".join(doc_out.splitlines()[-60:])
-            if tail.strip():
-                print(tail, file=sys.stderr, flush=True)
+            print(
+                format_timeout_diagnostics("--doc", doc_out),
+                file=sys.stderr,
+                flush=True,
+            )
             print(
                 f"rust-baseline-gate: FAIL (--doc timed out after {dt_doc:.1f}s)",
                 file=sys.stderr,
@@ -478,6 +555,9 @@ def run_suite(
             check=False,
         )
         if build_res.returncode != 0:
+            comp_errs = extract_compiler_errors(build_res.stdout)
+            if comp_errs:
+                print(comp_errs, file=sys.stderr, flush=True)
             print("rust-baseline-gate: FAIL (integration test build failed)", file=sys.stderr)
             return 1
 
@@ -530,12 +610,17 @@ def run_suite(
                 binary_statuses[name] = "timeout"
                 parsed = parse_failed_tests(combined)
                 failed_tests[name] = parsed
+                running, _ = extract_running_tests(combined)
+                running_note = f" running={','.join(running)}" if running else ""
                 print(
-                    f"[{idx}/{total}] {'TIMEOUT':10s} {name} ({dt:.1f}s) pre_timeout_fails={len(parsed)}",
+                    f"[{idx}/{total}] {'TIMEOUT':10s} {name} ({dt:.1f}s) pre_timeout_fails={len(parsed)}{running_note}",
                     flush=True,
                 )
-                if combined.strip():
-                    print("\n".join(combined.splitlines()[-40:]), file=sys.stderr, flush=True)
+                print(
+                    format_timeout_diagnostics(name, combined),
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             # Probe each known hanging test in isolation to ratchet timeouts.
             for t in skip_tests:
