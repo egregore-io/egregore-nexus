@@ -971,6 +971,56 @@ if [[ "$space_rc" -eq 0 ]] || grep -q -- "--user stop" "$B26/systemctl.log" ||
 fi
 echo "PASS insufficient backup space leaves services untouched"
 
+# A sparse chat takes two thirds of the available bytes. Never copy it even
+# on a regressed installer: stop at the first attempt to take services down.
+for action in do_install do_rollback; do
+  b="$(make_fixture "reserve-$action")"
+  if [[ "$action" == do_rollback ]]; then
+    ln -sfnT "$b/state/rel-new" "$b/state/current"
+  fi
+  truncate -s "$(( $(stat -f -c '%a * %S' "$b/state") * 2 / 3 ))" "$b/home/large.pact"
+  rc="$(run_harness reserve "$b" "$health_setup"'
+    stop_services_and_confirm_stopped() { touch "$base/stopped"; exit 42; }
+  '"$action")"
+  if [[ "$rc" -eq 0 || -e "$b/stopped" ]] || ! grep -q 'Backup needs' "$b/output.log"; then
+    echo "FAIL $action with space for only one and a half backups"
+    cat "$b/output.log"
+    exit 1
+  fi
+  echo "PASS $action refuses before stop with space for only one and a half backups"
+done
+
+# Return a complete list and then fail, or successfully return a short list.
+# Neither enumeration can certify the chat backup.
+for fault in failed_scan short_scan; do
+  b="$(make_fixture "$fault")"
+  mkdir "$b/home/recordings"
+  printf 'nested\n' > "$b/home/recordings/chat.pact"
+  printf 'home\n' > "$b/home/root.pact"
+  rc="$(run_harness "$fault" "$b" '
+    find() {
+      require_fixture_path "$1"
+      if [[ "${!#}" == -print0 ]]; then
+        if [[ "$base" == */failed_scan && "$1" == "$NEXUS_HOME/recordings" ]]; then
+          command find "$@"
+          return 1
+        fi
+        if [[ "$base" == */short_scan && "$1" == "$NEXUS_HOME" ]]; then
+          return 0
+        fi
+      fi
+      command find "$@"
+    }
+    backup_pre_switch_state
+  ')"
+  if [[ "$rc" -eq 0 ]] || grep -q 'pre_switch_backup:files=' "$b/output.log"; then
+    echo "FAIL backup accepted $fault"
+    cat "$b/output.log"
+    exit 1
+  fi
+  echo "PASS backup rejects $fault"
+done
+
 trial_setup="$health_setup"'
   snapshot_pre_switch_plugins() { :; }
   sync_bundled_plugins_offline() {
