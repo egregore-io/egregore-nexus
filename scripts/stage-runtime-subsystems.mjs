@@ -492,11 +492,13 @@ export function stageRuntimeSubsystems({
     };
   }
   if (proxyPluginDir) {
+    const resolvedProxyPlugin = resolve(proxyPluginDir);
+    const proxyBinName = `nexus-proxy${exeSuffix}`;
     const staged = stageBundledPluginDir({
       root,
       pluginName: "proxy",
       srcDir: proxyPluginDir,
-      siblingBinName: null,
+      siblingBinName: existsSync(join(resolvedProxyPlugin, "bin", proxyBinName)) ? proxyBinName : null,
       isWin,
     });
     const prov = verifyArtifactProvenance({

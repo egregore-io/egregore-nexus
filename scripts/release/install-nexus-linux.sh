@@ -821,7 +821,7 @@ verify_staged_runtime() {
   [[ -x "${STAGED_RUNTIME}/bin/nexus-mcp-hub" ]] || { echo "ERROR: missing executable bin/nexus-mcp-hub" >&2; exit 1; }
   [[ -x "${STAGED_RUNTIME}/plugins/mcp-hub/bin/nexus-mcp-hub" ]] || { echo "ERROR: missing executable plugins/mcp-hub/bin/nexus-mcp-hub" >&2; exit 1; }
   [[ -x "${STAGED_RUNTIME}/plugins/pact-recorder/bin/nexus-pact-recorder" ]] || { echo "ERROR: missing executable nexus-pact-recorder" >&2; exit 1; }
-  [[ -f "${STAGED_RUNTIME}/plugins/proxy/src/model-http.mjs" ]] || { echo "ERROR: missing nexus-proxy plugin" >&2; exit 1; }
+  [[ -f "${STAGED_RUNTIME}/plugins/proxy/package.json" && -f "${STAGED_RUNTIME}/plugins/proxy/nexus-plugin.json" ]] || { echo "ERROR: missing nexus-proxy package metadata" >&2; exit 1; }
   [[ -x "${STAGED_RUNTIME}/plugins/lens/bin/nexus-lens" ]] || { echo "ERROR: missing executable plugins/lens/bin/nexus-lens" >&2; exit 1; }
   (cd "${STAGED_RUNTIME}" && sha256sum --check --strict --quiet SHA256SUMS)
   python3 -I - "${STAGED_RUNTIME}" <<'VERIFY_MANIFESTS'
@@ -860,8 +860,73 @@ VERIFY_MANIFESTS
     || { echo "ERROR: headless.mjs missing OpenCode BYOK key routes" >&2; exit 1; }
   grep -q 'serverNoContextTakeover' "${STAGED_RUNTIME}/gateway/dist-gateway/headless.mjs" \
     || { echo "ERROR: headless.mjs missing Lens permessage-deflate hotfix" >&2; exit 1; }
-  grep -q 'text_preview' "${STAGED_RUNTIME}/plugins/proxy/src/model-http.mjs" \
-    || { echo "ERROR: nexus-proxy missing live text preview tap" >&2; exit 1; }
+  local proxy_bin_entry
+  proxy_bin_entry="$(python3 -I - "${STAGED_RUNTIME}" <<'VERIFY_PROXY_ENTRY'
+import json, os, sys
+from pathlib import Path
+
+def normalize_proxy_rel(raw: str) -> str:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or len(raw) > 4096
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw)
+        or raw.startswith(("/", "\\"))
+        or (len(raw) >= 2 and raw[0].isascii() and raw[0].isalpha() and raw[1] == ":")
+    ):
+        raise ValueError(f"invalid relative proxy package path: {raw!r}")
+    parts = []
+    saw_real = False
+    for segment in raw.replace("\\", "/").split("/"):
+        if segment == "." and not saw_real:
+            continue
+        if segment in ("", ".", ".."):
+            raise ValueError(f"invalid relative proxy package path: {raw!r}")
+        saw_real = True
+        parts.append(segment)
+    if not parts:
+        raise ValueError(f"invalid relative proxy package path: {raw!r}")
+    return "/".join(parts)
+
+proxy_dir = Path(sys.argv[1]) / "plugins" / "proxy"
+pkg = json.loads((proxy_dir / "package.json").read_text())
+manifest = json.loads((proxy_dir / "nexus-plugin.json").read_text())
+pkg_bin = (pkg.get("bin") or {}).get("nexus-proxy")
+manifest_bin = manifest.get("binary")
+files_map = manifest.get("files") or {}
+try:
+    pkg_norm = normalize_proxy_rel(pkg_bin)
+    manifest_norm = normalize_proxy_rel(manifest_bin)
+except ValueError as exc:
+    print(f"ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
+if pkg_norm not in ("bin/nexus-proxy", "bin/nexus-proxy.mjs"):
+    print(f"ERROR: unexpected proxy entry {pkg_norm!r} (expected 'bin/nexus-proxy' or 'bin/nexus-proxy.mjs')", file=sys.stderr)
+    sys.exit(1)
+if pkg_norm != manifest_norm:
+    print(f"ERROR: proxy entry mismatch: package.json={pkg_norm} nexus-plugin.json={manifest_norm}", file=sys.stderr)
+    sys.exit(1)
+if pkg_norm not in files_map:
+    print(f"ERROR: declared proxy entry {pkg_norm!r} is missing from nexus-plugin.json files", file=sys.stderr)
+    sys.exit(1)
+entry_path = (proxy_dir / pkg_norm).resolve()
+if not entry_path.is_file() or proxy_dir.resolve() not in entry_path.parents:
+    print(f"ERROR: declared proxy entry missing or escapes package dir: {pkg_norm}", file=sys.stderr)
+    sys.exit(1)
+if pkg_norm.endswith(".mjs"):
+    if not (proxy_dir / "src" / "model-http.mjs").is_file():
+        print("ERROR: JS proxy entry declared, but src/model-http.mjs is missing", file=sys.stderr)
+        sys.exit(1)
+elif not os.access(entry_path, os.X_OK):
+    print(f"ERROR: declared native proxy binary is not executable: {pkg_norm}", file=sys.stderr)
+    sys.exit(1)
+print(pkg_norm)
+VERIFY_PROXY_ENTRY
+  )"
+  if [[ "${proxy_bin_entry}" == *.mjs ]]; then
+    grep -q 'text_preview' "${STAGED_RUNTIME}/plugins/proxy/src/model-http.mjs" \
+      || { echo "ERROR: nexus-proxy missing live text preview tap" >&2; exit 1; }
+  fi
 }
 
 verify_post_switch_once() {

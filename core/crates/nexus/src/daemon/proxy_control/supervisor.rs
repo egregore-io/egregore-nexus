@@ -840,9 +840,28 @@ fn read_package_meta(dir: &Path, slot: ProxySlot) -> Result<(String, String, Str
         .and_then(|b| b.get("nexus-proxy"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| "missing bin.nexus-proxy".to_string())?;
-    let bin_rel = normalize_proxy_package_rel_str(bin_rel_raw)
-        .map_err(|e| format!("invalid bin.nexus-proxy: {e}"))?;
+    let bin_rel = select_proxy_bin_entry(
+        dir,
+        bin_rel_raw,
+        std::env::var("NEXUS_PROXY_IMPL").ok().as_deref(),
+    )?;
     Ok((pkg_name, version, bin_rel))
+}
+
+fn select_proxy_bin_entry(
+    dir: &Path,
+    default_bin_raw: &str,
+    impl_override: Option<&str>,
+) -> Result<String, String> {
+    if impl_override.is_some_and(|v| v.trim().eq_ignore_ascii_case("js")) {
+        let js_fallback = "bin/nexus-proxy.mjs";
+        if join_proxy_package_rel_path(dir, js_fallback).is_ok_and(|p| p.is_file()) {
+            return Ok(js_fallback.to_string());
+        }
+        return Err("NEXUS_PROXY_IMPL=js requested, but bin/nexus-proxy.mjs is missing".to_string());
+    }
+    normalize_proxy_package_rel_str(default_bin_raw)
+        .map_err(|e| format!("invalid bin.nexus-proxy: {e}"))
 }
 
 fn collect_source_runtime_files(
@@ -1020,12 +1039,40 @@ fn stage_runtime_package(
                 }
             }
         }
-        let mode = if normalized_rel == normalized_bin {
+        let mode = if is_proxy_executable_entry(&normalized_rel, &normalized_bin) {
             0o755
         } else {
             0o644
         };
         write_file_atomic_mode(&dest, bytes, mode)?;
+    }
+    Ok(())
+}
+
+fn is_proxy_executable_entry(normalized_rel: &str, normalized_bin: &str) -> bool {
+    normalized_rel == normalized_bin
+        || matches!(
+            normalized_rel,
+            "bin/nexus-proxy" | "bin/nexus-proxy.exe" | "bin/nexus-proxy.mjs"
+        )
+}
+
+fn ensure_staged_bin_executable(bin_entry: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(bin_entry)
+            .map_err(|e| format!("stat staged proxy binary {}: {e}", bin_entry.display()))?;
+        let mut perms = meta.permissions();
+        if perms.mode() & 0o111 == 0 {
+            perms.set_mode(perms.mode() | 0o755);
+            std::fs::set_permissions(bin_entry, perms)
+                .map_err(|e| format!("chmod staged proxy binary {}: {e}", bin_entry.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = bin_entry;
     }
     Ok(())
 }
@@ -1485,6 +1532,7 @@ pub async fn ensure_managed_proxy_provisioned_for(
             let bin_entry =
                 join_proxy_package_rel_path(Path::new(&marker.staged_package_root), &bin_rel)
                     .map_err(|e| format!("invalid bin.nexus-proxy: {e}"))?;
+            ensure_staged_bin_executable(&bin_entry)?;
             return Ok(Some(ProvisionedProxy {
                 slot,
                 grant_id: active.grant_id.clone(),
@@ -4043,6 +4091,36 @@ mod proxy_supervisor_tests {
         assert_eq!(pkg_name, "@egregore/nexus-proxy");
         assert_eq!(version, "0.1.0");
         assert_eq!(bin_rel, "bin/nexus-proxy.mjs");
+        assert_eq!(
+            select_proxy_bin_entry(&src_dir, "bin/nexus-proxy", None).unwrap(),
+            "bin/nexus-proxy"
+        );
+        assert_eq!(
+            select_proxy_bin_entry(&src_dir, "bin/nexus-proxy", Some("js")).unwrap(),
+            "bin/nexus-proxy.mjs"
+        );
+
+        // Staging under NEXUS_PROXY_IMPL=js must still keep the native binary executable for
+        // subsequent stage reuse once NEXUS_PROXY_IMPL=js is unset.
+        let mut dual_files = BTreeMap::new();
+        dual_files.insert("bin/nexus-proxy.mjs".to_string(), b"#!/usr/bin/env node\n".to_vec());
+        dual_files.insert("bin/nexus-proxy".to_string(), b"native".to_vec());
+        let dual_stage = dir.path().join("dual-stage");
+        stage_runtime_package(&dual_stage, &dual_files, "bin/nexus-proxy.mjs")
+            .expect("dual staging succeeds");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let native_path = dual_stage.join("bin").join("nexus-proxy");
+            let mode = std::fs::metadata(&native_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "native binary must stay executable when JS is selected");
+            let mut non_exec = std::fs::metadata(&native_path).unwrap().permissions();
+            non_exec.set_mode(0o644);
+            std::fs::set_permissions(&native_path, non_exec).unwrap();
+            ensure_staged_bin_executable(&native_path).unwrap();
+            let restored = std::fs::metadata(&native_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(restored, 0o755, "stage reuse must restore execute bit on native binary");
+        }
     }
 
     #[test]
