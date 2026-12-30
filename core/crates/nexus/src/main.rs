@@ -401,8 +401,8 @@ async fn run_daemon(
             .map(|a| a.program().to_string())
             .collect();
         let feed_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gw_for_seen = gateway_stream.clone();
         gateway_stream.attach_proxy_seen_ownership(
-            state.session_proxy_slots_handle(),
             adapted_programs,
             Arc::clone(&feed_ready),
         );
@@ -420,6 +420,9 @@ async fn run_daemon(
                 handler,
                 core_events: Some(state.core_events.clone()),
                 feed_ready,
+                on_session_seen: Some(Arc::new(move |sid| {
+                    gw_for_seen.mark_session_proxy_exchange_seen(sid);
+                })),
                 shutdown: proxy_recorder_feed_shutdown.clone(),
             },
         )

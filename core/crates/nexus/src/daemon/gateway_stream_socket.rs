@@ -304,11 +304,9 @@ fn evict_unpinned_watermarks(
 
 #[derive(Clone)]
 struct ProxySeenOwnership {
-    session_proxy_slots: Arc<
-        std::sync::Mutex<HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>>,
-    >,
     adapted_programs: Arc<std::collections::HashSet<String>>,
     feed_ready: Arc<std::sync::atomic::AtomicBool>,
+    seen_exchange_sessions: Arc<std::sync::Mutex<std::collections::HashSet<SessionId>>>,
     session_program_cache: Arc<std::sync::Mutex<HashMap<SessionId, String>>>,
 }
 
@@ -487,11 +485,6 @@ impl GatewayStreamPublisher {
     /// PACT owner so native hooks never double-write the same turn.
     pub fn attach_proxy_seen_ownership(
         &self,
-        session_proxy_slots: Arc<
-            std::sync::Mutex<
-                HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>,
-            >,
-        >,
         adapted_programs: impl IntoIterator<Item = String>,
         feed_ready: Arc<std::sync::atomic::AtomicBool>,
     ) {
@@ -504,17 +497,40 @@ impl GatewayStreamPublisher {
             .proxy_seen_ownership
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(ProxySeenOwnership {
-            session_proxy_slots,
             adapted_programs: Arc::new(programs),
             feed_ready,
+            seen_exchange_sessions: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
             session_program_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
         });
     }
 
+    /// Record that the proxy recorder feed has observed and durably handled at least one model
+    /// exchange for `session_id`, granting `"seen"` single-owner recording for that session.
+    pub fn mark_session_proxy_exchange_seen(&self, session_id: &SessionId) {
+        if let Some(ownership) = self
+            .proxy_seen_ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            ownership
+                .seen_exchange_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_id.clone());
+        }
+    }
+
     /// True when `session_id` is currently recorded directly from `ProxySlot::Generic` via a
     /// live, authenticated recorder-feed connection and a registered model-exchange adapter
-    /// (single-owner `"seen"` path). Returns `false` whenever the proxy feed is unavailable,
-    /// disconnected, or incompatible so native `"reported"` hooks take over without loss.
+    /// (single-owner `"seen"` path).
+    ///
+    /// Ownership requires BOTH an active feed connection AND proven proxy traffic arriving for
+    /// this exact session (`seen_exchange_sessions`), never slot state or an unused route token.
+    /// Everything else keeps writing via `"reported"` hooks; `chat_turn_owners` prevents double
+    /// recording when Turn 1 races with the first observed proxy exchange.
     pub(crate) async fn is_session_proxy_seen_owned(
         &self,
         store: &Store,
@@ -537,14 +553,12 @@ impl GatewayStreamPublisher {
         {
             return false;
         }
-        let is_generic_slot = ownership
-            .session_proxy_slots
+        let exchange_seen = ownership
+            .seen_exchange_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .copied()
-            == Some(crate::daemon::proxy_control::lifecycle::ProxySlot::Generic);
-        if !is_generic_slot {
+            .contains(session_id);
+        if !exchange_seen {
             ownership
                 .session_program_cache
                 .lock()
@@ -1950,5 +1964,118 @@ impl SubscriptionSet {
                 },
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod proxy_seen_ownership_tests {
+    use super::*;
+    use crate::daemon::pact_recorder::{resolve_pact_writer_config_with_explicit_binary, PactRecorderFeeder};
+    use nexus_store::repos::sessions::{NewSession, Sessions};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    async fn create_session_row(store: &Store, sid: &SessionId, harness: &str) {
+        Sessions::new(store)
+            .create(NewSession {
+                session_id: sid.clone(),
+                name: Some(format!("test-{}", sid.0)),
+                agent: Some(harness.into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some(format!("key-{}", sid.0)),
+                cwd: None,
+                project: "default".into(),
+                transport: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn setup_publisher(
+        harness: &str,
+        sid: &SessionId,
+    ) -> (
+        tempfile::TempDir,
+        Arc<Store>,
+        GatewayStreamPublisher,
+        Arc<AtomicBool>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("nexus.db");
+        let store = Arc::new(Store::open(&db_path.to_string_lossy()).await.unwrap());
+        store.migrate().await.unwrap();
+        create_session_row(&store, sid, harness).await;
+
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = resolve_pact_writer_config_with_explicit_binary(dir.path(), Some(fake_bin), None)
+            .unwrap()
+            .unwrap();
+        let feeder = PactRecorderFeeder::start_with_sinks(cfg, Some(store.clone()), None)
+            .await
+            .unwrap();
+        let pub_ = GatewayStreamPublisher::new(64);
+        pub_.attach_daemon_pact_recorder(feeder);
+
+        let feed_ready = Arc::new(AtomicBool::new(false));
+        pub_.attach_proxy_seen_ownership(
+            vec!["claude".to_string(), "agy".to_string()],
+            Arc::clone(&feed_ready),
+        );
+        (dir, store, pub_, feed_ready)
+    }
+
+    #[tokio::test]
+    async fn run_started_before_proxy_ready_keeps_reported_recording() {
+        let sid = SessionId("s_before_ready".into());
+        let (_dir, store, pub_, feed_ready) = setup_publisher("agy", &sid).await;
+
+        assert!(!pub_.is_session_proxy_seen_owned(&store, &sid).await);
+        // Even after feed becomes ready, no proxy exchange arrived for this session.
+        feed_ready.store(true, Ordering::Release);
+        assert!(
+            !pub_.is_session_proxy_seen_owned(&store, &sid).await,
+            "session started before proxy was ready must keep reported hooks even after feed becomes ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_bypassing_proxy_keeps_reported_recording_even_when_feed_ready() {
+        let sid = SessionId("s_direct_bypass".into());
+        let (_dir, store, pub_, feed_ready) = setup_publisher("agy", &sid).await;
+
+        // Feed is ready and harness is adapted, yet zero traffic has arrived on the proxy
+        // (covers direct launches, resumes, and local ACP agents that ignore proxy env).
+        feed_ready.store(true, Ordering::Release);
+        assert!(
+            !pub_.is_session_proxy_seen_owned(&store, &sid).await,
+            "adapted session with no observed proxy traffic must keep reported hooks"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_observed_proxy_exchange_uses_seen_without_double_turn() {
+        let sid = SessionId("s_first_exchange".into());
+        let (_dir, store, pub_, feed_ready) = setup_publisher("claude", &sid).await;
+
+        // Feed disconnected -> always falls back to reported hooks even after prior exchange.
+        pub_.mark_session_proxy_exchange_seen(&sid);
+        assert!(!pub_.is_session_proxy_seen_owned(&store, &sid).await);
+
+        // Feed connected + real exchange observed -> seen owns (reported suppressed, no double turn).
+        feed_ready.store(true, Ordering::Release);
+        assert!(pub_.is_session_proxy_seen_owned(&store, &sid).await);
+
+        // Another session on the exact same ready slot with no traffic still uses reported.
+        let sid_other = SessionId("s_other_no_traffic".into());
+        create_session_row(&store, &sid_other, "claude").await;
+        assert!(!pub_.is_session_proxy_seen_owned(&store, &sid_other).await);
     }
 }

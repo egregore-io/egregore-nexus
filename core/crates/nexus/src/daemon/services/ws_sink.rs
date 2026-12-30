@@ -2962,6 +2962,63 @@ impl EventSink for WsSink {
                             }
                             nexus_contracts::AgentUpdateKind::TurnEnd => {
                                 tracker.record_turn_ended(&session_id.0, now_ms);
+                                if store.has_split_authority() {
+                                    let check_store = store.clone();
+                                    let check_sid = session_id.clone();
+                                    let check_helper = helper_id.clone().unwrap_or_default();
+                                    let check_turn_id = data
+                                        .get("turnId")
+                                        .or_else(|| data.get("turn_id"))
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                    let check_client_id = data
+                                        .get("clientMessageId")
+                                        .or_else(|| data.get("client_message_id"))
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                    if check_turn_id.is_some() || check_client_id.is_some() {
+                                        tokio::spawn(async move {
+                                            tokio::time::sleep(std::time::Duration::from_secs(3))
+                                                .await;
+                                            let recorded = crate::daemon::chat_history::turn_has_durable_record(
+                                                &check_store,
+                                                &check_sid.0,
+                                                &check_helper,
+                                                check_turn_id.as_deref(),
+                                                check_client_id.as_deref(),
+                                            )
+                                            .await;
+                                            if matches!(recorded, Ok(false)) {
+                                                let (agent_name, agent_id) =
+                                                    match nexus_store::repos::sessions::Sessions::new(&check_store)
+                                                        .find_by_session_id(&check_sid)
+                                                        .await
+                                                    {
+                                                        Ok(Some(row)) => (
+                                                            row.name.unwrap_or_else(|| check_sid.0.clone()),
+                                                            row.agent_id.unwrap_or_default(),
+                                                        ),
+                                                        _ => (check_sid.0.clone(), String::new()),
+                                                    };
+                                                tracing::error!(
+                                                    target: "nexus::pact_recorder",
+                                                    event = "turn.ended_live_unrecorded",
+                                                    agent_name = %agent_name,
+                                                    agent_id = %agent_id,
+                                                    session_id = %check_sid.0,
+                                                    helper_id = %check_helper,
+                                                    turn_id = %check_turn_id.as_deref().unwrap_or(""),
+                                                    client_message_id = %check_client_id.as_deref().unwrap_or(""),
+                                                    "turn ended live but reached neither PACT nor SQLite within 3s"
+                                                );
+                                            }
+                                        });
+                                    }
+                                }
                             }
                             _ => {}
                         }

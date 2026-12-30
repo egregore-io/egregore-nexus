@@ -3330,7 +3330,7 @@ pub async fn rebind_active_routes_after_proxy_restart_with_control(
     let Some(supervisor) = state.pty_supervisor() else {
         return 0;
     };
-    let owns = |sid: &SessionId| state.session_proxy_slot(sid).unwrap_or(ProxySlot::Generic) == slot;
+    let owns = |sid: &SessionId| state.session_proxy_slot(sid) == Some(slot);
     let mut set: JoinSet<bool> = JoinSet::new();
 
     for sid in supervisor.active_claude_proxy_sessions() {

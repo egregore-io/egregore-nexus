@@ -1733,6 +1733,9 @@ pub struct ProxyRecorderFeedClientConfig {
     /// Shared liveness flag set `true` ONLY while an authenticated `{ ok: true }` feed stream is
     /// actively connected to a feed-capable proxy, and cleared on disconnect/rejection/shutdown.
     pub feed_ready: Arc<AtomicBool>,
+    /// Optional callback invoked after an exchange for a session is durably handled so Core can
+    /// mark that session as genuinely observed on the proxy `"seen"` path.
+    pub on_session_seen: Option<Arc<dyn Fn(&SessionId) + Send + Sync>>,
     pub shutdown: CancellationToken,
 }
 
@@ -2333,6 +2336,9 @@ async fn persist_completed_exchange(
     if let Some(commit) = plan.commit_state {
         commit();
     }
+    if let (Some(sid), Some(on_seen)) = (completed.session_id(), cfg.on_session_seen.as_ref()) {
+        on_seen(&sid);
+    }
     Ok(())
 }
 
@@ -2700,6 +2706,7 @@ for line in sys.stdin:
             handler: Arc::new(TestTurnHandler),
             core_events: None,
             feed_ready: Arc::new(AtomicBool::new(false)),
+            on_session_seen: None,
             shutdown: shutdown.clone(),
         });
 

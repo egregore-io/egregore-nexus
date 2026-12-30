@@ -156,6 +156,81 @@ pub(crate) async fn owner_turn_for_client_message(
     row.map(|r| r.get::<String>(0).map_err(error)).transpose()
 }
 
+/// True when a completed durable turn record exists in either PACT or SQLite (`chat_turn_owners`
+/// with `finished IS NOT NULL AND incomplete = 0`) matching `turn_id` or `client_message_id`.
+pub(crate) async fn turn_has_durable_record(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    turn_id: Option<&str>,
+    client_message_id: Option<&str>,
+) -> Result<bool, NexusError> {
+    let tid = turn_id.map(str::trim).filter(|s| !s.is_empty());
+    let cid = client_message_id.map(str::trim).filter(|s| !s.is_empty());
+    let row = match (tid, cid) {
+        (Some(t), Some(c)) => store
+            .identity_conn()
+            .query(
+                "SELECT 1 FROM chat_turn_owners t
+                 WHERE t.session_id = ?1 AND t.helper_id = ?2
+                   AND t.finished IS NOT NULL AND t.incomplete = 0
+                   AND (
+                     t.turn_id = ?3
+                     OR t.client = ?4
+                     OR EXISTS (
+                       SELECT 1 FROM chat_prompt_links l
+                       WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?4
+                     )
+                   )
+                 LIMIT 1",
+                params![session_id, helper_id, t, c],
+            )
+            .await
+            .map_err(error)?
+            .next()
+            .await
+            .map_err(error)?,
+        (Some(t), None) => store
+            .identity_conn()
+            .query(
+                "SELECT 1 FROM chat_turn_owners t
+                 WHERE t.session_id = ?1 AND t.helper_id = ?2
+                   AND t.finished IS NOT NULL AND t.incomplete = 0
+                   AND t.turn_id = ?3
+                 LIMIT 1",
+                params![session_id, helper_id, t],
+            )
+            .await
+            .map_err(error)?
+            .next()
+            .await
+            .map_err(error)?,
+        (None, Some(c)) => store
+            .identity_conn()
+            .query(
+                "SELECT 1 FROM chat_turn_owners t
+                 WHERE t.session_id = ?1 AND t.helper_id = ?2
+                   AND t.finished IS NOT NULL AND t.incomplete = 0
+                   AND (
+                     t.client = ?3
+                     OR EXISTS (
+                       SELECT 1 FROM chat_prompt_links l
+                       WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?3
+                     )
+                   )
+                 LIMIT 1",
+                params![session_id, helper_id, c],
+            )
+            .await
+            .map_err(error)?
+            .next()
+            .await
+            .map_err(error)?,
+        (None, None) => return Ok(true),
+    };
+    Ok(row.is_some())
+}
+
 /// Consult durable turn ownership for a model-native `tool_call_id` across both native
 /// (`"reported"`) and proxy (`"seen"`) paths so fallback hooks cannot double what the proxy
 /// already wrote (and vice versa).
