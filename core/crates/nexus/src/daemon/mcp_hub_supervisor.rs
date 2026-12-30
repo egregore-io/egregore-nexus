@@ -109,12 +109,15 @@ impl McpHubSupervisorHandle {
         }
     }
 
-    pub async fn shutdown_with_budget(self, budget: Duration) {
+    pub async fn shutdown_with_budget(mut self, budget: Duration) {
         self.cancel.cancel();
-        if tokio::time::timeout(budget, self.task).await.is_err() {
+        // Dropping a JoinHandle detaches its task. Abort on timeout so the
+        // supervised Child is dropped even if a readiness probe is still pending.
+        if tokio::time::timeout(budget, &mut self.task).await.is_err() {
+            self.task.abort();
             tracing::warn!(
                 target: "nexus::mcp_hub",
-                "MCP Hub supervisor shutdown exceeded remaining budget"
+                "MCP Hub supervisor shutdown exceeded remaining budget; aborting"
             );
         }
     }
@@ -374,6 +377,35 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::io::AsRawFd;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exhausted_shutdown_budget_does_not_detach_a_stalled_hub_child() {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        // Hold the child across a stalled readiness probe, outside the cancellation select.
+        let task = tokio::spawn(async move {
+            let _child = child;
+            std::future::pending::<()>().await;
+        });
+        let handle = McpHubSupervisorHandle {
+            nexus_home: PathBuf::new(),
+            status: Arc::new(RwLock::new(McpHubSupervisorSnapshot::default())),
+            cancel: CancellationToken::new(),
+            task,
+        };
+        handle.shutdown_with_budget(Duration::ZERO).await;
+        let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while exe.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("supervisor left the Hub child running");
+    }
 
     #[tokio::test]
     async fn supervisor_steps_aside_when_hub_lock_already_held() {
