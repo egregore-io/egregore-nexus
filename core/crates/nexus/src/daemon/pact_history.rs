@@ -5413,9 +5413,15 @@ mod tests {
         .expect("page 1 of 10,000-record turn");
         let elapsed = t0.elapsed();
         eprintln!("10k-record single turn first page completed in {:?}", elapsed);
+        let budget = if cfg!(debug_assertions) {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(100)
+        };
         assert!(
-            elapsed < Duration::from_millis(100),
-            "first page of 10,000-record turn must complete in < 100ms, took {:?}",
+            elapsed < budget,
+            "first page of 10,000-record turn must complete within {:?}, took {:?}",
+            budget,
             elapsed
         );
         assert_eq!(
@@ -5766,10 +5772,20 @@ mod tests {
             .expect("multi-origin page");
             if pages_loaded == 0 {
                 let first_elapsed = t0.elapsed();
-                assert!(
-                    first_elapsed < Duration::from_millis(100),
-                    "multi-origin 10k first page took {:?}",
+                eprintln!(
+                    "multi-origin 10k-record single turn first page completed in {:?}",
                     first_elapsed
+                );
+                let budget = if cfg!(debug_assertions) {
+                    Duration::from_millis(1_000)
+                } else {
+                    Duration::from_millis(100)
+                };
+                assert!(
+                    first_elapsed < budget,
+                    "multi-origin 10k first page took {:?} (budget {:?})",
+                    first_elapsed,
+                    budget
                 );
             }
             pages_loaded += 1;
