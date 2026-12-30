@@ -137,6 +137,13 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
     };
 
     // Responses API shape: `{ input: [...] }` or `{ input: "..." }`.
+    fn is_trailing_system_item(m: &serde_json::Map<String, Value>) -> bool {
+        matches!(
+            m.get("role").and_then(Value::as_str),
+            Some("system" | "developer")
+        ) && m.get("type").and_then(Value::as_str) != Some("function_call_output")
+    }
+
     if let Some(input) = obj.get("input") {
         match input {
             Value::String(s) => {
@@ -148,15 +155,22 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
                 }
             }
             Value::Array(items) => {
-                if let Some(last) = items.last().and_then(Value::as_object) {
+                if let Some(last) = items
+                    .iter()
+                    .rev()
+                    .filter_map(Value::as_object)
+                    .find(|m| !is_trailing_system_item(m))
+                {
                     if last.get("type").and_then(Value::as_str) == Some("function_call_output") {
                         summary.last_message_is_tool_result = true;
                     }
                 }
-                for item in items.iter().rev() {
-                    let Some(m) = item.as_object() else {
-                        break;
-                    };
+                for m in items
+                    .iter()
+                    .rev()
+                    .filter_map(Value::as_object)
+                    .skip_while(|m| is_trailing_system_item(m))
+                {
                     if m.get("type").and_then(Value::as_str) != Some("function_call_output") {
                         break;
                     }
@@ -202,15 +216,22 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
 
     // Chat Completions shape: `{ messages: [...] }`.
     if let Some(messages) = obj.get("messages").and_then(Value::as_array) {
-        if let Some(last) = messages.last().and_then(Value::as_object) {
+        if let Some(last) = messages
+            .iter()
+            .rev()
+            .filter_map(Value::as_object)
+            .find(|m| !is_trailing_system_item(m))
+        {
             if last.get("role").and_then(Value::as_str) == Some("tool") {
                 summary.last_message_is_tool_result = true;
             }
         }
-        for item in messages.iter().rev() {
-            let Some(m) = item.as_object() else {
-                break;
-            };
+        for m in messages
+            .iter()
+            .rev()
+            .filter_map(Value::as_object)
+            .skip_while(|m| is_trailing_system_item(m))
+        {
             if m.get("role").and_then(Value::as_str) != Some("tool") {
                 break;
             }
@@ -1183,5 +1204,40 @@ mod tests {
         let p_eof = parse_openai_response_chunks(&eof_tool);
         assert!(p_eof.had_unfinished_tool_calls);
         assert!(p_eof.has_unfinished_choice());
+    }
+
+    #[test]
+    fn trailing_system_and_developer_items_do_not_hide_tool_results() {
+        let responses_req = json!({
+            "model": "gpt-5.4",
+            "input": [
+                { "role": "user", "content": "run checks" },
+                { "type": "function_call_output", "call_id": "call_1", "output": "ok-1" },
+                { "type": "function_call_output", "call_id": "call_2", "output": "ok-2" },
+                { "role": "system", "content": "budget status" },
+                { "role": "developer", "content": "reminder" }
+            ]
+        });
+        let sr = summarize_openai_request(&responses_req).unwrap();
+        assert!(sr.last_message_is_tool_result);
+        assert_eq!(sr.trailing_tool_results.len(), 2);
+        assert_eq!(sr.trailing_tool_results[0].call_id, "call_1");
+        assert_eq!(sr.trailing_tool_results[1].call_id, "call_2");
+
+        let chat_req = json!({
+            "model": "gpt-5.4",
+            "messages": [
+                { "role": "user", "content": "run checks" },
+                { "role": "tool", "tool_call_id": "tc_1", "content": "done-1" },
+                { "role": "tool", "tool_call_id": "tc_2", "content": "done-2" },
+                { "role": "system", "content": "budget status" },
+                { "role": "developer", "content": "reminder" }
+            ]
+        });
+        let sc = summarize_openai_request(&chat_req).unwrap();
+        assert!(sc.last_message_is_tool_result);
+        assert_eq!(sc.trailing_tool_results.len(), 2);
+        assert_eq!(sc.trailing_tool_results[0].call_id, "tc_1");
+        assert_eq!(sc.trailing_tool_results[1].call_id, "tc_2");
     }
 }

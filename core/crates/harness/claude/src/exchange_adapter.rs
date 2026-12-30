@@ -31,28 +31,70 @@ struct ExchangeClassification {
     reason: &'static str,
 }
 
-fn is_standalone_title_envelope(req_json: Option<&Value>, summary: &AnthropicRequestSummary) -> bool {
+/// Structural guard for Claude Code's session-title helper request:
+/// zero tools, a single `user` message, and `output_config.format` enforcing a
+/// `json_schema` object with only a required string `title` property (no wording checks).
+/// Linked chats (`matched_prompt.is_some()`) always win before this check runs.
+fn is_standalone_title_schema_request(
+    req_json: Option<&Value>,
+    summary: &AnthropicRequestSummary,
+) -> bool {
     if summary.tool_count != 0
         || summary.last_message_is_tool_result
         || summary.user_texts.len() != 1
     {
         return false;
     }
-    let single_user_message = req_json
-        .and_then(|v| v.get("messages"))
+    let Some(root) = req_json.and_then(Value::as_object) else {
+        return false;
+    };
+    let single_user_message = root
+        .get("messages")
         .and_then(Value::as_array)
         .is_some_and(|msgs| {
-            msgs.len() == 1
-                && msgs[0].get("role").and_then(Value::as_str) == Some("user")
+            msgs.len() == 1 && msgs[0].get("role").and_then(Value::as_str) == Some("user")
         });
     if !single_user_message {
         return false;
     }
-    let text = summary.user_texts[0].trim();
-    text.starts_with("<tools-used-before-summary>")
-        && text.ends_with("</tools-used-before-summary>")
-        && text.matches("<tools-used-before-summary>").count() == 1
-        && text.matches("</tools-used-before-summary>").count() == 1
+    let Some(format) = root
+        .get("output_config")
+        .and_then(|v| v.get("format"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    if format.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return false;
+    }
+    let Some(schema) = format.get("schema").and_then(Value::as_object) else {
+        return false;
+    };
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return false;
+    }
+    if schema
+        .get("additionalProperties")
+        .is_some_and(|v| v.as_bool() != Some(false))
+    {
+        return false;
+    }
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    if props.len() != 1
+        || props
+            .get("title")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            != Some("string")
+    {
+        return false;
+    }
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|req| req.len() == 1 && req[0].as_str() == Some("title"))
 }
 
 fn classify_claude_exchange(
@@ -352,13 +394,13 @@ fn classify_claude_exchange(
         }
     }
 
-    // Cold-start title-generation envelope observed on a standalone zero-tool single-user
-    // request before the main lane arms its guards. Quoted tags or historical messages stay
-    // unlinked Chat turns so a real tool-less agent turn is never silently dropped.
-    if is_standalone_title_envelope(req_json, summary) {
+    // Cold-start title-generation call identified strictly by request structure
+    // (zero tools, single user message, json_schema requiring only string `title`).
+    // Any linked prompt (`matched_prompt.is_some()`) already returned Chat above.
+    if is_standalone_title_schema_request(req_json, summary) {
         return ExchangeClassification {
             kind: RequestKind::Helper,
-            reason: "title_envelope_no_tools",
+            reason: "title_schema_no_tools",
         };
     }
 
@@ -1648,19 +1690,37 @@ mod tests {
         let adapter = ClaudeExchangeAdapter::new();
         let mut state = AdapterLaneState::default();
 
-        // Auxiliary title call arriving FIRST on a cold lane (before the first main turn
-        // arms main_has_tools / root_first_user_sha256 / main_system_head_sha256), with no
-        // prompt_refs, zero tools, and no title wording in the system prompt.
+        // Real Claude Code 2.1.358 auxiliary title call arriving FIRST on a cold lane
+        // (sanitized bytes: zero tools, single user message, output_config json_schema with
+        // only required string `title`, no title wording in system).
         let title_req = serde_json::to_vec(&json!({
             "model": "claude-haiku-5-5",
-            "system": "You are Claude Code.",
-            "max_tokens": 128,
+            "system": [
+                { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.358.272; cc_entrypoint=cli;" },
+                { "type": "text", "text": "You are Claude Code." }
+            ],
+            "max_tokens": 128000,
             "stream": true,
             "tools": [],
+            "output_config": {
+                "effort": "medium",
+                "format": {
+                    "type": "json_schema",
+                    "schema": {
+                        "type": "object",
+                        "properties": { "title": { "type": "string" } },
+                        "required": ["title"],
+                        "additionalProperties": false
+                    }
+                }
+            },
             "messages": [
                 {
                     "role": "user",
-                    "content": "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>"
+                    "content": [{
+                        "type": "text",
+                        "text": "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n<session>\nRun ONE and TWO using Bash.\n</session>\n\nWrite the title in the predominant language of the session."
+                    }]
                 }
             ]
         }))
@@ -1696,7 +1756,7 @@ mod tests {
             &mut state,
         );
         assert_eq!(title_out.request_kind, RequestKind::Helper);
-        assert_eq!(title_out.classification_reason, "title_envelope_no_tools");
+        assert_eq!(title_out.classification_reason, "title_schema_no_tools");
         assert!(title_out.turn_id.is_none());
         assert!(title_out.recorder_pieces.is_empty());
         assert!(
@@ -2233,6 +2293,246 @@ mod tests {
         assert_eq!(history.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
         assert_eq!(history.recorder_pieces[0].data["text"], "Continue");
         assert!(history
+            .recorder_pieces
+            .iter()
+            .any(|p| p.kind == AgentUpdateKind::TurnEnd));
+    }
+
+    #[test]
+    fn linked_title_schema_chat_and_multi_field_schema_stay_chat_turn() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let resp = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t1\",\"model\":\"claude-haiku-5-5\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"{\\\"title\\\":\\\"User asked\\\"}\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let user_prompt = "Return a JSON object with a title for this note.";
+        let title_schema_req = serde_json::to_vec(&json!({
+            "model": "claude-haiku-5-5",
+            "system": "You are Claude Code.",
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": [],
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {
+                        "type": "object",
+                        "properties": { "title": { "type": "string" } },
+                        "required": ["title"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "messages": [{ "role": "user", "content": user_prompt }]
+        }))
+        .unwrap();
+
+        // Linked prompt carrying the same title-only json_schema MUST stay a Chat turn.
+        let mut linked_state = AdapterLaneState::default();
+        let linked = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-linked-title-schema".into(),
+                attempt: 1,
+                step_number: Some(1),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: title_schema_req,
+                response_chunks: vec![resp.as_bytes().to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![PromptOriginRef {
+                    client_message_id: "cm_title_user".into(),
+                    text_sha256: nexus_harness_core::wire::prompt_text_sha256(user_prompt),
+                    turn_origin: Some("operator".into()),
+                    is_meta: false,
+                    wakeup_source: None,
+                }],
+                occurred_at_ms: 1_798_649_200_000,
+                ..Default::default()
+            },
+            &mut linked_state,
+        );
+        assert_eq!(linked.request_kind, RequestKind::Chat);
+        assert_eq!(linked.recorder_pieces[0].data["clientMessageId"], "cm_title_user");
+
+        // Unlinked schema with more than just `title` MUST stay a Chat turn.
+        let multi_field_req = serde_json::to_vec(&json!({
+            "model": "claude-haiku-5-5",
+            "system": "You are Claude Code.",
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": [],
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string" },
+                            "summary": { "type": "string" }
+                        },
+                        "required": ["title"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "messages": [{ "role": "user", "content": user_prompt }]
+        }))
+        .unwrap();
+        let mut multi_state = AdapterLaneState::default();
+        let multi = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-multi-field-schema".into(),
+                attempt: 1,
+                step_number: Some(1),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: multi_field_req,
+                response_chunks: vec![resp.as_bytes().to_vec()],
+                caller: claude_caller(),
+                occurred_at_ms: 1_798_649_201_000,
+                ..Default::default()
+            },
+            &mut multi_state,
+        );
+        assert_eq!(multi.request_kind, RequestKind::Chat);
+    }
+
+    #[test]
+    fn trailing_system_messages_after_tool_results_continue_active_turn() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let prompt = "Run echo ONE and echo TWO using Bash, then reply with exactly STAGE_PROOF_ONE_OK.";
+        let prompt_ref = PromptOriginRef {
+            client_message_id: "bus:m_stage_one".into(),
+            text_sha256: nexus_harness_core::wire::prompt_text_sha256(prompt),
+            turn_origin: Some("human".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+
+        let tool_call_request = serde_json::to_vec(&json!({
+            "model": "claude-haiku-5-5",
+            "system": [{ "type": "text", "text": "You are Claude Code." }],
+            "max_tokens": 128000,
+            "stream": true,
+            "tools": [{ "name": "Bash" }, { "name": "Read" }],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": prompt }] },
+                { "role": "system", "content": [{ "type": "text", "text": "# Environment" }] }
+            ]
+        }))
+        .unwrap();
+        let tool_call_response = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"model\":\"claude-haiku-5-5\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_one\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo ONE\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_two\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo TWO\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let out1 = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-step-1".into(),
+                attempt: 1,
+                step_number: Some(1_000_000_005),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: tool_call_request,
+                response_chunks: vec![tool_call_response.as_bytes().to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![prompt_ref.clone()],
+                occurred_at_ms: 1_798_649_223_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        let turn_id = out1.turn_id.clone().expect("step 1 must mint turn id");
+        assert!(state.pending_tool_call_ids.contains("toolu_one"));
+        assert!(state.pending_tool_call_ids.contains("toolu_two"));
+
+        // Sanitized real Claude Code 2.1.358 Step 2 shape: trailing `role: "system"`
+        // (`<total_tokens>`) plus a second trailing `role: "system"` message after `tool_result`.
+        let tool_result_request = serde_json::to_vec(&json!({
+            "model": "claude-haiku-5-5",
+            "system": [{ "type": "text", "text": "You are Claude Code." }],
+            "max_tokens": 128000,
+            "stream": true,
+            "tools": [{ "name": "Bash" }, { "name": "Read" }],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": prompt }] },
+                { "role": "system", "content": [{ "type": "text", "text": "# Environment" }] },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "toolu_one", "name": "Bash", "input": { "command": "echo ONE" } },
+                    { "type": "tool_use", "id": "toolu_two", "name": "Bash", "input": { "command": "echo TWO" } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_one", "content": "ONE", "is_error": false },
+                    { "type": "tool_result", "tool_use_id": "toolu_two", "content": "TWO", "is_error": false }
+                ]},
+                { "role": "system", "content": [{ "type": "text", "text": "<total_tokens>14965979 tokens left</total_tokens>" }] },
+                { "role": "system", "content": [{ "type": "text", "text": "<runtime_note>ok</runtime_note>" }] }
+            ]
+        }))
+        .unwrap();
+        let final_answer_response = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s2\",\"model\":\"claude-haiku-5-5\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"STAGE_PROOF_ONE_OK\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let out2 = adapter.translate_exchange(
+            &RawProxyExchange {
+                exchange_id: "ex-step-2".into(),
+                attempt: 1,
+                step_number: Some(1_000_000_006),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                request_body: tool_result_request,
+                response_chunks: vec![final_answer_response.as_bytes().to_vec()],
+                caller: claude_caller(),
+                prompt_refs: vec![prompt_ref],
+                occurred_at_ms: 1_798_649_224_000,
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(out2.request_kind, RequestKind::Chat);
+        assert_eq!(out2.turn_id.as_deref(), Some(turn_id.as_str()));
+        assert!(state.pending_tool_call_ids.is_empty());
+        assert!(out2
+            .recorder_pieces
+            .iter()
+            .any(|p| p.kind == AgentUpdateKind::Text && p.data["text"] == "STAGE_PROOF_ONE_OK"));
+        assert!(out2
             .recorder_pieces
             .iter()
             .any(|p| p.kind == AgentUpdateKind::TurnEnd));
