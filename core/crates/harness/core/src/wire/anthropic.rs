@@ -261,6 +261,7 @@ pub fn summarize_anthropic_request(req_json: &Value) -> Option<AnthropicRequestS
             if last_msg.get("role").and_then(Value::as_str) == Some("user") {
                 if let Some(items) = last_msg.get("content").and_then(Value::as_array) {
                     let mut tool_results = Vec::new();
+                    let mut saw_tool_result = false;
                     let mut saw_non_tool_text = false;
                     for item in items {
                         let Some(bobj) = item.as_object() else {
@@ -268,15 +269,14 @@ pub fn summarize_anthropic_request(req_json: &Value) -> Option<AnthropicRequestS
                         };
                         match bobj.get("type").and_then(Value::as_str) {
                             Some("tool_result") => {
-                                let tool_use_id = bobj
+                                saw_tool_result = true;
+                                let raw_id = bobj
                                     .get("tool_use_id")
                                     .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .trim()
-                                    .to_string();
-                                if !tool_use_id.is_empty() {
+                                    .unwrap_or("");
+                                if !raw_id.trim().is_empty() {
                                     tool_results.push(AnthropicToolResult {
-                                        tool_use_id,
+                                        tool_use_id: raw_id.to_string(),
                                         content: flatten_tool_result_content(bobj.get("content")),
                                         is_error: bobj
                                             .get("is_error")
@@ -298,7 +298,7 @@ pub fn summarize_anthropic_request(req_json: &Value) -> Option<AnthropicRequestS
                             _ => {}
                         }
                     }
-                    if !tool_results.is_empty() {
+                    if saw_tool_result {
                         summary.last_message_is_tool_result = !saw_non_tool_text;
                         summary.trailing_tool_results = tool_results;
                     }
@@ -880,4 +880,38 @@ pub fn anthropic_refusal_body(reason: &str) -> Value {
             "message": reason,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_raw_nonblank_tool_use_id_and_flags_blank_tool_only_messages() {
+        let padded = json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{
+                "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": " anth_1 ", "content": "ok" }]
+            }]
+        });
+        let sp = summarize_anthropic_request(&padded).unwrap();
+        assert!(sp.last_message_is_tool_result);
+        assert_eq!(sp.trailing_tool_results.len(), 1);
+        assert_eq!(sp.trailing_tool_results[0].tool_use_id, " anth_1 ");
+
+        let blank_only = json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "   ", "content": "x" },
+                    { "type": "tool_result", "content": "y" }
+                ]
+            }]
+        });
+        let sb = summarize_anthropic_request(&blank_only).unwrap();
+        assert!(sb.last_message_is_tool_result);
+        assert!(sb.trailing_tool_results.is_empty());
+    }
 }

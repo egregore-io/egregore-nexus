@@ -1,5 +1,6 @@
 //! OpenCode-owned native launch and resurrection policy.
 
+pub mod exchange_adapter;
 pub mod fork;
 pub mod hooks;
 pub mod model_selection;
