@@ -3952,8 +3952,8 @@ else:
     async fn fresh_home_bundled_pact_registration_and_hot_plugin_lifecycle_records_without_restart()
     {
         use nexus::cli::plugin_registry::{
-            ensure_bundled_plugins_registered, load_registry, save_registry, PluginState,
-            PLUGIN_MANIFEST_FILENAME,
+            ensure_bundled_plugins_registered, load_registry, PluginState,
+            PLUGIN_MANIFEST_FILENAME, PLUGIN_REGISTRY_FILENAME,
         };
         use nexus::daemon::app::AppState;
         use nexus::daemon::lifecycle::{
@@ -3963,6 +3963,12 @@ else:
         use nexus_contracts::{EventSink, WsEvent};
         use nexus_store::DaemonStore;
         use sha2::{Digest, Sha256};
+        use std::path::PathBuf;
+
+        let write_registry = |home: &Path, reg: &nexus::cli::plugin_registry::PluginRegistryFile| {
+            let path = home.join("plugins").join(PLUGIN_REGISTRY_FILENAME);
+            fs::write(&path, serde_json::to_vec_pretty(reg).unwrap()).unwrap();
+        };
 
         let dir = tempfile::tempdir().expect("tempdir");
         let nexus_home = dir.path().join("fresh-home");
@@ -4075,7 +4081,7 @@ else:
         let active_status = state.reconcile_daemon_pact_recorder().await;
         assert_eq!(active_status.state, "running", "status={active_status:?}");
         assert!(active_status.acquired);
-        assert!(publisher.has_daemon_pact_recorder());
+        assert!(publisher.daemon_pact_feeder().is_some());
 
         // First agent's very first turn must land in PACT with Gateway OFF.
         state
@@ -4090,7 +4096,7 @@ else:
             .ws
             .emit(WsEvent::AgentUpdate {
                 session_id: sid.clone(),
-                kind: AgentUpdateKind::Chat,
+                kind: AgentUpdateKind::Text,
                 data: json!({ "text": "first-answer-fresh-home" }),
             })
             .await;
@@ -4154,7 +4160,7 @@ else:
                 .files
                 .insert(bin_rel.to_string(), live_upgrade_sha);
         }
-        save_registry(&nexus_home, &reg).unwrap();
+        write_registry(&nexus_home, &reg);
         let upgraded_status = state.reconcile_daemon_pact_recorder().await;
         assert_eq!(upgraded_status.state, "running");
         assert!(upgraded_status.acquired);
@@ -4196,12 +4202,12 @@ else:
 
         // Hot-disable `recording.pact` without restarting daemon -> recorder stops and reports reason.
         reg.plugins.get_mut("pact-recorder").unwrap().state = PluginState::Disabled;
-        save_registry(&nexus_home, &reg).unwrap();
+        write_registry(&nexus_home, &reg);
         let disabled_status = state.reconcile_daemon_pact_recorder().await;
         assert_eq!(disabled_status.state, "not_configured");
         assert_eq!(disabled_status.reason.as_deref(), Some("plugin_disabled"));
         assert!(!disabled_status.acquired);
-        assert!(!publisher.has_daemon_pact_recorder());
+        assert!(publisher.daemon_pact_feeder().is_none());
 
         // Turn emitted while disabled falls back cleanly to plain SQLite.
         state
@@ -4246,12 +4252,12 @@ else:
         rec.state = PluginState::Enabled;
         rec.manifest.version = "0.2.0".to_string();
         rec.manifest.files.insert(bin_rel.to_string(), updated_sha);
-        save_registry(&nexus_home, &reg).unwrap();
+        write_registry(&nexus_home, &reg);
 
         let reenabled_status = state.reconcile_daemon_pact_recorder().await;
         assert_eq!(reenabled_status.state, "running");
         assert!(reenabled_status.acquired);
-        assert!(publisher.has_daemon_pact_recorder());
+        assert!(publisher.daemon_pact_feeder().is_some());
 
         state
             .ws
