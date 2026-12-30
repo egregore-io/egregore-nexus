@@ -230,13 +230,24 @@ impl NexusTransport {
                 "Nexus endpoint or grant changed before write",
             ));
         }
-        tokio::time::timeout(self.timeout, self.exchange_one(payload, &current))
-            .await
-            .unwrap_or_else(|_| {
-                Err(TransportError::unknown(
-                    "Nexus did not confirm delivery before deadline",
-                ))
-            })
+        let mut sent = false;
+        let result =
+            tokio::time::timeout(self.timeout, self.exchange_one(payload, &current, &mut sent))
+                .await;
+        match result {
+            Ok(inner) => inner,
+            Err(_) => {
+                if sent {
+                    Err(TransportError::unknown(
+                        "Nexus did not confirm delivery before deadline",
+                    ))
+                } else {
+                    Err(TransportError::not_reached(
+                        "Nexus timed out before request write",
+                    ))
+                }
+            }
+        }
     }
 
     /// Send one framed request payload and invoke `on_frame` for each reply frame until EOF or
@@ -284,11 +295,15 @@ impl NexusTransport {
         }
     }
 
-    async fn exchange_one<F>(&self, payload: &[u8], current: &F) -> Result<Vec<u8>, TransportError>
+    async fn exchange_one<F>(
+        &self,
+        payload: &[u8],
+        current: &F,
+        sent: &mut bool,
+    ) -> Result<Vec<u8>, TransportError>
     where
         F: Fn() -> bool,
     {
-        let mut sent = false;
         let mut stream = connect_endpoint(&self.endpoint)
             .await
             .map_err(|err| TransportError::not_reached(err.to_string()))?;
@@ -297,10 +312,10 @@ impl NexusTransport {
                 "Nexus endpoint or grant changed before write",
             ));
         }
-        sent = true;
+        *sent = true;
         write_raw_frame(&mut stream, payload)
             .await
-            .map_err(|err| map_io_after_attempt(sent, err))?;
+            .map_err(|err| map_io_after_attempt(*sent, err))?;
         let reply = read_raw_frame(&mut stream)
             .await
             .map_err(|err| TransportError::unknown(format!("invalid or lost reply: {err}")))?;
@@ -660,6 +675,40 @@ mod tests {
         // Manifest changed after connect -> NotReached before write.
         write_manifest(dir.path(), &sock, "boot_2", "tok_2");
         let err = tx.write_raw(br#"{"ping":1}"#, || true).await.unwrap_err();
+        assert_eq!(err.state, TransportErrorState::NotReached);
+
+        // Post-write timeout (server holds reply past deadline) -> Unknown.
+        let stall_dir = tempfile::tempdir().unwrap();
+        let stall_sock = stall_dir.path().join("daemon-ipc.sock");
+        let stall_listener = tokio::net::UnixListener::bind(&stall_sock).unwrap();
+        let stall_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = stall_listener.accept().await {
+                let _ = read_raw_frame(&mut s).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        write_manifest(stall_dir.path(), &stall_sock, "boot_s", "tok_s");
+        let stall_tx =
+            NexusTransport::connect(stall_dir.path().to_path_buf(), Duration::from_millis(80))
+                .unwrap();
+        let err = stall_tx
+            .write_raw(br#"{"ping":1}"#, || true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.state, TransportErrorState::Unknown);
+        stall_srv.abort();
+
+        // Missing socket / pre-write failure -> NotReached (never Unknown).
+        let gone_dir = tempfile::tempdir().unwrap();
+        let gone_sock = gone_dir.path().join("missing.sock");
+        write_manifest(gone_dir.path(), &gone_sock, "boot_g", "tok_g");
+        let gone_tx =
+            NexusTransport::connect(gone_dir.path().to_path_buf(), Duration::from_millis(80))
+                .unwrap();
+        let err = gone_tx
+            .write_raw(br#"{"ping":1}"#, || true)
+            .await
+            .unwrap_err();
         assert_eq!(err.state, TransportErrorState::NotReached);
 
         server.abort();

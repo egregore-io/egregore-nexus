@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
+use zeroize::Zeroize as _;
 
 use crate::TransportError;
 
@@ -35,7 +36,7 @@ pub struct ZeroizeBytes(pub Vec<u8>);
 
 impl Drop for ZeroizeBytes {
     fn drop(&mut self) {
-        self.0.fill(0);
+        self.0.zeroize();
     }
 }
 
@@ -44,7 +45,7 @@ pub struct ZeroizeSeed(pub [u8; 32]);
 
 impl Drop for ZeroizeSeed {
     fn drop(&mut self) {
-        self.0.fill(0);
+        self.0.zeroize();
     }
 }
 
@@ -283,15 +284,42 @@ impl OperatorSigner {
     }
 
     /// Sign a fresh single-use operator proof bound to `daemon_boot_id`, `action`, and
-    /// `target_digest` with a fresh random `nonce` and current `issued_at_ms`.
+    /// `target_digest` using the current wall clock, validating `attestation` against this
+    /// signer's public key, `daemon_boot_id`, and `std::process::id()` before signing.
     pub fn sign_proof(
         &self,
         daemon_boot_id: &str,
         action: &str,
         target_digest: String,
         attestation: OperatorKeyAttestation,
+    ) -> Result<SignedOperatorProof, TransportError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .map_err(|_| TransportError::not_reached("system clock before unix epoch"))?;
+        self.sign_proof_at(daemon_boot_id, action, target_digest, attestation, now_ms)
+    }
+
+    /// Deterministic clock variant used by tests; still validates `attestation` against
+    /// `daemon_boot_id`, this signer's public key, `expected_pid`, and `issued_at_ms` before
+    /// signing.
+    pub fn sign_proof_with_pid_at(
+        &self,
+        daemon_boot_id: &str,
+        action: &str,
+        target_digest: String,
+        attestation: OperatorKeyAttestation,
+        expected_pid: u32,
         issued_at_ms: i64,
-    ) -> SignedOperatorProof {
+    ) -> Result<SignedOperatorProof, TransportError> {
+        validate_attestation(
+            &attestation,
+            daemon_boot_id,
+            &self.pubkey_b64,
+            expected_pid,
+            issued_at_ms,
+            0,
+        )?;
         let mut proof = SignedOperatorProof {
             daemon_boot_id: daemon_boot_id.to_string(),
             action: action.to_string(),
@@ -304,7 +332,25 @@ impl OperatorSigner {
         let key = SigningKey::from_bytes(&self.seed.0);
         let sig = key.sign(&proof.signing_bytes());
         proof.sig = B64_STD.encode(sig.to_bytes());
-        proof
+        Ok(proof)
+    }
+
+    fn sign_proof_at(
+        &self,
+        daemon_boot_id: &str,
+        action: &str,
+        target_digest: String,
+        attestation: OperatorKeyAttestation,
+        issued_at_ms: i64,
+    ) -> Result<SignedOperatorProof, TransportError> {
+        self.sign_proof_with_pid_at(
+            daemon_boot_id,
+            action,
+            target_digest,
+            attestation,
+            std::process::id(),
+            issued_at_ms,
+        )
     }
 }
 
@@ -340,7 +386,9 @@ pub fn read_private_key_seed(path: &Path) -> Option<ZeroizeSeed> {
     if !meta.is_file() || meta.len() > MAX_KEY_FILE_BYTES as u64 {
         return None;
     }
-    let mut raw = ZeroizeBytes(Vec::with_capacity((MAX_KEY_FILE_BYTES + 1).min(meta.len() as usize + 1)));
+    // Reserve the full bounded buffer upfront so `read_to_end` can never reallocate and leave an
+    // unzeroized copy of secret bytes on the heap if the file grows after `metadata()`.
+    let mut raw = ZeroizeBytes(Vec::with_capacity(MAX_KEY_FILE_BYTES + 1));
     let limit = (MAX_KEY_FILE_BYTES + 1) as u64;
     file.take(limit).read_to_end(&mut raw.0).ok()?;
     if raw.0.len() > MAX_KEY_FILE_BYTES {
@@ -482,9 +530,27 @@ mod tests {
         assert!(validate_attestation(&att, "boot_1", signer.pubkey_b64(), 4242, 16_000, 5_000).is_err());
 
         let digest = live_command_target_digest("c1", "thread.rename", Some(&json!({"name": "new"})));
-        let p1 = signer.sign_proof("boot_1", "live.command", digest.clone(), att.clone(), 10_000);
-        let p2 = signer.sign_proof("boot_1", "live.command", digest, att, 10_001);
+        // Reject mismatched boot, pubkey, PID, and expired attestation BEFORE signing.
+        assert!(signer
+            .sign_proof_with_pid_at("boot_other", "live.command", digest.clone(), att.clone(), 4242, 10_000)
+            .is_err());
+        assert!(signer
+            .sign_proof_with_pid_at("boot_1", "live.command", digest.clone(), att.clone(), 9999, 10_000)
+            .is_err());
+        assert!(signer
+            .sign_proof_with_pid_at("boot_1", "live.command", digest.clone(), att.clone(), 4242, 20_000)
+            .is_err());
+        let p1 = signer
+            .sign_proof_with_pid_at("boot_1", "live.command", digest.clone(), att.clone(), 4242, 10_000)
+            .unwrap();
+        let p2 = signer
+            .sign_proof_with_pid_at("boot_1", "live.command", digest.clone(), att.clone(), 4242, 10_001)
+            .unwrap();
         assert_ne!(p1.nonce, p2.nonce);
+        // `sign_proof` binds to `std::process::id()` and current wall clock, rejecting stale PID.
+        assert!(signer
+            .sign_proof("boot_1", "live.command", digest, att)
+            .is_err());
 
         let vk_bytes: [u8; 32] = B64_STD.decode(signer.pubkey_b64()).unwrap().try_into().unwrap();
         let vk = VerifyingKey::from_bytes(&vk_bytes).unwrap();
