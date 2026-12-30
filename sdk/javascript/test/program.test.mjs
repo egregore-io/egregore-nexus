@@ -529,24 +529,31 @@ test('one-shot daemon receives no unguarded rename and accepts only signed, boun
     assert.ok(call.params.operatorProof.sig);
     seen.push(call.params.method);
     return result({ callId: call.params.callId, ok: true, status: 'done',
-      result: call.params.method === 'chat.prompt' ? { commandId: 'receipt' } : null });
+      result: call.params.method === 'chat.prompt' ? { commandId: 'receipt' } :
+        call.params.method === 'agent.spawn' ? { sessionId: 'new' } : null });
   });
   t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const nexus = await Nexus.connect({ nexusHome: daemon.home });
   const binding = { ...nexus, signal: new AbortController().signal, current: () => true,
     transport: { write: (bytes, options) => nexus.transport.write(bytes, { ...options,
       authorize: call => permits(call, { capabilities: nexus.capabilities,
-        lookup: kind => kind === 'Thread' ? thread : agent }) }) } };
+        lookup: kind => kind === 'Thread' ? thread : kind === 'Program'
+          ? { kind: 'codex', installed: true, launchable: { headed: false, headless: true } } : agent }) }) } };
   assert.equal((await new Thread(binding, thread).rename('next')).state, 'not_reached');
   const roster = await Agent.list(binding);
   const selected = new Agent(binding, roster.value.agents[0]);
   assert.equal((await selected.send('hello')).value.commandId, 'receipt');
   assert.equal((await selected.stop()).state, 'done');
+  assert.equal((await selected.resume()).state, 'done');
+  assert.equal((await Agent.start(binding, { kind: 'codex', headless: true })).value.sessionId, 'new');
+  assert.equal((await Agent.start(binding, { kind: 'codex' })).state, 'not_reached');
+  assert.equal((await Agent.start(binding, { kind: 'codex', headless: true, resume: 'other' })).state, 'refused');
   agent.sessionId = 'other';
+  assert.equal((await selected.resume()).state, 'not_reached');
   assert.equal((await selected.stop()).state, 'not_reached');
   enforced = true;
   assert.equal((await Agent.list(binding)).state, 'refused');
-  assert.deepEqual(seen, ['chat.prompt', 'agent.stop']);
+  assert.deepEqual(seen, ['chat.prompt', 'agent.stop', 'agent.resume', 'agent.spawn']);
 });
 
 test('durable commands use the supplied delivery key and require verified local policy', async t => {

@@ -69,9 +69,30 @@ import { Thread } from './thread.mjs';
 export { Thread };
 
 export type AgentSnapshot = Data & { agentId: string; name: string; sessionId?: string | null };
+export type AgentStart = {
+  kind: string; name?: string; cwd?: string; project?: string; role?: string;
+  initialPrompt?: string; headless?: boolean; returnWhenStarting?: boolean;
+  model?: string; effort?: string; launchConfig?: Data;
+};
+
+function validStart(p: Data): boolean {
+  if (!text(p.kind)) return false;
+  return Object.entries(p).every(([key, value]) => {
+    if (key === 'headless' || key === 'returnWhenStarting') return typeof value === 'boolean';
+    if (key === 'launchConfig') return record(value) && Object.entries(value).every(([field, item]) =>
+      field === 'standingInstructions' ? typeof item === 'string' :
+        (field === 'skills' || field === 'mcpServers') && record(item) &&
+        Object.entries(item).every(([name, enabled]) => text(name) && typeof enabled === 'boolean'));
+    return ['kind', 'name', 'cwd', 'project', 'role', 'initialPrompt', 'model', 'effort'].includes(key) &&
+      typeof value === 'string' && !!value.trim();
+  });
+}
+
 export class Agent extends NexusObject {
   static readonly roster = 'agents.roster';
   static readonly prompt = 'chat.prompt';
+  static readonly startMethod = 'agent.spawn';
+  static readonly resumeMethod = 'agent.resume';
   static readonly stopMethod = 'agent.stop';
   readonly sessionId: string | null;
   readonly name: string;
@@ -92,6 +113,19 @@ export class Agent extends NexusObject {
         !value.agents.every(row => record(row) && text(row.agentId) && typeof row.name === 'string' &&
           (row.sessionId == null || text(row.sessionId)))) throw new TypeError('Invalid roster');
     return { ...value, agents: value.agents };
+  }
+  static start(binding: ObjectBinding, input: AgentStart, callId: string = crypto.randomUUID()): Promise<Answer<Data>> {
+    if (!validStart(input)) return Promise.resolve({ state: 'refused', callId, reason: 'Invalid agent launch' });
+    const collection = new Agent(binding, { agentId: binding.daemonBootId, name: '' });
+    return collection.call(Agent.startMethod, input, value => {
+      const row = receipt(value);
+      if (!text(row.sessionId) && !text(row.runtimeId)) throw new TypeError('Missing launch session');
+      return row;
+    }, { callId });
+  }
+  resume(callId: string = crypto.randomUUID()): Promise<Answer<unknown>> {
+    if (!text(this.sessionId)) return Promise.resolve({ state: 'not_reached', callId });
+    return this.call(Agent.resumeMethod, { sessionId: this.sessionId }, value => value, { callId });
   }
   send(message: string, clientMessageId: string = crypto.randomUUID()): Promise<Answer<Data>> {
     return this.call(Agent.prompt, { name: this.name, agentId: this.id, expectedSessionId: this.sessionId,
@@ -118,7 +152,19 @@ export function permits(call: unknown, scope: Scope): boolean {
     const row = scope.lookup('Thread', p.expectedThreadId);
     return row?.threadId === p.expectedThreadId && row.name === p.name;
   }
-  if (!record(p) || !text(p.agentId)) return false;
+  if (!record(p)) return false;
+  if (target.method === Agent.startMethod) {
+    if (!validStart(p) || !text(p.kind)) return false;
+    const program = scope.lookup('Program', p.kind);
+    return program?.kind === p.kind && program.installed === true && record(program.launchable) &&
+      program.launchable[p.headless ? 'headless' : 'headed'] === true;
+  }
+  if (target.method === Agent.resumeMethod) {
+    if (!exact(p, 'sessionId') || !text(p.sessionId)) return false;
+    const session = scope.lookup('AgentSession', p.sessionId);
+    return session?.sessionId === p.sessionId && text(session.agentId);
+  }
+  if (!text(p.agentId)) return false;
   const agent = scope.lookup('Agent', p.agentId);
   if (agent?.agentId !== p.agentId || !text(agent.sessionId)) return false;
   if (target.method === Agent.stopMethod) return exact(p, 'agentId', 'sessionId') && agent.sessionId === p.sessionId;
