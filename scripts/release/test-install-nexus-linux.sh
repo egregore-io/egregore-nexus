@@ -961,6 +961,13 @@ health_setup='
   wait_gateway_health() { :; }
   verify_post_switch_with_retry() { :; }
 '
+# A sparse chat exceeds the destination without consuming the test volume.
+truncate -s "$(( $(stat -f -c '%a * %S' "$B26/state") + 1 ))" "$B26/custom-rec/full.pact"
+space_rc="$(run_harness space "$B26" "$health_setup do_install")"
+[[ "$space_rc" -ne 0 && ! -s "$B26/systemctl.log" && ! -e "$B26/state/rel-new/switch-journal.json" ]]
+grep -q "Backup needs" "$B26/output.log"
+echo "PASS insufficient backup space leaves services untouched"
+
 trial_setup="$health_setup"'
   snapshot_pre_switch_plugins() { :; }
   sync_bundled_plugins_offline() {
