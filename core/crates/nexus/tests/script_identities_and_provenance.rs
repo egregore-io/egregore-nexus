@@ -1037,3 +1037,213 @@ async fn inventory_notify_callers_never_stamp_human_with_switches_off_or_on() {
     worker.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn session_key_changed_script_refused_without_ancestry_or_systemd_and_recovers_after_refresh() {
+    let (state, worker) = test_state_with_worker().await;
+    {
+        let mut p = state.process_identity_policy.write().unwrap();
+        p.enforce_script_identity = true;
+        p.enforce_process_ancestry = false;
+        p.enforce_operator_tty = false;
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-session-key-changed-{}",
+        nexus_common::new_id("t")
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let script_file = tmp.join("plain-helper.sh");
+    let initial_script = "#!/bin/sh\necho initial\n";
+    std::fs::write(&script_file, initial_script).unwrap();
+    let script_path = std::fs::canonicalize(&script_file).unwrap();
+    let script_path_str = script_path.to_string_lossy().into_owned();
+    let initial_sha = compute_file_sha256(&script_path).expect("hash script v1");
+
+    let mut probe = SyntheticProbe::new(1000);
+    probe.add_proc(
+        700,
+        Some(1),
+        "bash",
+        vec!["/bin/bash".into(), script_path_str.clone()],
+        None,
+        Some("/usr/bin/bash"),
+        Some(&tmp),
+        None,
+    );
+    probe.add_proc(
+        800,
+        Some(1),
+        "nexus",
+        vec!["nexus".into(), "admin".into(), "scripts".into()],
+        None,
+        Some("/usr/local/bin/nexus"),
+        Some(&tmp),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 800, tpgid: 800 }),
+    );
+    let operator_peer = PeerProvenance::UnixSocket {
+        pid: Some(800),
+        uid: Some(1000),
+    };
+    let script_peer = PeerProvenance::UnixSocket {
+        pid: Some(700),
+        uid: Some(1000),
+    };
+
+    let reg = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "reg-plain",
+            "local.system.register",
+            json!({
+                "name": "plain-helper",
+                "fingerprint": { "path": script_path_str, "sha256": initial_sha }
+            }),
+        ),
+        &operator_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(reg.error.is_none(), "register failed: {reg:?}");
+
+    let mint = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("mint-plain", "local.system.mint", json!({ "name": "plain-helper" })),
+        &script_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(mint.error.is_none(), "mint failed: {mint:?}");
+    let mint_body = mint.result.unwrap();
+    let client_key = mint_body["clientKey"].as_str().unwrap().to_string();
+    let session_id = mint_body["sessionId"].as_str().unwrap().to_string();
+    let agent_id = mint_body["agentId"].as_str().unwrap().to_string();
+
+    let session_req = |id: &str| DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        token: TEST_IPC_TOKEN.into(),
+        request_id: id.into(),
+        caller: Some(DaemonIpcCaller {
+            name: Some("plain-helper".into()),
+            project: "default".into(),
+            session_id: Some(session_id.clone()),
+            agent_id: Some(agent_id.clone()),
+            runtime_id: Some(session_id.clone()),
+            client_key: Some(client_key.clone()),
+            kind: Kind::System,
+            locality: Default::default(),
+            access: None,
+            principal_id: None,
+            tier: Tier::System,
+            device_authority: None,
+        }),
+        call: DaemonIpcCall::Query {
+            method: "whoami".into(),
+            params: json!({}),
+        },
+    };
+
+    let clean = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        session_req("sk-clean"),
+        &script_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(clean.error.is_none(), "clean session-key call must succeed: {clean:?}");
+
+    let updated_script = "#!/bin/sh\necho changed\n";
+    std::fs::write(&script_file, updated_script).unwrap();
+    let refused = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        session_req("sk-changed-on"),
+        &script_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(
+        refused.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN),
+        "changed session-key script must be refused: {refused:?}"
+    );
+    assert!(
+        refused
+            .error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("content changed")),
+        "unexpected refusal message: {refused:?}"
+    );
+
+    {
+        let mut p = state.process_identity_policy.write().unwrap();
+        p.enforce_script_identity = false;
+    }
+    let report_only = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        session_req("sk-changed-off"),
+        &script_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(
+        report_only.error.is_none(),
+        "report-only session-key call must not be refused: {report_only:?}"
+    );
+
+    {
+        let mut p = state.process_identity_policy.write().unwrap();
+        p.enforce_script_identity = true;
+    }
+    let updated_sha = compute_file_sha256(&script_path).expect("hash script v2");
+    let refresh = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "refresh-plain",
+            "local.system.refresh",
+            json!({
+                "name": "plain-helper",
+                "fingerprint": { "path": script_path_str, "sha256": updated_sha }
+            }),
+        ),
+        &operator_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(refresh.error.is_none(), "refresh failed: {refresh:?}");
+
+    let recovered = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        session_req("sk-recovered"),
+        &script_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(
+        recovered.error.is_none(),
+        "re-approved session-key call must succeed: {recovered:?}"
+    );
+
+    worker.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

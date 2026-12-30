@@ -3183,6 +3183,11 @@ pub(crate) async fn verify_peer_for_registered_system_agent(
             return Some(SystemFingerprintVerification::Matched);
         }
     }
+    if record.content_changed {
+        return Some(SystemFingerprintVerification::Mismatch {
+            reason: "content_changed",
+        });
+    }
     if record.fingerprint.sha256 == SYNTHETIC_NO_FILE_SHA256
         || observed_sha == record.fingerprint.sha256
     {

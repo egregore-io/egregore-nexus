@@ -2028,6 +2028,15 @@ async fn verify_request_process_identity(
                                         ),
                                     ));
                                 }
+                                if policy.enforce_script_identity
+                                    && matches!(reason, "peer_sha256_mismatch" | "content_changed")
+                                {
+                                    return Err((
+                                        codes::FORBIDDEN,
+                                        "registered script content changed; re-approve it before calling Nexus"
+                                            .to_string(),
+                                    ));
+                                }
                             }
                         }
                     }
