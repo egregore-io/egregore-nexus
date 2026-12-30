@@ -120,6 +120,32 @@ pub(super) async fn sealed_tool(
     row.map(|r| r.get::<String>(0).map_err(error)).transpose()
 }
 
+/// List proxy-owned PACT turns (`owner = 'pact'`, `turn_id LIKE 'seen-turn-%'`) that are
+/// still open (`finished IS NULL`) for `session_id`.
+pub(crate) async fn open_seen_turns_for_session(
+    store: &Store,
+    session_id: &str,
+) -> Result<Vec<(String, i64)>, NexusError> {
+    let mut rows = store
+        .identity_conn()
+        .query(
+            "SELECT turn_id, started FROM chat_turn_owners
+             WHERE session_id = ?1 AND owner = 'pact'
+               AND finished IS NULL AND turn_id LIKE 'seen-turn-%'
+             ORDER BY position DESC LIMIT 16",
+            params![session_id],
+        )
+        .await
+        .map_err(error)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(error)? {
+        let turn_id: String = row.get(0).map_err(error)?;
+        let started: i64 = row.get(1).map_err(error)?;
+        out.push((turn_id, started));
+    }
+    Ok(out)
+}
+
 /// Consult durable turn ownership for `(session_id, helper_id, client_message_id)` across both
 /// native (`"reported"`) and proxy (`"seen"`) paths so disconnect/reconnect replays never
 /// double-record the same prompt under a second `turn_id`.

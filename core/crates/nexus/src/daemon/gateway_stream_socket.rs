@@ -331,6 +331,9 @@ pub struct GatewayStreamPublisher {
     daemon_pact_feeder:
         Arc<std::sync::Mutex<Option<crate::daemon::pact_recorder::PactRecorderFeeder>>>,
     proxy_seen_ownership: Arc<std::sync::Mutex<Option<ProxySeenOwnership>>>,
+    /// Bounded recent warnings for turns that closed at the agent hook while remaining open in PACT.
+    open_proxy_turns:
+        Arc<std::sync::Mutex<Vec<crate::daemon::pact_recorder::OpenProxyTurnWarning>>>,
     core_events: Arc<std::sync::Mutex<Option<Arc<crate::daemon::core_events::CoreEventHub>>>>,
     /// Wakes the durable state republisher after the Gateway accepts a loss boundary (T-1004).
     state_resync: Arc<tokio::sync::Notify>,
@@ -408,6 +411,7 @@ impl GatewayStreamPublisher {
             agent_hook: GatewayAgentHook::default(),
             daemon_pact_feeder: Arc::new(std::sync::Mutex::new(None)),
             proxy_seen_ownership: Arc::new(std::sync::Mutex::new(None)),
+            open_proxy_turns: Arc::new(std::sync::Mutex::new(Vec::new())),
             core_events: Arc::new(std::sync::Mutex::new(None)),
             state_resync: Arc::new(tokio::sync::Notify::new()),
         }
@@ -620,6 +624,106 @@ impl GatewayStreamPublisher {
         self.agent_hook
             .observe(store, session_id, kind, data, true)
             .await;
+    }
+
+    /// Snapshot recent warnings for turns closed at the agent hook while open in PACT.
+    pub fn open_proxy_turn_warnings(
+        &self,
+    ) -> Vec<crate::daemon::pact_recorder::OpenProxyTurnWarning> {
+        self.open_proxy_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Append a backup-reported piece (suppressed while proxy `"seen"` owns the session) to a
+    /// private `0600` JSONL spool file so nothing is lost if the proxy leaves a turn open.
+    pub(crate) fn spool_proxy_backup_piece(
+        &self,
+        session_id: &SessionId,
+        kind: AgentUpdateKind,
+        data: &Value,
+        created_at_ms: i64,
+    ) -> Option<PathBuf> {
+        let nexus_home = self
+            .daemon_pact_feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|f| f.config().nexus_home.clone())?;
+        let dir = nexus_home.join("runtime").join("proxy-backup-spool");
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(
+                target: "nexus::pact_recorder",
+                dir = %dir.display(),
+                %err,
+                "failed creating proxy backup spool directory"
+            );
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let safe_session: String = session_id
+            .0
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = dir.join(format!("{safe_session}.jsonl"));
+        let line = match serde_json::to_string(&serde_json::json!({
+            "sessionId": session_id.0,
+            "kind": format!("{kind:?}"),
+            "createdAtMs": created_at_ms,
+            "data": data,
+        })) {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let Ok(mut file) = opts.open(&path) else {
+            return None;
+        };
+        use std::io::Write;
+        if writeln!(file, "{line}").is_err() {
+            return None;
+        }
+        Some(path)
+    }
+
+    /// Record a warning when a turn closed at the agent hook while staying open in PACT.
+    pub(crate) fn record_open_proxy_turn_warning(
+        &self,
+        warning: crate::daemon::pact_recorder::OpenProxyTurnWarning,
+    ) {
+        let mut list = self
+            .open_proxy_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|w| w.session_id == warning.session_id && w.turn_id == warning.turn_id)
+        {
+            *existing = warning;
+            return;
+        }
+        if list.len() >= 64 {
+            list.remove(0);
+        }
+        list.push(warning);
     }
 
     pub(crate) fn has_agent_hook_owner(&self) -> bool {

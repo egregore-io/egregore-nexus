@@ -1256,19 +1256,18 @@ impl AppState {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        if let Some(feeder) = self
-            .ws
-            .gateway_stream_publisher()
-            .and_then(|gw| gw.daemon_pact_feeder())
-        {
-            let acquired = feeder.is_healthy();
-            status.acquired = acquired;
-            status.state = if acquired {
-                "running".to_string()
-            } else {
-                "acquiring".to_string()
-            };
-            status.root = Some(feeder.config().root.display().to_string());
+        if let Some(gw) = self.ws.gateway_stream_publisher() {
+            status.open_proxy_turns = gw.open_proxy_turn_warnings();
+            if let Some(feeder) = gw.daemon_pact_feeder() {
+                let acquired = feeder.is_healthy();
+                status.acquired = acquired;
+                status.state = if acquired {
+                    "running".to_string()
+                } else {
+                    "acquiring".to_string()
+                };
+                status.root = Some(feeder.config().root.display().to_string());
+            }
         }
         status
     }

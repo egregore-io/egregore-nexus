@@ -123,6 +123,22 @@ pub enum PactWriterResolution {
     NotConfigured(PactRecorderNotConfiguredReason),
 }
 
+/// Warning entry recorded when a turn closed at the agent hook/transcript while the proxy
+/// `"seen"` turn in `chat_turn_owners` remained open (`finished IS NULL`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenProxyTurnWarning {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub session_id: String,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_spool_path: Option<String>,
+    pub detected_at_ms: i64,
+}
+
 /// Live health/status report for the daemon-owned PACT recorder, surfaced by
 /// `local.daemon.storeStatus`, `nexus daemon status`, and `nexus doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +152,8 @@ pub struct DaemonPactRecorderStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
     pub acquired: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_proxy_turns: Vec<OpenProxyTurnWarning>,
 }
 
 impl Default for DaemonPactRecorderStatus {
@@ -146,6 +164,7 @@ impl Default for DaemonPactRecorderStatus {
             message: Some("daemon PACT recorder has not been reconciled yet".to_string()),
             root: None,
             acquired: false,
+            open_proxy_turns: Vec::new(),
         }
     }
 }

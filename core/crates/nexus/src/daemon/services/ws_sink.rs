@@ -1143,9 +1143,37 @@ impl WsSink {
                 }
             }
             if delegated_to_proxy {
+                let backup_spool_path =
+                    gateway.spool_proxy_backup_piece(sid, kind, data, created);
                 gateway
                     .observe_agent_output_tools_only(store, sid, kind, data)
                     .await;
+                if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
+                    Self::schedule_open_proxy_turn_check(
+                        gateway.clone(),
+                        store.clone(),
+                        sid.clone(),
+                        self.session_agent_ids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&sid.0)
+                            .cloned()
+                            .or_else(|| {
+                                data.get("agentId")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(ToOwned::to_owned)
+                            }),
+                        data.get("turnId")
+                            .or_else(|| data.get("turn_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned),
+                        backup_spool_path,
+                        self.core_events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone(),
+                    );
+                }
                 return Destination::Pact;
             }
         }
@@ -1235,9 +1263,37 @@ impl WsSink {
                 }
             }
             if let Some(gateway) = &self.gateway_stream {
+                let backup_spool_path =
+                    gateway.spool_proxy_backup_piece(sid, kind, data, created);
                 gateway
                     .observe_agent_output_tools_only(store, sid, kind, data)
                     .await;
+                if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
+                    Self::schedule_open_proxy_turn_check(
+                        gateway.clone(),
+                        store.clone(),
+                        sid.clone(),
+                        self.session_agent_ids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&sid.0)
+                            .cloned()
+                            .or_else(|| {
+                                data.get("agentId")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(ToOwned::to_owned)
+                            }),
+                        data.get("turnId")
+                            .or_else(|| data.get("turn_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned),
+                        backup_spool_path,
+                        self.core_events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone(),
+                    );
+                }
             }
             return Destination::Pact;
         }
@@ -1247,6 +1303,66 @@ impl WsSink {
                 .await;
         }
         destination
+    }
+
+    fn schedule_open_proxy_turn_check(
+        gateway: crate::daemon::gateway_stream_socket::GatewayStreamPublisher,
+        store: Store,
+        sid: nexus_contracts::SessionId,
+        agent_id: Option<String>,
+        native_turn_id: Option<String>,
+        backup_spool_path: Option<std::path::PathBuf>,
+        core_events: Option<Arc<crate::daemon::core_events::CoreEventHub>>,
+    ) {
+        if !store.has_split_authority() {
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let Ok(open_turns) =
+                crate::daemon::chat_history::open_seen_turns_for_session(&store, &sid.0).await
+            else {
+                return;
+            };
+            let spool_str = backup_spool_path.as_ref().map(|p| p.display().to_string());
+            let detected_at_ms = nexus_common::now();
+            for (turn_id, _started) in open_turns {
+                let msg = format!(
+                    "turn {turn_id} stayed open in PACT after agent turn ended (agent={}, session={}); backup output kept in {}",
+                    agent_id.as_deref().unwrap_or("unknown"),
+                    sid.0,
+                    spool_str.as_deref().unwrap_or("spool unavailable")
+                );
+                tracing::warn!(
+                    target: "nexus::pact_recorder",
+                    event = "pact.proxy_turn_left_open",
+                    agent_id = agent_id.as_deref().unwrap_or("unknown"),
+                    session_id = %sid.0,
+                    turn_id = %turn_id,
+                    native_turn_id = native_turn_id.as_deref().unwrap_or(""),
+                    backup_spool_path = spool_str.as_deref().unwrap_or(""),
+                    "{msg}"
+                );
+                gateway.record_open_proxy_turn_warning(
+                    crate::daemon::pact_recorder::OpenProxyTurnWarning {
+                        agent_id: agent_id.clone(),
+                        session_id: sid.0.clone(),
+                        turn_id: turn_id.clone(),
+                        native_turn_id: native_turn_id.clone(),
+                        backup_spool_path: spool_str.clone(),
+                        detected_at_ms,
+                    },
+                );
+                if let Some(ref hub) = core_events {
+                    hub.publish_recording_fallback_notice(
+                        &sid.0,
+                        "proxy_turn_left_open",
+                        &msg,
+                        detected_at_ms,
+                    );
+                }
+            }
+        });
     }
 
     fn plain_receipt(
