@@ -39,6 +39,7 @@ import { gatewayNowStore } from "@server/now/index";
 import type { GatewayNowStore } from "@server/now/nowStore.mjs";
 import {
   isLocalOperatorCaller,
+  localOperatorCaller,
   isLocalOperatorWebAuthMode,
   requiresHumanLogin,
   webAuthModeFromEnv,
@@ -69,6 +70,7 @@ import {
 } from "@server/delivery/humanRead";
 import type { Client } from "@libsql/client";
 import {
+  bindProvenSocketCaller,
   currentSocketLocality,
   hasForwardedProxyHeaders,
   isLoopbackRequestUrl,
@@ -718,6 +720,48 @@ export function makeDispatch(deps: DispatchDeps) {
         expectedOrigin: socketLocality?.tunnelPublicOrigin,
       });
       if (csrfFailure) return csrfFailure;
+    }
+    if (canonicalPath === "/api/v1/admin/desktop-owner") {
+      // HTTP is only a wake-up. Neither the incoming headers/body nor the
+      // HTTP response carry any operator authority or owner data.
+      const id = request.headers.get("x-nexus-owner-request");
+      const origin = new URL(request.url).origin;
+      const local = deps.remoteAddress ?? socketLocality?.remoteAddress;
+      if (peerAuth || request.method !== "POST" || !id || !/^[a-f0-9]{32}$/.test(id)
+          || !isLocalOperatorWebAuthMode(mode) || !local || !isLoopbackSocketAddress(local)
+          || socketLocality?.forwarded || isTunneled || hasForwardedProxyHeaders(request.headers)
+          || !isLoopbackRequestUrl(request.url) || request.headers.has("authorization")
+          || request.headers.has("cookie")) {
+        return new Response(null, { status: 403 });
+      }
+      const options = { caller: GATEWAY_SERVICE_IPC_CALLER, nexusHome: deps.nexusHome };
+      try {
+        const signed = await callDaemonQuery<{
+          method: string; origin: string; pathAndQuery: string; bodyBase64: string;
+        }>("local.gateway.takeOwnerRequest", { id, origin }, options);
+        const url = new URL(signed.pathAndQuery, origin);
+        if (signed.origin !== origin || url.origin !== origin
+            || url.pathname + url.search !== signed.pathAndQuery
+            || !(isDeviceAdminRoute(url.pathname) || isRemoteAccessSettingsRoute(url.pathname)
+              || url.pathname === "/api/v1/links" || url.pathname.startsWith("/api/v1/links/"))) {
+          return new Response(null, { status: 403 });
+        }
+        const inner = new Request(url, {
+          method: signed.method,
+          headers: { "content-type": "application/json" },
+          body: signed.bodyBase64 ? Uint8Array.from(Buffer.from(signed.bodyBase64, "base64")) : undefined,
+          redirect: "error",
+        });
+        const response = await dispatch(bindProvenSocketCaller(inner, localOperatorCaller()));
+        const body = await response.arrayBuffer();
+        if (body.byteLength > 512 * 1024) return new Response(null, { status: 502 });
+        await callDaemonQuery("local.gateway.finishOwnerRequest", {
+          id, origin, status: response.status, bodyBase64: Buffer.from(body).toString("base64"),
+        }, options);
+        return new Response(null, { status: 204 });
+      } catch {
+        return new Response(null, { status: 403 });
+      }
     }
     const skipBody = isAcpRequestRespondPath(canonicalPath, request.method)
       || isAgentLaunchPostPath(canonicalPath, request.method)

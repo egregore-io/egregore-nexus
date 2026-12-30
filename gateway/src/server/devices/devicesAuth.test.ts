@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import { createClient, type Client } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import * as ipcQuery from "../daemon/ipcQuery.mjs";
 import { makeDispatch } from "../../routes/api/v1/$";
 import type { CommandIntentSender } from "../api/http";
 import {
@@ -2001,4 +2002,34 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
       vi.useRealTimers();
     }
   });
+});
+
+it("returns owner data only over the single-use Gateway exchange", async () => {
+  const env = await createTestEnv();
+  const origin = "http://127.0.0.1:39817";
+  const id = "c".repeat(32);
+  const wake = () => new Request(origin + "/api/v1/admin/desktop-owner", {
+    method: "POST", headers: { "x-nexus-owner-request": id },
+  });
+  const rpc = vi.spyOn(ipcQuery, "callDaemonQuery");
+  try {
+    rpc.mockResolvedValueOnce({ method: "GET", origin, pathAndQuery: "/api/v1/devices", bodyBase64: "" })
+      .mockResolvedValueOnce({ accepted: true })
+      .mockRejectedValue(new Error("already consumed"));
+    const remote = env.makeDispatcher({ remoteAddress: "203.0.113.5" });
+    expect((await remote(wake())).status).toBe(403);
+    expect(rpc).not.toHaveBeenCalled();
+    const dispatch = env.makeDispatcher();
+    const response = await dispatch(wake());
+    expect(response.status).toBe(204);
+    expect(await response.text()).toBe("");
+    expect(rpc.mock.calls[0]?.slice(0, 2)).toEqual(["local.gateway.takeOwnerRequest", { id, origin }]);
+    const finish = rpc.mock.calls[1]?.[1] as { status: number; bodyBase64: string };
+    expect(rpc.mock.calls[1]?.[0]).toBe("local.gateway.finishOwnerRequest");
+    expect(finish.status).toBe(200);
+    expect(JSON.parse(Buffer.from(finish.bodyBase64, "base64").toString()).ownerEnrolled).toBe(true);
+    expect((await dispatch(wake())).status).toBe(403);
+  } finally {
+    rpc.mockRestore();
+  }
 });

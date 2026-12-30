@@ -70,6 +70,7 @@ pub(crate) const DAEMON_PROVENANCE_PARAM_KEY: &str = "_daemonProvenance";
 
 #[derive(Debug, Default)]
 struct VerifiedIpcIdentityContext {
+    verified_desktop: bool,
     lease: Option<super::routing::IdentityLease>,
     recorder_receipt: Option<Box<super::proxy_control::events::ProxyDeliveryEvent>>,
     /// True only when the daemon itself rewrote `request.caller` to a verified system identity
@@ -3237,7 +3238,10 @@ async fn verify_frame_identity(
             request.caller = Some(operator_evidence(&live_command::operator_caller(
                 state, request.caller.as_ref(),
             )));
-            return Ok(VerifiedIpcIdentityContext::default());
+            return Ok(VerifiedIpcIdentityContext {
+                verified_desktop: true,
+                ..Default::default()
+            });
         }
         if matches!(method, "live.command" | "live.command.status")
             || (!program_exchange && method != "local.operator.proof.register"
@@ -3300,6 +3304,34 @@ async fn handle_request_inner(
         Ok(ctx) => ctx,
         Err((code, reason)) => return failure(request_id, code, reason),
     };
+    'owner: {
+        let DaemonIpcCall::Query { method, params } = &request.call else { break 'owner };
+        let result = match method.as_str() {
+            "local.gateway.ownerRequest" if verified_ctx.verified_desktop => {
+                Box::pin(super::owner_request::forward(
+                    state.nexus_home_path(), daemon_boot_id, params,
+                )).await
+            }
+            "local.gateway.ownerRequest" => None,
+            "local.gateway.takeOwnerRequest" | "local.gateway.finishOwnerRequest" => {
+                let peer = extract_peer_credentials(provenance, probe);
+                if request.caller.as_ref().is_some_and(is_gateway_service)
+                    && verified_gateway_forwarder(state.nexus_home_path(), &peer, probe).await
+                {
+                    peer.pid.and_then(|pid| super::owner_request::exchange(
+                        daemon_boot_id, pid, params, method == "local.gateway.finishOwnerRequest",
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => break 'owner,
+        };
+        return match result {
+            Some(value) => DaemonIpcResponse::success(request_id, value),
+            None => failure(request_id, codes::FORBIDDEN, "owner request unavailable"),
+        };
+    }
     if let Some(receipt) = verified_ctx.recorder_receipt.take() {
         let sid = nexus_contracts::SessionId(receipt.session_id.clone().unwrap_or_default());
         let session = nexus_store::repos::Sessions::new(&state.store)
@@ -8676,6 +8708,51 @@ mod ipc_log_summary_tests {
         let action_id = generated["actionId"].as_str().unwrap();
         assert!(action_id.starts_with("tr_"));
         assert_eq!(generated["traceId"], action_id);
+    }
+
+    #[tokio::test]
+    async fn gateway_collects_one_exact_owner_request_and_returns_the_http_error() {
+        use crate::daemon::owner_request::{exchange, forward};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let pid = std::process::id();
+        std::fs::write(
+            home.path().join("gateway.json"),
+            json!({"url":origin,"pid":pid}).to_string(),
+        ).unwrap();
+        let params = json!({"method":"POST","origin":origin,
+            "pathAndQuery":"/api/v1/links/accept?preview=false","bodyBase64":"e30="});
+        let mut invalid = params.clone();
+        for path in ["/api/v1/agents", "/api/v1/links/../agents", "/api/v1/links/%2e%2e"] {
+            invalid["pathAndQuery"] = json!(path);
+            assert!(forward(home.path(), "boot", &invalid).await.is_none());
+        }
+        let gateway = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(socket.read_u8().await.unwrap());
+            }
+            let wake = String::from_utf8(bytes).unwrap();
+            assert!(!wake.contains("e30=") && !wake.contains("accept?"));
+            let id = wake.lines().find_map(|l| l.strip_prefix("x-nexus-owner-request: ")).unwrap();
+            let claim = json!({"id":id,"origin":origin});
+            assert!(exchange("boot", pid + 1, &claim, false).is_none());
+            assert!(exchange("other", pid, &claim, false).is_none());
+            assert_eq!(exchange("boot", pid, &claim, false).as_ref(), Some(&params));
+            assert!(exchange("boot", pid, &claim, false).is_none());
+            let finish = json!({"id":id,"origin":origin,"status":409,"bodyBase64":"e30="});
+            assert!(exchange("boot", pid, &finish, true).is_some());
+            assert!(exchange("boot", pid, &finish, true).is_none());
+            socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(forward(home.path(), "boot", &params), gateway)
+        }).await.unwrap();
+        assert_eq!(result, Some(json!({"status":409,"bodyBase64":"e30="})));
     }
 
     #[test]
