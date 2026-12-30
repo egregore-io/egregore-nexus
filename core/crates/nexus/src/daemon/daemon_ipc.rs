@@ -34,6 +34,8 @@ mod live_stream;
 mod local_bridge;
 mod peer_visibility_group;
 mod plugin_control;
+#[cfg(target_os = "linux")]
+mod plugin_terminal;
 pub use plugin_control::parse_home_only_from_proc_environ;
 mod plugin_db;
 mod plugin_mcp;
@@ -1831,6 +1833,23 @@ async fn verify_request_process_identity(
             super::handle_binding::is_verified_mcp_hub_peer(pid, hub_identity.as_ref(), probe)
         });
     let is_trusted_forwarder = is_gateway_forwarder || is_mcp_hub_forwarder;
+
+    #[cfg(target_os = "linux")]
+    let peer_creds = {
+        let mut creds = peer_creds;
+        if !is_trusted_forwarder
+            && (request.caller.as_ref().is_some_and(is_local_operator)
+                || (request.caller.is_none()
+                    && matches!(&request.call, DaemonIpcCall::Query { method, .. } if method == "whoami")))
+            && check_operator_tty_reason(&creds) == Some("non_interactive_shell_parent")
+            && Box::pin(plugin_terminal::verified(state, &home, provenance, probe, &creds)).await.is_some()
+        {
+            // Classify the verified CLI handoff using its shell. Retain the socket PID
+            // and executable for all subsequent identity, audit and session checks.
+            creds.parent_is_interactive_shell = Some(true);
+        }
+        creds
+    };
 
     let claimed_name = request.caller.as_ref().and_then(|c| c.name.clone());
     let claimed_kind = request.caller.as_ref().map(|c| c.kind);
