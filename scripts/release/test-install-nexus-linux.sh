@@ -54,6 +54,50 @@ make_fixture() {
   echo "$base"
 }
 
+# Check fixture inputs synchronously before migration, service stop or backup.
+# No traversal of a configured recording directory happens during this check.
+check_recording_inputs() {
+  python3 -I - "$base" "$NEXUS_HOME" "$XDG_CONFIG_HOME" <<'PY'
+from pathlib import Path
+import sys, shlex
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+base, home, config = map(Path, sys.argv[1:])
+def check(path):
+    if not Path(path).resolve().is_relative_to(base.resolve()):
+        raise SystemExit(f"Recording path outside disposable fixture: {path}")
+def check_unit(line):
+    key, _, value = line.strip().partition("=")
+    if key == "EnvironmentFile":
+        for name in shlex.split(value):
+            path = Path(name.lstrip("-"))
+            check(path)
+            if path.is_file():
+                for entry in path.read_text().splitlines():
+                    check_unit("Environment=" + entry)
+    elif key == "Environment":
+        for assignment in shlex.split(value):
+            if assignment.startswith("NEXUS_RECORDING_ROOT="):
+                check(assignment.split("=", 1)[1])
+for unit in (config / "systemd/user").glob("nexus-gateway.service*"):
+    for path in (unit.glob("*.conf") if unit.is_dir() else [unit]):
+        for line in path.read_text().splitlines():
+            check_unit(line)
+file = home / "nexus.toml"
+if file.is_file() and not file.is_symlink():
+    try:
+        doc = tomllib.loads(file.read_text())
+    except tomllib.TOMLDecodeError:
+        # Invalid-input cases exercise the installer parser itself.
+        sys.exit(0)
+    root = doc.get("recording", {}).get("root")
+    if root:
+        check(root)
+PY
+}
+
 run_harness() {
   local case_name="$1"
   local base="$2"
@@ -91,6 +135,18 @@ run_harness() {
     set --
     eval "$(sed '/^case "\${MODE}" in$/,$d' "$INSTALLER")"
     cd "$base"
+    check_recording_inputs || exit 97
+    eval "$(declare -f migrate_recording_root_config | sed '1s/migrate_recording_root_config/checked_migration/')"
+    migrate_recording_root_config() {
+      check_recording_inputs || exit 97
+      checked_migration "$@" || return $?
+      check_recording_inputs || exit 97
+    }
+    eval "$(declare -f backup_pre_switch_state | sed '1s/backup_pre_switch_state/checked_backup/')"
+    backup_pre_switch_state() {
+      check_recording_inputs || exit 97
+      checked_backup "$@"
+    }
     MODE="--test"
     ASSUME_YES=1
     eval "$body"
@@ -101,6 +157,17 @@ run_harness() {
   if [[ "$rc" == 97 ]]; then cat "$out_log" >&2; exit 97; fi
   echo "$rc"
 }
+
+outside="$(make_fixture external_home)"
+guarded="$(make_fixture guarded)"
+mkdir -p "$outside/archive"
+printf '[recording]\nroot = "%s/archive"\n' "$outside" > "$guarded/home/nexus.toml"
+if (run_harness outside "$guarded" 'touch "$base/entered"; do_install'); then
+  echo "FAIL accepted a recording root in another home"; exit 1
+else
+  [[ "$?" == 97 && ! -e "$guarded/entered" && ! -e "$guarded/systemctl.log" ]]
+fi
+echo "PASS reject external recording home before running any installer step"
 
 # Case 1: Auto-rollback with failing plugin restore must NOT claim healthy.
 B1="$(make_fixture case1)"
@@ -320,14 +387,15 @@ cat > "$B8/xdg/systemd/user/nexus-gateway.service" <<EOF
 [Service]
 Environment="NEXUS_RECORDING_ROOT=${B8}/other/root"
 EOF
-printf '[recording]\nroot = "/existing/keep"\n' > "$B8/home/nexus.toml"
+printf '[recording]\nroot = "%s/existing/keep"\n' "$B8" > "$B8/home/nexus.toml"
+cp "$B8/home/nexus.toml" "$B8/expected"
 chmod 600 "$B8/home/nexus.toml"
 RC8="$(run_harness case8 "$B8" '
   export XDG_CONFIG_HOME="'"$B8"'/xdg"
   migrate_recording_root_config
 ')"
 [[ "$RC8" -eq 0 ]] || { echo "FAIL case8: expected rc=0, got $RC8"; cat "$B8/output.log"; exit 1; }
-[[ "$(cat "$B8/home/nexus.toml")" == $'[recording]\nroot = "/existing/keep"' ]] || {
+cmp "$B8/expected" "$B8/home/nexus.toml" || {
   echo "FAIL case8: overwrote existing nexus.toml:"
   cat "$B8/home/nexus.toml"
   exit 1
@@ -472,9 +540,9 @@ echo "PASS case13: upgrade -> rollback -> upgrade preserves [recording].root and
 # Case 14: Quoted ["recording"] with existing root is preserved (no duplicate table).
 B14="$(make_fixture case14)"
 mkdir -p "$B14/xdg/systemd/user" "$B14/home/recordings"
-cat > "$B14/home/nexus.toml" <<'EOF'
+cat > "$B14/home/nexus.toml" <<EOF
 ["recording"]
-root = "/keep"
+root = "$B14/keep"
 EOF
 chmod 600 "$B14/home/nexus.toml"
 RC14="$(run_harness case14 "$B14" '
@@ -484,13 +552,14 @@ RC14="$(run_harness case14 "$B14" '
 [[ "$RC14" -eq 0 ]] || { echo "FAIL case14: expected rc=0, got $RC14"; cat "$B14/output.log"; exit 1; }
 python3 - "$B14/home/nexus.toml" <<'PY'
 import sys
+from pathlib import Path
 try:
     import tomllib
 except ModuleNotFoundError:
     import tomli as tomllib
 text = open(sys.argv[1], encoding="utf-8").read()
 doc = tomllib.loads(text)
-assert doc == {"recording": {"root": "/keep"}}, doc
+assert doc == {"recording": {"root": str(Path(sys.argv[1]).parents[1] / "keep")}}, doc
 assert text.count("recording") == 1, text
 PY
 echo "PASS case14: quoted [\"recording\"] root preserved without duplicate table"
@@ -595,9 +664,9 @@ echo "PASS case18: dotted recording.note multiline string handled cleanly"
 # Case 19: Unicode-escaped quoted ["recor\u0064ing"] with existing root is preserved.
 B19="$(make_fixture case19)"
 mkdir -p "$B19/xdg/systemd/user" "$B19/home/recordings"
-cat > "$B19/home/nexus.toml" <<'EOF'
+cat > "$B19/home/nexus.toml" <<EOF
 ["recor\u0064ing"]
-root = "/keep-unicode"
+root = "$B19/keep-unicode"
 EOF
 chmod 600 "$B19/home/nexus.toml"
 RC19="$(run_harness case19 "$B19" '
@@ -607,13 +676,14 @@ RC19="$(run_harness case19 "$B19" '
 [[ "$RC19" -eq 0 ]] || { echo "FAIL case19: expected rc=0, got $RC19"; cat "$B19/output.log"; exit 1; }
 python3 - "$B19/home/nexus.toml" <<'PY'
 import sys
+from pathlib import Path
 try:
     import tomllib
 except ModuleNotFoundError:
     import tomli as tomllib
 text = open(sys.argv[1], encoding="utf-8").read()
 doc = tomllib.loads(text)
-assert doc == {"recording": {"root": "/keep-unicode"}}, doc
+assert doc == {"recording": {"root": str(Path(sys.argv[1]).parents[1] / "keep-unicode")}}, doc
 PY
 echo "PASS case19: unicode-escaped quoted [\"recor\\u0064ing\"] preserved"
 
