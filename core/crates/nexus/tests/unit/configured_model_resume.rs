@@ -1235,11 +1235,101 @@ async fn split_no_hint_fallback_projects_root_before_publish_and_next_cold_resum
             state.store.conn.execute_batch(trigger).await.unwrap();
         }
         let mut notifications = state.ws.subscribe();
-        if genuine_conflict || refuse_projection {
+        // Policy check: AutomaticWake with a stored native root refuses silent session/new on
+        // session/load failure.
+        if !genuine_conflict {
             assert!(state
                 .ensure_live("cold-registered", "fixture")
                 .await
                 .is_err());
+            assert_eq!(native.news.load(Ordering::SeqCst), 0);
+            assert_eq!(native.resumes.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                nexus_store::repos::Sessions::new(&state.store)
+                    .find_by_session_id(&registered.session_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .harness_session_id
+                    .as_deref(),
+                Some("fallback-root-a")
+            );
+            native.resumes.store(0, Ordering::SeqCst);
+            native.kills.store(0, Ordering::SeqCst);
+            native.resume_roots.lock().unwrap().clear();
+            while notifications.try_recv().is_ok() {}
+        }
+        // Directly exercise the AllowFreshSession projection/rollback helper contract.
+        let run_allow_fresh = || async {
+            let latest = nexus_store::repos::Sessions::new(&state.store)
+                .find_by_session_id(&registered.session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let lease = state.acquire_revive_gate(&latest).await;
+            let epoch = lease.revocation_epoch();
+            let plan = match state
+                .build_revive_plan_locked_with_key_and_authority(
+                    &lease,
+                    &latest,
+                    None,
+                    EnsureAuthority::AutomaticWake,
+                )
+                .await
+            {
+                Ok(RevivePlan::Acp(a, b, c, d, e, f, _, g, h)) => RevivePlan::Acp(
+                    a,
+                    b,
+                    c,
+                    d,
+                    e,
+                    f,
+                    nexus_agent::service::AcpResumeFallback::AllowFreshSession,
+                    g,
+                    h,
+                ),
+                Ok(_) => panic!("expected RevivePlan::Acp"),
+                Err(err) => return Err(err.reason_code().to_string()),
+            };
+            drop(lease);
+            let unpublished = state
+                .spawn_unpublished_runtime(plan)
+                .await
+                .map_err(|e| match e {
+                    SpawnRuntimeError::NativeAbsent(c)
+                    | SpawnRuntimeError::HostConflict(c)
+                    | SpawnRuntimeError::Other(c) => c.message,
+                })?
+                .expect("plan spawns ACP runtime");
+            let lease = state.acquire_revive_gate(&latest).await;
+            match state
+                .bind_published_runtime_locked(
+                    &lease,
+                    unpublished,
+                    PublicationFence::OrdinaryEnsure {
+                        revocation_epoch: epoch,
+                        authority: EnsureAuthority::AutomaticWake,
+                    },
+                )
+                .await
+            {
+                Ok(_) => Ok::<_, String>(registered.session_id.clone()),
+                Err(BindFailure::Loser(u, _)) => {
+                    drop(lease);
+                    u.dispose_loser().await;
+                    Err("bind lost".to_owned())
+                }
+                Err(BindFailure::Error(u, c)) => {
+                    drop(lease);
+                    if let Some(u) = u {
+                        u.dispose_loser().await;
+                    }
+                    Err(c.message)
+                }
+            }
+        };
+        if genuine_conflict || refuse_projection {
+            assert!(run_allow_fresh().await.is_err());
             assert!(!state
                 .agent_concrete
                 .as_ref()
@@ -1287,10 +1377,7 @@ async fn split_no_hint_fallback_projects_root_before_publish_and_next_cold_resum
             );
             // Two authorities are not one atomic transaction. A failed projection
             // is explicit refusal, not success or an automatic SID-only repair.
-            assert!(state
-                .ensure_live("cold-registered", "fixture")
-                .await
-                .is_err());
+            assert!(run_allow_fresh().await.is_err());
             assert_eq!(
                 native.news.load(Ordering::SeqCst),
                 usize::from(refuse_projection)
@@ -1302,13 +1389,7 @@ async fn split_no_hint_fallback_projects_root_before_publish_and_next_cold_resum
                 .unwrap();
             continue;
         }
-        assert_eq!(
-            state
-                .ensure_live("cold-registered", "fixture")
-                .await
-                .unwrap(),
-            registered.session_id
-        );
+        assert_eq!(run_allow_fresh().await.unwrap(), registered.session_id);
         assert_eq!(native.news.load(Ordering::SeqCst), 1);
         assert_eq!(native.opens.load(Ordering::SeqCst), 0);
         assert_eq!(native.resumes.load(Ordering::SeqCst), 1);
@@ -2125,4 +2206,329 @@ async fn headless_codex_resume_ignores_observed_report_and_rollout_unless_explic
         .shutdown(std::time::Duration::from_secs(2))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn split_store_zero_turns_preserves_native_root_all_harnesses() {
+    use std::sync::Arc;
+
+    for token in ["claude", "codex", "opencode", "agy"] {
+        // Headless (`acp`) split store: zero local turns, no observed model/telemetry,
+        // stored native root must survive both AutomaticWake and ExplicitOperatorResume
+        // with RefuseFreshSession.
+        let acp_dir = tempfile::tempdir().unwrap();
+        let acp_daemon =
+            nexus_store::DaemonStore::open(acp_dir.path().join("identity.db").to_str().unwrap())
+                .await
+                .unwrap();
+        let native = Arc::new(ColdRegisteredAdapter::default());
+        let native_factory = native.clone();
+        let mut registry = nexus_agent::AdapterRegistry::new();
+        let kind = HarnessId::new(token).unwrap();
+        registry.register(&kind, Arc::new(move |_| native_factory.clone()));
+        let acp_state = crate::daemon::AppState::wire_with_registry(
+            Arc::new(acp_daemon.compatibility_store()),
+            &nexus_common::Config::default(),
+            registry,
+        );
+        acp_state
+            .hold_automatic_supervision_for_test()
+            .await
+            .unwrap();
+        assert!(acp_state.store.has_split_authority());
+        let acp_root = format!("saved-root-{token}-acp");
+        let acp_reg = acp_state
+            .identity
+            .register(nexus_contracts::RegisterRequest {
+                agent_id: None,
+                name: Some(format!("split-acp-{token}")),
+                harness: kind.clone(),
+                harness_session_id: acp_root.clone(),
+                project: "fixture".into(),
+                client_key: format!("split-acp-key-{token}"),
+                runtime_credential: None,
+                tier: nexus_contracts::Tier::Agent,
+                kind: None,
+                locality: Default::default(),
+                access: None,
+                role: None,
+                cwd: Some(acp_dir.path().to_string_lossy().into_owned()),
+            })
+            .await
+            .unwrap();
+        nexus_store::repos::Sessions::new(&acp_state.store)
+            .set_transport(&acp_reg.session_id, "acp")
+            .await
+            .unwrap();
+        acp_state
+            .store
+            .identity_conn()
+            .execute(
+                "UPDATE agent_runtimes SET transport='acp' WHERE runtime_id=?1",
+                [acp_reg.session_id.0.as_str()],
+            )
+            .await
+            .unwrap();
+        let acp_row = nexus_store::repos::Sessions::new(&acp_state.store)
+            .find_by_session_id(&acp_reg.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        seed_managed_acp_capsule(&acp_state, &acp_row, &acp_root).await;
+        for authority in [
+            EnsureAuthority::AutomaticWake,
+            EnsureAuthority::ExplicitOperatorResume,
+        ] {
+            let lease = acp_state.acquire_revive_gate(&acp_row).await;
+            let plan = acp_state
+                .build_revive_plan_locked_with_key_and_authority(
+                    &lease, &acp_row, None, authority,
+                )
+                .await;
+            match plan {
+                Ok(RevivePlan::Acp(meta, _, _, _, _, _, fallback, _, _)) => {
+                    assert_eq!(
+                        meta.row.harness_session_id.as_deref(),
+                        Some(acp_root.as_str()),
+                        "{token} {authority:?} must preserve stored native root"
+                    );
+                    assert_eq!(
+                        fallback,
+                        nexus_agent::service::AcpResumeFallback::RefuseFreshSession,
+                        "{token} {authority:?} must never fall back to session/new"
+                    );
+                }
+                Err(PlanRejection::ReadinessHold("login_keyring_not_ready"))
+                    if token == "agy" =>
+                {
+                    assert_eq!(native.opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+                    assert_eq!(native.news.load(std::sync::atomic::Ordering::SeqCst), 0);
+                    let saved = nexus_store::repos::Sessions::new(&acp_state.store)
+                        .find_by_session_id(&acp_reg.session_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(saved.harness_session_id.as_deref(), Some(acp_root.as_str()));
+                }
+                Err(e) => panic!("{token} {authority:?} plan failed: {}", e.reason_code()),
+                Ok(_) => panic!("{token} {authority:?} must produce RevivePlan::Acp"),
+            }
+        }
+        acp_state.teardown_owned_transports_for_shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn split_store_automatic_wake_without_root_refuses_fresh_open() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = nexus_store::DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let constructors = Arc::new(AtomicUsize::new(0));
+    let captured = constructors.clone();
+    let native = Arc::new(ColdRegisteredAdapter::default());
+    let native_factory = native.clone();
+    let mut registry = nexus_agent::AdapterRegistry::new();
+    let kind = HarnessId::new("other").unwrap();
+    registry.register(
+        &kind,
+        Arc::new(move |_| {
+            captured.fetch_add(1, Ordering::SeqCst);
+            native_factory.clone()
+        }),
+    );
+    let state = crate::daemon::AppState::wire_with_registry(
+        Arc::new(daemon.compatibility_store()),
+        &nexus_common::Config::default(),
+        registry,
+    );
+    state.hold_automatic_supervision_for_test().await.unwrap();
+    assert!(state.store.has_split_authority());
+    let reg = state
+        .identity
+        .register(nexus_contracts::RegisterRequest {
+            agent_id: None,
+            name: Some("split-wake-rootless".into()),
+            harness: kind,
+            harness_session_id: String::new(),
+            project: "fixture".into(),
+            client_key: "split-wake-rootless-key".into(),
+            runtime_credential: None,
+            tier: nexus_contracts::Tier::Agent,
+            kind: None,
+            locality: Default::default(),
+            access: None,
+            role: None,
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+        })
+        .await
+        .unwrap();
+    nexus_store::repos::Sessions::new(&state.store)
+        .set_transport(&reg.session_id, "acp")
+        .await
+        .unwrap();
+    state
+        .store
+        .identity_conn()
+        .execute(
+            "UPDATE agent_runtimes SET transport='acp' WHERE runtime_id=?1",
+            [reg.session_id.0.as_str()],
+        )
+        .await
+        .unwrap();
+    let row = nexus_store::repos::Sessions::new(&state.store)
+        .find_by_session_id(&reg.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let lease = state.acquire_revive_gate(&row).await;
+    let plan = state
+        .build_revive_plan_locked_with_key_and_authority(
+            &lease,
+            &row,
+            None,
+            EnsureAuthority::AutomaticWake,
+        )
+        .await;
+    assert!(
+        matches!(plan, Err(PlanRejection::MissingNativeSessionId(ref error)) if error.message.contains("stored native conversation")),
+        "split-store AutomaticWake without root must refuse session/new"
+    );
+    drop(lease);
+    assert_eq!(constructors.load(Ordering::SeqCst), 0);
+    assert_eq!(native.opens.load(Ordering::SeqCst), 0);
+    assert_eq!(native.news.load(Ordering::SeqCst), 0);
+    state.teardown_owned_transports_for_shutdown().await;
+}
+
+#[tokio::test]
+async fn split_store_genuinely_unused_agent_starts_on_first_message_and_step_vetoes_fresh() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    // 1. Genuinely unused self-registered ACP agent on split store (normal registration writes
+    //    no transport, no native root, no durable steps, no model/telemetry history):
+    //    AutomaticWake plans its initial fresh open, while explicit resume/takeover still
+    //    refuse a missing stored native conversation with zero constructor/open calls.
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = nexus_store::DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let constructors = Arc::new(AtomicUsize::new(0));
+    let captured = constructors.clone();
+    let native = Arc::new(ColdRegisteredAdapter::default());
+    let native_factory = native.clone();
+    let mut registry = nexus_agent::AdapterRegistry::new();
+    let kind = HarnessId::new("other").unwrap();
+    registry.register(
+        &kind,
+        Arc::new(move |_| {
+            captured.fetch_add(1, Ordering::SeqCst);
+            native_factory.clone()
+        }),
+    );
+    let state = crate::daemon::AppState::wire_with_registry(
+        Arc::new(daemon.compatibility_store()),
+        &nexus_common::Config::default(),
+        registry,
+    );
+    state.hold_automatic_supervision_for_test().await.unwrap();
+    assert!(state.store.has_split_authority());
+    let reg = state
+        .identity
+        .register(nexus_contracts::RegisterRequest {
+            agent_id: None,
+            name: Some("split-unused-agent".into()),
+            harness: kind,
+            harness_session_id: String::new(),
+            project: "fixture".into(),
+            client_key: "split-unused-key".into(),
+            runtime_credential: None,
+            tier: nexus_contracts::Tier::Agent,
+            kind: None,
+            locality: Default::default(),
+            access: None,
+            role: None,
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+        })
+        .await
+        .unwrap();
+    let row = nexus_store::repos::Sessions::new(&state.store)
+        .find_by_session_id(&reg.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.transport.is_none());
+    let lease = state.acquire_revive_gate(&row).await;
+    let plan = state
+        .build_revive_plan_locked_with_key_and_authority(
+            &lease,
+            &row,
+            None,
+            EnsureAuthority::AutomaticWake,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "unused self-registered split-store AutomaticWake must plan fresh open: {}",
+                e.reason_code()
+            )
+        });
+    match plan {
+        RevivePlan::Acp(meta, _, _, _, _, _, _, _, _) => {
+            assert!(meta.row.harness_session_id.is_none());
+        }
+        _ => panic!("expected RevivePlan::Acp for genuinely unused self-registered agent"),
+    }
+    drop(lease);
+    for authority in [
+        EnsureAuthority::ExplicitOperatorResume,
+        EnsureAuthority::ExplicitOperatorTakeover,
+    ] {
+        let lease = state.acquire_revive_gate(&row).await;
+        let plan = state
+            .build_revive_plan_locked_with_key_and_authority(&lease, &row, None, authority)
+            .await;
+        assert!(
+            matches!(plan, Err(PlanRejection::MissingNativeSessionId(ref error)) if error.message.contains("stored native conversation")),
+            "{authority:?} must refuse fresh open for rootless transportless agent"
+        );
+        drop(lease);
+    }
+    assert_eq!(constructors.load(Ordering::SeqCst), 0);
+    assert_eq!(native.opens.load(Ordering::SeqCst), 0);
+    assert_eq!(native.news.load(Ordering::SeqCst), 0);
+
+    // 2. Durable main step in identity DB vetoes fresh open even with no root and no transport.
+    state
+        .store
+        .identity_conn()
+        .execute(
+            "INSERT INTO conversation_steps (
+                session_id, helper_id, step_number, step_id, kind, source, occurred_at_ms, assigned_at_ms
+             ) VALUES (?1, '', 1000000000, 'step_fixture_1', 'user_input', 'daemon', 1, 1)",
+            libsql::params![reg.session_id.0.clone()],
+        )
+        .await
+        .unwrap();
+    for authority in [
+        EnsureAuthority::AutomaticWake,
+        EnsureAuthority::ExplicitOperatorResume,
+    ] {
+        let lease = state.acquire_revive_gate(&row).await;
+        let plan = state
+            .build_revive_plan_locked_with_key_and_authority(&lease, &row, None, authority)
+            .await;
+        assert!(
+            matches!(plan, Err(PlanRejection::MissingNativeSessionId(ref error)) if error.message.contains("stored native conversation")),
+            "{authority:?} must refuse session/new when a durable step exists"
+        );
+    }
+    state.teardown_owned_transports_for_shutdown().await;
 }

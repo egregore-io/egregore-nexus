@@ -1441,10 +1441,34 @@ impl AppState {
                 let prep = agent
                     .prepare_adapter(&fresh_kind)
                     .map_err(PlanRejection::Ineligible)?;
-                if authority != EnsureAuthority::AutomaticWake && native_root.is_none() {
-                    return Err(PlanRejection::MissingNativeSessionId(pty_err(
-                        "explicit ACP resume requires a stored native conversation; refusing session/new",
-                    )));
+                if native_root.is_none() {
+                    if authority != EnsureAuthority::AutomaticWake {
+                        return Err(PlanRejection::MissingNativeSessionId(pty_err(
+                            "explicit ACP resume requires a stored native conversation; refusing session/new",
+                        )));
+                    }
+                    // Distinct initial self-registration (no transport, no root, no durable step)
+                    // still opens its first ACP session on automatic wake before failing closed.
+                    let is_initial_unattached = if fresh_row.transport.is_none()
+                        && expected_key.is_none()
+                        && publication_capsule
+                            .as_ref()
+                            .and_then(|c| c.native_resume_key.as_deref())
+                            .is_none()
+                    {
+                        nexus_store::repos::ConversationSteps::new(&self.store)
+                            .list_steps(&sid.0, None, 0, 1)
+                            .await
+                            .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?
+                            .is_empty()
+                    } else {
+                        false
+                    };
+                    if !is_initial_unattached && self.store.has_split_authority() {
+                        return Err(PlanRejection::MissingNativeSessionId(pty_err(
+                            "explicit ACP resume requires a stored native conversation; refusing session/new",
+                        )));
+                    }
                 }
                 // Rootless cold registration uses the pre-existing ACP route only
                 // when no native/configured history would be discarded.
@@ -1599,6 +1623,11 @@ impl AppState {
                     EnsureAuthority::ExplicitOperatorResume
                     | EnsureAuthority::ExplicitOperatorTakeover
                     | EnsureAuthority::ConditionalRecovery(_) => {
+                        AcpResumeFallback::RefuseFreshSession
+                    }
+                    EnsureAuthority::AutomaticWake
+                        if acp_meta.row.harness_session_id.is_some() =>
+                    {
                         AcpResumeFallback::RefuseFreshSession
                     }
                     EnsureAuthority::AutomaticWake => AcpResumeFallback::AllowFreshSession,
