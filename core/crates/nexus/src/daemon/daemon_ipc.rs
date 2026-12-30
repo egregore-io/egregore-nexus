@@ -3212,8 +3212,11 @@ async fn verify_frame_identity(
             DaemonIpcCall::Query { method, .. } => method.as_str(),
             _ => "",
         };
+        // The program SDK authenticates independently. Never translate its
+        // scoped Gateway exchange into a human operator request.
+        let program_exchange = matches!(method, "local.system.mint" | "local.system.gatewayToken");
         if let Some(raw) = signed {
-            if key.is_some() || matches!(method, "local.operator.token"
+            if key.is_some() || program_exchange || matches!(method, "local.operator.token"
                 | "local.operator.proof.register" | "local.operator.proof.verify")
             {
                 return Err(denied("invalid desktop credential request".into()));
@@ -3238,7 +3241,7 @@ async fn verify_frame_identity(
             return Ok(VerifiedIpcIdentityContext::default());
         }
         if matches!(method, "live.command" | "live.command.status")
-            || (method != "local.operator.proof.register"
+            || (!program_exchange && method != "local.operator.proof.register"
                 && peer.pid().is_some_and(|pid| state.operator_proofs.desktop_registered(pid, probe)))
         {
             return Err(denied("missing_operator_proof".into()));

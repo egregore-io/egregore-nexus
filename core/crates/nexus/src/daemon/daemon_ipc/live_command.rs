@@ -295,9 +295,9 @@ pub(super) async fn handle_verify_operator_proof(
     state: &AppState,
     request_id: String,
     params: Value,
-    boot_secrets: Option<&DaemonIpcBootSecrets>,
-    caller: Option<&DaemonIpcCaller>,
-    probe: &dyn ProcessProvenanceProbe,
+    _boot_secrets: Option<&DaemonIpcBootSecrets>,
+    _caller: Option<&DaemonIpcCaller>,
+    _probe: &dyn ProcessProvenanceProbe,
 ) -> DaemonIpcResponse {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -326,7 +326,7 @@ pub(super) async fn handle_verify_operator_proof(
     }
     #[cfg(target_os = "linux")]
     let verified = {
-        if caller.and_then(|c| c.access.as_deref()) != Some("system:plugin:lens")
+        if _caller.and_then(|c| c.access.as_deref()) != Some("system:plugin:lens")
             || req.action != "bridge.connect"
         {
             return failure(request_id, codes::FORBIDDEN, "verified desktop bridge required");
@@ -335,7 +335,7 @@ pub(super) async fn handle_verify_operator_proof(
             Ok(proof) => proof,
             Err(err) => return proof_failure(request_id, err),
         };
-        let binding = match super::desktop_peer::verify_live(state, proof.attestation.pid, probe).await {
+        let binding = match super::desktop_peer::verify_live(state, proof.attestation.pid, _probe).await {
             Ok(binding) => binding,
             Err(reason) => return failure(request_id, codes::FORBIDDEN, reason),
         };
@@ -343,7 +343,7 @@ pub(super) async fn handle_verify_operator_proof(
             .map(|_| proof)
     };
     #[cfg(not(target_os = "linux"))]
-    let verified = verified_proof(state, boot_secrets, req.operator_proof.as_ref(), req.action.trim(), &req.target)
+    let verified = verified_proof(state, _boot_secrets, req.operator_proof.as_ref(), req.action.trim(), &req.target)
         .map(|(proof, _)| proof);
     match verified {
         Ok(proof) => DaemonIpcResponse::success(
