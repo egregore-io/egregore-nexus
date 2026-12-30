@@ -3037,16 +3037,9 @@ async fn verify_request_process_identity(
                         ),
                     ));
                 }
-                request.caller = Some(DaemonIpcCaller {
-                    name: Some(local_operator_display_name()),
-                    project: state.project.clone(),
-                    session_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
-                    runtime_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
-                    kind: Kind::Human,
-                    locality: Locality::Local,
-                    tier: Tier::Admin,
-                    ..anonymous_caller()
-                });
+                request.caller = Some(operator_evidence(&live_command::operator_caller(
+                    state, request.caller.as_ref(),
+                )));
                 return Ok(VerifiedIpcIdentityContext::default());
             }
         }
@@ -3237,7 +3230,9 @@ async fn verify_frame_identity(
             state.operator_proofs.verify_desktop(binding, &proof, "daemon.ipc", &target, now())
                 .map_err(|e| denied(e.message()))?;
             strip_reserved_daemon_params(&mut request.call);
-            request.caller = Some(operator_evidence(&live_command::operator_caller(state)));
+            request.caller = Some(operator_evidence(&live_command::operator_caller(
+                state, request.caller.as_ref(),
+            )));
             return Ok(VerifiedIpcIdentityContext::default());
         }
         if matches!(method, "live.command" | "live.command.status")
@@ -4259,7 +4254,7 @@ async fn handle_query(
                 "permissions.autoApprove.get requires local operator authority",
             );
         }
-        let op_caller = live_command::operator_caller(state);
+        let op_caller = live_command::operator_caller(state, caller.as_ref());
         return match super::local_gaps::handle_auto_approve_get(state, &op_caller, &params).await {
             Ok(val) => DaemonIpcResponse::success(request_id, val),
             Err(err) => failure(request_id, err.code, err.message),
@@ -4286,7 +4281,7 @@ async fn handle_query(
                 "notification.feed requires local operator authority",
             );
         }
-        let op_caller = live_command::operator_caller(state);
+        let op_caller = live_command::operator_caller(state, caller.as_ref());
         return match super::local_gaps::handle_notification_feed(state, &op_caller, &params).await {
             Ok(val) => DaemonIpcResponse::success(request_id, val),
             Err(err) => failure(request_id, err.code, err.message),
@@ -4471,16 +4466,7 @@ async fn handle_query(
             None,
         ),
         Some(caller) if is_local_operator(&caller) => (
-            Some(Caller {
-                agent_id: None,
-                session: SessionId(LOCAL_OPERATOR_SESSION_ID.into()),
-                name: local_operator_display_name(),
-                project: caller.project,
-                tier: Tier::Admin,
-                locality: Default::default(),
-                access: None,
-                principal_id: None,
-            }),
+            Some(live_command::operator_caller(state, Some(&caller))),
             None,
         ),
         Some(evidence) if is_gateway_service(&evidence) => {

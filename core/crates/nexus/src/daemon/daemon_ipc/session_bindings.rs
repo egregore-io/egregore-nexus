@@ -268,7 +268,7 @@ pub(super) async fn handle_query(
                     Path::new(state.nexus_home()), id,
                 ).await { errors.push(e.to_string()); }
             }
-            let operator = super::live_command::operator_caller(state);
+            let operator = super::live_command::operator_caller(state, caller.as_ref());
             let mut stopped_session_ids = Vec::new();
             for row in sessions {
                 match super::boxed_dispatch(|| state.stop_agent_session(&operator, &row.session_id)).await {
@@ -346,7 +346,7 @@ pub(super) async fn handle_query(
                     // Keep both aliases fenced until the plugin can safely restore its archived row.
                     state.session_key_proofs.revoke_session_with_home(Path::new(state.nexus_home()), &sid.0);
                     let rollback = repo.archive_core(&req.agent_id, core.as_deref(), now()).await;
-                    let operator = super::live_command::operator_caller(state);
+                    let operator = super::live_command::operator_caller(state, caller.as_ref());
                     let _ = super::boxed_dispatch(|| state.stop_agent_session(&operator, &sid)).await;
                     if let Err(error) = rollback {
                         return store_failure(request_id, error.to_contract_error());
