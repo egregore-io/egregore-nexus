@@ -971,13 +971,17 @@ async fn owner_user_services_auto_register_mint_and_flag_script_change_in_health
         Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 511, tpgid: 511 }),
     );
 
-    // 1. Relay listening with client_key auto-registers and gets a signed mint.
+    // Isolate the request from boot reconciliation, then run that sweep explicitly.
+    state.wait_initial_presence_ready().await.unwrap();
+    let mints = nexus_store::repos::SessionMints::new(&state.store);
+    assert!(mints.find_by_session_id("s_demo_relay").await.unwrap().is_none());
     let relay_session = Sessions::new(&state.store)
         .find_by_client_key_any_project("ck_demo_relay")
         .await
         .unwrap()
         .expect("demo-relay session lookup");
     assert_eq!(relay_session.kind, "local.app");
+    assert_eq!(relay_session.agent_id.as_deref(), Some("a_demo_relay"));
     let r_relay = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
@@ -994,6 +998,31 @@ async fn owner_user_services_auto_register_mint_and_flag_script_change_in_health
     )
     .await;
     assert!(r_relay.error.is_none(), "relay must succeed in log-only: {r_relay:?}");
+
+    let service = Agents::new(&state.store)
+        .list(None, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.metadata_json.as_deref().is_some_and(|m| m.contains("demo-relay.service")))
+        .expect("registered relay");
+    assert_ne!(service.agent_id, "a_demo_relay");
+    for reconcile in [false, true] {
+        if reconcile {
+            state.reconcile_missing_service_mints().await.unwrap();
+        }
+        let persisted = Sessions::new(&state.store)
+            .find_by_client_key_any_project("ck_demo_relay")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.session_id, relay_session.session_id);
+        assert_eq!(persisted.agent_id, relay_session.agent_id);
+        assert!(mints.find_by_session_id("s_demo_relay").await.unwrap().is_none());
+        let head = mints.get_head(&service.agent_id).await.unwrap();
+        let synthetic = mints.find_by_session_id(&format!("sys:{}", service.agent_id)).await.unwrap();
+        assert!(head.is_none(), "unexpected service mint after reconciliation={reconcile}, synthetic={}", synthetic.is_some());
+    }
 
     // 2. Timer sending as operator fallback auto-registers and gets a signed mint.
     let r_timer = daemon_ipc::handle_request_with_key_proof(
