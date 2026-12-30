@@ -401,12 +401,23 @@ pub struct ControlManifest {
     pub protocols: Vec<ProxyProtocol>,
 }
 
+/// Live capabilities reported directly by a running proxy instance in its signed `health` reply.
+/// Absent (`None` on `HealthResponse`) means the running proxy did not advertise them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyReportedCapabilities {
+    pub raw_stream: bool,
+    pub body_hooks: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct HealthResponse {
     pub plugin_interface: u32,
     pub instance_id: String,
     pub protocols: Vec<ProxyProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ProxyReportedCapabilities>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1162,7 +1173,24 @@ fn validate_request_payload(
 ) -> Result<(), ProxyControlError> {
     match op {
         ProxyControlOperation::Health => {
-            require_object_exact_keys(value, &[], "request.health")?;
+            let obj = value.as_object().ok_or_else(|| {
+                ProxyControlError::protocol_invalid("request.health must be a JSON object")
+            })?;
+            for (key, val) in obj {
+                match key.as_str() {
+                    "includeCapabilities" if val.is_boolean() => {}
+                    "includeCapabilities" => {
+                        return Err(ProxyControlError::protocol_invalid(
+                            "request.health.includeCapabilities must be a boolean",
+                        ));
+                    }
+                    other => {
+                        return Err(ProxyControlError::protocol_invalid(format!(
+                            "request.health contains unexpected property {other}"
+                        )));
+                    }
+                }
+            }
         }
         _ => {
             if !value.is_object() {
@@ -1186,11 +1214,28 @@ fn validate_response_success_payload(
         }
         return Ok(());
     }
-    let obj = require_object_exact_keys(
-        value,
-        &["pluginInterface", "instanceId", "protocols"],
-        "response.health",
-    )?;
+    let obj = value.as_object().ok_or_else(|| {
+        ProxyControlError::protocol_invalid("response.health must be a JSON object")
+    })?;
+    for required in ["pluginInterface", "instanceId", "protocols"] {
+        if !obj.contains_key(required) {
+            return Err(ProxyControlError::protocol_invalid(format!(
+                "response.health missing required property {required}"
+            )));
+        }
+    }
+    if let Some(caps_val) = obj.get("capabilities") {
+        let caps = caps_val.as_object().ok_or_else(|| {
+            ProxyControlError::protocol_invalid("response.health.capabilities must be an object")
+        })?;
+        for field in ["rawStream", "bodyHooks"] {
+            if !caps.get(field).is_some_and(Value::is_boolean) {
+                return Err(ProxyControlError::protocol_invalid(format!(
+                    "response.health.capabilities.{field} must be a boolean"
+                )));
+            }
+        }
+    }
     if require_u64_field(obj, "pluginInterface")? != 1 {
         return Err(ProxyControlError::protocol_invalid(
             "unsupported health interface",
@@ -1318,4 +1363,128 @@ fn require_u64_field(
     obj.get(key).and_then(Value::as_u64).ok_or_else(|| {
         ProxyControlError::protocol_invalid(format!("{key} must be a non-negative integer"))
     })
+}
+
+#[cfg(test)]
+mod health_capabilities_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn health_response_accepts_legacy_without_capabilities_and_new_with_capabilities() {
+        let legacy: HealthResponse = serde_json::from_value(json!({
+            "pluginInterface": 1,
+            "instanceId": "0123456789abcdef0123456789abcdef",
+            "protocols": ["anthropic.messages"]
+        }))
+        .expect("legacy health without capabilities must decode");
+        assert_eq!(legacy.capabilities, None);
+
+        let modern: HealthResponse = serde_json::from_value(json!({
+            "pluginInterface": 1,
+            "instanceId": "0123456789abcdef0123456789abcdef",
+            "protocols": ["anthropic.messages"],
+            "capabilities": { "rawStream": true, "bodyHooks": false }
+        }))
+        .expect("modern health with capabilities must decode");
+        assert_eq!(
+            modern.capabilities,
+            Some(ProxyReportedCapabilities {
+                raw_stream: true,
+                body_hooks: false,
+            })
+        );
+
+        let full: HealthResponse = serde_json::from_value(json!({
+            "pluginInterface": 1,
+            "instanceId": "0123456789abcdef0123456789abcdef",
+            "protocols": ["anthropic.messages"],
+            "capabilities": { "rawStream": true, "bodyHooks": true }
+        }))
+        .expect("health with both capabilities must decode");
+        assert_eq!(
+            full.capabilities,
+            Some(ProxyReportedCapabilities {
+                raw_stream: true,
+                body_hooks: true,
+            })
+        );
+
+        // One extra unknown field on HealthResponse or capabilities is ignored (still healthy).
+        let extra_health: HealthResponse = serde_json::from_value(json!({
+            "pluginInterface": 1,
+            "instanceId": "0123456789abcdef0123456789abcdef",
+            "protocols": ["anthropic.messages"],
+            "futureField": "ignored"
+        }))
+        .expect("health with an extra field must stay healthy");
+        assert_eq!(extra_health.capabilities, None);
+        assert!(validate_response_success_payload(
+            ProxyControlOperation::Health,
+            &json!({
+                "pluginInterface": 1,
+                "instanceId": "0123456789abcdef0123456789abcdef",
+                "protocols": ["anthropic.messages"],
+                "futureField": "ignored"
+            })
+        )
+        .is_ok());
+
+        let extra_caps: HealthResponse = serde_json::from_value(json!({
+            "pluginInterface": 1,
+            "instanceId": "0123456789abcdef0123456789abcdef",
+            "protocols": ["anthropic.messages"],
+            "capabilities": { "rawStream": true, "bodyHooks": true, "futureCap": true }
+        }))
+        .expect("capabilities with an extra field must stay healthy");
+        assert_eq!(
+            extra_caps.capabilities,
+            Some(ProxyReportedCapabilities {
+                raw_stream: true,
+                body_hooks: true,
+            })
+        );
+        assert!(validate_response_success_payload(
+            ProxyControlOperation::Health,
+            &json!({
+                "pluginInterface": 1,
+                "instanceId": "0123456789abcdef0123456789abcdef",
+                "protocols": ["anthropic.messages"],
+                "capabilities": { "rawStream": true, "bodyHooks": true, "futureCap": true }
+            })
+        )
+        .is_ok());
+
+        // Missing required fields and wrong capability types are still rejected.
+        assert!(validate_response_success_payload(
+            ProxyControlOperation::Health,
+            &json!({
+                "pluginInterface": 1,
+                "instanceId": "0123456789abcdef0123456789abcdef"
+            })
+        )
+        .is_err());
+        assert!(validate_response_success_payload(
+            ProxyControlOperation::Health,
+            &json!({
+                "pluginInterface": 1,
+                "instanceId": "0123456789abcdef0123456789abcdef",
+                "protocols": ["anthropic.messages"],
+                "capabilities": { "rawStream": true, "bodyHooks": "yes" }
+            })
+        )
+        .is_err());
+
+        assert!(validate_request_payload(ProxyControlOperation::Health, &json!({})).is_ok());
+        assert!(validate_request_payload(
+            ProxyControlOperation::Health,
+            &json!({ "includeCapabilities": true })
+        )
+        .is_ok());
+        assert!(validate_request_payload(
+            ProxyControlOperation::Health,
+            &json!({ "includeCapabilities": "yes" })
+        )
+        .is_err());
+    }
 }

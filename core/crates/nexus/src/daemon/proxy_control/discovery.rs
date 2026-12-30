@@ -253,6 +253,7 @@ pub struct ReadyProxyControl {
     pub instance_id: String,
     pub model_port: u16,
     pub protocols: Vec<nexus_contracts::ProxyProtocol>,
+    pub capabilities: Option<super::hmac_signing::ProxyReportedCapabilities>,
 }
 
 /// Shared, cheaply cloneable verified proxy control handle used to rebind multiple active routes
@@ -372,6 +373,7 @@ pub async fn resolve_ready_control_for(
         instance_id: health.instance_id,
         model_port: verified.manifest.model_listener.port,
         protocols: health.protocols,
+        capabilities: health.capabilities,
     })
 }
 

@@ -224,7 +224,9 @@ impl ControlClient {
         out
     }
 
-    /// Authenticated health discovery. The reply's signed instance must match its health body.
+    /// Authenticated health discovery. Sends `{}` only so older proxies and hot-path callers
+    /// (`exchange.stop`, `launch`, `rebind`) perform a single round-trip. Extra unknown response
+    /// fields are ignored.
     pub async fn health_discover(&self) -> Result<HealthResponse, ControlClientError> {
         let (proof, payload) = self
             .execute_op(
@@ -254,6 +256,34 @@ impl ControlClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(response.instance_id.clone());
         Ok(response)
+    }
+
+    /// Ask a verified running proxy instance to report its live capabilities via signed
+    /// `health {"includeCapabilities": true}`. Returns `None` if the proxy does not support the
+    /// opt-in flag or belongs to a different instance.
+    pub async fn probe_health_capabilities(
+        &self,
+        expected_instance_id: &str,
+    ) -> Option<super::hmac_signing::ProxyReportedCapabilities> {
+        let (cap_proof, cap_payload) = self
+            .execute_op(
+                ProxyControlOperation::Health,
+                Some(expected_instance_id),
+                &new_proxy_opaque_id(),
+                br#"{"includeCapabilities":true}"#,
+                self.request_timeout_ms,
+            )
+            .await
+            .ok()?;
+        let cap_resp: HealthResponse = serde_json::from_value(cap_payload).ok()?;
+        if cap_resp.plugin_interface == 1
+            && cap_resp.instance_id == expected_instance_id
+            && cap_proof.instance_id.as_deref() == Some(expected_instance_id)
+        {
+            cap_resp.capabilities
+        } else {
+            None
+        }
     }
 
     pub fn core_epoch(&self) -> u64 {
@@ -947,5 +977,197 @@ mod tests {
 
         let generic_unbound = generic_client.prepare_binding_payload(&without_account);
         assert!(generic_unbound["binding"].get("failMode").is_none());
+    }
+
+    #[tokio::test]
+    async fn health_discover_supports_legacy_extra_field_and_negotiated_capabilities() {
+        async fn run_mode(mode: &'static str) -> HealthResponse {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let grant_id = "11".repeat(16);
+            let manifest_digest = "22".repeat(32);
+            let instance_id = "33".repeat(16);
+            let key = ControlKey::from_bytes(&[0x42; 32]).unwrap();
+
+            let (sg, sm, si, sk) = (
+                grant_id.clone(),
+                manifest_digest.clone(),
+                instance_id.clone(),
+                key.clone(),
+            );
+            let expected_reqs = if mode == "extra_field" || mode == "legacy_3field" || mode == "negotiated" {
+                2
+            } else {
+                1
+            };
+            let server = tokio::spawn(async move {
+                for _ in 0..expected_reqs {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut reader = BufReader::new(socket);
+                    let mut content_len = 0usize;
+                    let mut proof_header = String::new();
+                    let mut path = String::new();
+                    loop {
+                        let mut line = String::new();
+                        let n = reader.read_line(&mut line).await.unwrap();
+                        if n == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if path.is_empty() {
+                            let parts: Vec<&str> = line.split_whitespace().collect();
+                            path = parts[1].to_string();
+                        } else if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap();
+                            } else if k.eq_ignore_ascii_case(CONTROL_PROOF_HEADER) {
+                                proof_header = v.trim().to_string();
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_len];
+                    reader.read_exact(&mut body).await.unwrap();
+                    let req_val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let wants_caps = req_val.get("includeCapabilities") == Some(&serde_json::json!(true));
+                    let proof = decode_control_header(&proof_header).unwrap();
+                    let req_signing = control_signing_bytes(&proof, "POST", &path, &body).unwrap();
+                    let req_digest = sha256_hex(&req_signing);
+                    let req_id = proof.request_id;
+
+                    let (status, status_line, reply_body) = match (mode, wants_caps) {
+                        ("legacy_3field", true) => (
+                            400u16,
+                            "400 Bad Request",
+                            serde_json::to_vec(&serde_json::json!({
+                                "error": { "code": "proxy_protocol_invalid" }
+                            }))
+                            .unwrap(),
+                        ),
+                        ("legacy_3field", false) => (
+                            200u16,
+                            "200 OK",
+                            serde_json::to_vec(&serde_json::json!({
+                                "pluginInterface": 1,
+                                "instanceId": si,
+                                "protocols": ["anthropic.messages"]
+                            }))
+                            .unwrap(),
+                        ),
+                        ("extra_field", true) => (
+                            400u16,
+                            "400 Bad Request",
+                            serde_json::to_vec(&serde_json::json!({
+                                "error": { "code": "proxy_protocol_invalid" }
+                            }))
+                            .unwrap(),
+                        ),
+                        ("extra_field", false) => (
+                            200u16,
+                            "200 OK",
+                            serde_json::to_vec(&serde_json::json!({
+                                "pluginInterface": 1,
+                                "instanceId": si,
+                                "protocols": ["anthropic.messages"],
+                                "futureField": "ignored"
+                            }))
+                            .unwrap(),
+                        ),
+                        ("negotiated", false) => (
+                            200u16,
+                            "200 OK",
+                            serde_json::to_vec(&serde_json::json!({
+                                "pluginInterface": 1,
+                                "instanceId": si,
+                                "protocols": ["anthropic.messages"]
+                            }))
+                            .unwrap(),
+                        ),
+                        ("negotiated", true) => (
+                            200u16,
+                            "200 OK",
+                            serde_json::to_vec(&serde_json::json!({
+                                "pluginInterface": 1,
+                                "instanceId": si,
+                                "protocols": ["anthropic.messages"],
+                                "capabilities": { "rawStream": true, "bodyHooks": false }
+                            }))
+                            .unwrap(),
+                        ),
+                        _ => unreachable!(),
+                    };
+
+                    let now = system_clock_ms();
+                    let signed = sign_control(
+                        UnsignedControlProof {
+                            plugin_interface: PluginInterfaceVersion::V1,
+                            direction: ControlDirection::PluginToCore,
+                            grant_id: sg.clone(),
+                            manifest_digest: sm.clone(),
+                            request_id: req_id,
+                            issued_at_ms: now,
+                            expires_at_ms: now + 10_000,
+                            nonce: new_proxy_opaque_id(),
+                            instance_id: Some(si.clone()),
+                            core_epoch: 1,
+                            operation: ProxyControlOperation::Health,
+                            status: Some(status),
+                            request_digest: Some(req_digest),
+                        },
+                        "POST",
+                        &path,
+                        &reply_body,
+                        &sk,
+                    )
+                    .unwrap();
+
+                    let mut stream = reader.into_inner();
+                    let head = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+                        signed.body.len(),
+                        CONTROL_PROOF_HEADER,
+                        signed.header
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(&signed.body).await.unwrap();
+                    stream.flush().await.unwrap();
+                }
+            });
+
+            let client = ControlClient::new(ControlClientConfig {
+                grant_id,
+                manifest_digest,
+                endpoint: ControlEndpoint::Http {
+                    host: "127.0.0.1".into(),
+                    port,
+                },
+                core_epoch: 1,
+                control_key: key,
+                envelope_ttl_ms: 10_000,
+                request_timeout_ms: 3_000,
+                replay_fence_capacity: 64,
+                clock: None,
+            })
+            .unwrap();
+            let mut health = client.health_discover().await.expect("health_discover must succeed");
+            if health.capabilities.is_none() {
+                health.capabilities = client.probe_health_capabilities(&health.instance_id).await;
+            }
+            server.await.unwrap();
+            health
+        }
+
+        let legacy = run_mode("legacy_3field").await;
+        assert_eq!(legacy.capabilities, None);
+
+        let extra = run_mode("extra_field").await;
+        assert_eq!(extra.capabilities, None);
+
+        let negotiated = run_mode("negotiated").await;
+        assert_eq!(
+            negotiated.capabilities,
+            Some(super::super::hmac_signing::ProxyReportedCapabilities {
+                raw_stream: true,
+                body_hooks: false,
+            })
+        );
     }
 }
