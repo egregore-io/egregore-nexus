@@ -153,7 +153,7 @@ async fn keyring_probe_and_boot_work_with_no_keyring_locked_or_unlocked_secret_s
 /// The wrapper provides a fresh login collection and an isolated session bus.
 /// Keep both daemon boots inside that session and never change the test runner's environment.
 fn run_owner_trial(name: &str, foreign_file: bool) {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     if std::env::var_os("NEXUS_TRIAL_CHILD").is_none() {
         let wrapper = std::env::var_os("NEXUS_TRIAL_KEYRING_WRAPPER")
@@ -169,6 +169,21 @@ fn run_owner_trial(name: &str, foreign_file: bool) {
         return;
     }
     assert_eq!(OsBackend.probe_lock_state(), KeyringLockState::Unlocked);
+    if std::env::var_os("NEXUS_TRIAL_BOOT").is_some() {
+        let config = Config::load();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let dbs = nexus_store::DaemonStore::open(&config.daemon_store_path()).await.unwrap();
+            let state = AppState::wire_pty_for_daemon_boot(
+                Arc::new(dbs.compatibility_store()), &config, None, None, false,
+            );
+            tokio::time::timeout(Duration::from_secs(30), state.wait_initial_presence_ready())
+                .await.unwrap().unwrap();
+            assert!(state.is_model_reporting_admitting_observers());
+            assert!(state.session_mints.is_owner_key_lost());
+            assert!(state.session_mints.persistent_owner_pubkey().is_none());
+        });
+        return;
+    }
     let root = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
     let home = root.path();
     let keys = home.join("identity-keys");
@@ -194,32 +209,14 @@ fn run_owner_trial(name: &str, foreign_file: bool) {
     }
 
     for boot in 1..=2 {
-        let log = home.join("trial.log");
-        let mut daemon = Command::new(env!("CARGO_BIN_EXE_nexus"))
-            .args(["daemon", "run"])
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", name, "--nocapture"])
             .env("NEXUS_HOME", home)
+            .env("NEXUS_TRIAL_BOOT", "1")
             .env("NEXUS_OWNER_KEY_STORAGE", "file")
-            .env("RUST_LOG", "nexus::auth=info")
             .current_dir(home)
-            .stdin(Stdio::null()).stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let refused = loop {
-            if daemon.try_wait().unwrap().is_some() || std::time::Instant::now() >= deadline {
-                break false;
-            }
-            if std::fs::read_to_string(&log).unwrap().lines().any(|line|
-                line.contains("owner_key_state") && line.contains("Lost")) {
-                break true;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
-        if daemon.try_wait().unwrap().is_none() {
-            daemon.kill().unwrap();
-        }
-        daemon.wait().unwrap();
-        assert!(refused, "expected owner signing refusal on boot {boot}");
+            .status().unwrap();
+        assert!(result.success(), "daemon boot {boot} failed");
         assert_eq!(file.exists(), foreign_file);
         runtime.block_on(async {
             let dbs = nexus_store::DaemonStore::open(db.to_str().unwrap()).await.unwrap();
