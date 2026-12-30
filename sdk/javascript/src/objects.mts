@@ -6,7 +6,11 @@ export {
   Account,
   permitsAccount,
   type AccountListResult,
+  type AccountLoginHarness,
+  type AccountLoginMode,
+  type AccountLoginSnapshot,
   type AccountLoginStartInput,
+  type AccountLoginState,
   type AccountRecord,
   type AgentProxyState,
 } from './account.mjs';

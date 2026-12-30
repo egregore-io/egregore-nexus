@@ -35,6 +35,125 @@ export interface AccountLoginStartInput {
   readonly preferDeviceCode?: boolean;
 }
 
+export type AccountLoginState = 'pending' | 'succeeded' | 'failed' | 'expired' | 'cancelled';
+export type AccountLoginHarness = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'hermes';
+export type AccountLoginMode = 'browser' | 'device_code' | 'terminal';
+
+export interface AccountLoginSnapshot {
+  readonly loginId: string;
+  readonly state: AccountLoginState;
+  readonly harness: AccountLoginHarness;
+  readonly mode: AccountLoginMode;
+  readonly accountId: string;
+  readonly expiresAt: string;
+  readonly accountLabel?: string | null;
+  readonly expectedHandle?: string | null;
+  readonly account?: AccountRecord | null;
+  readonly url?: string | null;
+  readonly userCode?: string | null;
+  readonly argv?: readonly string[] | null;
+  readonly commandDisplay?: string | null;
+  readonly error?: string | null;
+}
+
+const LOGIN_STATES = new Set<string>(['pending', 'succeeded', 'failed', 'expired', 'cancelled']);
+const LOGIN_HARNESSES = new Set<string>(['claude', 'codex', 'antigravity', 'opencode', 'hermes']);
+const LOGIN_MODES = new Set<string>(['browser', 'device_code', 'terminal']);
+
+function canonicalLoginHarness(raw: string): AccountLoginHarness | null {
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'claude' || lower === 'claude-code') return 'claude';
+  if (lower === 'codex') return 'codex';
+  if (lower === 'antigravity' || lower === 'agy') return 'antigravity';
+  if (lower === 'opencode') return 'opencode';
+  if (lower === 'hermes') return 'hermes';
+  return null;
+}
+
+function decodeLoginUrl(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') throw new TypeError('Invalid login url');
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 4096 || !/^https?:\/\//i.test(trimmed)) {
+    throw new TypeError('Invalid login url');
+  }
+  return trimmed;
+}
+
+function decodeLoginSnapshot(
+  value: unknown,
+  expected: { loginId?: string; accountId?: string; harness?: AccountLoginHarness } = {},
+): AccountLoginSnapshot {
+  if (!record(value)) throw new TypeError('Invalid login snapshot');
+  if (!text(value.loginId)) throw new TypeError('Missing loginId in login snapshot');
+  const loginId = value.loginId.trim();
+  if (expected.loginId !== undefined && loginId !== expected.loginId) {
+    throw new TypeError('Login snapshot loginId mismatch');
+  }
+  if (typeof value.state !== 'string' || !LOGIN_STATES.has(value.state)) {
+    throw new TypeError('Invalid state in login snapshot');
+  }
+  if (typeof value.harness !== 'string' || !LOGIN_HARNESSES.has(value.harness)) {
+    throw new TypeError('Invalid harness in login snapshot');
+  }
+  if (expected.harness !== undefined && value.harness !== expected.harness) {
+    throw new TypeError('Login snapshot harness mismatch');
+  }
+  if (typeof value.mode !== 'string' || !LOGIN_MODES.has(value.mode)) {
+    throw new TypeError('Invalid mode in login snapshot');
+  }
+  if (!text(value.accountId)) throw new TypeError('Missing accountId in login snapshot');
+  const accountId = value.accountId.trim();
+  if (expected.accountId !== undefined && accountId !== expected.accountId) {
+    throw new TypeError('Login snapshot accountId mismatch');
+  }
+  if (!text(value.expiresAt)) throw new TypeError('Missing expiresAt in login snapshot');
+
+  const out: {
+    loginId: string;
+    state: AccountLoginState;
+    harness: AccountLoginHarness;
+    mode: AccountLoginMode;
+    accountId: string;
+    expiresAt: string;
+    accountLabel?: string | null;
+    expectedHandle?: string | null;
+    account?: AccountRecord | null;
+    url?: string | null;
+    userCode?: string | null;
+    argv?: readonly string[] | null;
+    commandDisplay?: string | null;
+    error?: string | null;
+  } = {
+    loginId,
+    state: value.state as AccountLoginState,
+    harness: value.harness as AccountLoginHarness,
+    mode: value.mode as AccountLoginMode,
+    accountId,
+    expiresAt: value.expiresAt.trim(),
+  };
+
+  if (value.accountLabel !== undefined) out.accountLabel = nullableText(value.accountLabel);
+  if (value.expectedHandle !== undefined) out.expectedHandle = nullableText(value.expectedHandle);
+  if (value.account !== undefined) {
+    out.account = value.account === null ? null : decodeAccountRow(value.account, accountId);
+  }
+  if (value.url !== undefined) out.url = decodeLoginUrl(value.url);
+  if (value.userCode !== undefined) out.userCode = nullableText(value.userCode);
+  if (value.argv !== undefined) {
+    if (value.argv === null) {
+      out.argv = null;
+    } else if (Array.isArray(value.argv) && value.argv.every(item => typeof item === 'string')) {
+      out.argv = Object.freeze([...value.argv]);
+    } else {
+      throw new TypeError('Invalid argv in login snapshot');
+    }
+  }
+  if (value.commandDisplay !== undefined) out.commandDisplay = nullableText(value.commandDisplay);
+  if (value.error !== undefined) out.error = nullableText(value.error);
+  return Object.freeze(out);
+}
+
 function decodeAccountRow(value: unknown, expectedId?: string): AccountRecord {
   if (!record(value) || !text(value.id)) {
     throw new TypeError('Invalid account payload');
@@ -143,11 +262,13 @@ export class Account extends NexusObject {
     );
   }
 
-  static loginStatus(binding: ObjectBinding, loginId: string): Promise<Answer<Readonly<Data>>> {
+  static loginStatus(binding: ObjectBinding, loginId: string): Promise<Answer<AccountLoginSnapshot>> {
+    if (!text(loginId)) throw new TypeError('Missing login id');
+    const cleanLoginId = loginId.trim();
     return new Account(binding, { id: binding.daemonBootId }).call(
       Account.loginStatusMethod,
-      { loginId },
-      decodeObject,
+      { loginId: cleanLoginId },
+      value => decodeLoginSnapshot(value, { loginId: cleanLoginId }),
       { query: true },
     );
   }
@@ -237,16 +358,22 @@ export class Account extends NexusObject {
     binding: ObjectBinding,
     input: AccountLoginStartInput,
     callId?: string,
-  ): Promise<Answer<Readonly<Data>>> {
+  ): Promise<Answer<AccountLoginSnapshot>> {
+    const expectedHarness = canonicalLoginHarness(input.harness);
     const params: Record<string, unknown> = { harness: input.harness };
     if (input.label !== undefined) params.label = input.label;
     if (input.accountId !== undefined) params.accountId = input.accountId;
     if (input.proxyUrl !== undefined) params.proxyUrl = input.proxyUrl;
     if (input.preferDeviceCode === true) params.preferDeviceCode = true;
+    const expectedAccountId = input.accountId !== undefined ? input.accountId.trim() : undefined;
     return new Account(binding, { id: binding.daemonBootId }).call(
       Account.loginStartMethod,
       params,
-      decodeObject,
+      value =>
+        decodeLoginSnapshot(value, {
+          ...(expectedHarness ? { harness: expectedHarness } : {}),
+          ...(expectedAccountId ? { accountId: expectedAccountId } : {}),
+        }),
       { callId },
     );
   }
@@ -255,11 +382,13 @@ export class Account extends NexusObject {
     binding: ObjectBinding,
     loginId: string,
     callId?: string,
-  ): Promise<Answer<Readonly<Data>>> {
+  ): Promise<Answer<AccountLoginSnapshot>> {
+    if (!text(loginId)) throw new TypeError('Missing login id');
+    const cleanLoginId = loginId.trim();
     return new Account(binding, { id: binding.daemonBootId }).call(
       Account.loginCancelMethod,
-      { loginId },
-      decodeObject,
+      { loginId: cleanLoginId },
+      value => decodeLoginSnapshot(value, { loginId: cleanLoginId }),
       { callId },
     );
   }

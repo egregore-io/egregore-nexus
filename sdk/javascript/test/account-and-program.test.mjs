@@ -222,3 +222,108 @@ test('Program reads harness.availability and harness.models over local daemon IP
   assert.equal(models.state, 'done');
   assert.equal(models.value.models[0].id, 'gpt-5');
 });
+
+test('Account loginStatus, startLogin, and cancelLogin strictly validate LoginSessionSnapshot identity and fields', async t => {
+  const { Nexus } = await import('../src/connection.mjs');
+  const { Account, permits } = await import('../dist/objects.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-login-'));
+  let nextReply = {};
+  const daemon = await startFakeDaemon(dir, ({ requestId, call }) => {
+    const ok = result => ({ version: 1, requestId, result });
+    if (call.method === 'local.operator.session.status') {
+      return ok({ enforceOperatorLoginProof: false });
+    }
+    if (call.method === 'local.operator.proof.register') {
+      return ok({
+        ok: true,
+        daemonBootId: 'boot_ap_1',
+        attestation: {
+          daemonBootId: 'boot_ap_1',
+          pubkey: call.params.pubkey,
+          expiresAtMs: Date.now() + 60000,
+          pid: process.pid,
+        },
+      });
+    }
+    if (call.method === 'accounts.login.status') {
+      return ok(nextReply);
+    }
+    if (call.method === 'live.command') {
+      return ok({
+        callId: call.params.callId,
+        ok: true,
+        status: 'done',
+        result: nextReply,
+      });
+    }
+    return { version: 1, requestId, error: { code: -32601, message: 'unknown' } };
+  });
+  t.after(async () => {
+    await daemon.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const nexus = await Nexus.connect({ nexusHome: daemon.home });
+  const scope = { capabilities: nexus.capabilities, lookup: () => undefined };
+  const binding = {
+    ...nexus,
+    signal: new AbortController().signal,
+    current: () => true,
+    observe: () => () => {},
+    transport: {
+      write: (bytes, options) =>
+        nexus.transport.write(bytes, {
+          ...options,
+          authorize: (call, caps) =>
+            (options?.authorize?.(call, caps) ?? true) && permits(call, { ...scope, capabilities: caps }),
+        }),
+    },
+  };
+
+  const validSnapshot = {
+    loginId: 'login_12345678',
+    state: 'pending',
+    harness: 'codex',
+    mode: 'device_code',
+    accountId: 'acct_1',
+    url: 'https://auth.example.com/device',
+    userCode: 'ABCD-1234',
+    expiresAt: '2026-12-30T11:00:00Z',
+  };
+
+  // loginStatus rejects empty object and mismatched loginId, accepts valid snapshot.
+  nextReply = {};
+  assert.equal((await Account.loginStatus(binding, 'login_12345678')).state, 'unknown');
+  nextReply = { ...validSnapshot, loginId: 'login_other999' };
+  assert.equal((await Account.loginStatus(binding, 'login_12345678')).state, 'unknown');
+  nextReply = { ...validSnapshot, url: 'javascript:alert(1)' };
+  assert.equal((await Account.loginStatus(binding, 'login_12345678')).state, 'unknown');
+  nextReply = validSnapshot;
+  const statusOk = await Account.loginStatus(binding, 'login_12345678');
+  assert.equal(statusOk.state, 'done');
+  assert.equal(statusOk.value.loginId, 'login_12345678');
+  assert.equal(statusOk.value.userCode, 'ABCD-1234');
+
+  // cancelLogin rejects empty object and mismatched loginId, accepts valid cancelled snapshot.
+  nextReply = {};
+  assert.equal((await Account.cancelLogin(binding, 'login_12345678')).state, 'unknown');
+  nextReply = { ...validSnapshot, loginId: 'login_other999', state: 'cancelled' };
+  assert.equal((await Account.cancelLogin(binding, 'login_12345678')).state, 'unknown');
+  nextReply = { ...validSnapshot, state: 'cancelled' };
+  const cancelOk = await Account.cancelLogin(binding, 'login_12345678');
+  assert.equal(cancelOk.state, 'done');
+  assert.equal(cancelOk.value.state, 'cancelled');
+
+  // startLogin rejects empty object, mismatched accountId, and mismatched harness; accepts valid snapshot.
+  nextReply = {};
+  assert.equal((await Account.startLogin(binding, { harness: 'codex', accountId: 'acct_1' })).state, 'unknown');
+  nextReply = { ...validSnapshot, accountId: 'acct_other' };
+  assert.equal((await Account.startLogin(binding, { harness: 'codex', accountId: 'acct_1' })).state, 'unknown');
+  nextReply = { ...validSnapshot, harness: 'claude' };
+  assert.equal((await Account.startLogin(binding, { harness: 'codex', accountId: 'acct_1' })).state, 'unknown');
+  nextReply = { ok: true, ...validSnapshot };
+  const startOk = await Account.startLogin(binding, { harness: 'codex', accountId: 'acct_1', preferDeviceCode: true });
+  assert.equal(startOk.state, 'done');
+  assert.equal(startOk.value.accountId, 'acct_1');
+  assert.equal(startOk.value.url, 'https://auth.example.com/device');
+});
