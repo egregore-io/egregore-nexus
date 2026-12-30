@@ -5461,7 +5461,7 @@ else:
             &nexus_home,
             &RecorderFeedCursor {
                 version: 1,
-                instance_id: None,
+                instance_id: String::new(),
                 acked_seq: 0,
             },
         )
@@ -5532,7 +5532,7 @@ else:
             &nexus_home,
             &RecorderFeedCursor {
                 version: 1,
-                instance_id: None,
+                instance_id: String::new(),
                 acked_seq: 0,
             },
         )
