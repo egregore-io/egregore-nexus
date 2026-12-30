@@ -43,78 +43,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Canonical JSON serialization matching `sdk/javascript/src/program.mjs` (`canonicalJson`).
-pub fn canonical_json(value: &Value) -> String {
-    fn write_canonical(val: &Value, out: &mut String) {
-        match val {
-            Value::Null => out.push_str("null"),
-            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Value::Number(n) => out.push_str(&n.to_string()),
-            Value::String(s) => {
-                if let Ok(encoded) = serde_json::to_string(s) {
-                    out.push_str(&encoded);
-                }
-            }
-            Value::Array(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write_canonical(item, out);
-                }
-                out.push(']');
-            }
-            Value::Object(map) => {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                out.push('{');
-                for (i, key) in keys.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    if let Ok(encoded_key) = serde_json::to_string(key) {
-                        out.push_str(&encoded_key);
-                    }
-                    out.push(':');
-                    write_canonical(&map[*key], out);
-                }
-                out.push('}');
-            }
-        }
-    }
-    let mut out = String::new();
-    write_canonical(value, &mut out);
-    out
-}
-
-/// Hex SHA-256 digest of `canonical_json(value)`, identical to `canonicalTargetDigest` in SDK.
-pub fn canonical_target_digest(value: &Value) -> String {
-    let digest = Sha256::digest(canonical_json(value).as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Daemon-signed attestation binding an ephemeral Electron public key to this daemon boot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OperatorKeyAttestation {
-    pub daemon_boot_id: String,
-    pub pubkey: String,
-    pub pid: u32,
-    pub issued_at_ms: i64,
-    pub expires_at_ms: i64,
-    pub sig: String,
-}
-
-impl OperatorKeyAttestation {
-    fn signing_bytes(&self) -> Vec<u8> {
-        format!(
-            "nexus-operator-attestation-v1\n{}\n{}\n{}\n{}\n{}",
-            self.daemon_boot_id, self.pubkey, self.pid, self.issued_at_ms, self.expires_at_ms
-        )
-        .into_bytes()
-    }
-}
+pub use nexus_transport::signing::{
+    canonical_json, canonical_target_digest, OperatorKeyAttestation,
+};
 
 /// Signed per-call (or per-connection) operator proof carried by `bridge.connect` and `live.command`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

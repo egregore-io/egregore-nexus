@@ -4,6 +4,8 @@
 //! uncertainty (`not_reached` vs `unknown` vs `refused`). It knows nothing about objects,
 //! methods, or contracts.
 
+pub mod signing;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
