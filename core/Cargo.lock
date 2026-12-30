@@ -998,6 +998,7 @@ dependencies = [
  "nexus-harness-opencode",
  "nexus-identity",
  "nexus-mux",
+ "nexus-object",
  "nexus-pty",
  "nexus-search",
  "nexus-store",
@@ -2344,6 +2345,15 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nexus-object"
+version = "0.3.9"
+dependencies = [
+ "heck",
+ "quote",
+ "syn 2.0.118",
 ]
 
 [[package]]

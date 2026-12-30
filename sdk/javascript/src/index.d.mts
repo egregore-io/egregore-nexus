@@ -582,3 +582,5 @@ export class Notifications {
   feed(options?: NotificationFeedOptions): Promise<NotificationFeedResponse>;
   markRead(ids: readonly string[], options?: RequestOptions): Promise<JsonObject>;
 }
+export { Nexus, type Transport } from './connection.mjs';
+export { NexusObject, type Answer, type ObjectBinding } from './object.mjs';

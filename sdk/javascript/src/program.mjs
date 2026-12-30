@@ -6,25 +6,14 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
+import { nonemptyStr, daemonFrames, ProgramIdentityError, resolveNexusHome, readEndpoint } from './endpoint.mjs';
+export { ProgramIdentityError };
 import path from 'node:path';
 
-const DAEMON_IPC_PROTOCOL_VERSION = 1;
-const MAX_IPC_FRAME_BYTES = 16 * 1024 * 1024;
 const MAX_SIGNER_LINE_BYTES = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 3000;
 const GATEWAY_TOKEN_REFRESH_MARGIN_MS = 60_000;
-const ENDPOINT_FILENAME = 'daemon-ipc-endpoint.json';
 const SIGNER_SOCK_ENV = 'NEXUS_OPERATOR_SIGNER_SOCK';
-
-export class ProgramIdentityError extends Error {
-  constructor(code = 'unavailable', message = undefined) {
-    super(message || code);
-    this.name = 'ProgramIdentityError';
-    this.code = code;
-    this.reason = code;
-  }
-}
 
 export class OperatorSessionLockedError extends ProgramIdentityError {
   constructor(message = 'operator key not unlocked in this login session') {
@@ -39,38 +28,6 @@ const tokenCache = new Map();
 export function clearProgramCache() {
   mintCache.clear();
   tokenCache.clear();
-}
-
-function nonemptyStr(v) {
-  return typeof v === 'string' && v.length > 0 && v.trim() === v;
-}
-
-function resolveNexusHome(nexusHome) {
-  const raw = nexusHome || process.env.NEXUS_HOME || path.join(os.homedir(), '.nexus');
-  return path.resolve(raw);
-}
-
-function readEndpoint(home) {
-  const filePath = path.join(home, ENDPOINT_FILENAME);
-  let raw;
-  try {
-    raw = fs.readFileSync(filePath, 'utf8');
-  } catch (err) {
-    throw new ProgramIdentityError('unavailable', `cannot read daemon IPC endpoint at ${filePath}: ${err.message}`);
-  }
-  let data;
-  try {
-    data = JSON.parse(raw);
-  } catch (err) {
-    throw new ProgramIdentityError('invalid_response', `invalid endpoint JSON: ${err.message}`);
-  }
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    throw new ProgramIdentityError('invalid_response', 'endpoint JSON is not an object');
-  }
-  if (!nonemptyStr(data.path) || !nonemptyStr(data.token) || !nonemptyStr(data.daemonBootId)) {
-    throw new ProgramIdentityError('invalid_response', 'endpoint JSON missing required fields');
-  }
-  return data;
 }
 
 function normalizeOrigin(origin) {
@@ -112,93 +69,34 @@ function classifyDaemonError(errObj) {
   return new ProgramIdentityError('unavailable', msg || 'daemon IPC error');
 }
 
-function daemonIpcQuery(endpoint, method, params, { structuredErrors = false, caller = undefined, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
-  const frame = {
-    version: DAEMON_IPC_PROTOCOL_VERSION,
-    token: endpoint.token,
-    requestId: `sdk-prog-${randomUUID().replace(/-/g, '')}`,
-    call: { mode: 'query', method, params },
-  };
-  if (caller !== undefined) frame.caller = caller;
-  const payload = Buffer.from(JSON.stringify(frame), 'utf8');
-  if (payload.length > MAX_IPC_FRAME_BYTES) {
-    return Promise.reject(new ProgramIdentityError('invalid_response', 'IPC request exceeds maximum frame size'));
+async function daemonIpcQuery(endpoint, method, params, { structuredErrors = false, caller = undefined, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  const requestId = `sdk-prog-${randomUUID().replace(/-/g, '')}`;
+  const payload = Buffer.from(JSON.stringify({ version: 1, token: endpoint.token, requestId,
+    call: { mode: 'query', method, params }, caller }));
+  let resp;
+  try {
+    for await (const body of daemonFrames(endpoint, payload, timeoutMs)) {
+      resp = JSON.parse(body.toString('utf8'));
+      break;
+    }
+  } catch (error) {
+    if (error instanceof ProgramIdentityError) throw error;
+    throw new ProgramIdentityError(error instanceof SyntaxError ? 'invalid_response' : 'unavailable', error.message);
   }
-  const header = Buffer.alloc(4);
-  header.writeUInt32BE(payload.length, 0);
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const done = (err, val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      if (err) reject(err);
-      else resolve(val);
-    };
-
-    const socket = net.createConnection({ path: endpoint.path });
-    const timer = setTimeout(() => {
-      done(new ProgramIdentityError('unavailable', 'daemon IPC request timed out'));
-    }, timeoutMs);
-
-    const chunks = [];
-    let total = 0;
-    let expectedLen = null;
-
-    socket.on('connect', () => {
-      socket.write(Buffer.concat([header, payload]));
-    });
-    socket.on('data', (chunk) => {
-      chunks.push(chunk);
-      total += chunk.length;
-      if (expectedLen === null && total >= 4) {
-        const merged = Buffer.concat(chunks, total);
-        expectedLen = merged.readUInt32BE(0);
-        if (expectedLen === 0 || expectedLen > MAX_IPC_FRAME_BYTES) {
-          done(new ProgramIdentityError('invalid_response', 'invalid IPC response length'));
-          return;
-        }
-      }
-      if (expectedLen !== null && total >= 4 + expectedLen) {
-        const merged = Buffer.concat(chunks, total);
-        const body = merged.subarray(4, 4 + expectedLen).toString('utf8');
-        let resp;
-        try {
-          resp = JSON.parse(body);
-        } catch (err) {
-          done(new ProgramIdentityError('invalid_response', `invalid IPC response JSON: ${err.message}`));
-          return;
-        }
-        if (!resp || typeof resp !== 'object') {
-          done(new ProgramIdentityError('invalid_response', 'IPC response is not an object'));
-          return;
-        }
-        if (resp.error) {
-          if (structuredErrors && Number.isInteger(resp.error.code) && typeof resp.error.message === 'string') {
-            done(Object.assign(new Error(resp.error.message), { code: resp.error.code, data: resp.error.data }));
-          } else {
-            done(classifyDaemonError(resp.error));
-          }
-          return;
-        }
-        if (!resp.result || typeof resp.result !== 'object') {
-          done(new ProgramIdentityError('invalid_response', 'IPC result is not an object'));
-          return;
-        }
-        done(null, resp.result);
-      }
-    });
-    socket.on('error', (err) => {
-      done(new ProgramIdentityError('unavailable', `daemon IPC socket error: ${err.message}`));
-    });
-    socket.on('end', () => {
-      if (!settled) {
-        done(new ProgramIdentityError('unavailable', 'daemon IPC connection closed unexpectedly'));
-      }
-    });
-  });
+  if (!resp) throw new ProgramIdentityError('unavailable', 'daemon IPC connection closed unexpectedly');
+  if (resp.version !== 1 || resp.requestId !== requestId) {
+    throw new ProgramIdentityError('invalid_response', 'Uncorrelated IPC response');
+  }
+  if (resp.error) {
+    if (structuredErrors && Number.isInteger(resp.error.code) && typeof resp.error.message === 'string') {
+      throw Object.assign(new Error(resp.error.message), { code: resp.error.code, data: resp.error.data });
+    }
+    throw classifyDaemonError(resp.error);
+  }
+  if (!resp.result || typeof resp.result !== 'object') {
+    throw new ProgramIdentityError('invalid_response', 'IPC result is not an object');
+  }
+  return resp.result;
 }
 
 function canonicalJson(val) {

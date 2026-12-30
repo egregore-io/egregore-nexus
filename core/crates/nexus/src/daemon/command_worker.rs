@@ -1515,7 +1515,26 @@ async fn complete_claimed_row_with_fence(
         }
     }
     let row_for_defer = row.clone();
-    match execute_rpc_boxed(state, row, None).await {
+    let publish = |error: Option<&RpcError>| {
+        let Some(call_id) = command_id.strip_prefix("object:") else { return };
+        let Some(boot) = &row_for_defer.caller_validated_boot_epoch else { return };
+        if !is_local_operator(&row_for_defer) || super::routing::Thread::command(&row_for_defer.kind).is_none() {
+            return;
+        }
+        let Ok(params) = serde_json::from_str::<Value>(&row_for_defer.request_json) else { return };
+        let mut data = serde_json::json!({"callId":call_id, "generation":boot,
+            "target":params["expectedThreadId"], "result":null});
+        let event = if let Some(err) = error {
+            data["error"] = serde_json::json!({"code":err.code, "message":err.message});
+            "command.refused"
+        } else { "command.done" };
+        state.core_events.publish_global(event, data, now());
+    };
+    let execution = execute_rpc_boxed(state, row, None).await;
+    let _settlement = if command_id.starts_with("object:") && is_local_operator(&row_for_defer) {
+        Some(state.store.lock_identity_write().await)
+    } else { None };
+    match execution {
         Ok(result) => {
             if let Some(claimed_at) = claimed_at {
                 if !repo
@@ -1527,11 +1546,13 @@ async fn complete_claimed_row_with_fence(
                         claimed_at,
                         "skipped stale command completion; claim was no longer current"
                     );
+                    return Ok(ClaimedRowDisposition::Continue);
                 }
             } else {
                 repo.mark_done(&command_id, &json_string(&result)?, now())
                     .await?;
             }
+            publish(None);
         }
         Err(error)
             if row_for_defer.kind == command_kinds::harness::COMPACT
@@ -1582,11 +1603,13 @@ async fn complete_claimed_row_with_fence(
                         claimed_at,
                         "skipped stale command error; claim was no longer current"
                     );
+                    return Ok(ClaimedRowDisposition::Continue);
                 }
             } else {
                 repo.mark_error(&command_id, &json_string(&error)?, now())
                     .await?;
             }
+            publish(Some(&error));
         }
     }
     Ok(ClaimedRowDisposition::Continue)
@@ -2709,7 +2732,7 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::mcp_hub::GLOBAL => Some("mcp_hub.global"),
         command_kinds::mcp_hub::SET_GLOBAL => Some("mcp_hub.set_global"),
         command_kinds::mcp_hub::MIGRATE_AUTHORITY => Some("mcp_hub.migrate_authority"),
-        _ => None,
+        _ => super::routing::Thread::command(kind)?["wire"].as_str(),
     }
 }
 

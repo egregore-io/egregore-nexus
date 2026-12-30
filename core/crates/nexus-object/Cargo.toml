@@ -1,0 +1,18 @@
+[package]
+name = "nexus-object"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+publish = ["crates-io"]
+description = "Derive the Nexus command registry and dispatch from object methods."
+
+[lib]
+proc-macro = true
+
+[dependencies]
+heck = "0.5"
+quote = "1"
+syn = { version = "2", features = ["full"] }

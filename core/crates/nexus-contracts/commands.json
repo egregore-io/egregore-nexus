@@ -1,0 +1,15 @@
+[
+  {
+    "object": "Thread",
+    "id": "threadId",
+    "method": "rename",
+    "wire": "thread.rename",
+    "capability": "thread.rename.guarded.v1",
+    "result": "void",
+    "fields": {
+      "expectedThreadId": "self.id",
+      "name": "self.name",
+      "newName": "arg.newName"
+    }
+  }
+]

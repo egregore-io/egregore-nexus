@@ -92,6 +92,36 @@ pub enum PeerProvenance {
     InProcessTest,
 }
 
+impl PeerProvenance {
+    pub(crate) fn pid(&self) -> Option<u32> {
+        match self {
+            Self::UnixSocket { pid, .. } | Self::WindowsNamedPipe { pid } => *pid,
+            Self::CurrentProcess => Some(std::process::id()),
+            _ => None,
+        }
+    }
+
+    // Capture OS facts only. Managed runtime ownership and permissions remain live.
+    pub(crate) fn ancestry(&self, probe: &dyn ProcessProvenanceProbe) -> impl ProcessProvenanceProbe + 'static {
+        struct Ancestry(Option<u32>, Vec<ProcessSnapshot>);
+        impl ProcessProvenanceProbe for Ancestry {
+            fn current_euid(&self) -> Option<u32> { self.0 }
+            fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
+                self.1.iter().find(|p| p.pid == pid).cloned().ok_or_else(|| "missing process".into())
+            }
+        }
+        let mut rows = Vec::new();
+        let mut next = self.pid();
+        while let Some(pid) = next {
+            let Ok(row) = probe.inspect_process(pid) else { break };
+            next = row.ppid.filter(|&parent| parent != 0 && parent != pid && pid != 1);
+            rows.push(row);
+            if rows.len() == MAX_ANCESTOR_DEPTH { break; }
+        }
+        Ancestry(probe.current_euid(), rows)
+    }
+}
+
 /// Reason a caller was refused implicit `local-operator` authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OperatorDeniedReason {

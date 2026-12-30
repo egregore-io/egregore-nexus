@@ -664,6 +664,9 @@ pub trait BusPort: Send + Sync {
             message: "thread.rename not implemented".into(),
         })
     }
+    async fn rename_thread_checked(&self, _caller: &Caller, _req: RenameThreadRequest, _id: Option<String>) -> PortResult<()> {
+        Err(ContractError { code: crate::codes::METHOD_NOT_FOUND, message: "guarded rename unavailable".into() })
+    }
     /// Add a SPECIFIC member to an existing thread (operator manages the roster).
     async fn add_thread_member(&self, caller: &Caller, req: ThreadMemberRequest) -> PortResult<()>;
     /// Add a SPECIFIC member to an existing thread, enforcing an optional immutable

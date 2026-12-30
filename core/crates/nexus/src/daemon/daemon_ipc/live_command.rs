@@ -20,7 +20,7 @@ use nexus_contracts::ports::EventSink as _;
 use nexus_contracts::{codes, Caller, Kind, Request, Tier, JSONRPC_VERSION};
 
 use super::{
-    calling_plugin, extract_peer_credentials, failure, local_operator_display_name,
+    calling_plugin, failure, local_operator_display_name,
     DaemonIpcBootSecrets, DaemonIpcCaller, DaemonIpcResponse, PeerProvenance,
     ProcessProvenanceProbe, LOCAL_OPERATOR_SESSION_ID,
 };
@@ -126,6 +126,19 @@ fn proof_failure(request_id: String, err: OperatorProofError) -> DaemonIpcRespon
     failure(request_id, codes::FORBIDDEN, err.message())
 }
 
+fn verified_proof(
+    state: &AppState, secrets: Option<&DaemonIpcBootSecrets>, raw: Option<&Value>,
+    action: &str, target: &Value,
+) -> Result<(SignedOperatorProof, String), OperatorProofError> {
+    let proof = SignedOperatorProof::from_wire_value(raw.ok_or(OperatorProofError::Missing)?)?;
+    if let Some(secrets) = secrets {
+        state.operator_proofs.bind_daemon_boot_id(&secrets.daemon_boot_id);
+    }
+    let digest = canonical_target_digest(target);
+    state.operator_proofs.verify_proof(&proof, action, &digest, now())?;
+    Ok((proof, digest))
+}
+
 fn operator_caller(state: &AppState) -> Caller {
     Caller {
         agent_id: None,
@@ -141,11 +154,12 @@ fn operator_caller(state: &AppState) -> Caller {
 
 /// Check whether `pid` or any of its ancestors belongs to a managed agent process in the daemon's
 /// live runtime registry.
-pub(super) async fn is_managed_agent_process_tree(
+pub(super) async fn require_unmanaged(
     state: &AppState,
     pid: u32,
     probe: &dyn ProcessProvenanceProbe,
-) -> bool {
+    method: &str,
+) -> Result<(), String> {
     let mut pids = vec![pid];
     let mut cursor = pid;
     for _ in 0..32 {
@@ -160,8 +174,21 @@ pub(super) async fn is_managed_agent_process_tree(
     let active_pids = nexus_store::repos::AgentRuntimes::new(&state.store)
         .list_active_runtime_pids()
         .await
-        .unwrap_or_default();
-    active_pids.iter().any(|(_, p)| pids.contains(p))
+        .map_err(|_| "runtime ownership unavailable")?;
+    if active_pids.iter().any(|(_, p)| pids.contains(p)) {
+        return Err(format!("agent_process_forbidden: managed agent processes cannot invoke {method}"));
+    }
+    Ok(())
+}
+
+async fn denied_operator(
+    state: &AppState, caller: Option<&DaemonIpcCaller>, peer: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe, method: &str,
+) -> Option<String> {
+    if caller.is_some_and(|c| c.kind == Kind::Agent || c.agent_id.is_some()) {
+        return Some(format!("agent_forbidden: agents cannot invoke {method}"));
+    }
+    require_unmanaged(state, peer.pid()?, probe, method).await.err()
 }
 
 /// `local.operator.proof.register`: register Electron's ephemeral per-boot Ed25519 public key.
@@ -197,20 +224,15 @@ pub(super) async fn handle_register_operator_key(
             "agent_forbidden: agents cannot register a local operator key",
         );
     }
-    let peer_creds = extract_peer_credentials(provenance, probe);
-    let Some(peer_pid) = peer_creds.pid else {
+    let Some(peer_pid) = provenance.pid() else {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
             "peer_pid_required: OS peer PID is required to register a local operator key",
         );
     };
-    if is_managed_agent_process_tree(state, peer_pid, probe).await {
-        return failure(
-            request_id,
-            codes::FORBIDDEN,
-            "agent_process_forbidden: managed agent processes cannot register a local operator key",
-        );
+    if let Err(reason) = require_unmanaged(state, peer_pid, probe, "local.operator.proof.register").await {
+        return failure(request_id, codes::FORBIDDEN, reason);
     }
 
     #[derive(Deserialize)]
@@ -283,24 +305,8 @@ pub(super) async fn handle_verify_operator_proof(
             "action is required for local.operator.proof.verify",
         );
     }
-    let Some(raw_proof) = req.operator_proof.as_ref() else {
-        return proof_failure(request_id, OperatorProofError::Missing);
-    };
-    let proof = match SignedOperatorProof::from_wire_value(raw_proof) {
-        Ok(p) => p,
-        Err(err) => return proof_failure(request_id, err),
-    };
-    if let Some(secrets) = boot_secrets {
-        state
-            .operator_proofs
-            .bind_daemon_boot_id(&secrets.daemon_boot_id);
-    }
-    let expected_digest = canonical_target_digest(&req.target);
-    match state
-        .operator_proofs
-        .verify_proof(&proof, req.action.trim(), &expected_digest, now())
-    {
-        Ok(()) => DaemonIpcResponse::success(
+    match verified_proof(state, boot_secrets, req.operator_proof.as_ref(), req.action.trim(), &req.target) {
+        Ok((proof, _)) => DaemonIpcResponse::success(
             request_id,
             json!({
                 "ok": true,
@@ -324,27 +330,11 @@ pub(super) async fn handle_live_command(
     probe: &dyn ProcessProvenanceProbe,
     params: Value,
     boot_secrets: Option<&DaemonIpcBootSecrets>,
+    pending: Option<&mut Option<super::NewCommandIntent>>,
 ) -> DaemonIpcResponse {
-    if caller
-        .as_ref()
-        .is_some_and(|c| c.kind == Kind::Agent || c.agent_id.is_some())
-    {
-        return failure(
-            request_id,
-            codes::FORBIDDEN,
-            "agent_forbidden: agents cannot invoke live.command",
-        );
+    if let Some(reason) = denied_operator(state, caller.as_ref(), provenance, probe, "live.command").await {
+        return failure(request_id, codes::FORBIDDEN, reason);
     }
-    if let Some(peer_pid) = extract_peer_credentials(provenance, probe).pid {
-        if is_managed_agent_process_tree(state, peer_pid, probe).await {
-            return failure(
-                request_id,
-                codes::FORBIDDEN,
-                "agent_process_forbidden: managed agent processes cannot invoke live.command",
-            );
-        }
-    }
-
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct LiveCommandParams {
@@ -373,7 +363,8 @@ pub(super) async fn handle_live_command(
         );
     }
     let method = req.method.trim().to_string();
-    if !ALLOWED_LIVE_COMMAND_METHODS.contains(&method.as_str())
+    let object = crate::daemon::routing::Thread::command(&method);
+    if object.is_none() && !ALLOWED_LIVE_COMMAND_METHODS.contains(&method.as_str())
         && !crate::daemon::accounts_bridge::is_accounts_live_command_method(&method)
     {
         return failure(
@@ -383,30 +374,35 @@ pub(super) async fn handle_live_command(
         );
     }
 
-    let Some(raw_proof) = req.operator_proof.as_ref() else {
-        return proof_failure(request_id, OperatorProofError::Missing);
-    };
-    let proof = match SignedOperatorProof::from_wire_value(raw_proof) {
-        Ok(p) => p,
+    let payload = json!({"callId":call_id, "method":method, "params":req.params});
+    let (proof, expected_digest) = match verified_proof(state, boot_secrets, req.operator_proof.as_ref(), "live.command", &payload) {
+        Ok(verified) => verified,
         Err(err) => return proof_failure(request_id, err),
     };
-    if let Some(secrets) = boot_secrets {
-        state
-            .operator_proofs
-            .bind_daemon_boot_id(&secrets.daemon_boot_id);
-    }
-    let signed_payload = json!({
-        "callId": call_id,
-        "method": method,
-        "params": req.params,
-    });
-    let expected_digest = canonical_target_digest(&signed_payload);
-    if let Err(err) =
-        state
-            .operator_proofs
-            .verify_proof(&proof, "live.command", &expected_digest, now())
-    {
-        return proof_failure(request_id, err);
+
+    if let Some(entry) = object.filter(|_| req.params.get("expectedThreadId").is_some()) {
+        let fields = entry["fields"].as_object().expect("generated fields");
+        if req.params.as_object().map(|p| p.len()) != Some(fields.len()) ||
+            !fields.keys().all(|k| req.params[k].as_str().is_some_and(|v|
+                !v.trim().is_empty() && v.len() <= 1024 && v.trim() == v)) {
+            return failure(request_id, codes::INVALID_PARAMS, "invalid object fields");
+        }
+        let operator = operator_caller(state);
+        if let Err(e) = nexus_identity::permissions::authorize(&operator, "thread.write") {
+            return failure(request_id, codes::FORBIDDEN, e.to_string());
+        }
+        let ack = json!({"accepted":true, "callId":call_id, "target":req.params["expectedThreadId"],
+            "generation":proof.daemon_boot_id});
+        let row = super::command_row(Some(super::operator_evidence(&operator)),
+            format!("object:{call_id}"), method, req.params, None);
+        let reply = DaemonIpcResponse::success(request_id, ack);
+        if let Some(slot) = pending {
+            *slot = Some(row);
+            return reply;
+        }
+        let mut single = super::Admissions { rows: vec![row], replies: vec![reply] };
+        single.commit(state, &proof.daemon_boot_id).await;
+        return single.replies.pop().unwrap();
     }
 
     // Single-flight idempotent admission for `callId`:
@@ -885,24 +881,8 @@ pub(super) async fn handle_live_command_status(
     params: Value,
     boot_secrets: Option<&DaemonIpcBootSecrets>,
 ) -> DaemonIpcResponse {
-    if caller
-        .as_ref()
-        .is_some_and(|c| c.kind == Kind::Agent || c.agent_id.is_some())
-    {
-        return failure(
-            request_id,
-            codes::FORBIDDEN,
-            "agent_forbidden: agents cannot invoke live.command.status",
-        );
-    }
-    if let Some(peer_pid) = extract_peer_credentials(provenance, probe).pid {
-        if is_managed_agent_process_tree(state, peer_pid, probe).await {
-            return failure(
-                request_id,
-                codes::FORBIDDEN,
-                "agent_process_forbidden: managed agent processes cannot invoke live.command.status",
-            );
-        }
+    if let Some(reason) = denied_operator(state, caller.as_ref(), provenance, probe, "live.command.status").await {
+        return failure(request_id, codes::FORBIDDEN, reason);
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -924,24 +904,8 @@ pub(super) async fn handle_live_command_status(
     if call_id.is_empty() {
         return failure(request_id, codes::INVALID_PARAMS, "callId is required");
     }
-    let Some(raw_proof) = req.operator_proof.as_ref() else {
-        return proof_failure(request_id, OperatorProofError::Missing);
-    };
-    let proof = match SignedOperatorProof::from_wire_value(raw_proof) {
-        Ok(p) => p,
-        Err(err) => return proof_failure(request_id, err),
-    };
-    if let Some(secrets) = boot_secrets {
-        state
-            .operator_proofs
-            .bind_daemon_boot_id(&secrets.daemon_boot_id);
-    }
-    let expected_digest = canonical_target_digest(&json!({ "callId": call_id }));
-    if let Err(err) =
-        state
-            .operator_proofs
-            .verify_proof(&proof, "live.command.status", &expected_digest, now())
-    {
+    if let Err(err) = verified_proof(state, boot_secrets, req.operator_proof.as_ref(),
+        "live.command.status", &json!({"callId":call_id})) {
         return proof_failure(request_id, err);
     }
 

@@ -359,3 +359,5 @@ export {
   normalizeProviderRefusalEvent,
   parseResetDelayMs,
 } from './provider-limit-recovery.mjs';
+export { Nexus } from './connection.mjs';
+export { NexusObject } from './object.mjs';
