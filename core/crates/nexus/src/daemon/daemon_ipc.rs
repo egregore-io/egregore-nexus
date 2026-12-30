@@ -313,6 +313,8 @@ pub struct DaemonStoreStatusSnapshot {
     pub unlinked_agents: Vec<crate::daemon::account_launch::UnlinkedAgent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_history_import_warning: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pact_recorder: Option<crate::daemon::pact_recorder::DaemonPactRecorderStatus>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -5459,6 +5461,7 @@ async fn handle_local_daemon_status_query(
     };
     let legacy_history_import_warning =
         nexus_store::repos::thread_import::read_legacy_history_import_warning(&state.store).await;
+    let pact_recorder = Some(state.daemon_pact_recorder_status());
     let node_id = nexus_common::derive_node_id().ok();
     let snapshot = DaemonStoreStatusSnapshot {
         node_id,
@@ -5471,6 +5474,7 @@ async fn handle_local_daemon_status_query(
         memory,
         unlinked_agents,
         legacy_history_import_warning,
+        pact_recorder,
     };
     match serde_json::to_value(snapshot) {
         Ok(value) => DaemonIpcResponse::success(request_id, value),

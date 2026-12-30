@@ -133,6 +133,9 @@ def run_root_fence(args):
         sys.exit(2)
     while os.read(0, 1):
         pass
+    if (root / ".slow-fence-release").exists():
+        log_event("fence_releasing")
+        time.sleep(0.35)
     log_event("fence_released")
     os.close(fd)
     sys.exit(0)
@@ -3946,5 +3949,351 @@ else:
         assert_eq!(receipt["complete"], true);
 
         feeder.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fresh_home_bundled_pact_registration_and_hot_plugin_lifecycle_records_without_restart()
+    {
+        use nexus::cli::plugin_registry::{
+            ensure_bundled_plugins_registered, load_registry, PluginState,
+            PLUGIN_MANIFEST_FILENAME, PLUGIN_REGISTRY_FILENAME,
+        };
+        use nexus::daemon::app::AppState;
+        use nexus::daemon::lifecycle::{
+            doctor_findings, DaemonPaths, DaemonStatus, DeadLetterStatus, GatewayStatus,
+        };
+        use nexus_common::Config;
+        use nexus_contracts::{EventSink, WsEvent};
+        use nexus_store::DaemonStore;
+        use sha2::{Digest, Sha256};
+        use std::path::PathBuf;
+
+        let write_registry = |home: &Path, reg: &nexus::cli::plugin_registry::PluginRegistryFile| {
+            let path = home.join("plugins").join(PLUGIN_REGISTRY_FILENAME);
+            fs::write(&path, serde_json::to_vec_pretty(reg).unwrap()).unwrap();
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nexus_home = dir.path().join("fresh-home");
+        make_private_dir(&nexus_home);
+
+        // Build a split store + real AppState wired to a GatewayStreamPublisher with Gateway OFF.
+        let daemon_store = DaemonStore::open_with_transport(
+            &nexus_home.join("nexus.db").to_string_lossy(),
+            &nexus_home.join("transport.db").to_string_lossy(),
+        )
+        .await
+        .expect("open split DaemonStore");
+        let store = Arc::new(daemon_store.compatibility_store());
+
+        let mut config = Config::default();
+        config.db_path = nexus_home.join("nexus.db").to_string_lossy().into_owned();
+        let publisher = GatewayStreamPublisher::new(64);
+        let state = AppState::wire_with_registry_and_gateway_stream(
+            store.clone(),
+            &config,
+            nexus_agent::AdapterRegistry::new(),
+            Some(publisher.clone()),
+        );
+        let (sub, _snap) = state.core_events.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+
+        // Seed the first agent BEFORE any recording.pact plugin exists (Gateway OFF).
+        let sid = SessionId("s_fresh_home_agent".to_string());
+        let aid = "a_fresh_home_agent";
+        seed_agent_session(&store, aid, &sid, "fresh-agent").await;
+
+        // Before bundled registration, reconcile reports Ok(None) reason in health status & doctor.
+        let before_reg = state.reconcile_daemon_pact_recorder().await;
+        assert_eq!(before_reg.state, "not_configured");
+        assert_eq!(before_reg.reason.as_deref(), Some("plugin_not_registered"));
+        assert!(!before_reg.acquired);
+        assert_eq!(state.daemon_pact_recorder_status(), before_reg);
+        let findings_before = doctor_findings(&DaemonStatus {
+            paths: DaemonPaths {
+                home: nexus_home.clone(),
+                pid_file: nexus_home.join("daemon.pid"),
+                lock_file: nexus_home.join("daemon.lock"),
+                log_file: nexus_home.join("daemon.log"),
+                gateway_file: nexus_home.join("gateway.json"),
+                shutdown_attribution_file: nexus_home.join("shutdown.json"),
+            },
+            node_id: Some("node-fresh".into()),
+            supervisor: "self".into(),
+            running: true,
+            pid: Some(1234),
+            uptime_hint: None,
+            restart_pending: false,
+            binary_current: None,
+            binary_running: None,
+            gateway: GatewayStatus::Missing,
+            lane_depths: vec![],
+            wedged_intents: 0,
+            dead_letters: DeadLetterStatus::default(),
+            transport_pairs: vec![],
+            startup_revive: None,
+            memory: None,
+            gateway_storage: None,
+            gateway_retention: None,
+            unlinked_agents: vec![],
+            failed_plugins: vec![],
+            pact_recorder: Some(before_reg.clone()),
+            store_error: None,
+        });
+        assert!(
+            findings_before
+                .iter()
+                .any(|line| line.contains("plugin_not_registered")),
+            "doctor findings must surface plugin_not_registered reason: {findings_before:?}"
+        );
+
+        // Stage a bundled `recording.pact` plugin (no daemon restart) and register it on the fresh home.
+        let bundle_dir = dir.path().join("bundled-plugins");
+        let plugin_bundle_dir = bundle_dir.join("pact-recorder");
+        let bin_rel = "bin/nexus-pact-recorder";
+        let staged_bin = plugin_bundle_dir.join(bin_rel);
+        fs::create_dir_all(staged_bin.parent().unwrap()).unwrap();
+        let log_initial = dir.path().join("events-initial.log");
+        write_fake_recorder_binary(&staged_bin, &log_initial);
+        fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let initial_bytes = fs::read(&staged_bin).unwrap();
+        let initial_sha = hex::encode(Sha256::digest(&initial_bytes));
+        let manifest_json = json!({
+            "schemaVersion": 1,
+            "id": "pact-recorder",
+            "package": "nexus-pact-recorder",
+            "version": "0.1.0",
+            "capabilities": ["recording.pact"],
+            "binary": bin_rel,
+            "stateDir": "pact-recorder",
+            "files": { bin_rel: initial_sha },
+        });
+        fs::write(
+            plugin_bundle_dir.join(PLUGIN_MANIFEST_FILENAME),
+            serde_json::to_vec_pretty(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        let registered =
+            ensure_bundled_plugins_registered(&nexus_home, Some(&bundle_dir)).unwrap();
+        assert_eq!(registered, vec!["pact-recorder".to_string()]);
+
+        // Reconcile after bundled registration without restarting Nexus or starting Gateway.
+        let active_status = state.reconcile_daemon_pact_recorder().await;
+        assert_eq!(active_status.state, "running", "status={active_status:?}");
+        assert!(active_status.acquired);
+        assert!(publisher.daemon_pact_feeder().is_some());
+
+        let latest_turn_id = || async {
+            store
+                .identity_conn()
+                .query(
+                    "SELECT turn_id FROM chat_turn_owners WHERE session_id = ?1 ORDER BY position DESC LIMIT 1",
+                    libsql::params![sid.0.as_str()],
+                )
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .expect("turn row in chat_turn_owners")
+                .get::<String>(0)
+                .unwrap()
+        };
+
+        // First agent's very first turn must land in PACT with Gateway OFF.
+        state
+            .ws
+            .emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::UserInput,
+                data: json!({ "text": "first-turn-fresh-home" }),
+            })
+            .await;
+        let first_turn_id = latest_turn_id().await;
+        state
+            .ws
+            .emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::Text,
+                data: json!({ "text": "first-answer-fresh-home" }),
+            })
+            .await;
+        state
+            .ws
+            .emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: json!({}),
+            })
+            .await;
+
+        let first_receipt = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                        && frame.data.get("turnId").and_then(|v| v.as_str())
+                            == Some(first_turn_id.as_str())
+                    {
+                        return frame.data;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("first turn on fresh home must record into PACT without daemon restart");
+        assert_eq!(first_receipt["complete"], true);
+
+        let first_owner: (String, i64) = {
+            let row = store
+                .identity_conn()
+                .query(
+                    "SELECT owner, incomplete FROM chat_turn_owners WHERE session_id = ?1 AND turn_id = ?2",
+                    libsql::params![sid.0.as_str(), first_turn_id.as_str()],
+                )
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .expect("first turn owner row");
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        };
+        assert_eq!(first_owner, ("pact".to_string(), 0));
+        let initial_log_text = fs::read_to_string(&log_initial).unwrap_or_default();
+        assert!(
+            initial_log_text.contains("batch:"),
+            "hook-runner must have committed first turn batch: {initial_log_text}"
+        );
+        let hooks_root = nexus_home.join("recordings/hooks");
+        let committed_first =
+            fs::read_to_string(hooks_root.join("committed_batches.jsonl")).unwrap_or_default();
+        assert!(
+            committed_first.contains("first-turn-fresh-home")
+                && committed_first.contains(&first_turn_id),
+            "committed_batches.jsonl must contain exact first turn {first_turn_id}"
+        );
+
+        // Disabling, updating, or changing the recording folder while Nexus is already running
+        // must NEVER detach or replace the active recorder; instead it keeps the running recorder
+        // attached, reports `restart_required`, and continues recording turns cleanly into PACT.
+        let mut reg = load_registry(&nexus_home).unwrap();
+        reg.plugins.get_mut("pact-recorder").unwrap().state = PluginState::Disabled;
+        write_registry(&nexus_home, &reg);
+        let disabled_while_running = state.reconcile_daemon_pact_recorder().await;
+        assert_eq!(disabled_while_running.state, "running");
+        assert!(disabled_while_running.acquired);
+        assert_eq!(
+            disabled_while_running.reason.as_deref(),
+            Some("restart_required")
+        );
+        assert!(
+            disabled_while_running
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("next Nexus restart")),
+            "must report clearly that change takes effect on next restart: {disabled_while_running:?}"
+        );
+        assert!(
+            publisher.daemon_pact_feeder().is_some(),
+            "running recorder must remain attached until next restart"
+        );
+
+        // Changing [recording].root while running also keeps the active recorder on its original
+        // root and reports `restart_required` without touching the new folder.
+        let alt_root = dir.path().join("alt-recordings");
+        make_private_dir(&alt_root);
+        let nexus_toml_path = nexus_home.join("nexus.toml");
+        fs::write(
+            &nexus_toml_path,
+            format!("[recording]\nroot = \"{}\"\n", alt_root.display()),
+        )
+        .unwrap();
+        let root_changed_status = state.reconcile_daemon_pact_recorder().await;
+        assert_eq!(root_changed_status.state, "running");
+        assert_eq!(
+            root_changed_status.reason.as_deref(),
+            Some("restart_required")
+        );
+        assert_eq!(
+            root_changed_status.root.as_deref(),
+            Some(nexus_home.join("recordings").to_string_lossy().as_ref())
+        );
+        assert!(
+            !alt_root.join("hooks").join(".gateway-owner.fence").exists(),
+            "new recording folder must not acquire fence until next Nexus restart"
+        );
+
+        // A follow-up turn emitted while changes are pending restart continues recording cleanly
+        // into the active PACT recorder with zero loss.
+        state
+            .ws
+            .emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::UserInput,
+                data: json!({ "text": "turn-after-pending-restart-change" }),
+            })
+            .await;
+        let second_turn_id = latest_turn_id().await;
+        assert_ne!(second_turn_id, first_turn_id);
+        state
+            .ws
+            .emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::Text,
+                data: json!({ "text": "answer-after-pending-restart-change" }),
+            })
+            .await;
+        state
+            .ws
+            .emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: json!({}),
+            })
+            .await;
+
+        let second_receipt = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                        && frame.data.get("turnId").and_then(|v| v.as_str())
+                            == Some(second_turn_id.as_str())
+                    {
+                        return frame.data;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("follow-up turn while restart-required must still commit cleanly into PACT");
+        assert_eq!(second_receipt["complete"], true);
+        let second_owner: (String, i64) = {
+            let row = store
+                .identity_conn()
+                .query(
+                    "SELECT owner, incomplete FROM chat_turn_owners WHERE session_id = ?1 AND turn_id = ?2",
+                    libsql::params![sid.0.as_str(), second_turn_id.as_str()],
+                )
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .expect("second turn owner row");
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        };
+        assert_eq!(second_owner, ("pact".to_string(), 0));
+        let committed_final =
+            fs::read_to_string(hooks_root.join("committed_batches.jsonl")).unwrap_or_default();
+        assert!(
+            committed_final.contains("answer-after-pending-restart-change")
+                && committed_final.contains(&second_turn_id),
+            "committed_batches.jsonl must contain exact follow-up turn {second_turn_id}"
+        );
+
+        state.shutdown_daemon_pact_recorder().await;
     }
 }

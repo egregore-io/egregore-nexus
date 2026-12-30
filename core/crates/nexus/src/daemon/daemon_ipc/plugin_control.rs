@@ -405,13 +405,16 @@ pub(super) async fn handle_query(
                 .enable_plugin(&req.plugin_id, req.yes, &bin)
                 .await
             {
-                Ok(record) => DaemonIpcResponse::success(
-                    request_id,
-                    json!({
-                        "plugin": record,
-                        "derivedGrants": state.plugin_manager.derived_grants(),
-                    }),
-                ),
+                Ok(record) => {
+                    state.reconcile_daemon_pact_recorder().await;
+                    DaemonIpcResponse::success(
+                        request_id,
+                        json!({
+                            "plugin": record,
+                            "derivedGrants": state.plugin_manager.derived_grants(),
+                        }),
+                    )
+                }
                 Err(err) => failure(request_id, err.code, err.message),
             }
         }
@@ -444,13 +447,16 @@ pub(super) async fn handle_query(
                 .retry_plugin(&req.plugin_id, req.yes, &bin)
                 .await
             {
-                Ok(record) => DaemonIpcResponse::success(
-                    request_id,
-                    json!({
-                        "plugin": record,
-                        "derivedGrants": state.plugin_manager.derived_grants(),
-                    }),
-                ),
+                Ok(record) => {
+                    state.reconcile_daemon_pact_recorder().await;
+                    DaemonIpcResponse::success(
+                        request_id,
+                        json!({
+                            "plugin": record,
+                            "derivedGrants": state.plugin_manager.derived_grants(),
+                        }),
+                    )
+                }
                 Err(err) => failure(request_id, err.code, err.message),
             }
         }
@@ -478,7 +484,10 @@ pub(super) async fn handle_query(
                 .disable_plugin(&req.plugin_id, &bin)
                 .await
             {
-                Ok(record) => DaemonIpcResponse::success(request_id, json!({ "plugin": record })),
+                Ok(record) => {
+                    state.reconcile_daemon_pact_recorder().await;
+                    DaemonIpcResponse::success(request_id, json!({ "plugin": record }))
+                }
                 Err(err) => failure(request_id, err.code, err.message),
             }
         }
@@ -512,13 +521,16 @@ pub(super) async fn handle_query(
                 )
                 .await
             {
-                Ok(record) => DaemonIpcResponse::success(
-                    request_id,
-                    json!({
-                        "plugin": record,
-                        "derivedGrants": state.plugin_manager.derived_grants(),
-                    }),
-                ),
+                Ok(record) => {
+                    state.reconcile_daemon_pact_recorder().await;
+                    DaemonIpcResponse::success(
+                        request_id,
+                        json!({
+                            "plugin": record,
+                            "derivedGrants": state.plugin_manager.derived_grants(),
+                        }),
+                    )
+                }
                 Err(err) => failure(request_id, err.code, err.message),
             }
         }
@@ -546,10 +558,13 @@ pub(super) async fn handle_query(
                 .remove_plugin(&req.plugin_id, req.purge, &bin)
                 .await
             {
-                Ok(record) => DaemonIpcResponse::success(
-                    request_id,
-                    json!({ "plugin": record, "purged": req.purge }),
-                ),
+                Ok(record) => {
+                    state.reconcile_daemon_pact_recorder().await;
+                    DaemonIpcResponse::success(
+                        request_id,
+                        json!({ "plugin": record, "purged": req.purge }),
+                    )
+                }
                 Err(err) => failure(request_id, err.code, err.message),
             }
         }

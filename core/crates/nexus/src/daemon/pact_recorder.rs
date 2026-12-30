@@ -22,7 +22,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::plugin_registry::{load_registry, PluginState};
+use crate::cli::plugin_registry::{load_registry, sha256_file, PluginState};
 use crate::daemon::core_events::CoreEventHub;
 use crate::daemon::gateway_agent_hook::{resolve_verified_agent_binding, AgentHookBinding};
 use crate::daemon::pact_history::{
@@ -71,6 +71,89 @@ pub fn daemon_recorder_cutover_enabled() -> bool {
         ),
         Err(_) => true,
     }
+}
+
+/// Structured reason why the daemon-owned PACT writer is not configured or not running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PactRecorderNotConfiguredReason {
+    CutoverDisabled,
+    RecordingDisabledInConfig,
+    RecordingDisabledByEnv,
+    PluginNotRegistered,
+    PluginDisabled,
+}
+
+impl PactRecorderNotConfiguredReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CutoverDisabled => "cutover_disabled",
+            Self::RecordingDisabledInConfig => "recording_disabled_in_config",
+            Self::RecordingDisabledByEnv => "recording_disabled_by_env",
+            Self::PluginNotRegistered => "plugin_not_registered",
+            Self::PluginDisabled => "plugin_disabled",
+        }
+    }
+
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::CutoverDisabled => {
+                "daemon PACT recorder cutover is disabled via NEXUS_DAEMON_PACT_RECORDER"
+            }
+            Self::RecordingDisabledInConfig => {
+                "PACT recording is disabled in nexus.toml ([recording].enabled = false)"
+            }
+            Self::RecordingDisabledByEnv => {
+                "PACT recording is disabled via NEXUS_RECORDING_ENABLED=0"
+            }
+            Self::PluginNotRegistered => {
+                "no recording.pact plugin is registered in plugins/registry.json"
+            }
+            Self::PluginDisabled => {
+                "recording.pact plugin is installed but not enabled in plugins/registry.json"
+            }
+        }
+    }
+}
+
+/// Detailed result of resolving the daemon-owned PACT writer configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PactWriterResolution {
+    Ready(PactWriterConfig),
+    NotConfigured(PactRecorderNotConfiguredReason),
+}
+
+/// Live health/status report for the daemon-owned PACT recorder, surfaced by
+/// `local.daemon.storeStatus`, `nexus daemon status`, and `nexus doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonPactRecorderStatus {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    pub acquired: bool,
+}
+
+impl Default for DaemonPactRecorderStatus {
+    fn default() -> Self {
+        Self {
+            state: "not_configured".to_string(),
+            reason: Some("not_initialized".to_string()),
+            message: Some("daemon PACT recorder has not been reconciled yet".to_string()),
+            root: None,
+            acquired: false,
+        }
+    }
+}
+
+/// Fingerprint identifying the active writer configuration and verified binary contents so
+/// in-place plugin upgrades restart the supervised recorder onto the updated binary.
+pub(crate) fn pact_writer_fingerprint(cfg: &PactWriterConfig) -> (PactWriterConfig, Option<String>) {
+    (cfg.clone(), sha256_file(&cfg.binary).ok())
 }
 
 /// Verified configuration for launching the daemon-owned PACT writer.
@@ -329,11 +412,20 @@ fn ensure_private_dir(
 ///
 /// Returns `Ok(None)` when recording is explicitly disabled (`[recording].enabled = false` or
 /// `NEXUS_RECORDING_ENABLED=0` without an explicit binary) or when no `recording.pact` plugin is
-/// installed and no explicit recording root/binary is configured.
+/// installed/enabled and no explicit recording root/binary is configured.
 pub fn resolve_pact_writer_config(
     nexus_home: &Path,
 ) -> Result<Option<PactWriterConfig>, RecorderSupervisorError> {
-    resolve_pact_writer_config_with_explicit_binary(
+    match resolve_pact_writer_config_detailed(nexus_home)? {
+        PactWriterResolution::Ready(cfg) => Ok(Some(cfg)),
+        PactWriterResolution::NotConfigured(_) => Ok(None),
+    }
+}
+
+pub fn resolve_pact_writer_config_detailed(
+    nexus_home: &Path,
+) -> Result<PactWriterResolution, RecorderSupervisorError> {
+    resolve_pact_writer_config_detailed_with_explicit_binary(
         nexus_home,
         std::env::var_os("NEXUS_RECORDING_BINARY").map(PathBuf::from),
         std::env::var("NEXUS_RECORDING_ENABLED").ok().as_deref(),
@@ -345,26 +437,56 @@ pub fn resolve_pact_writer_config_with_explicit_binary(
     explicit_binary: Option<PathBuf>,
     recording_enabled_env: Option<&str>,
 ) -> Result<Option<PactWriterConfig>, RecorderSupervisorError> {
+    match resolve_pact_writer_config_detailed_with_explicit_binary(
+        nexus_home,
+        explicit_binary,
+        recording_enabled_env,
+    )? {
+        PactWriterResolution::Ready(cfg) => Ok(Some(cfg)),
+        PactWriterResolution::NotConfigured(_) => Ok(None),
+    }
+}
+
+pub fn resolve_pact_writer_config_detailed_with_explicit_binary(
+    nexus_home: &Path,
+    explicit_binary: Option<PathBuf>,
+    recording_enabled_env: Option<&str>,
+) -> Result<PactWriterResolution, RecorderSupervisorError> {
     let settings = read_recording_toml_settings(nexus_home)?;
     if !settings.enabled {
-        return Ok(None);
+        return Ok(PactWriterResolution::NotConfigured(
+            PactRecorderNotConfiguredReason::RecordingDisabledInConfig,
+        ));
     }
     if recording_enabled_env.is_some_and(|v| v.trim() == "0") && explicit_binary.is_none() {
-        return Ok(None);
+        return Ok(PactWriterResolution::NotConfigured(
+            PactRecorderNotConfiguredReason::RecordingDisabledByEnv,
+        ));
     }
 
     let registry = load_registry(nexus_home).map_err(|err| {
         RecorderSupervisorError::SettingsUnreadable(format!("plugin registry: {err}"))
     })?;
-    let installed = registry.plugins.values().any(|p| {
-        p.state == PluginState::Enabled
-            && p.manifest
-                .capabilities
-                .iter()
-                .any(|c| c == "recording.pact")
-    });
-    if !installed && settings.root.is_none() && explicit_binary.is_none() {
-        return Ok(None);
+    let mut any_pact_plugin = false;
+    let mut enabled_pact_plugin = false;
+    for p in registry.plugins.values() {
+        if p.manifest
+            .capabilities
+            .iter()
+            .any(|c| c == "recording.pact")
+        {
+            any_pact_plugin = true;
+            if p.state == PluginState::Enabled {
+                enabled_pact_plugin = true;
+            }
+        }
+    }
+    if !enabled_pact_plugin && settings.root.is_none() && explicit_binary.is_none() {
+        return Ok(PactWriterResolution::NotConfigured(if any_pact_plugin {
+            PactRecorderNotConfiguredReason::PluginDisabled
+        } else {
+            PactRecorderNotConfiguredReason::PluginNotRegistered
+        }));
     }
 
     let explicit_root = settings.root.is_some();
@@ -394,7 +516,7 @@ pub fn resolve_pact_writer_config_with_explicit_binary(
     };
 
     let gateway_origin = resolve_gateway_origin(&hooks_root);
-    Ok(Some(PactWriterConfig {
+    Ok(PactWriterResolution::Ready(PactWriterConfig {
         binary,
         nexus_home: nexus_home.to_path_buf(),
         root,
@@ -2314,12 +2436,12 @@ impl PactRecorderFeeder {
             }
         }
         self.shutdown_token.cancel();
-        if let Some(relay) = self
+        let relay = self
             .compact_relay
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(relay) = relay {
             relay.abort();
             let _ = relay.await;
         }

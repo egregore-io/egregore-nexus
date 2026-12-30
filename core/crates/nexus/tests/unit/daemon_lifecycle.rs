@@ -120,6 +120,7 @@ fn status_exit_codes_are_scriptable() {
         gateway_retention: None,
         unlinked_agents: Vec::new(),
         failed_plugins: Vec::new(),
+        pact_recorder: None,
         store_error: None,
     };
     assert_eq!(base.exit_code(), ExitCode::SUCCESS);
@@ -651,6 +652,7 @@ fn doctor_findings_flags_gateway_storage_and_retention_issues() {
         }),
         unlinked_agents: Vec::new(),
         failed_plugins: Vec::new(),
+        pact_recorder: None,
         store_error: None,
     };
 
