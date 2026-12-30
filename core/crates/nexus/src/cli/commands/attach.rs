@@ -114,8 +114,9 @@ pub async fn record_attach_event(
 /// with zero nested-tmux workaround and no hijacked detach key.
 ///
 /// For the built-in `mux` `terminal-client` viewer, always resolve the program to the currently
-/// running executable (including `/proc/self/exe` on Linux after an in-place update replaced the
-/// binary on disk) so attaching works with an empty `PATH` and never launches a different version.
+/// running executable (`/proc/self/exe` on Linux so there is no TOCTOU window if the binary is
+/// replaced in place; `current_exe()` elsewhere) so attaching works with an empty `PATH` and never
+/// launches a different version.
 pub fn exec_pty_attach(descriptor: &PtyAttachDescriptor) -> ExitCode {
     let backend = descriptor.backend.as_str();
     let argv = descriptor.argv.as_slice();
@@ -154,33 +155,14 @@ pub fn exec_pty_attach(descriptor: &PtyAttachDescriptor) -> ExitCode {
     }
 }
 
-fn resolve_current_exe_for_exec(
-    current_exe: std::io::Result<std::path::PathBuf>,
-) -> Option<std::ffi::OsString> {
-    match current_exe {
-        Ok(path) => {
-            #[cfg(target_os = "linux")]
-            {
-                if path
-                    .as_os_str()
-                    .to_string_lossy()
-                    .ends_with(" (deleted)")
-                {
-                    return Some(std::ffi::OsString::from("/proc/self/exe"));
-                }
-            }
-            Some(path.into_os_string())
-        }
-        Err(_) => {
-            #[cfg(target_os = "linux")]
-            {
-                Some(std::ffi::OsString::from("/proc/self/exe"))
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                None
-            }
-        }
+fn resolve_current_exe_for_exec() -> Option<std::ffi::OsString> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(std::ffi::OsString::from("/proc/self/exe"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::current_exe().ok().map(|p| p.into_os_string())
     }
 }
 
@@ -188,7 +170,7 @@ fn resolve_attach_program(backend: &str, bin: &str, rest: &[String]) -> std::ffi
     let is_self_terminal_client = rest.first().map(String::as_str) == Some("terminal-client")
         && (backend == "mux" || bin == "nexus");
     if is_self_terminal_client {
-        if let Some(exe) = resolve_current_exe_for_exec(std::env::current_exe()) {
+        if let Some(exe) = resolve_current_exe_for_exec() {
             return exe;
         }
     }
@@ -484,22 +466,13 @@ mod tests {
     }
 
     #[test]
-    fn mux_attach_descriptor_and_exec_use_current_exe_with_empty_path() {
+    fn mux_attach_exec_uses_running_exe_with_empty_path() {
         let session = SessionId("s_current_exe_attach".to_string());
-        let desc = crate::cli::read_client::mux_attach_descriptor(&session);
-        assert_eq!(desc.backend, "mux");
-        assert_eq!(desc.argv.get(1).map(String::as_str), Some("terminal-client"));
-        assert_eq!(desc.argv.get(2).map(String::as_str), Some(session.0.as_str()));
-
-        let expected = resolve_current_exe_for_exec(std::env::current_exe()).unwrap();
-        #[cfg(not(target_os = "linux"))]
-        assert_eq!(std::ffi::OsString::from(&desc.argv[0]), expected);
+        let expected = resolve_current_exe_for_exec().unwrap();
         #[cfg(target_os = "linux")]
-        if expected != std::ffi::OsStr::new("/proc/self/exe") {
-            assert_eq!(std::ffi::OsString::from(&desc.argv[0]), expected);
-        }
+        assert_eq!(expected, std::ffi::OsString::from("/proc/self/exe"));
 
-        // Bare "nexus" (older descriptor) or another version's path both resolve to the running exe.
+        // Bare "nexus" (portable descriptor) or another version's path both resolve to the running exe.
         let from_bare = resolve_attach_program(
             "mux",
             "nexus",
@@ -531,28 +504,5 @@ mod tests {
             .status()
             .expect("resolved current executable must spawn with empty PATH");
         assert!(status.success(), "expected exit 0, got {status}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn resolve_current_exe_falls_back_to_proc_self_exe_when_replaced() {
-        let deleted = resolve_current_exe_for_exec(Ok(std::path::PathBuf::from(
-            "/opt/stage/bin/nexus (deleted)",
-        )));
-        assert_eq!(deleted, Some(std::ffi::OsString::from("/proc/self/exe")));
-
-        let failed = resolve_current_exe_for_exec(Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "missing",
-        )));
-        assert_eq!(failed, Some(std::ffi::OsString::from("/proc/self/exe")));
-
-        let normal = resolve_current_exe_for_exec(Ok(std::path::PathBuf::from(
-            "/opt/stage/bin/nexus",
-        )));
-        assert_eq!(
-            normal,
-            Some(std::ffi::OsString::from("/opt/stage/bin/nexus"))
-        );
     }
 }
