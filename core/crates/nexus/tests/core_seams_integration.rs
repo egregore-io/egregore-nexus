@@ -192,9 +192,11 @@ async fn setup_isolated_daemon() -> (tempfile::TempDir, DaemonStore, AppState, d
     let id_db = temp.path().join("nexus.db");
     let daemon_store = DaemonStore::open(id_db.to_str().unwrap()).await.unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
-    let state = AppState::wire(store, &Config::default())
+    let mut state = AppState::wire(store, &Config::default())
         .with_nexus_home(temp.path().to_string_lossy().to_string());
     state.wait_for_runtime_identity_ready().await.unwrap();
+    // The isolated daemon owns its own signing keys, independent of the desktop keyring.
+    state.session_mints = Arc::new(nexus::daemon::session_mint::SessionMintService::in_memory());
     #[cfg(unix)]
     let euid = unsafe { libc::geteuid() };
     #[cfg(not(unix))]
