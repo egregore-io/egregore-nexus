@@ -155,6 +155,11 @@ pub struct Authority {
     /// resolved once from the registered session at channel open.
     pub(crate) operator_authority: bool,
 }
+pub(crate) type Boundary = (
+    crate::daemon::runtime_revive_gate::LifecycleLease,
+    Option<crate::daemon::routing::IdentityLease>,
+);
+
 impl Authority {
     pub(crate) fn claim_prompt(&self, id: &str, params: &Value) -> PromptClaim {
         if id.trim().is_empty() || id.len() > 512 {
@@ -211,7 +216,9 @@ impl Authority {
     pub(crate) async fn boundary(
         &self,
         write: bool,
-    ) -> Result<crate::daemon::runtime_revive_gate::LifecycleLease, ContractError> {
+    ) -> Result<Boundary, ContractError> {
+        let identity = self.caller.agent_id.as_ref()
+            .map(|id| crate::daemon::routing::identity_lease(&self.state, &id.0)).transpose()?;
         let key = crate::daemon::runtime_revive_gate::LifecycleKey::for_runtime(
             Some(&self.target.agent_id.0),
             &self.target.session_id,
@@ -223,13 +230,15 @@ impl Authority {
             .await
             .ok_or_else(|| error(codes::UNAUTHORIZED, "ACP channels are shutting down"))?;
         self.validate(write).await?;
-        Ok(gate)
+        Ok((gate, identity))
     }
     async fn validate_current(&self, write: bool) -> Result<(), ContractError> {
         if self.state.acp_channel_shutdown.is_cancelled() {
             return Err(error(codes::UNAUTHORIZED, "ACP channels are shutting down"));
         }
-        let current = resolve_acp_channel_caller(&self.state, &self.evidence).await?;
+        let mut current = resolve_acp_channel_caller(&self.state, &self.evidence).await?;
+        crate::daemon::routing::enforce_live_caller_binding(&self.state, &mut current, "agent.attach")
+            .await.map_err(|e| ContractError { code: e.code, message: e.message })?;
         if current != self.caller {
             return Err(error(codes::UNAUTHORIZED, "ACP caller binding changed"));
         }

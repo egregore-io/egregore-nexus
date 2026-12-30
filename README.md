@@ -215,6 +215,8 @@ nexus webconsole launch
 
 ## Operating it
 
+Archiving an agent stops its sessions and keeps pending messages with a reason. Use `nexus-identities unarchive <id>` to resume its saved runtime. A restricted agent can read messages but cannot send them.
+
 On Linux, boot cleanup signals only a recorded child whose home, daemon epoch, kernel boot ID, start time and cgroup still match. Legacy or unverifiable processes are left alone.
 
 ```bash

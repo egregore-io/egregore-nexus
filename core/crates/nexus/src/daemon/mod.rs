@@ -18,6 +18,7 @@ pub mod approval_mode;
 pub mod auth_sign_in;
 pub mod authoritative_idle;
 pub mod auto_reply;
+pub(crate) mod boot_authority;
 mod boot_readiness;
 mod bus_paste_recovery;
 pub mod claude_native_forwarder;

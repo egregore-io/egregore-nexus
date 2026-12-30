@@ -937,6 +937,9 @@ pub struct AppState {
     /// Shared live slot mirroring `plugin_runtime` into `DaemonAcpHost` and `PtySupervisor`.
     shared_plugin_runtime:
         Arc<std::sync::RwLock<Option<Arc<crate::daemon::plugin_runtime::PluginRuntime>>>>,
+    /// Read leases span proof verification and each act, never a connection or queued wait.
+    /// Exclusive identity mutations drain admitted acts before publishing a change.
+    pub(crate) identity_dispatch: Arc<super::routing::IdentityDispatch>,
     /// Per-session ephemeral Ed25519 verifying key registry & root start-ticks cache (`T-1241`).
     pub session_key_proofs: Arc<crate::daemon::session_key_proof::SessionKeyProofRegistry>,
     /// Cryptographic session mint service: per-boot operator session key + Nexus-held identity
@@ -1230,6 +1233,7 @@ impl AppState {
             settled_listeners: Arc::default(),
             operator_proofs,
             account_logins,
+            identity_dispatch: Arc::default(),
             session_key_proofs: Arc::new(
                 crate::daemon::session_key_proof::SessionKeyProofRegistry::new(),
             ),

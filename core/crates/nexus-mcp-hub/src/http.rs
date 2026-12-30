@@ -238,6 +238,11 @@ async fn handle_mcp_post(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    let owner = match auth_agent(&hub, &headers) {
+        Ok(c) => c.agent_id,
+        Err(resp) => return resp,
+    };
+    let _dispatch = hub.dispatch.gate(&owner).read_owned().await;
     let caller = match auth_agent(&hub, &headers) {
         Ok(c) => c,
         Err(resp) => return resp,

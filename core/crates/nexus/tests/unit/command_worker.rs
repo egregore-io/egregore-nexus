@@ -3442,7 +3442,7 @@ async fn status_busy_rpc_followed_by_dm_send_rpc_injects_within_two_seconds() {
     };
     let sender_caller = Caller {
         session: sender_reg.session_id.clone(),
-        agent_id: None,
+        agent_id: Some(nexus_contracts::AgentId("a_sender".into())),
         name: "prism".into(),
         project: "default".into(),
         tier: Tier::Admin,
@@ -3467,6 +3467,8 @@ async fn status_busy_rpc_followed_by_dm_send_rpc_injects_within_two_seconds() {
     assert_eq!(status_out["presence"], "busy");
 
     // 3. Sender sends a DM through the `send` RPC (which runs `hold_cold_dm_target` before fan-out).
+    let _carrier = state.identity_dispatch.gate("agt_other").write_owned().await;
+    let _runtime = state.identity_dispatch.gate("a_other").write_owned().await;
     let send_resp = crate::daemon::routing::route_request(
         &state,
         Some(sender_caller),

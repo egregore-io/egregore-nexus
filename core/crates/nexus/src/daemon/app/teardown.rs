@@ -57,6 +57,9 @@ impl AppState {
         client_key: Option<&str>,
         cwd: Option<&std::path::Path>,
     ) -> Result<Option<nexus_common::McpHubLaunchConfig>, ContractError> {
+        if !crate::daemon::boot_authority::may_issue_hub_token(self) {
+            return Ok(None);
+        }
         // Grants Slice 2b (virtual Hub router): automatically adopt all non-Hub MCP servers
         // discovered from `launchConfig.mcpServers` and harness-appropriate pre-existing
         // `.mcp.json` / `.claude.json` / `.codex/config.toml` configs into the live Hub (never
@@ -84,6 +87,10 @@ impl AppState {
         // Resolve authoritative agent tier + tier_version so newly launched/revived restricted
         // agents immediately receive a Hub token enforcing Tier::Restricted (read-only tools).
         let (tier, tier_version) = self.resolve_authoritative_hub_tier(agent_id).await;
+        // Adoption and tier lookup both yield. Check again before issuance.
+        if !crate::daemon::boot_authority::may_issue_hub_token(self) {
+            return Ok(None);
+        }
         let params = crate::daemon::mcp_hub_client::HubTokenIssueParams {
             agent_id: agent_id.to_string(),
             session_id: session_id.0.clone(),
@@ -100,6 +107,10 @@ impl AppState {
             crate::daemon::mcp_hub_client::issue_launch_token(nexus_home_path, &params)
                 .await
                 .map_err(|e| e.to_contract_error())?;
+        if !crate::daemon::boot_authority::may_issue_hub_token(self) {
+            self.revoke_mcp_hub_token(hub_cfg.as_ref().map(|cfg| cfg.token.as_str())).await;
+            return Ok(None);
+        }
         if !adopted_suppressed.is_empty() {
             if let Some(ref mut cfg) = hub_cfg {
                 cfg.suppressed_servers.extend(adopted_suppressed);

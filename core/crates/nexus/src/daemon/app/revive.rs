@@ -1975,6 +1975,10 @@ impl AppState {
         signing_handled: Option<&std::sync::atomic::AtomicBool>,
         respawned: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<SessionId, ContractError> {
+        if let Some(id) = row.agent_id.as_deref() {
+            crate::daemon::routing::live_authority(self, id, Some(&row.session_id.0), None, "agent.show")
+                .await.map_err(|e| ContractError { code: e.code, message: e.message })?;
+        }
         let route = revive_route(row.transport.as_deref());
         if let Some(requested) = requested_key {
             if route != ReviveRoute::OpenCodePlugin {

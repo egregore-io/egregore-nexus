@@ -1770,12 +1770,17 @@ async fn execute_rpc(
     {
         clamp_inbox_consume_timeout(&mut params);
     }
-    let (caller, sender_kind) = if command_requires_caller(row.kind.as_str()) {
+    let _lease = row.caller_agent_id.as_ref()
+        .map(|id| super::routing::identity_lease(state, id)).transpose()?;
+    let (mut caller, sender_kind) = if command_requires_caller(row.kind.as_str()) {
         let (caller, kind) = resolve_command_caller_with_kind(state, &row).await?;
         (Some(caller), kind)
     } else {
         (None, None)
     };
+    if let Some(ref mut c) = caller {
+        super::routing::enforce_live_caller_binding(state, c, method).await?;
+    }
     let merged_provenance = nexus_contracts::VerifiedMessageProvenance {
         kind: daemon_provenance.kind.or(sender_kind),
         via: daemon_provenance.via,
@@ -2712,7 +2717,7 @@ fn clamp_inbox_consume_timeout(params: &mut Value) {
     }
 }
 
-fn command_method(kind: &str) -> Option<&'static str> {
+pub(super) fn command_method(kind: &str) -> Option<&'static str> {
     match kind {
         command_kinds::message_post::SEND => Some("send"),
         command_kinds::metadata::SET => Some("metadata.set"),
@@ -3023,7 +3028,7 @@ async fn resolve_command_caller_with_kind(
             access: session
                 .access()
                 .map_err(|error| error.to_contract_error())?,
-            principal_id: None,
+            principal_id: row.caller_principal_id.clone(),
         }
     } else if let Some(agent_id) = session.agent_id.as_deref() {
         let agent = Agents::new(&state.store)
@@ -3048,7 +3053,7 @@ async fn resolve_command_caller_with_kind(
             access: session
                 .access()
                 .map_err(|error| error.to_contract_error())?,
-            principal_id: None,
+            principal_id: row.caller_principal_id.clone(),
         }
     } else if session.is_agent() {
         let session_name = session.name.as_deref().ok_or_else(|| {

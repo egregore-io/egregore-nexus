@@ -759,9 +759,9 @@ async fn reconcile_transport_on_boot(
             .query(
                 "SELECT d.message_id, d.recipient_agent_id, d.recipient_runtime_id
                  FROM delivery_obligations d
-                 LEFT JOIN session_bindings b ON b.agent_id = d.recipient_agent_id
                  WHERE d.state IN ('pending', 'notified')
-                   AND COALESCE(b.status, '') != 'archived'",
+                   AND NOT EXISTS (SELECT 1 FROM session_bindings b WHERE b.status = 'archived'
+                       AND (b.agent_id = d.recipient_agent_id OR b.core_agent_id = d.recipient_agent_id))",
                 (),
             )
             .await

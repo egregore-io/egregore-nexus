@@ -30,6 +30,8 @@ pub(super) fn is_session_binding_method(method: &str) -> bool {
             | "local.sessionBinding.detach"
             | "session_binding.archive"
             | "local.sessionBinding.archive"
+            | "session_binding.unarchive"
+            | "local.sessionBinding.unarchive"
             | "session_binding.update_auth"
             | "local.sessionBinding.updateAuth"
             | "session_binding.get"
@@ -37,6 +39,33 @@ pub(super) fn is_session_binding_method(method: &str) -> bool {
             | "events.lifecycle.since"
             | "local.events.lifecycle.since"
     )
+}
+
+// Always acquire carrier first, then its immutable runtime alias. No reverse links.
+async fn change_identity(
+    state: &AppState, id: &str, requested: Option<&str>,
+) -> Result<(tokio::sync::OwnedRwLockWriteGuard<()>, Option<tokio::sync::OwnedRwLockWriteGuard<()>>, Option<String>), ContractError> {
+    let invalid = || ContractError {
+        code: codes::INVALID_PARAMS,
+        message: "Invalid or conflicting runtime identity".into(),
+    };
+    if id.trim() != id { return Err(invalid()); }
+    let carrier = state.identity_dispatch.gate(id).write_owned().await;
+    let stored = SessionBindings::new(&state.store).core_id(id).await.map_err(|e| e.to_contract_error())?;
+    if requested.is_some() && stored.is_some() && requested != stored.as_deref() {
+        return Err(invalid());
+    }
+    let core = stored.or_else(|| requested.map(str::to_owned));
+    let runtime = match core.as_deref() {
+        Some(other) if other != id => {
+            if !id.starts_with("agt_") || !other.starts_with("a_") || other.trim() != other {
+                return Err(invalid());
+            }
+            Some(state.identity_dispatch.gate(other).write_owned().await)
+        }
+        _ => None,
+    };
+    Ok((carrier, runtime, core))
 }
 
 fn is_strict_local_operator(caller: Option<&DaemonIpcCaller>) -> bool {
@@ -67,7 +96,15 @@ struct AgentIdRequest {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IdentityTarget {
+    agent_id: String,
+    core_agent_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateAuthRequest {
+    core_agent_id: Option<String>,
     agent_id: String,
     #[serde(default)]
     key_id: Option<String>,
@@ -187,7 +224,7 @@ pub(super) async fn handle_query(
                     format!("{method} requires strict local operator authority"),
                 );
             }
-            let req: AgentIdRequest = match serde_json::from_value(params) {
+            let req: IdentityTarget = match serde_json::from_value(params) {
                 Ok(req) => req,
                 Err(error) => {
                     return failure(
@@ -197,46 +234,119 @@ pub(super) async fn handle_query(
                     );
                 }
             };
+            let (_carrier, _runtime, core) = match change_identity(state, &req.agent_id, req.core_agent_id.as_deref()).await {
+                Ok(change) => change,
+                Err(e) => return store_failure(request_id, e),
+            };
             let ts = now();
-            let binding = match SessionBindings::new(&state.store)
-                .archive(&req.agent_id, ts)
-                .await
-            {
+            let repo = SessionBindings::new(&state.store);
+            let binding = match repo.archive_core(&req.agent_id, core.as_deref(), ts).await {
                 Ok(binding) => binding,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
-            let durable_dead = DeliveryObligations::new(&state.store)
-                .dead_letter_for_archived_agent(&binding.agent_id, ts)
-                .await
-                .unwrap_or(0);
-            let volatile_dead = Inbox::new(&state.store)
-                .mark_archived_for_agent(&binding.agent_id, ts)
-                .await
-                .unwrap_or(0);
-            // Revoke live MCP Hub tokens for the archived identity; fail closed if a running hub
-            // cannot be reached or rejects the revocation.
-            if let Err(err) = crate::daemon::mcp_hub_client::revoke_agent_tokens_required(
-                Path::new(state.nexus_home()),
-                &binding.agent_id,
-            )
-            .await
-            {
-                return failure(
-                    request_id,
-                    codes::INTERNAL_ERROR,
-                    format!(
-                        "session binding archived, but live MCP Hub token revocation failed: {err}"
-                    ),
-                );
+            let mut ids = vec![binding.agent_id.as_str()];
+            if let Some(id) = core.as_deref() { ids.push(id); }
+            let sessions = match Sessions::new(&state.store).list_all().await {
+                Ok(rows) => rows.into_iter().filter(|row| row.is_agent() &&
+                    row.agent_id.as_deref().is_some_and(|id| ids.contains(&id))).collect::<Vec<_>>(),
+                Err(e) => return store_failure(request_id, e.to_contract_error()),
+            };
+            for row in &sessions {
+                state.session_key_proofs.revoke_session_with_home(Path::new(state.nexus_home()), &row.session_id.0);
+            }
+            // Record terminal outcomes before stop expires pending work. Never silently lose a refusal.
+            let mut dead = 0;
+            let mut errors = Vec::new();
+            for id in ids {
+                let durable = DeliveryObligations::new(&state.store).dead_letter_for_archived_agent(id, ts).await;
+                let volatile = Inbox::new(&state.store).mark_archived_for_agent(id, ts).await;
+                match (durable, volatile) {
+                    (Ok(d), Ok(v)) => dead += d.max(v),
+                    (Err(e), _) | (_, Err(e)) => errors.push(e.to_string()),
+                }
+                if let Err(e) = crate::daemon::mcp_hub_client::revoke_agent_tokens_required(
+                    Path::new(state.nexus_home()), id,
+                ).await { errors.push(e.to_string()); }
+            }
+            let operator = super::live_command::operator_caller(state);
+            let mut stopped_session_ids = Vec::new();
+            for row in sessions {
+                match Box::pin(state.stop_agent_session(&operator, &row.session_id)).await {
+                    Ok(_) => stopped_session_ids.push(row.session_id.0),
+                    Err(e) => errors.push(e.message),
+                }
+            }
+            if !errors.is_empty() {
+                return failure(request_id, codes::INTERNAL_ERROR,
+                    format!("Identity archived, {dead} pending deliveries retained. Cleanup failed: {}", errors.join(", ")));
             }
             let enriched = enrich_binding_snapshot(state, binding).await;
             DaemonIpcResponse::success(
                 request_id,
                 json!({
                     "binding": enriched,
-                    "deadLetteredCount": durable_dead.max(volatile_dead),
+                    "deadLetteredCount": dead,
+                    "stoppedSessionIds": stopped_session_ids,
                 }),
             )
+        }
+        "session_binding.unarchive" | "local.sessionBinding.unarchive" => {
+            if !is_strict_local_operator(caller.as_ref()) {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    format!("{method} requires strict local operator authority"),
+                );
+            }
+            let req: IdentityTarget = match serde_json::from_value(params) {
+                Ok(req) => req,
+                Err(error) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid {method} params: {error}"),
+                    );
+                }
+            };
+            let (_carrier, _runtime, core) = match change_identity(state, &req.agent_id, req.core_agent_id.as_deref()).await {
+                Ok(change) => change,
+                Err(e) => return store_failure(request_id, e),
+            };
+            let repo = SessionBindings::new(&state.store);
+            let runtime_id = core.as_deref().unwrap_or(&req.agent_id);
+            let resume = match Sessions::new(&state.store).find_by_agent_id(runtime_id).await {
+                Ok(row) => row,
+                Err(e) => return store_failure(request_id, e.to_contract_error()),
+            };
+            let resume = match resume {
+                Some(row) => match nexus_store::repos::IdentitySessions::new(&state.store).find(&row.session_id.0).await {
+                    Ok(Some(descriptor)) if descriptor.agent_id == runtime_id => Some(row),
+                    Ok(Some(_)) => return failure(request_id, codes::FORBIDDEN, "Stored runtime belongs to another identity"),
+                    Ok(None) => None,
+                    Err(e) => return store_failure(request_id, e.to_contract_error()),
+                },
+                None => None,
+            };
+            let binding = match repo.unarchive_core(&req.agent_id, core.as_deref(), now()).await {
+                Ok(binding) => binding,
+                Err(error) => return store_failure(request_id, error.to_contract_error()),
+            };
+            if let Some(row) = resume {
+                let sid = row.session_id.clone();
+                if let Err(e) = Box::pin(state.explicit_resume_row(row, None)).await {
+                    // Keep both aliases fenced until the plugin can safely restore its archived row.
+                    state.session_key_proofs.revoke_session_with_home(Path::new(state.nexus_home()), &sid.0);
+                    let rollback = repo.archive_core(&req.agent_id, core.as_deref(), now()).await;
+                    let operator = super::live_command::operator_caller(state);
+                    let _ = Box::pin(state.stop_agent_session(&operator, &sid)).await;
+                    if let Err(error) = rollback {
+                        return store_failure(request_id, error.to_contract_error());
+                    }
+                    return store_failure(request_id, e);
+                }
+            }
+            let enriched = enrich_binding_snapshot(state, binding).await;
+            DaemonIpcResponse::success(request_id, json!({ "binding": enriched }))
         }
         "session_binding.update_auth" | "local.sessionBinding.updateAuth" => {
             if !is_strict_local_operator(caller.as_ref()) {
@@ -262,6 +372,14 @@ pub(super) async fn handle_query(
                 Ok(pk) => pk,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
+            let (_carrier, _runtime, core) = match change_identity(state, &req.agent_id, req.core_agent_id.as_deref()).await {
+                Ok(change) => change,
+                Err(e) => return store_failure(request_id, e),
+            };
+            let sessions = match Sessions::new(&state.store).list_all().await {
+                Ok(rows) => rows,
+                Err(e) => return store_failure(request_id, e.to_contract_error()),
+            };
             let update = UpdateSessionBindingAuth {
                 agent_id: req.agent_id,
                 key_id: req.key_id,
@@ -270,31 +388,53 @@ pub(super) async fn handle_query(
                 signed_tier: req.signed_tier,
             };
             let mut outcome = match SessionBindings::new(&state.store)
-                .update_auth(&update, &operator_pub, now())
+                .update_auth_for_core(&update, &operator_pub, now(), core.as_deref())
                 .await
             {
                 Ok(outcome) => outcome,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
+            // Replace live proofs before any fallible hub RPC. Keep the OS roots of the running process.
+            let mut rotated_session_proofs = 0usize;
+            let home = Path::new(state.nexus_home());
+            let runtime_id = core.as_deref().unwrap_or(&outcome.binding.agent_id);
+            if !outcome.newly_revoked_keys.is_empty() {
+                for row in &sessions {
+                    let Some(id) = row.agent_id.as_deref() else { continue; };
+                    if !row.is_agent() || (id != runtime_id && id != outcome.binding.agent_id) { continue; }
+                    let sid = &row.session_id.0;
+                    if !state.session_key_proofs.has_registered_key(sid) { continue; }
+                    if row.client_key.as_deref().is_some_and(|key| state.session_key_proofs
+                        .rotate_session_key_preserving_roots(home, sid, key).is_ok_and(|p| p.is_some())) {
+                        rotated_session_proofs += 1;
+                    } else {
+                        state.session_key_proofs.revoke_session_with_home(home, sid);
+                    }
+                }
+            }
             // `SessionBindings::update_auth` persists `pending_hub_reset_version` atomically
             // inside the binding transaction alongside `sessions.tier` (direction-ordered in
             // split-authority mode). Only clear that marker by exact confirmed version once the
             // live MCP Hub actually confirms `grantsReset: true`.
             let pending_reset_version = outcome.binding.pending_hub_reset_version;
             let needs_reset = pending_reset_version.is_some();
-            let confirmed = match crate::daemon::mcp_hub_client::sync_agent_auth_required(
-                Path::new(state.nexus_home()),
-                &outcome.binding.agent_id,
-                outcome.binding.tier.as_str(),
+            // An adopted identity can have tokens issued under either immutable id.
+            let sync = |id| crate::daemon::mcp_hub_client::sync_agent_auth_required(
+                home, id, outcome.binding.tier.as_str(),
                 outcome.binding.tier_version.max(0) as u64,
-                &outcome.binding.revoked_key_ids,
-                needs_reset,
-            )
-            .await
-            {
+                &outcome.binding.revoked_key_ids, needs_reset,
+            );
+            let carrier = if runtime_id != outcome.binding.agent_id {
+                sync(&outcome.binding.agent_id).await
+            } else {
+                Ok(true)
+            };
+            // Attempt the runtime even if the carrier could not be synced.
+            let runtime = sync(runtime_id).await;
+            let confirmed = match carrier.and_then(|first| runtime.map(|second| first && second)) {
                 Ok(confirmed) => confirmed,
                 Err(err) => {
-                    let cleanup_note = if outcome.previous_tier.is_none()
+                    let cleanup_note = if core.is_none() && outcome.previous_tier.is_none()
                         && outcome.binding.active_session_id.is_none()
                         && outcome.binding.status == SessionBindingStatus::Offline
                     {
@@ -364,6 +504,7 @@ pub(super) async fn handle_query(
                     "binding": enriched,
                     "tierDowngraded": outcome.tier_downgraded,
                     "newlyRevokedKeys": outcome.newly_revoked_keys,
+                    "rotatedSessionProofs": rotated_session_proofs,
                 }),
             )
         }

@@ -634,21 +634,30 @@ pub async fn ingest_proxy_event_for_verified_plugin(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    if let Some(sid) = session_id.as_deref() {
-        if agent_id.is_none() {
-            if let Ok(Some(row)) = Sessions::new(&state.store)
-                .find_by_session_id(&SessionId(sid.to_string()))
-                .await
-            {
-                agent_id = row.agent_id;
-            }
-        }
-    } else if let Some(aid) = agent_id.as_deref() {
-        if let Ok(Some(row)) = Sessions::new(&state.store).find_by_agent_id(aid).await {
-            session_id = Some(row.session_id.0);
-        }
-    }
 
+    let sessions = Sessions::new(&state.store);
+    let row = if let Some(sid) = session_id.as_ref() {
+        sessions.find_by_session_id(&SessionId(sid.clone())).await
+    } else if let Some(aid) = agent_id.as_deref() {
+        sessions.find_by_agent_id(aid).await
+    } else {
+        Ok(None)
+    }.map_err(|e| e.to_contract_error())?;
+    let verified = row.as_ref().and_then(|r| r.agent_id.as_ref().map(|_| r.session_id.0.clone()));
+    if let Some(row) = row {
+        if let Some(owner) = row.agent_id {
+            if agent_id.as_ref().is_some_and(|id| *id != owner) {
+                return Err(ContractError { code: nexus_contracts::codes::FORBIDDEN, message: "Proxy session owner changed".into() });
+            }
+            agent_id = Some(owner);
+        }
+        session_id = Some(row.session_id.0);
+    }
+    let _lease = agent_id.as_deref().map(|id| crate::daemon::routing::identity_lease(state, id)).transpose()?;
+    if let Some(id) = agent_id.as_deref() {
+        crate::daemon::routing::live_authority(state, id, verified.as_deref(), None, "proxy.event")
+            .await.map_err(|e| ContractError { code: e.code, message: e.message })?;
+    }
     let Some(resolved_session_id) = session_id else {
         return Err(ContractError {
             code: nexus_contracts::codes::INVALID_PARAMS,
@@ -1858,6 +1867,9 @@ mod tests {
             access: None,
             principal_id: None,
         };
+        // Another adopted identity is still waiting for its Hub acknowledgement.
+        let _carrier = state.identity_dispatch.gate("agt_other").write_owned().await;
+        let _runtime = state.identity_dispatch.gate("a_other").write_owned().await;
         let ack = ingest_proxy_event(&state, &operator_caller, sample_event("proxy_error"))
             .await
             .expect("local human operator should succeed");

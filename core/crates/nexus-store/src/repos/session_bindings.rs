@@ -398,7 +398,8 @@ impl<'a> SessionBindings<'a> {
                         revoked_key_ids_json, tier, tier_version, tier_updated_at, \
                         tier_signed_by, tier_signature, scopes_json, updated_at, \
                         pending_hub_reset_version \
-                 FROM session_bindings WHERE agent_id = ?1",
+                 FROM session_bindings WHERE agent_id = ?1 OR core_agent_id = ?1 \
+                 ORDER BY (status = 'archived') DESC, (core_agent_id = ?1) DESC LIMIT 1",
                 params![agent_id],
             )
             .await
@@ -653,12 +654,94 @@ impl<'a> SessionBindings<'a> {
             .await
     }
 
+    /// The immutable runtime id attached by the operator on adoption. Never resolve by name.
+    pub async fn core_id(&self, agent_id: &str) -> Result<Option<String>, NexusError> {
+        let mut rows = self.store.identity_conn().query(
+            "SELECT core_agent_id FROM session_bindings WHERE agent_id = ?1",
+            params![agent_id],
+        ).await.map_err(store_err)?;
+        match rows.next().await.map_err(store_err)? {
+            Some(row) => get_opt_text(&row, 0),
+            None => Ok(None),
+        }
+    }
+
+    async fn link_core(tx: &crate::state::WriteTxn, id: &str, core: Option<&str>) -> Result<(), NexusError> {
+        let Some(core) = core.filter(|core| *core != id) else { return Ok(()) };
+        if !id.starts_with("agt_") || !core.starts_with("a_") || validate_binding_agent_id(core)? != core {
+            return Err(NexusError::Invalid("invalid adopted identity link".into()));
+        }
+        let count = tx.execute(
+            "UPDATE session_bindings SET core_agent_id = ?2 WHERE agent_id = ?1 \
+             AND (core_agent_id IS NULL OR core_agent_id = ?2) \
+             AND NOT EXISTS (SELECT 1 FROM session_bindings WHERE agent_id = ?2 AND tier_version > 0)",
+            params![id, core],
+        ).await?;
+        if count != 1 {
+            return Err(NexusError::Invalid("conflicting adopted identity link".into()));
+        }
+        Ok(())
+    }
+
+    /// Restore an `archived` identity back to `offline`, preserving its tier, active key, and
+    /// monotonically revoked key list so a new session can be bound and launched again.
+    pub async fn unarchive(
+        &self,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<SessionBindingRow, NexusError> {
+        self.unarchive_core(agent_id, None, now_ms).await
+    }
+
+    pub async fn unarchive_core(
+        &self, agent_id: &str, core: Option<&str>, now_ms: i64,
+    ) -> Result<SessionBindingRow, NexusError> {
+        let agent_id = validate_binding_agent_id(agent_id)?;
+        let tx = self
+            .store
+            .begin_identity_write_txn("session_binding_unarchive")
+            .await?;
+        let result: Result<SessionBindingRow, NexusError> = async {
+            Self::link_core(&tx, &agent_id, core).await?;
+            let existing = query_binding_tx(&tx, &agent_id)
+                .await?
+                .ok_or_else(|| NexusError::NotFound(format!("session binding '{agent_id}'")))?;
+            if existing.status == SessionBindingStatus::Archived {
+                tx.execute(
+                    "UPDATE session_bindings \
+                     SET status = 'offline', active_session_id = NULL, updated_at = ?2 \
+                     WHERE agent_id = ?1 AND status = 'archived'",
+                    params![agent_id.clone(), now_ms],
+                )
+                .await?;
+            }
+            query_binding_tx(&tx, &agent_id)
+                .await?
+                .ok_or_else(|| NexusError::Store("session_binding vanished after unarchive".into()))
+        }
+        .await;
+        match result {
+            Ok(row) => {
+                tx.commit().await?;
+                Ok(row)
+            }
+            Err(error) => match tx.rollback(&error).await {
+                Ok(()) => Err(error),
+                Err(rollback_err) => Err(rollback_err),
+            },
+        }
+    }
+
     /// Permanently mark `agent_id` `archived` and clear any active session binding.
     pub async fn archive(
         &self,
         agent_id: &str,
         now_ms: i64,
     ) -> Result<SessionBindingRow, NexusError> {
+        self.archive_core(agent_id, None, now_ms).await
+    }
+
+    pub async fn archive_core(&self, agent_id: &str, core: Option<&str>, now_ms: i64) -> Result<SessionBindingRow, NexusError> {
         let agent_id = validate_binding_agent_id(agent_id)?;
         let tx = self
             .store
@@ -679,6 +762,7 @@ impl<'a> SessionBindings<'a> {
                 params![agent_id.clone(), default_scopes, now_ms],
             )
             .await?;
+            Self::link_core(&tx, &agent_id, core).await?;
             query_binding_tx(&tx, &agent_id)
                 .await?
                 .ok_or_else(|| NexusError::Store("session_binding vanished after archive".into()))
@@ -705,8 +789,12 @@ impl<'a> SessionBindings<'a> {
         operator_pub: &[u8; 32],
         now_ms: i64,
     ) -> Result<UpdateAuthOutcome, NexusError> {
-        self.update_auth_with_commit(req, operator_pub, now_ms, false)
+        self.update_auth_for_core(req, operator_pub, now_ms, None)
             .await
+    }
+
+    pub async fn update_auth_for_core(&self, req: &UpdateSessionBindingAuth, operator_pub: &[u8; 32], now_ms: i64, core: Option<&str>) -> Result<UpdateAuthOutcome, NexusError> {
+        self.update_auth_with_commit(req, operator_pub, now_ms, core, false).await
     }
 
     async fn update_auth_with_commit(
@@ -714,6 +802,7 @@ impl<'a> SessionBindings<'a> {
         req: &UpdateSessionBindingAuth,
         operator_pub: &[u8; 32],
         now_ms: i64,
+        core: Option<&str>,
         #[cfg_attr(not(test), allow(unused_variables))] fail_commit_for_test: bool,
     ) -> Result<UpdateAuthOutcome, NexusError> {
         let agent_id = validate_binding_agent_id(&req.agent_id)?;
@@ -857,6 +946,7 @@ impl<'a> SessionBindings<'a> {
             )
             .await?;
 
+            Self::link_core(&tx, &agent_id, core).await?;
             let binding = query_binding_tx(&tx, &agent_id)
                 .await?
                 .ok_or_else(|| NexusError::Store("session_binding vanished after update_auth".into()))?;
@@ -872,7 +962,7 @@ impl<'a> SessionBindings<'a> {
             let deferred_split_session_tier = if !self.store.has_split_authority() {
                 tx.execute(
                     "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
-                    params![effective_tier, agent_id.clone()],
+                    params![effective_tier, core.unwrap_or(&agent_id)],
                 )
                 .await?;
                 None
@@ -881,7 +971,7 @@ impl<'a> SessionBindings<'a> {
                     .conn
                     .execute(
                         "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
-                        params![effective_tier, agent_id.clone()],
+                        params![effective_tier, core.unwrap_or(&agent_id)],
                     )
                     .await
                     .map_err(|e| NexusError::Store(format!("update live session tier: {e}")))?;
@@ -914,7 +1004,7 @@ impl<'a> SessionBindings<'a> {
                         .conn
                         .execute(
                             "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
-                            params![effective_tier, agent_id],
+                            params![effective_tier, core.unwrap_or(&agent_id)],
                         )
                         .await
                         .map_err(|e| {
@@ -1252,7 +1342,7 @@ mod tests {
             signed_tier: sign_tier(&op_sk, agent_id, "privileged", 2, "2026-12-14T10:01:00Z"),
         };
         assert!(
-            repo.update_auth_with_commit(&upgrade, &op_pk, 1002, true)
+            repo.update_auth_with_commit(&upgrade, &op_pk, 1002, None, true)
                 .await
                 .is_err(),
             "failed commit must report error"

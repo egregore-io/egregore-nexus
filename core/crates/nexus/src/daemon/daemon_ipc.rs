@@ -64,8 +64,9 @@ use super::system_identities::{resolve_detected_script_identity, DetectedScriptR
 /// verification and stripped unconditionally from all untrusted wire frames on ingress.
 pub(crate) const DAEMON_PROVENANCE_PARAM_KEY: &str = "_daemonProvenance";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct VerifiedIpcIdentityContext {
+    lease: Option<super::routing::IdentityLease>,
     /// True only when the daemon itself rewrote `request.caller` to a verified system identity
     /// (never settable from wire input).
     daemon_stamped_system_caller: bool,
@@ -2083,6 +2084,9 @@ async fn verify_request_process_identity(
             .await
             .ok()
             .flatten();
+        let lease = session.as_ref().and_then(|s| s.agent_id.as_deref())
+            .map(|id| super::routing::identity_lease(state, id)).transpose()
+            .map_err(|e| (e.code, e.message))?;
         let resolved_session_id = session
             .as_ref()
             .map(|s| s.session_id.0.clone())
@@ -2701,6 +2705,7 @@ async fn verify_request_process_identity(
         }
 
         let mut ctx = VerifiedIpcIdentityContext {
+            lease,
             unminted_lowest_tier,
             signature_pending,
             ..VerifiedIpcIdentityContext::default()
@@ -2802,7 +2807,7 @@ async fn verify_request_process_identity(
                 ));
             }
             Ok(Some(session_id)) => {
-                let sess = Sessions::new(&state.store)
+                let mut sess = Sessions::new(&state.store)
                     .find_by_session_id(&SessionId(session_id.clone()))
                     .await
                     .map_err(|e| (codes::INTERNAL_ERROR, format!("session lookup failed: {e}")))?
@@ -2828,6 +2833,14 @@ async fn verify_request_process_identity(
                         ));
                     }
                 }
+                let lease = sess.agent_id.as_deref().map(|id| super::routing::identity_lease(state, id))
+                    .transpose().map_err(|e| (e.code, e.message))?;
+                if let Some(agent_id) = sess.agent_id.as_deref() {
+                    if let Some(tier) = super::routing::live_authority(state, agent_id, Some(&sess.session_id.0), None, "whoami")
+                        .await.map_err(|e| (e.code, e.message))? {
+                        sess.tier = tier.token().to_string();
+                    }
+                }
                 if let Err(denied) = state.session_key_proofs.verify_proof_by_session(
                     &session_id,
                     &request.request_id,
@@ -2850,6 +2863,7 @@ async fn verify_request_process_identity(
                     return Err((codes::UNAUTHORIZED, denied.message()));
                 }
                 let mut ctx = VerifiedIpcIdentityContext::default();
+                ctx.lease = lease;
                 ctx.daemon_resolved_whoami_session = Some(sess);
                 return Ok(ctx);
             }
@@ -3068,6 +3082,7 @@ async fn handle_request_inner(
         Ok(ctx) => ctx,
         Err((code, reason)) => return failure(request_id, code, reason),
     };
+    let lease = verified_ctx.lease.take();
     match sending_plugin(state, &request.call, provenance, probe) {
         Ok(None) => {}
         Ok(plugin) => {
@@ -3087,7 +3102,7 @@ async fn handle_request_inner(
             idempotency_key,
         } => {
             boxed_dispatch(|| handle_command(
-                state,
+                state, lease,
                 request_id,
                 request.caller,
                 provenance,
@@ -3121,6 +3136,19 @@ async fn handle_request_inner(
             .await
         }
         DaemonIpcCall::Query { method, params } => {
+            // Local-only query handlers may return before the general RPC router.
+            if let Some(evidence) = request.caller.as_ref().filter(|c| {
+                !session_bindings::is_session_binding_method(&method) && !is_local_operator(c) && c.client_key.is_some() && c.device_authority.is_none()
+                    && c.locality == Locality::Local && c.kind == Kind::Agent
+            }) {
+                let mut current = match resolve_registered_query_caller(state, evidence).await {
+                    Ok(caller) => caller,
+                    Err(e) => return store_failure(request_id, e),
+                };
+                if let Err(e) = super::routing::enforce_live_caller_binding(state, &mut current, &method).await {
+                    return failure(request_id, e.code, e.message);
+                }
+            }
             boxed_dispatch(|| handle_query(
                 state,
                 request_id,
@@ -4140,10 +4168,13 @@ async fn handle_query(
                 principal_id: None,
             };
             return match state.identity.whoami(&resolved_caller).await {
-                Ok(who) => DaemonIpcResponse::success(
-                    request_id,
-                    serde_json::to_value(who).unwrap_or(Value::Null),
-                ),
+                Ok(mut who) => {
+                    who.tier = resolved_caller.tier;
+                    DaemonIpcResponse::success(
+                        request_id,
+                        serde_json::to_value(who).unwrap_or(Value::Null),
+                    )
+                }
                 Err(error) => store_failure(request_id, error),
             };
         }
@@ -7006,6 +7037,7 @@ async fn handle_local_runtime_subagents_recent_query(
 #[allow(clippy::too_many_arguments)]
 async fn handle_command(
     state: &AppState,
+    lease: Option<super::routing::IdentityLease>,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
     provenance: &PeerProvenance,
@@ -7045,6 +7077,7 @@ async fn handle_command(
         Err(error) => return store_failure(request_id, error),
     };
 
+    drop(lease); // The worker rechecks the current identity under its own lease.
     loop {
         // Snapshot before reading so a completion racing the SELECT cannot be lost.
         let epoch = state.store.command_completions_epoch();
@@ -7287,7 +7320,14 @@ async fn command_row_for_acceptance(
         ));
     }
 
-    let (caller, session) = resolve_registered_query_caller_with_session(state, &evidence).await?;
+    let (mut caller, session) = resolve_registered_query_caller_with_session(state, &evidence).await?;
+    let checked_method = super::command_worker::command_method(&kind).unwrap_or(kind.as_str());
+    super::routing::enforce_live_caller_binding(state, &mut caller, checked_method)
+        .await
+        .map_err(|e| ContractError {
+            code: e.code,
+            message: e.message,
+        })?;
     // The registered session's kind and tier, never the client's assertion (T-1234).
     let (_, session_kind) = session
         .entity_kind()
