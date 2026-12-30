@@ -48,6 +48,7 @@ export class Nexus {
   #onLog = undefined;
   #eventSource = 'seen';
   #reportedMissingEventNotices = new Set();
+  #hookTransport = undefined;
 
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -59,6 +60,7 @@ export class Nexus {
     if (typeof opts.checkProxy === 'function') this.#checkProxy = opts.checkProxy;
     if (typeof opts.onPathChange === 'function') this.#onPathChange = opts.onPathChange;
     if (typeof opts.onLog === 'function') this.#onLog = opts.onLog;
+    if (typeof opts.hookTransport === 'function') this.#hookTransport = opts.hookTransport;
     if (opts.labels && typeof opts.labels === 'object') {
       for (const [k, v] of Object.entries(opts.labels)) {
         if (typeof k === 'string' && k && typeof v === 'string') this.#labels[k] = v;
@@ -68,8 +70,14 @@ export class Nexus {
 
     const registerProxyHook = (hookKind, run, requirements) => {
       this.assertProxyAvailable(requirements);
+      if (typeof this.#hookTransport !== 'function') {
+        throw new ProxyNotAvailable('unsupported_version', {
+          detail: 'Live proxy body-hook forwarding is not wired on this connection; explicit proxy hooks require a live hook transport.',
+        });
+      }
       if (typeof run === 'function') {
         this.#proxyHooks.push({ kind: hookKind, run });
+        this.#hookTransport(hookKind, run);
       }
       return this.proxy;
     };
@@ -92,6 +100,34 @@ export class Nexus {
     return this.#path;
   }
 
+  #notifyExistingUnavailableListeners() {
+    if (this.#path !== 'reported') return;
+    for (const listener of this.#listeners) {
+      this.#noticeUnavailableEventWithoutProxy(listener.name, listener.program ?? '');
+    }
+  }
+
+  #applyPath(nextPath, reason = null, emitTransition = true) {
+    const changed = nextPath !== this.#path;
+    this.#path = nextPath;
+    this.#eventSource = nextPath;
+    this.#lastProxyUnavailable = nextPath === 'reported';
+    if (nextPath === 'seen') {
+      this.#reportedMissingEventNotices.clear();
+    }
+    if (emitTransition && changed && this.#onPathChange) {
+      try {
+        this.#onPathChange({ path: nextPath, reason: reason ?? null });
+      } catch {
+        // Never break path sync on observer error.
+      }
+    }
+    if (emitTransition && nextPath === 'reported') {
+      this.#notifyExistingUnavailableListeners();
+    }
+    return changed;
+  }
+
   #syncPathFromStatus(emitTransition = true) {
     if (this.#proxyStatusSource === undefined) return;
     const resolved = typeof this.#proxyStatusSource === 'function'
@@ -99,20 +135,7 @@ export class Nexus {
       : this.#proxyStatusSource;
     const err = classifyProxyAvailability(resolved, { rawStream: true });
     const nextPath = err ? 'reported' : 'seen';
-    const changed = nextPath !== this.#path;
-    this.#path = nextPath;
-    this.#eventSource = nextPath;
-    this.#lastProxyUnavailable = Boolean(err);
-    if (nextPath === 'seen') {
-      this.#reportedMissingEventNotices.clear();
-    }
-    if (emitTransition && changed && this.#onPathChange) {
-      try {
-        this.#onPathChange({ path: nextPath, reason: err?.reason ?? null });
-      } catch {
-        // Never break path sync on observer error.
-      }
-    }
+    this.#applyPath(nextPath, err?.reason ?? null, emitTransition);
     if (emitTransition && err && this.#proxyHooks.length > 0) {
       this.reportProxyUnavailable(err);
     }
@@ -122,9 +145,7 @@ export class Nexus {
   setProxyStatus(status) {
     this.#proxyStatusSource = status;
     if (status === undefined) {
-      this.#lastProxyUnavailable = false;
-      this.#path = 'seen';
-      this.#eventSource = 'seen';
+      this.#applyPath('seen', null, false);
       return;
     }
     const resolved = typeof status === 'function' ? status() : status;
@@ -148,17 +169,16 @@ export class Nexus {
     if (err) {
       // Only rawStream unavailability flips the ordinary listener path to 'reported';
       // missing bodyHooks must NOT downgrade an otherwise working rawStream path.
-      if (requirements?.rawStream && classifyProxyAvailability(resolved, { rawStream: true })) {
-        this.#lastProxyUnavailable = true;
-        this.#path = 'reported';
-        this.#eventSource = 'reported';
+      const streamErr = requirements?.rawStream
+        ? classifyProxyAvailability(resolved, { rawStream: true })
+        : null;
+      if (streamErr) {
+        this.#applyPath('reported', streamErr.reason, true);
       }
       throw err;
     }
     if (requirements?.rawStream) {
-      this.#lastProxyUnavailable = false;
-      this.#path = 'seen';
-      this.#eventSource = 'seen';
+      this.#applyPath('seen', null, true);
     }
   }
 
@@ -168,17 +188,16 @@ export class Nexus {
       const status = await this.#checkProxy();
       const err = classifyProxyAvailability(status, requirements);
       if (err) {
-        if (requirements?.rawStream && classifyProxyAvailability(status, { rawStream: true })) {
-          this.#lastProxyUnavailable = true;
-          this.#path = 'reported';
-          this.#eventSource = 'reported';
+        const streamErr = requirements?.rawStream
+          ? classifyProxyAvailability(status, { rawStream: true })
+          : null;
+        if (streamErr) {
+          this.#applyPath('reported', streamErr.reason, true);
         }
         throw err;
       }
       if (requirements?.rawStream) {
-        this.#lastProxyUnavailable = false;
-        this.#path = 'seen';
-        this.#eventSource = 'seen';
+        this.#applyPath('seen', null, true);
       }
       return;
     }
@@ -201,6 +220,11 @@ export class Nexus {
     const err = errorOrReason instanceof ProxyNotAvailable
       ? errorOrReason
       : new ProxyNotAvailable(errorOrReason, options);
+    const shouldFlipGlobal = !err.agent;
+    const changedGlobal = shouldFlipGlobal && this.#path !== 'reported';
+    if (shouldFlipGlobal) {
+      this.#applyPath('reported', err.reason, false);
+    }
     this.#availabilitySeq += 1;
     const caller = normalizeCaller(
       err.agent ? { agent: err.agent } : undefined,
@@ -221,6 +245,16 @@ export class Nexus {
       },
     );
     this.#tell('error', event);
+    if (shouldFlipGlobal) {
+      if (changedGlobal && this.#onPathChange) {
+        try {
+          this.#onPathChange({ path: 'reported', reason: err.reason });
+        } catch {
+          // Never break error delivery on observer fault.
+        }
+      }
+      this.#notifyExistingUnavailableListeners();
+    }
     return event;
   }
 

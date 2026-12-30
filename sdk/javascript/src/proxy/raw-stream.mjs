@@ -652,21 +652,45 @@ export async function queryNexusProxyStatus(rpc, options = {}) {
  * push NDJSON stream), or falls back to `proxy.raw_stream.read` over IPC RPC.
  * Supports late readers catching up by `after` number. Never blocks model traffic and never throws.
  */
+async function resolveProxyStatus(opts, rpc, signal) {
+  if (typeof opts.checkProxy === 'function') return opts.checkProxy();
+  if (opts.proxyStatus !== undefined) {
+    return typeof opts.proxyStatus === 'function' ? opts.proxyStatus() : opts.proxyStatus;
+  }
+  return queryNexusProxyStatus(rpc, { signal, agentId: opts.agentId });
+}
+
+function sleepWithAbort(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export function connectNexusRawStream(nexus, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  if (!opts.rpc && !opts.socketPath && typeof opts.nexusHome === 'string' && opts.nexusHome) {
-    const streamAddr = resolveRawStreamAddress(opts.nexusHome, '');
-    if (streamAddr) {
-      return connectNexusRawStreamSocket(nexus, { ...opts, socketPath: streamAddr });
-    }
-  }
+  const streamAddr = !opts.rpc && !opts.socketPath && typeof opts.nexusHome === 'string' && opts.nexusHome
+    ? resolveRawStreamAddress(opts.nexusHome, '')
+    : '';
   const rpc = typeof opts.rpc === 'function'
     ? opts.rpc
-    : createNexusIpcRpc({ socketPath: opts.socketPath, nexusHome: opts.nexusHome });
+    : createNexusIpcRpc({ socketPath: opts.rpcSocketPath ?? opts.socketPath, nexusHome: opts.nexusHome });
   const waitMs = typeof opts.waitMs === 'number' && opts.waitMs >= 0 ? opts.waitMs : 2000;
   const limit = typeof opts.limit === 'number' && opts.limit > 0 ? opts.limit : 256;
   const retryDelayMs = typeof opts.retryDelayMs === 'number' && opts.retryDelayMs >= 0 ? opts.retryDelayMs : 150;
+  const probeIntervalMs = typeof opts.probeIntervalMs === 'number' && opts.probeIntervalMs >= 0 ? opts.probeIntervalMs : 500;
   const onError = typeof opts.onError === 'function' ? opts.onError : undefined;
+  const requireProxy = opts.requireProxy === true;
+  const pullReported = typeof opts.pullReported === 'function' ? opts.pullReported : undefined;
 
   const consumer = createRawStreamConsumer(nexus, {
     after: opts.after,
@@ -684,6 +708,7 @@ export function connectNexusRawStream(nexus, options = {}) {
   }
 
   let cursor = typeof opts.after === 'number' && Number.isFinite(opts.after) ? opts.after : 0;
+  let activeSocket = null;
 
   async function pullOnce(overrideWaitMs) {
     const res = await rpc(
@@ -709,20 +734,59 @@ export function connectNexusRawStream(nexus, options = {}) {
     return records.length;
   }
 
-  const loop = (async () => {
-    const status = typeof opts.checkProxy === 'function'
-      ? await opts.checkProxy()
-      : (opts.proxyStatus !== undefined
-        ? (typeof opts.proxyStatus === 'function' ? opts.proxyStatus() : opts.proxyStatus)
-        : await queryNexusProxyStatus(rpc, { signal: controller.signal, agentId: opts.agentId }));
-    nexus.setProxyStatus?.(status);
-    const unavailable = classifyProxyAvailability(status, { rawStream: true, agent: opts.agentId });
-    if (unavailable) {
-      if (onError) {
+  async function waitForProxyReady() {
+    let reportedOutage = false;
+    while (!controller.signal.aborted) {
+      const status = await resolveProxyStatus(opts, rpc, controller.signal);
+      nexus.setProxyStatus?.(status);
+      const unavailable = classifyProxyAvailability(status, { rawStream: true, agent: opts.agentId });
+      if (!unavailable) return;
+      if (requireProxy) {
+        if (onError) {
+          try { onError(unavailable); } catch {}
+        }
+        throw unavailable;
+      }
+      if (!reportedOutage && onError) {
+        reportedOutage = true;
         try { onError(unavailable); } catch {}
       }
-      throw unavailable;
+      if (pullReported) {
+        try {
+          const items = await pullReported({ signal: controller.signal, agentId: opts.agentId });
+          if (Array.isArray(items)) {
+            for (const item of items) {
+              if (item && typeof item === 'object') {
+                nexus.emitReported?.(item.event ?? item, item.meta ?? { caller: item.caller });
+              }
+            }
+          }
+        } catch (err) {
+          if (err instanceof UnsupportedStopError) throw err;
+          // Reported fallback poll errors never stop recovery probing.
+        }
+      }
+      await sleepWithAbort(probeIntervalMs, controller.signal);
     }
+  }
+
+  const loop = (async () => {
+    await waitForProxyReady();
+    if (controller.signal.aborted) return;
+
+    if (streamAddr) {
+      activeSocket = connectNexusRawStreamSocket(nexus, {
+        ...opts,
+        socketPath: streamAddr,
+        after: cursor,
+        signal: controller.signal,
+      });
+      await activeSocket.done;
+      cursor = Math.max(cursor, activeSocket.lastNumber);
+      activeSocket = null;
+      return;
+    }
+
     while (!controller.signal.aborted) {
       try {
         await pullOnce();
@@ -738,18 +802,19 @@ export function connectNexusRawStream(nexus, options = {}) {
         if (onError) {
           try { onError(err); } catch {}
         }
-        await new Promise((r) => setTimeout(r, retryDelayMs));
+        await sleepWithAbort(retryDelayMs, controller.signal);
       }
     }
   })();
 
   return {
     get lastNumber() {
-      return cursor;
+      return activeSocket ? Math.max(cursor, activeSocket.lastNumber) : cursor;
     },
     pullOnce,
     stop() {
       controller.abort();
+      activeSocket?.stop();
     },
     done: loop,
   };

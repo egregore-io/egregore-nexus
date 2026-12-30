@@ -409,32 +409,167 @@ test('default connection with zero proxy options rejects ProxyNotAvailable(not_i
 
   try {
     const transitions = [];
-    const nexus = new Nexus({ onPathChange: (c) => transitions.push(c) });
+    const logs = [];
     const errorEvents = [];
+    const texts = [];
+    const usages = [];
+    const limits = [];
+    const nexus = new Nexus({
+      onPathChange: (c) => transitions.push(c),
+      onLog: (entry) => logs.push(entry),
+    });
+    // Pre-register error, usage, scoped limit, and text BEFORE connectNexusRawStream probes empty plugin.list!
     nexus.on('error', (e) => errorEvents.push(e));
-    // Default connection: NO proxyStatus and NO checkProxy option!
-    const handle = connectNexusRawStream(nexus, { nexusHome: tmpDir });
+    nexus.on('usage', (u) => usages.push(u));
+    nexus.for('claude').on('limit', (l) => limits.push(l));
+    nexus.on('text', (t) => texts.push(t));
+
+    // Strict mode (requireProxy: true): rejects immediately with not_installed.
+    const strictHandle = connectNexusRawStream(new Nexus(), { nexusHome: tmpDir, requireProxy: true });
     await assert.rejects(
-      () => handle.done,
+      () => strictHandle.done,
       (err) => err instanceof ProxyNotAvailable && err.reason === 'not_installed',
     );
     assert.deepEqual(seenMethods, ['plugin.list']);
+
+    // Default mode: stays alive, flips existing listeners to reported, emits notices/logs, delivers reported events, and recovers.
+    seenMethods.length = 0;
+    let recovered = false;
+    let reportedSent = false;
+    const handle = connectNexusRawStream(nexus, {
+      nexusHome: tmpDir,
+      probeIntervalMs: 15,
+      waitMs: 10,
+      checkProxy: async () => {
+        if (!recovered) return { installed: false, enabled: false, running: false };
+        return { installed: true, enabled: true, running: true, capabilities: { rawStream: true, bodyHooks: false } };
+      },
+      pullReported: async () => {
+        if (reportedSent) return [];
+        reportedSent = true;
+        return [{ event: { kind: 'text', value: 'from-reported' }, caller: { agent: 'a1', session: 's1', program: 'claude' } }];
+      },
+      rpc: async (method) => {
+        if (method === 'proxy.raw_stream.read') {
+          if (handle.lastNumber >= 4) {
+            await new Promise((r) => setTimeout(r, 15));
+            return { records: [], lastNumber: 4 };
+          }
+          return {
+            lastNumber: 4,
+            records: [
+              { kind: 'start', number: 1, exchangeId: 'rec_1', path: '/v1/messages', caller: { agent: 'a1', session: 's1', program: 'claude' } },
+              { kind: 'response_head', number: 2, exchangeId: 'rec_1', status: 200, headers: [['anthropic-ratelimit-unified-5h-utilization', '0.5']] },
+              {
+                kind: 'response_piece',
+                number: 3,
+                exchangeId: 'rec_1',
+                data: Buffer.from(
+                  'data: {"type":"message_start","message":{"usage":{"input_tokens":7}}}\n\n'
+                  + 'data: {"type":"message_delta","usage":{"output_tokens":3}}\n\n',
+                ).toString('base64'),
+              },
+              { kind: 'end', number: 4, exchangeId: 'rec_1', ok: true, status: 200 },
+            ],
+          };
+        }
+        return {};
+      },
+    });
+
+    // Wait briefly for initial probe + reported delivery.
+    await new Promise((r) => setTimeout(r, 40));
     assert.equal(nexus.path, 'reported', 'connectNexusRawStream must sync nexus.path to reported');
     assert.deepEqual(transitions, [{ path: 'reported', reason: 'not_installed' }]);
+    assert.ok(
+      errorEvents.some((e) => e.errorKind === 'event_unavailable_without_proxy' && e.unavailableEvent === 'usage'),
+      'pre-registered usage listener must receive notice when probe flips path to reported',
+    );
+    assert.ok(
+      errorEvents.some((e) => e.errorKind === 'event_unavailable_without_proxy' && e.unavailableEvent === 'limit'),
+      'pre-registered scoped limit listener must receive notice when probe flips path to reported',
+    );
+    assert.equal(logs.filter((l) => l.event === 'sdk.listener.unavailable_without_proxy').length, 2);
+    assert.equal(texts.length, 1);
+    assert.equal(texts[0].value, 'from-reported');
+    assert.equal(texts[0].source, 'reported');
     assert.throws(
       () => nexus.proxy.onRequest(() => {}),
       (err) => err instanceof ProxyNotAvailable && err.reason === 'not_installed',
       'explicit proxy.onRequest must be rejected after auto-probe sees empty plugin.list',
     );
-    // Recovery back to seen works seamlessly.
-    nexus.setProxyStatus({ installed: true, enabled: true, running: true, capabilities: { rawStream: true, bodyHooks: true } });
+
+    // Recover automatically via connector probe loop!
+    recovered = true;
+    await new Promise((r) => setTimeout(r, 80));
+    handle.stop();
+    await handle.done;
+
     assert.equal(nexus.path, 'seen');
     assert.deepEqual(transitions, [
       { path: 'reported', reason: 'not_installed' },
       { path: 'seen', reason: null },
     ]);
+    assert.ok(usages.length >= 1);
+    assert.equal(usages[0].source, 'seen');
+    assert.equal(limits.length, 1);
+    assert.equal(limits[0].source, 'seen');
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('connectNexusRawStream socket branch still probes plugin.list before attaching', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const os = await import('node:os');
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'nexus-sock-probe-'));
+  const runtimeDir = path.join(tmpDir, 'runtime');
+  mkdirSync(runtimeDir, { recursive: true });
+  const ipcSock = path.join(tmpDir, 'ipc.sock');
+  const rawSock = path.join(runtimeDir, 'proxy-raw-stream.sock');
+
+  const seenMethods = [];
+  let rawSocketConnected = false;
+  const ipcServer = net.createServer((sock) => {
+    sock.on('data', (chunk) => {
+      const len = chunk.readUInt32BE(0);
+      const req = JSON.parse(chunk.subarray(4, 4 + len).toString('utf8'));
+      seenMethods.push(req.call?.method);
+      const reply = Buffer.from(JSON.stringify({
+        version: 1,
+        requestId: req.requestId,
+        result: req.call?.method === 'plugin.list' ? { plugins: [] } : {},
+      }));
+      const hdr = Buffer.alloc(4);
+      hdr.writeUInt32BE(reply.length, 0);
+      sock.write(Buffer.concat([hdr, reply]));
+    });
+  });
+  const rawServer = net.createServer(() => { rawSocketConnected = true; });
+  await new Promise((resolve) => ipcServer.listen(ipcSock, resolve));
+  await new Promise((resolve) => rawServer.listen(rawSock, resolve));
+  writeFileSync(path.join(tmpDir, 'daemon-ipc-endpoint.json'), JSON.stringify({
+    version: 1,
+    path: ipcSock,
+    token: 'tok-test',
+    daemonBootId: 'boot-1',
+    createdAt: Date.now(),
+  }));
+
+  try {
+    const nexus = new Nexus();
+    const handle = connectNexusRawStream(nexus, { nexusHome: tmpDir, requireProxy: true });
+    await assert.rejects(
+      () => handle.done,
+      (err) => err instanceof ProxyNotAvailable && err.reason === 'not_installed',
+    );
+    assert.deepEqual(seenMethods, ['plugin.list']);
+    assert.equal(rawSocketConnected, false, 'socket branch must NOT connect when proxy is not installed');
+    assert.equal(nexus.path, 'reported');
+  } finally {
+    await new Promise((resolve) => ipcServer.close(resolve));
+    await new Promise((resolve) => rawServer.close(resolve));
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

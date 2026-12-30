@@ -210,44 +210,65 @@ test('on() and for().on() redirect to reported path without throwing; explicit n
       );
     }
 
-    // Async connectNexusRawStream (explicit proxy stream) also rejects immediately with no RPC calls.
+    // Async connectNexusRawStream with requireProxy: true rejects immediately with no RPC calls.
     let rpcCalls = 0;
     const handle = connectNexusRawStream(new Nexus(), {
+      requireProxy: true,
       checkProxy: async () => status,
       rpc: async () => { rpcCalls += 1; return { records: [] }; },
     });
     await assert.rejects(
       () => handle.done,
       (err) => err instanceof ProxyNotAvailable && err.reason === reason,
-      `connectNexusRawStream must reject ProxyNotAvailable(${reason})`,
+      `connectNexusRawStream(requireProxy) must reject ProxyNotAvailable(${reason})`,
     );
     assert.equal(rpcCalls, 0);
   }
 });
 
-test('proxy outage delivers ProxyNotAvailable as an error event, names agents without proxy, and recovers when back', async () => {
-  const nexus = new Nexus({ proxyStatus: { installed: true, enabled: true, running: true, capabilities: { rawStream: true } } });
+test('proxy outage delivers ProxyNotAvailable as an error event, flips path to reported, names agents without proxy, and recovers when back', async () => {
+  const transitions = [];
+  const logs = [];
+  const nexus = new Nexus({
+    proxyStatus: { installed: true, enabled: true, running: true, capabilities: { rawStream: true } },
+    onPathChange: (c) => transitions.push(c),
+    onLog: (entry) => logs.push(entry),
+  });
   const errors = [];
   const texts = [];
+  const usages = [];
   nexus.on('error', (e) => errors.push(e));
   nexus.on('text', (t) => texts.push(t.value));
+  nexus.on('usage', (u) => usages.push(u));
 
   const consumer = createRawStreamConsumer(nexus);
 
-  // Proxy goes away mid-run.
+  // Proxy goes away mid-run: path MUST flip to reported and notify existing usage listener.
   await consumer.feedRecord({ kind: 'proxy_unavailable', reason: 'not_running' });
-  assert.equal(errors.length, 1);
+  assert.equal(nexus.path, 'reported', 'proxy_unavailable must flip nexus.path to reported');
+  assert.deepEqual(transitions, [{ path: 'reported', reason: 'not_running' }]);
   assert.equal(errors[0].errorKind, 'not_running');
   assert.ok(errors[0].proxyError instanceof ProxyNotAvailable);
+  assert.ok(
+    errors.some((e) => e.errorKind === 'event_unavailable_without_proxy' && e.unavailableEvent === 'usage'),
+    'existing usage listener must receive unavailable notice on proxy_unavailable transition',
+  );
+  assert.ok(logs.some((l) => l.event === 'sdk.listener.unavailable_without_proxy' && l.listenerEvent === 'usage'));
 
   // An agent running without the proxy is named explicitly.
+  const beforeAgentErr = errors.length;
   await consumer.feedRecord({ kind: 'agent_without_proxy', agent: 'helper-1', reason: 'switched_off' });
-  assert.equal(errors.length, 2);
-  assert.equal(errors[1].agent, 'helper-1');
-  assert.match(errors[1].reason, /helper-1/);
+  assert.equal(errors.length, beforeAgentErr + 1);
+  assert.equal(errors[beforeAgentErr].agent, 'helper-1');
+  assert.match(errors[beforeAgentErr].reason, /helper-1/);
 
-  // When the proxy comes back, the same listener hears again.
+  // When the proxy comes back, the same listener hears again, and a second outage flips path back to reported.
   nexus.setProxyStatus({ installed: true, enabled: true, running: true, capabilities: { rawStream: true } });
+  assert.equal(nexus.path, 'seen');
+  assert.deepEqual(transitions, [
+    { path: 'reported', reason: 'not_running' },
+    { path: 'seen', reason: null },
+  ]);
   await consumer.feedRecord({
     kind: 'start',
     number: 1,
@@ -265,6 +286,15 @@ test('proxy outage delivers ProxyNotAvailable as an error event, names agents wi
   await consumer.feedRecord({ kind: 'end', number: 4, exchangeId: 'back_1', ok: true, status: 200 });
 
   assert.deepEqual(texts, ['Back online']);
+
+  // Second outage after recovery must flip path back to reported again.
+  await consumer.feedRecord({ kind: 'proxy_unavailable', reason: 'not_running' });
+  assert.equal(nexus.path, 'reported', 'post-recovery proxy_unavailable must flip nexus.path back to reported');
+  assert.deepEqual(transitions, [
+    { path: 'reported', reason: 'not_running' },
+    { path: 'seen', reason: null },
+    { path: 'reported', reason: 'not_running' },
+  ]);
 });
 
 test('on("usage") and on("limit") without the proxy stay registered, emit one notice and log line, and hear when proxy returns', async () => {
@@ -329,7 +359,7 @@ test('on("usage") and on("limit") without the proxy stay registered, emit one no
   assert.equal(limits[0].windows[0]?.usedPercent, 25);
 });
 
-test('missing bodyHooks refuses nexus.proxy.modify without downgrading ordinary rawStream path, and registered hooks execute via runProxyHooks', async () => {
+test('missing bodyHooks or unattached hook transport refuses explicit hooks without downgrading rawStream path', async () => {
   const nexus = new Nexus({
     proxyStatus: { installed: true, enabled: true, running: true, capabilities: { rawStream: true, bodyHooks: false } },
   });
@@ -340,18 +370,33 @@ test('missing bodyHooks refuses nexus.proxy.modify without downgrading ordinary 
   );
   assert.equal(nexus.path, 'seen', 'missing bodyHooks must NOT downgrade ordinary rawStream path to reported');
 
+  // Even when bodyHooks is advertised, a connection without a live hook transport refuses inert hooks.
   nexus.setProxyStatus({ installed: true, enabled: true, running: true, capabilities: { rawStream: true, bodyHooks: true } });
+  assert.throws(
+    () => nexus.proxy.onRequest(() => {}),
+    (err) => err instanceof ProxyNotAvailable && err.reason === 'unsupported_version',
+    'must not accept inert hooks when no live hook transport is attached',
+  );
+  assert.equal(nexus.path, 'seen');
+
+  // With an explicit live hookTransport wired, hooks register and execute via runProxyHooks.
+  const registered = [];
+  const hooked = new Nexus({
+    proxyStatus: { installed: true, enabled: true, running: true, capabilities: { rawStream: true, bodyHooks: true } },
+    hookTransport: (kind) => registered.push(kind),
+  });
   const calls = [];
-  nexus.proxy.onRequest((ctx) => {
+  hooked.proxy.onRequest((ctx) => {
     calls.push(`req:${ctx.path}`);
     return { ...ctx, tag: 'ok' };
   });
-  nexus.proxy.modify((ctx) => {
+  hooked.proxy.modify((ctx) => {
     calls.push(`mod:${ctx.tag}`);
     return { ...ctx, modified: true };
   });
-  const afterReq = await nexus.runProxyHooks('request', { path: '/v1/messages' });
-  const afterMod = await nexus.runProxyHooks('modify', afterReq);
+  assert.deepEqual(registered, ['request', 'modify']);
+  const afterReq = await hooked.runProxyHooks('request', { path: '/v1/messages' });
+  const afterMod = await hooked.runProxyHooks('modify', afterReq);
   assert.deepEqual(calls, ['req:/v1/messages', 'mod:ok']);
   assert.equal(afterMod.modified, true);
 });
