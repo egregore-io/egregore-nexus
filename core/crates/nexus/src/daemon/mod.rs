@@ -77,6 +77,7 @@ pub mod prompt_timing;
 pub mod pact_history;
 mod chat_history;
 pub mod pact_recorder;
+pub mod pact_spool;
 pub mod messaging_views;
 pub mod session_views;
 pub mod proxy_control;

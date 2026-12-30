@@ -2589,6 +2589,32 @@ impl CoreEventHub {
         });
     }
 
+    /// Publish a single operator-visible fallback notice when daemon PACT spooling degrades to
+    /// plain SQLite history (logical cap or disk full), stored in the live unread snapshot head
+    /// so connected and reconnecting clients see it once per degraded episode.
+    pub fn publish_recording_fallback_notice(
+        &self,
+        session_id: &str,
+        reason: &str,
+        message: &str,
+        occurred_at: i64,
+    ) {
+        self.publish_unread_event(
+            "system",
+            "recording",
+            json!({
+                "action": "recording_fallback_notice",
+                "severity": "warning",
+                "reason": reason,
+                "message": message,
+                "fallbackOwner": "sqlite",
+                "sessionId": session_id,
+                "createdAt": occurred_at,
+            }),
+            occurred_at,
+        );
+    }
+
     /// Publish an unread badge event (`action: "message"` or `action: "seen"`) and update the
     /// bounded per-boot snapshot heads so reconnects and gap recoveries restore badge state in one
     /// frame without polling.

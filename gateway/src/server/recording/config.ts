@@ -349,9 +349,12 @@ async function recordingSettings(home: string): Promise<{ enabled?: boolean; roo
   }
 }
 
-/** Reserve agent.output only for an enabled recorder. A historical archive alone
- * does not consume the hook. This probe never initializes a recording root. */
+/** Reserve agent.output only for an enabled Gateway-owned recorder. When Nexus daemon owns
+ * PACT recording (`NEXUS_DAEMON_PACT_RECORDER=1`), Gateway runs read-only with no HotCache
+ * writer so direct tool observation may attach immediately. A historical archive alone does
+ * not consume the hook. This probe never initializes a recording root. */
 export async function recorderOwnsAgentHook(home: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  if (env.NEXUS_DAEMON_PACT_RECORDER?.trim() === "1") return false;
   if (env.NEXUS_RECORDING_ENABLED?.trim() === "0" || (await recordingSettings(home)).enabled === false) return false;
   if (env.NEXUS_RECORDING_BINARY?.trim() || env.NEXUS_RECORDING_PYTHON?.trim()) return true;
   return Boolean(await discoverBundledRecordingConfig({ ...env, NEXUS_HOME: home }));

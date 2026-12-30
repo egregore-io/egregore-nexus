@@ -6,10 +6,10 @@
 //! strictly by `requestId`/`generation`/`result.count`, and routes `nexus.recording.compact/v1`
 //! requests and stdout-only `compact.finished` completion reports without polluting stderr.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,14 +19,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::plugin_registry::{load_registry, PluginState};
-use crate::daemon::core_events::{CoreEventHub, TurnRecordedReceipt};
+use crate::daemon::core_events::CoreEventHub;
 use crate::daemon::gateway_agent_hook::{resolve_verified_agent_binding, AgentHookBinding};
 use crate::daemon::pact_history::{
     check_executable_binary, discover_plugin_recorder_binary, resolve_gateway_origin,
+};
+use crate::daemon::pact_spool::{
+    PactWaystationSpool, RecorderPieceSource, SpoolEnqueueError, SpoolEnqueueOutcome,
+    SpoolPieceInput, DEFAULT_SPOOL_CAP_BYTES, MAX_TRACKED_SPOOL_OPEN_TURNS,
 };
 
 pub const DEFAULT_HOOK_GENERATION: &str = "nexus-pact-hook-v1";
@@ -56,12 +60,17 @@ const ENV_ALLOWLIST: &[&str] = &[
     "APPDATA",
 ];
 
-/// Feature gate keeping the daemon recorder cutover inactive by default until the durable
-/// pre-send way-station spool is wired.
+/// Daemon-owned PACT recorder cutover is enabled by default now that the durable pre-send
+/// way-station spool and plain-history fallback seam are wired. Setting
+/// `NEXUS_DAEMON_PACT_RECORDER=0` remains available as an explicit rollback switch.
 pub fn daemon_recorder_cutover_enabled() -> bool {
-    std::env::var("NEXUS_DAEMON_PACT_RECORDER")
-        .ok()
-        .is_some_and(|raw| raw.trim() == "1")
+    match std::env::var("NEXUS_DAEMON_PACT_RECORDER") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
 }
 
 /// Verified configuration for launching the daemon-owned PACT writer.
@@ -1709,197 +1718,23 @@ impl Drop for PactRecorderSupervisor {
     }
 }
 
-const FEEDER_QUEUE_CAPACITY: usize = 2_048;
 const FEEDER_MAX_BATCH_EVENTS: usize = 32;
 /// Coalescing byte budget for multi-event batches. A single event between `FEEDER_MAX_BATCH_BYTES`
 /// (4 MiB) and `MAX_SINGLE_EVENT_BYTES` (~8 MiB) is sent alone as a singleton batch without
 /// coalescing any additional events onto it.
 const FEEDER_MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SINGLE_EVENT_BYTES: usize = MAX_FRAME_BYTES - 4096;
-/// Aggregate in-memory byte ceiling across all buffered events in the feeder channel so a stall or
-/// handoff can never retain unbounded RAM even with 2,048 channel slots.
-pub const FEEDER_MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
+/// Default durable way-station spool byte ceiling (256 MiB).
+pub const FEEDER_MAX_QUEUED_BYTES: usize = DEFAULT_SPOOL_CAP_BYTES as usize;
 const FEEDER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const FEEDER_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_FENCE_REACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
 const FENCE_REACQUIRE_INITIAL_DELAY: Duration = Duration::from_millis(50);
 const FENCE_REACQUIRE_MAX_DELAY: Duration = Duration::from_secs(1);
-pub const MAX_TRACKED_OPEN_TURNS: usize = 1_024;
-
-struct QueuedBytesLease {
-    counter: Arc<AtomicUsize>,
-    bytes: usize,
-}
-
-impl Drop for QueuedBytesLease {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
-}
-
-fn try_acquire_queued_bytes(
-    counter: &Arc<AtomicUsize>,
-    limit: usize,
-    bytes: usize,
-) -> Option<QueuedBytesLease> {
-    let mut current = counter.load(Ordering::Acquire);
-    loop {
-        let next = current.checked_add(bytes)?;
-        if next > limit {
-            return None;
-        }
-        match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                return Some(QueuedBytesLease {
-                    counter: counter.clone(),
-                    bytes,
-                });
-            }
-            Err(observed) => current = observed,
-        }
-    }
-}
-
-struct QueuedRecorderEvent {
-    event: RecorderBatchEvent,
-    approx_bytes: usize,
-    _bytes_lease: QueuedBytesLease,
-    turn_id: Option<String>,
-    helper_id: Option<String>,
-    client_message_id: Option<String>,
-    piece_seq: Option<u64>,
-    piece_count: Option<u64>,
-    late_after_end: bool,
-}
-
-#[derive(Default)]
-struct TurnCoverage {
-    recorded_seqs: BTreeSet<u64>,
-    dropped: bool,
-}
-
-type TurnCoverageKey = (String, String, String);
-
-/// Bounded tracker for in-flight turn piece coverage across both acknowledged and failed writes.
-struct TurnCoverageTracker {
-    max_entries: usize,
-    entries: HashMap<TurnCoverageKey, TurnCoverage>,
-    order: VecDeque<TurnCoverageKey>,
-}
-
-impl TurnCoverageTracker {
-    fn new(max_entries: usize) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    fn entry_bounded(&mut self, key: TurnCoverageKey) -> &mut TurnCoverage {
-        if !self.entries.contains_key(&key) {
-            while self.entries.len() >= self.max_entries {
-                match self.order.pop_front() {
-                    Some(oldest) => {
-                        if self.entries.remove(&oldest).is_some() {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-            self.order.push_back(key.clone());
-            self.entries.insert(key.clone(), TurnCoverage::default());
-        }
-        self.entries
-            .get_mut(&key)
-            .expect("coverage key inserted above")
-    }
-
-    fn remove(&mut self, key: &TurnCoverageKey) -> Option<TurnCoverage> {
-        let removed = self.entries.remove(key);
-        if self.order.len() > self.max_entries.saturating_mul(2) {
-            self.order.retain(|k| self.entries.contains_key(k));
-        }
-        removed
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn record_ack(&mut self, item: QueuedRecorderEvent) -> Option<TurnRecordedReceipt> {
-        let turn_id = item.turn_id?;
-        let helper_key = item.helper_id.clone().unwrap_or_default();
-        let key = (
-            item.event.binding.session_id.clone(),
-            helper_key,
-            turn_id.clone(),
-        );
-        let entry = self.entry_bounded(key.clone());
-        if !item.late_after_end {
-            if let Some(piece_seq) = item.piece_seq {
-                entry.recorded_seqs.insert(piece_seq);
-            }
-        }
-        if item.event.kind == AgentUpdateKind::TurnEnd && !item.late_after_end {
-            let finished = self.remove(&key).unwrap_or_default();
-            let expected_pieces = item.piece_count.or(item.piece_seq);
-            let missing_pieces: Vec<u64> = match expected_pieces {
-                Some(expected) if expected >= 1 => (1..=expected)
-                    .filter(|n| !finished.recorded_seqs.contains(n))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let recorded_pieces = Some(finished.recorded_seqs.len() as u64);
-            let complete = !finished.dropped
-                && expected_pieces.is_some_and(|n| n >= 1)
-                && missing_pieces.is_empty()
-                && recorded_pieces == expected_pieces;
-            return Some(TurnRecordedReceipt {
-                agent_id: Some(item.event.binding.agent_id),
-                session_id: item.event.binding.session_id,
-                helper_id: item.helper_id,
-                step: None,
-                step_id: None,
-                turn_id: Some(turn_id),
-                client_message_id: item.client_message_id,
-                complete,
-                expected_pieces,
-                recorded_pieces,
-                missing_pieces,
-                dropped: finished.dropped,
-                reason: if complete {
-                    "complete".to_string()
-                } else if finished.dropped {
-                    "recorder_write_failed".to_string()
-                } else {
-                    "incomplete".to_string()
-                },
-                occurred_at: nexus_common::now(),
-            });
-        }
-        None
-    }
-
-    fn record_failure(&mut self, item: &QueuedRecorderEvent) {
-        let Some(turn_id) = item.turn_id.as_ref() else {
-            return;
-        };
-        let helper_key = item.helper_id.clone().unwrap_or_default();
-        let key = (
-            item.event.binding.session_id.clone(),
-            helper_key,
-            turn_id.clone(),
-        );
-        if item.event.kind == AgentUpdateKind::TurnEnd && !item.late_after_end {
-            // Retire terminal failed turns so repeated failures never leak open coverage entries.
-            self.remove(&key);
-        } else {
-            self.entry_bounded(key).dropped = true;
-        }
-    }
-}
+const FEEDER_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
+const FEEDER_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
+const FEEDER_IDLE_RECOVERY_INTERVAL: Duration = Duration::from_millis(200);
+pub const MAX_TRACKED_OPEN_TURNS: usize = MAX_TRACKED_SPOOL_OPEN_TURNS;
 
 fn extract_trimmed_str(data: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| {
@@ -1919,25 +1754,44 @@ fn extract_positive_u64(data: &Value, keys: &[&str]) -> Option<u64> {
     })
 }
 
-/// Non-blocking daemon-owned PACT event feeder backed by [`PactRecorderSupervisor`].
+fn is_retriable_write_error(err: &RecorderWriteError) -> bool {
+    matches!(
+        err,
+        RecorderWriteError::LostAck(_)
+            | RecorderWriteError::Timeout
+            | RecorderWriteError::Unavailable(_)
+            | RecorderWriteError::Backpressure(_)
+            | RecorderWriteError::FenceLost
+    )
+}
+
+/// Non-blocking daemon-owned PACT event feeder backed by a durable SQLite way-station spool
+/// (`$NEXUS_HOME/pact-spool.db`) and [`PactRecorderSupervisor`].
 ///
-/// Streams verified agent output batches directly to `hook-runner` without any Gateway process
-/// and emits `live.turn_recorded` receipts only after every piece of a turn through `TurnEnd`
-/// has been acknowledged. When started via [`Self::start_or_reacquire`] while an outgoing
-/// Gateway still holds `.gateway-owner.fence`, the feeder buffers incoming events and runs a
-/// bounded reacquisition loop until the fence is released, then drains and saves queued turns.
+/// Supports both piece sources from the start:
+/// - `"reported"` via [`Self::observe`] (agent hooks / native transcripts / ACP live stream)
+/// - `"seen"` via [`Self::observe_seen`] (model proxy raw stream with `exchange_id` + `step_number`)
+///
+/// Persists each immutable batch (`binding`, exact ordered `invocation_id`s, stamped payload, and
+/// `checkpoint`) BEFORE sending to `hook-runner`. On lost ACK, timeout, or crash, retries that
+/// exact identical batch verbatim so `hook-runner` deduplicates cleanly without ever splitting or
+/// regrouping with newer pieces. Deletes rows immediately on verified ACK, shrinks the spool file
+/// back down, clears `chat_turn_owners.incomplete = 0` in `identity.db`, and emits certifying
+/// `live.turn_recorded` receipts only after verified `1..=pieceCount` coverage.
 #[derive(Clone)]
 pub struct PactRecorderFeeder {
     config: PactWriterConfig,
+    spool: PactWaystationSpool,
+    wake: Arc<Notify>,
+    draining: Arc<AtomicBool>,
+    reacquire_terminal_failed: Arc<AtomicBool>,
+    fallback_notice_count: Arc<AtomicU64>,
     supervisor: Arc<Mutex<Option<Arc<PactRecorderSupervisor>>>>,
     compact_tx: broadcast::Sender<CompactFinishedEvent>,
     compact_relay: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     shutdown_token: CancellationToken,
-    tx: Arc<Mutex<Option<mpsc::Sender<QueuedRecorderEvent>>>>,
-    queued_bytes: Arc<AtomicUsize>,
-    max_queued_bytes: usize,
+    store: Arc<Mutex<Option<Arc<Store>>>>,
     core_events: Arc<Mutex<Option<Arc<CoreEventHub>>>>,
-    coverage: Arc<Mutex<TurnCoverageTracker>>,
     worker: Arc<AsyncMutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -1962,18 +1816,36 @@ fn spawn_supervisor_compact_relay(
 impl PactRecorderFeeder {
     /// Strict immediate start: fails immediately if `.gateway-owner.fence` is currently held.
     pub async fn start(config: PactWriterConfig) -> Result<Self, RecorderSupervisorError> {
+        Self::start_with_sinks(config, None, None).await
+    }
+
+    /// Strict immediate start with `store` and `core_events` pre-attached BEFORE spawning the
+    /// background spool worker so startup replay never races ahead of receipt/settlement sinks.
+    pub async fn start_with_sinks(
+        config: PactWriterConfig,
+        initial_store: Option<Arc<Store>>,
+        initial_core_events: Option<Arc<CoreEventHub>>,
+    ) -> Result<Self, RecorderSupervisorError> {
+        let spool = PactWaystationSpool::open_with_cap(
+            &config.nexus_home.join("pact-spool.db"),
+            DEFAULT_SPOOL_CAP_BYTES,
+        )
+        .await
+        .map_err(|e| RecorderSupervisorError::SpawnFailed(e.to_string()))?;
         let supervisor = Arc::new(PactRecorderSupervisor::start(config.clone()).await?);
         Ok(Self::from_initial_state(
             config,
+            spool,
             Some(supervisor),
             Duration::ZERO,
-            FEEDER_MAX_QUEUED_BYTES,
+            initial_store,
+            initial_core_events,
         ))
     }
 
     /// Start immediately or, when an outgoing writer currently holds `.gateway-owner.fence`
-    /// (`RecorderSupervisorError::RootOwned`), enter bounded reacquisition so events are buffered
-    /// while the prior writer yields and releases the fence.
+    /// (`RecorderSupervisorError::RootOwned`), enter bounded reacquisition so events are durably
+    /// spooled while the prior writer yields and releases the fence.
     ///
     /// Configuration, permission, identity, binary, and legacy `.gateway-owner.lock` errors fail
     /// immediately rather than retrying.
@@ -1999,14 +1871,22 @@ impl PactRecorderFeeder {
     pub async fn start_or_reacquire_with_limits(
         config: PactWriterConfig,
         reacquire_timeout: Duration,
-        max_queued_bytes: usize,
+        max_spool_bytes: usize,
     ) -> Result<Self, RecorderSupervisorError> {
+        let spool = PactWaystationSpool::open_with_cap(
+            &config.nexus_home.join("pact-spool.db"),
+            max_spool_bytes as u64,
+        )
+        .await
+        .map_err(|e| RecorderSupervisorError::SpawnFailed(e.to_string()))?;
         match PactRecorderSupervisor::start(config.clone()).await {
             Ok(supervisor) => Ok(Self::from_initial_state(
                 config,
+                spool,
                 Some(Arc::new(supervisor)),
                 reacquire_timeout,
-                max_queued_bytes,
+                None,
+                None,
             )),
             Err(RecorderSupervisorError::RootOwned(reason)) => {
                 tracing::info!(
@@ -2018,9 +1898,11 @@ impl PactRecorderFeeder {
                 );
                 Ok(Self::from_initial_state(
                     config,
+                    spool,
                     None,
                     reacquire_timeout,
-                    max_queued_bytes,
+                    None,
+                    None,
                 ))
             }
             Err(err) => Err(err),
@@ -2029,9 +1911,11 @@ impl PactRecorderFeeder {
 
     fn from_initial_state(
         config: PactWriterConfig,
+        spool: PactWaystationSpool,
         initial_supervisor: Option<Arc<PactRecorderSupervisor>>,
         reacquire_timeout: Duration,
-        max_queued_bytes: usize,
+        initial_store: Option<Arc<Store>>,
+        initial_core_events: Option<Arc<CoreEventHub>>,
     ) -> Self {
         let (compact_tx, _) = broadcast::channel(COMPACT_EVENT_CHANNEL_CAPACITY);
         let initial_relay = initial_supervisor
@@ -2040,45 +1924,67 @@ impl PactRecorderFeeder {
         let supervisor_slot = Arc::new(Mutex::new(initial_supervisor));
         let compact_relay = Arc::new(Mutex::new(initial_relay));
         let shutdown_token = CancellationToken::new();
-        let queued_bytes = Arc::new(AtomicUsize::new(0));
-        let core_events: Arc<Mutex<Option<Arc<CoreEventHub>>>> = Arc::new(Mutex::new(None));
-        let coverage = Arc::new(Mutex::new(TurnCoverageTracker::new(MAX_TRACKED_OPEN_TURNS)));
-        let (tx, rx) = mpsc::channel(FEEDER_QUEUE_CAPACITY);
+        let wake = Arc::new(Notify::new());
+        let draining = Arc::new(AtomicBool::new(false));
+        let reacquire_terminal_failed = Arc::new(AtomicBool::new(false));
+        let fallback_notice_count = Arc::new(AtomicU64::new(0));
+        let store: Arc<Mutex<Option<Arc<Store>>>> = Arc::new(Mutex::new(initial_store));
+        let core_events: Arc<Mutex<Option<Arc<CoreEventHub>>>> =
+            Arc::new(Mutex::new(initial_core_events));
         let worker = tokio::spawn(run_feeder_loop(
             config.clone(),
+            spool.clone(),
+            wake.clone(),
+            draining.clone(),
+            reacquire_terminal_failed.clone(),
             supervisor_slot.clone(),
             compact_tx.clone(),
             compact_relay.clone(),
             shutdown_token.clone(),
             reacquire_timeout,
+            store.clone(),
             core_events.clone(),
-            coverage.clone(),
-            rx,
         ));
         Self {
             config,
+            spool,
+            wake,
+            draining,
+            reacquire_terminal_failed,
+            fallback_notice_count,
             supervisor: supervisor_slot,
             compact_tx,
             compact_relay,
             shutdown_token,
-            tx: Arc::new(Mutex::new(Some(tx))),
-            queued_bytes,
-            max_queued_bytes: max_queued_bytes.max(1024),
+            store,
             core_events,
-            coverage,
             worker: Arc::new(AsyncMutex::new(Some(worker))),
         }
     }
 
+    /// True when the durable spool has room and no active disk-full or terminal startup failure,
+    /// allowing a brand new turn (`pieceSeq == 1`) to claim `owner = 'pact'`.
+    pub fn accepts_new_turns(&self) -> bool {
+        !self.shutdown_token.is_cancelled()
+            && !self.draining.load(Ordering::Acquire)
+            && !self.reacquire_terminal_failed.load(Ordering::Acquire)
+            && self.spool.accepts_new_turns()
+    }
+
+    pub fn spool(&self) -> &PactWaystationSpool {
+        &self.spool
+    }
+
+    pub fn fallback_notice_count(&self) -> u64 {
+        self.fallback_notice_count.load(Ordering::Acquire)
+    }
+
     pub fn queued_bytes(&self) -> usize {
-        self.queued_bytes.load(Ordering::Acquire)
+        self.spool.tracked_bytes() as usize
     }
 
     pub fn tracked_open_turn_count(&self) -> usize {
-        self.coverage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.spool.open_turn_count()
     }
 
     pub fn config(&self) -> &PactWriterConfig {
@@ -2101,6 +2007,11 @@ impl PactRecorderFeeder {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|s| s.is_healthy())
+    }
+
+    pub fn attach_store(&self, store: Arc<Store>) {
+        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
+        self.wake.notify_one();
     }
 
     pub fn attach_core_events(&self, hub: Arc<CoreEventHub>) {
@@ -2130,13 +2041,71 @@ impl PactRecorderFeeder {
             .await
     }
 
-    /// Observe one agent output event without ever blocking live emission.
+    /// Observe one hook/native/ACP agent output piece (`source = "reported"`) without ever
+    /// blocking live emission on `hook-runner`.
     pub async fn observe(
         &self,
         store: &Store,
         session_id: &SessionId,
         kind: AgentUpdateKind,
         data: &Value,
+    ) {
+        self.observe_with_source(
+            store,
+            session_id,
+            kind,
+            data,
+            RecorderPieceSource::Reported,
+            None,
+            None,
+        )
+        .await;
+    }
+
+    /// Observe one normalized proxy-originated piece (`source = "seen"`, carrying `exchange_id`
+    /// and optional `step_number`) through the exact same durable way-station spool and certifying
+    /// receipt path as reported pieces. One source owns each turn; duplicates are ignored.
+    ///
+    /// Pre-wired production intake seam for the upcoming Core proxy-feed adapter (`harness/core::wire`
+    /// + per-program `ModelExchangeAdapter`), which consumes the proxy's disk-spooled feed and
+    /// feeds normalized `"seen"` pieces here while hooks stay the `"reported"` fallback.
+    pub async fn observe_seen(
+        &self,
+        store: &Store,
+        session_id: &SessionId,
+        kind: AgentUpdateKind,
+        data: &Value,
+        exchange_id: &str,
+        step_number: Option<u64>,
+    ) {
+        let trimmed = exchange_id.trim();
+        let exchange_id = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self.observe_with_source(
+            store,
+            session_id,
+            kind,
+            data,
+            RecorderPieceSource::Seen,
+            exchange_id,
+            step_number,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn observe_with_source(
+        &self,
+        store: &Store,
+        session_id: &SessionId,
+        kind: AgentUpdateKind,
+        data: &Value,
+        source: RecorderPieceSource,
+        exchange_id: Option<String>,
+        step_number: Option<u64>,
     ) {
         let turn_id = extract_trimmed_str(data, &["turnId", "turn_id"]);
         let helper_id = extract_trimmed_str(data, &["helperId", "helper_id"]);
@@ -2147,6 +2116,17 @@ impl PactRecorderFeeder {
         let late_after_end =
             data.get("lateAfterEnd") == Some(&Value::Bool(true))
                 || data.get("scopedAfterEnd") == Some(&Value::Bool(true));
+
+        if self.draining.load(Ordering::Acquire) || self.shutdown_token.is_cancelled() {
+            self.notify_turn_dropped(
+                extract_trimmed_str(data, &["agentId", "agent_id"]),
+                &session_id.0,
+                helper_id,
+                turn_id,
+                "feeder_shutting_down",
+            );
+            return;
+        }
 
         let binding = match resolve_verified_agent_binding(store, session_id).await {
             Ok(binding) => binding,
@@ -2164,6 +2144,12 @@ impl PactRecorderFeeder {
         let agent_id = binding.agent_id.clone();
         let approx_bytes = data.to_string().len().saturating_add(512);
         if approx_bytes > MAX_SINGLE_EVENT_BYTES {
+            if let Some(ref tid) = turn_id {
+                let _ = self
+                    .spool
+                    .mark_turn_dropped(&session_id.0, helper_id.as_deref(), tid, "frame_too_large")
+                    .await;
+            }
             self.notify_turn_dropped(
                 Some(agent_id),
                 &session_id.0,
@@ -2180,63 +2166,101 @@ impl PactRecorderFeeder {
             );
             return;
         }
-        let Some(bytes_lease) =
-            try_acquire_queued_bytes(&self.queued_bytes, self.max_queued_bytes, approx_bytes)
-        else {
-            self.notify_turn_dropped(
-                Some(agent_id),
-                &session_id.0,
-                helper_id,
-                turn_id,
-                "queue_bytes_full",
-            );
-            tracing::warn!(
-                target: "nexus::pact_recorder",
-                session = %session_id,
-                approx_bytes,
-                queued_bytes = self.queued_bytes.load(Ordering::Acquire),
-                max_queued_bytes = self.max_queued_bytes,
-                "daemon PACT feeder rejected event exceeding queued byte budget"
-            );
-            return;
-        };
-        let queued = QueuedRecorderEvent {
-            event: RecorderBatchEvent {
-                invocation_id: uuid::Uuid::new_v4().to_string(),
-                binding,
-                kind,
-                data: data.clone(),
-            },
-            approx_bytes,
-            _bytes_lease: bytes_lease,
-            turn_id: turn_id.clone(),
+
+        let piece = SpoolPieceInput {
+            source,
+            exchange_id,
+            step_number: step_number.or_else(|| extract_positive_u64(data, &["stepNumber", "step_number"])),
+            invocation_id: uuid::Uuid::new_v4().to_string(),
+            binding,
             helper_id: helper_id.clone(),
+            turn_id: turn_id.clone(),
             client_message_id,
             piece_seq,
             piece_count,
             late_after_end,
+            kind,
+            data: data.clone(),
+            created_at: nexus_common::now(),
         };
 
-        let sender = self
-            .tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let send_err = match sender {
-            Some(tx) => tx.try_send(queued).err().map(|err| match err {
-                mpsc::error::TrySendError::Full(_) => "queue_full",
-                mpsc::error::TrySendError::Closed(_) => "feeder_closed",
-            }),
-            None => Some("feeder_shutting_down"),
-        };
-        if let Some(reason) = send_err {
-            self.notify_turn_dropped(Some(agent_id), &session_id.0, helper_id, turn_id, reason);
-            tracing::warn!(
-                target: "nexus::pact_recorder",
-                session = %session_id,
-                reason,
-                "daemon PACT feeder could not enqueue event"
-            );
+        match self.spool.enqueue(piece).await {
+            Ok(SpoolEnqueueOutcome::Enqueued { .. }) => {
+                self.wake.notify_one();
+            }
+            Ok(SpoolEnqueueOutcome::DuplicateSourceRejected { existing_source }) => {
+                tracing::debug!(
+                    target: "nexus::pact_recorder",
+                    session = %session_id,
+                    turn_id = ?turn_id,
+                    incoming = source.as_str(),
+                    owner = existing_source.as_str(),
+                    "ignoring piece from secondary source; turn is already owned by another source"
+                );
+            }
+            Ok(SpoolEnqueueOutcome::DuplicatePieceRejected) => {
+                tracing::debug!(
+                    target: "nexus::pact_recorder",
+                    session = %session_id,
+                    turn_id = ?turn_id,
+                    piece_seq = ?piece_seq,
+                    "ignoring duplicate piece already persisted in PACT way-station spool"
+                );
+            }
+            Err(err) => {
+                let reason = match &err {
+                    SpoolEnqueueError::FrameTooLarge { .. } => "frame_too_large",
+                    SpoolEnqueueError::LogicalCapExceeded { .. } => "spool_cap_exceeded",
+                    SpoolEnqueueError::DiskFull(_) => "spool_disk_full",
+                    SpoolEnqueueError::StoreError(_) => "spool_store_error",
+                };
+                if let Some(ref tid) = turn_id {
+                    let _ = self
+                        .spool
+                        .mark_turn_dropped(&session_id.0, helper_id.as_deref(), tid, reason)
+                        .await;
+                }
+                self.notify_turn_dropped(Some(agent_id), &session_id.0, helper_id, turn_id, reason);
+                if matches!(
+                    err,
+                    SpoolEnqueueError::LogicalCapExceeded { .. } | SpoolEnqueueError::DiskFull(_)
+                ) && self.spool.take_fallback_notice_if_needed()
+                {
+                    let now_ms = nexus_common::now();
+                    let notice_msg = format!(
+                        "PACT recording way-station unavailable ({reason}); new turns will use plain local history until recording space recovers."
+                    );
+                    self.fallback_notice_count.fetch_add(1, Ordering::AcqRel);
+                    if let Some(hub) = self
+                        .core_events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                    {
+                        hub.publish_recording_fallback_notice(
+                            &session_id.0,
+                            reason,
+                            &notice_msg,
+                            now_ms,
+                        );
+                    }
+                    tracing::error!(
+                        target: "nexus::pact_recorder",
+                        session = %session_id,
+                        %err,
+                        "PACT recording way-station unavailable; new turns will fall back to plain local history until recording space recovers"
+                    );
+                    // Wake idle worker so background disk recovery probe starts ticking when degraded.
+                    self.wake.notify_one();
+                } else {
+                    tracing::warn!(
+                        target: "nexus::pact_recorder",
+                        session = %session_id,
+                        %err,
+                        "daemon PACT feeder could not spool finished piece"
+                    );
+                }
+            }
         }
     }
 
@@ -2268,20 +2292,28 @@ impl PactRecorderFeeder {
         }
     }
 
-    /// Drain all enqueued batches into `hook-runner`, cancel any pending reacquisition, then shut
-    /// down `hook-runner` BEFORE releasing `root-fence`.
+    /// Gracefully drain spooled batches into `hook-runner` while healthy, cancel any pending
+    /// backoff/reacquisition, then shut down `hook-runner` BEFORE releasing `root-fence`. Any
+    /// unacknowledged batch remains safely persisted in `pact-spool.db` for restart recovery.
     pub async fn shutdown(&self) {
-        self.shutdown_token.cancel();
-        let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.draining.store(true, Ordering::Release);
+        self.wake.notify_one();
+        // If no supervisor is acquired yet (e.g. still waiting on an external root fence),
+        // cancel immediately so shutdown never stalls waiting on the fence timeout.
+        if self.supervisor().is_none() {
+            self.shutdown_token.cancel();
+        }
         if let Some(mut worker) = self.worker.lock().await.take() {
             if tokio::time::timeout(FEEDER_SHUTDOWN_DRAIN_TIMEOUT, &mut worker)
                 .await
                 .is_err()
             {
+                self.shutdown_token.cancel();
                 worker.abort();
                 let _ = worker.await;
             }
         }
+        self.shutdown_token.cancel();
         if let Some(relay) = self
             .compact_relay
             .lock()
@@ -2302,12 +2334,75 @@ impl PactRecorderFeeder {
     }
 }
 
+async fn settle_completed_turns_outbox(
+    spool: &PactWaystationSpool,
+    store_slot: &Arc<Mutex<Option<Arc<Store>>>>,
+) -> bool {
+    let entries = match spool.pending_completed_turns().await {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::warn!(
+                target: "nexus::pact_recorder",
+                %err,
+                "failed to read completed-turn settlement outbox from pact-spool.db"
+            );
+            return true;
+        }
+    };
+    if entries.is_empty() {
+        return false;
+    }
+    let Some(store) = store_slot.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return true;
+    };
+    let mut needs_retry = false;
+    for entry in entries {
+        match crate::daemon::chat_history::settle_pact_turn_complete(
+            &store,
+            &entry.session_id,
+            &entry.helper_id,
+            &entry.turn_id,
+            entry.finished_at,
+        )
+        .await
+        {
+            Ok(()) => {
+                if let Err(err) = spool
+                    .mark_completed_turn_settled(&entry.session_id, &entry.helper_id, &entry.turn_id)
+                    .await
+                {
+                    needs_retry = true;
+                    tracing::warn!(
+                        target: "nexus::pact_recorder",
+                        session = %entry.session_id,
+                        turn_id = %entry.turn_id,
+                        %err,
+                        "failed to delete settled completed-turn outbox entry"
+                    );
+                }
+            }
+            Err(err) => {
+                needs_retry = true;
+                tracing::warn!(
+                    target: "nexus::pact_recorder",
+                    session = %entry.session_id,
+                    turn_id = %entry.turn_id,
+                    %err,
+                    "failed to settle chat_turn_owners.incomplete=0 in identity.db; will retry"
+                );
+            }
+        }
+    }
+    needs_retry
+}
+
 async fn reacquire_supervisor_bounded(
     config: &PactWriterConfig,
     supervisor_slot: &Arc<Mutex<Option<Arc<PactRecorderSupervisor>>>>,
     compact_tx: &broadcast::Sender<CompactFinishedEvent>,
     compact_relay: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     shutdown_token: &CancellationToken,
+    draining: &Arc<AtomicBool>,
     reacquire_timeout: Duration,
 ) -> Result<Arc<PactRecorderSupervisor>, &'static str> {
     if let Some(existing) = supervisor_slot
@@ -2320,13 +2415,13 @@ async fn reacquire_supervisor_bounded(
     let deadline = tokio::time::Instant::now() + reacquire_timeout;
     let mut delay = FENCE_REACQUIRE_INITIAL_DELAY;
     loop {
-        if shutdown_token.is_cancelled() {
+        if shutdown_token.is_cancelled() || draining.load(Ordering::Acquire) {
             return Err("feeder_shutting_down");
         }
         match PactRecorderSupervisor::start(config.clone()).await {
             Ok(sup) => {
                 let sup = Arc::new(sup);
-                if shutdown_token.is_cancelled() {
+                if shutdown_token.is_cancelled() || draining.load(Ordering::Acquire) {
                     sup.shutdown().await;
                     return Err("feeder_shutting_down");
                 }
@@ -2371,26 +2466,82 @@ async fn reacquire_supervisor_bounded(
     }
 }
 
+async fn try_acquire_supervisor_once(
+    config: &PactWriterConfig,
+    supervisor_slot: &Arc<Mutex<Option<Arc<PactRecorderSupervisor>>>>,
+    compact_tx: &broadcast::Sender<CompactFinishedEvent>,
+    compact_relay: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    shutdown_token: &CancellationToken,
+    draining: &Arc<AtomicBool>,
+) -> Result<Arc<PactRecorderSupervisor>, &'static str> {
+    if shutdown_token.is_cancelled() || draining.load(Ordering::Acquire) {
+        return Err("feeder_shutting_down");
+    }
+    if let Some(existing) = supervisor_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Ok(existing);
+    }
+    match PactRecorderSupervisor::start(config.clone()).await {
+        Ok(sup) => {
+            let sup = Arc::new(sup);
+            if shutdown_token.is_cancelled() || draining.load(Ordering::Acquire) {
+                sup.shutdown().await;
+                return Err("feeder_shutting_down");
+            }
+            let relay = spawn_supervisor_compact_relay(&sup, compact_tx.clone());
+            *compact_relay.lock().unwrap_or_else(|e| e.into_inner()) = Some(relay);
+            *supervisor_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sup.clone());
+            tracing::info!(
+                target: "nexus::pact_recorder",
+                root = %config.root.display(),
+                "daemon-owned PACT recorder acquired root fence after outgoing writer released"
+            );
+            Ok(sup)
+        }
+        Err(RecorderSupervisorError::RootOwned(_)) => Err("fence_reacquire_timeout"),
+        Err(err) => {
+            tracing::error!(
+                target: "nexus::pact_recorder",
+                root = %config.root.display(),
+                %err,
+                "daemon-owned PACT recorder reacquisition failed; will retry with backoff"
+            );
+            Err("recorder_start_failed")
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_feeder_loop(
     config: PactWriterConfig,
+    spool: PactWaystationSpool,
+    wake: Arc<Notify>,
+    draining: Arc<AtomicBool>,
+    reacquire_terminal_failed: Arc<AtomicBool>,
     supervisor_slot: Arc<Mutex<Option<Arc<PactRecorderSupervisor>>>>,
     compact_tx: broadcast::Sender<CompactFinishedEvent>,
     compact_relay: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     shutdown_token: CancellationToken,
     reacquire_timeout: Duration,
+    store_slot: Arc<Mutex<Option<Arc<Store>>>>,
     core_events: Arc<Mutex<Option<Arc<CoreEventHub>>>>,
-    coverage: Arc<Mutex<TurnCoverageTracker>>,
-    mut rx: mpsc::Receiver<QueuedRecorderEvent>,
 ) {
-    let mut seq: u64 = 0;
-    let mut pending_next: Option<QueuedRecorderEvent> = None;
-    let mut reacquire_terminal_reason: Option<&'static str> = None;
+    let mut retry_delay = FEEDER_RETRY_INITIAL_DELAY;
+    let mut reacquire_backoff = FEEDER_RETRY_INITIAL_DELAY;
+    let mut next_reacquire_at: Option<tokio::time::Instant> = None;
+
+    // Replay any completed-turn settlement entries left over from a prior crash between
+    // `pact-spool.db` ACK and `identity.db` `chat_turn_owners.incomplete = 0`.
+    let _ = settle_completed_turns_outbox(&spool, &store_slot).await;
 
     // If started while an outgoing Gateway still holds `.gateway-owner.fence`, acquire proactively
     // before waiting for the first turn so health becomes true immediately upon fence release.
-    // A transient `fence_reacquire_timeout` is NOT latched permanently: subsequent turns keep
-    // retrying acquisition so releasing the fence later restores daemon recording cleanly.
+    // Neither `fence_reacquire_timeout` nor a transient spawn/binary failure ever erases queued
+    // batches or parks permanently: the backlog remains durably preserved on disk while
+    // independent background backoff retries acquisition even with zero traffic.
     let has_initial = supervisor_slot
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2402,79 +2553,138 @@ async fn run_feeder_loop(
             &compact_tx,
             &compact_relay,
             &shutdown_token,
+            &draining,
             reacquire_timeout,
         )
         .await
         {
-            Ok(_) => {}
-            Err("fence_reacquire_timeout") => {}
-            Err(terminal) => {
-                reacquire_terminal_reason = Some(terminal);
+            Ok(_) => {
+                reacquire_terminal_failed.store(false, Ordering::Release);
+                reacquire_backoff = FEEDER_RETRY_INITIAL_DELAY;
+                next_reacquire_at = None;
+            }
+            Err("feeder_shutting_down") => {}
+            Err("fence_reacquire_timeout") => {
+                next_reacquire_at = Some(tokio::time::Instant::now() + reacquire_backoff);
+                reacquire_backoff = (reacquire_backoff * 2).min(FEEDER_RETRY_MAX_DELAY);
+            }
+            Err(_) => {
+                reacquire_terminal_failed.store(true, Ordering::Release);
+                next_reacquire_at = Some(tokio::time::Instant::now() + reacquire_backoff);
+                reacquire_backoff = (reacquire_backoff * 2).min(FEEDER_RETRY_MAX_DELAY);
             }
         }
     }
 
     loop {
-        let first = match pending_next.take() {
-            Some(item) => item,
-            None => match rx.recv().await {
-                Some(item) => item,
-                None => break,
-            },
-        };
-        if first.approx_bytes > MAX_SINGLE_EVENT_BYTES {
-            coverage
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_failure(&first);
-            if let (Some(hub), Some(turn_id)) = (
-                core_events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-                first.turn_id,
-            ) {
-                hub.mark_turn_dropped(
-                    Some(first.event.binding.agent_id),
-                    &first.event.binding.session_id,
-                    first.helper_id,
-                    turn_id,
-                    "frame_too_large",
-                    nexus_common::now(),
-                );
-            }
-            continue;
+        if shutdown_token.is_cancelled() {
+            break;
         }
-        let batch_agent_id = first.event.binding.agent_id.clone();
-        let batch_session_id = first.event.binding.session_id.clone();
-        let mut batch_bytes = first.approx_bytes;
-        let mut batch = Vec::with_capacity(FEEDER_MAX_BATCH_EVENTS);
-        batch.push(first);
-        // `hook-runner` requires every event in one `nexus.processing.batch/v1` request to share
-        // the exact same `(agentId, sessionId)` binding. Coalesce additional same-binding events
-        // only while below `FEEDER_MAX_BATCH_BYTES` (4 MiB); a single event between 4 MiB and
-        // `MAX_SINGLE_EVENT_BYTES` (~8 MiB) is sent alone as a singleton batch.
-        while batch.len() < FEEDER_MAX_BATCH_EVENTS && batch_bytes < FEEDER_MAX_BATCH_BYTES {
-            match rx.try_recv() {
-                Ok(next) => {
-                    let same_binding = next.event.binding.agent_id == batch_agent_id
-                        && next.event.binding.session_id == batch_session_id;
-                    if !same_binding
-                        || batch_bytes.saturating_add(next.approx_bytes) > FEEDER_MAX_BATCH_BYTES
-                    {
-                        pending_next = Some(next);
-                        break;
+        let outbox_needs_retry = settle_completed_turns_outbox(&spool, &store_slot).await;
+        if spool.is_disk_full_degraded() {
+            let _ = spool.probe_disk_recovery().await;
+        }
+
+        let supervisor_missing = supervisor_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+        if supervisor_missing && !draining.load(Ordering::Acquire) {
+            let now = tokio::time::Instant::now();
+            if next_reacquire_at.is_none_or(|due| now >= due) {
+                match try_acquire_supervisor_once(
+                    &config,
+                    &supervisor_slot,
+                    &compact_tx,
+                    &compact_relay,
+                    &shutdown_token,
+                    &draining,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        reacquire_terminal_failed.store(false, Ordering::Release);
+                        reacquire_backoff = FEEDER_RETRY_INITIAL_DELAY;
+                        next_reacquire_at = None;
                     }
-                    batch_bytes = batch_bytes.saturating_add(next.approx_bytes);
-                    batch.push(next);
+                    Err("feeder_shutting_down") => break,
+                    Err("fence_reacquire_timeout") => {
+                        next_reacquire_at = Some(tokio::time::Instant::now() + reacquire_backoff);
+                        reacquire_backoff = (reacquire_backoff * 2).min(FEEDER_RETRY_MAX_DELAY);
+                    }
+                    Err(_) => {
+                        reacquire_terminal_failed.store(true, Ordering::Release);
+                        next_reacquire_at = Some(tokio::time::Instant::now() + reacquire_backoff);
+                        reacquire_backoff = (reacquire_backoff * 2).min(FEEDER_RETRY_MAX_DELAY);
+                    }
                 }
-                Err(_) => break,
             }
         }
 
-        let supervisor = if let Some(reason) = reacquire_terminal_reason {
-            Err(reason)
-        } else {
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let batch = match spool
+            .prepare_next_batch(FEEDER_MAX_BATCH_EVENTS, FEEDER_MAX_BATCH_BYTES)
+            .await
+        {
+            Ok(Some(batch)) => batch,
+            Ok(None) => {
+                if draining.load(Ordering::Acquire) || shutdown_token.is_cancelled() {
+                    break;
+                }
+                let mut idle_deadline: Option<tokio::time::Instant> = None;
+                if spool.is_disk_full_degraded() || outbox_needs_retry {
+                    idle_deadline = Some(tokio::time::Instant::now() + FEEDER_IDLE_RECOVERY_INTERVAL);
+                }
+                let still_missing_supervisor = supervisor_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none();
+                if still_missing_supervisor {
+                    let due = next_reacquire_at
+                        .unwrap_or_else(|| tokio::time::Instant::now() + reacquire_backoff);
+                    idle_deadline = Some(match idle_deadline {
+                        Some(existing) => existing.min(due),
+                        None => due,
+                    });
+                }
+                if let Some(deadline) = idle_deadline {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_token.cancelled() => break,
+                        _ = notified => continue,
+                        _ = tokio::time::sleep_until(deadline) => continue,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_token.cancelled() => break,
+                        _ = notified => continue,
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "nexus::pact_recorder",
+                    %err,
+                    "failed to prepare next PACT way-station batch; retrying"
+                );
+                if draining.load(Ordering::Acquire) || shutdown_token.is_cancelled() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_token.cancelled() => break,
+                    _ = tokio::time::sleep(retry_delay) => {}
+                }
+                retry_delay = (retry_delay * 2).min(FEEDER_RETRY_MAX_DELAY);
+                continue;
+            }
+        };
+
+        let supervisor = {
             let current = supervisor_slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2487,106 +2697,153 @@ async fn run_feeder_loop(
                     &compact_tx,
                     &compact_relay,
                     &shutdown_token,
+                    &draining,
                     reacquire_timeout,
                 )
                 .await
                 {
-                    Ok(sup) => Ok(sup),
+                    Ok(sup) => {
+                        reacquire_terminal_failed.store(false, Ordering::Release);
+                        reacquire_backoff = FEEDER_RETRY_INITIAL_DELAY;
+                        next_reacquire_at = None;
+                        Ok(sup)
+                    }
                     Err("fence_reacquire_timeout") => Err("fence_reacquire_timeout"),
-                    Err(terminal) => {
-                        reacquire_terminal_reason = Some(terminal);
-                        Err(terminal)
+                    Err("feeder_shutting_down") => break,
+                    Err(reason) => {
+                        // Degrade new-turn admission (so new turns route cleanly to plain SQLite)
+                        // while preserving ALL pending and queued PACT batches intact on disk for
+                        // retry or clean reopen after repair. NEVER erase the backlog.
+                        reacquire_terminal_failed.store(true, Ordering::Release);
+                        Err(reason)
                     }
                 },
             }
         };
+
         let supervisor = match supervisor {
             Ok(sup) => sup,
-            Err(drop_reason) => {
-                let hub = core_events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let now_ms = nexus_common::now();
-                {
-                    let mut tracker = coverage.lock().unwrap_or_else(|e| e.into_inner());
-                    for item in &batch {
-                        tracker.record_failure(item);
-                    }
+            Err(reason) => {
+                tracing::warn!(
+                    target: "nexus::pact_recorder",
+                    request_id = %batch.request_id,
+                    reason,
+                    "PACT recorder unavailable during reacquisition; preserving pending batch on disk and retrying"
+                );
+                if draining.load(Ordering::Acquire) || shutdown_token.is_cancelled() {
+                    break;
                 }
-                if let Some(hub) = hub.as_ref() {
-                    for item in batch {
-                        if let Some(turn_id) = item.turn_id {
-                            hub.mark_turn_dropped(
-                                Some(item.event.binding.agent_id),
-                                &item.event.binding.session_id,
-                                item.helper_id,
-                                turn_id,
-                                drop_reason,
-                                now_ms,
-                            );
-                        }
-                    }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_token.cancelled() => break,
+                    _ = tokio::time::sleep(retry_delay) => {}
                 }
+                retry_delay = (retry_delay * 2).min(FEEDER_RETRY_MAX_DELAY);
                 continue;
             }
         };
 
-        seq = seq.saturating_add(1);
-        let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
-        let checkpoint = format!("daemon_ckpt_{seq}");
-        let wire_events: Vec<RecorderBatchEvent> = batch.iter().map(|q| q.event.clone()).collect();
         match supervisor
-            .write_batch(&request_id, &wire_events, Some(&checkpoint), FEEDER_WRITE_TIMEOUT)
+            .write_batch(
+                &batch.request_id,
+                &batch.events,
+                Some(&batch.checkpoint),
+                FEEDER_WRITE_TIMEOUT,
+            )
             .await
         {
             Ok(_) => {
-                let hub = core_events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let mut receipts = Vec::new();
-                {
-                    let mut tracker = coverage.lock().unwrap_or_else(|e| e.into_inner());
-                    for item in batch {
-                        if let Some(receipt) = tracker.record_ack(item) {
-                            receipts.push(receipt);
+                retry_delay = FEEDER_RETRY_INITIAL_DELAY;
+                match spool.ack_batch(&batch).await {
+                    Ok(outcome) => {
+                        let _ = settle_completed_turns_outbox(&spool, &store_slot).await;
+                        let hub = core_events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(hub) = hub.as_ref() {
+                            for receipt in outcome.receipts {
+                                hub.publish_turn_recorded_receipt(receipt);
+                            }
                         }
                     }
-                }
-                if let Some(hub) = hub.as_ref() {
-                    for receipt in receipts {
-                        hub.publish_turn_recorded_receipt(receipt);
+                    Err(err) => {
+                        tracing::error!(
+                            target: "nexus::pact_recorder",
+                            request_id = %batch.request_id,
+                            %err,
+                            "failed to commit verified ACK into pact-spool.db; batch will retry idempotently"
+                        );
+                        if draining.load(Ordering::Acquire) || shutdown_token.is_cancelled() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_token.cancelled() => break,
+                            _ = tokio::time::sleep(retry_delay) => {}
+                        }
+                        retry_delay = (retry_delay * 2).min(FEEDER_RETRY_MAX_DELAY);
                     }
                 }
+            }
+            Err(err) if is_retriable_write_error(&err) => {
+                tracing::warn!(
+                    target: "nexus::pact_recorder",
+                    request_id = %batch.request_id,
+                    error = %err,
+                    batch_len = batch.events.len(),
+                    "daemon PACT batch write retriable failure; retaining immutable pending batch for exact replay"
+                );
+                if matches!(err, RecorderWriteError::FenceLost) || !supervisor.is_healthy() {
+                    let old = supervisor_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(old) = old {
+                        old.shutdown().await;
+                    }
+                    let relay = compact_relay
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(relay) = relay {
+                        relay.abort();
+                    }
+                }
+                if draining.load(Ordering::Acquire) || shutdown_token.is_cancelled() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_token.cancelled() => break,
+                    _ = tokio::time::sleep(retry_delay) => {}
+                }
+                retry_delay = (retry_delay * 2).min(FEEDER_RETRY_MAX_DELAY);
             }
             Err(err) => {
                 tracing::warn!(
                     target: "nexus::pact_recorder",
-                    request_id = %request_id,
+                    request_id = %batch.request_id,
                     error = %err,
-                    batch_len = batch.len(),
-                    "daemon PACT batch write failed"
+                    batch_len = batch.events.len(),
+                    "daemon PACT batch write terminal rejection; discarding poisoned batch"
                 );
+                let _ = spool
+                    .discard_poisoned_batch(&batch, "recorder_write_failed")
+                    .await;
                 let hub = core_events
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 let now_ms = nexus_common::now();
-                {
-                    let mut tracker = coverage.lock().unwrap_or_else(|e| e.into_inner());
-                    for item in &batch {
-                        tracker.record_failure(item);
-                    }
-                }
                 if let Some(hub) = hub.as_ref() {
-                    for item in batch {
-                        if let Some(turn_id) = item.turn_id {
+                    for item in &batch.turn_meta {
+                        if let Some(ref turn_id) = item.turn_id {
                             hub.mark_turn_dropped(
-                                Some(item.event.binding.agent_id),
-                                &item.event.binding.session_id,
-                                item.helper_id,
-                                turn_id,
+                                Some(item.agent_id.clone()),
+                                &item.session_id,
+                                item.helper_id.clone(),
+                                turn_id.clone(),
                                 "recorder_write_failed",
                                 now_ms,
                             );

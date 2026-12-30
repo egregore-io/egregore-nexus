@@ -1053,14 +1053,52 @@ impl WsSink {
                 .gateway_stream
                 .as_ref()
                 .is_some_and(|g| g.has_recording_hook());
+            let premark_pact_incomplete = self
+                .gateway_stream
+                .as_ref()
+                .is_some_and(|g| g.has_daemon_pact_recorder());
             destination = match crate::daemon::chat_history::record(
-                store, sid, kind, data, created, hook,
+                store,
+                sid,
+                kind,
+                data,
+                created,
+                hook,
+                premark_pact_incomplete,
             )
             .await
             {
                 Ok(result) => result,
                 Err(error) => {
                     tracing::error!(%error,"could not establish chat ownership or persist piece");
+                    if let (Some(hub), Some(turn_id)) = (
+                        self.core_events_hub(),
+                        data.get("turnId")
+                            .or_else(|| data.get("turn_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    ) {
+                        let agent_id = data
+                            .get("agentId")
+                            .or_else(|| data.get("agent_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                        let helper_id = data
+                            .get("helperId")
+                            .or_else(|| data.get("helper_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        hub.mark_turn_dropped(
+                            agent_id,
+                            &sid.0,
+                            helper_id,
+                            turn_id.to_string(),
+                            "sqlite_write_failed",
+                            created,
+                        );
+                    }
                     Destination::Incomplete
                 }
             };
