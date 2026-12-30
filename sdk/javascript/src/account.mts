@@ -74,7 +74,16 @@ function decodeLoginUrl(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (typeof value !== 'string') throw new TypeError('Invalid login url');
   const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 4096 || !/^https?:\/\//i.test(trimmed)) {
+  if (!trimmed || trimmed.length > 4096) {
+    throw new TypeError('Invalid login url');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new TypeError('Invalid login url');
+  }
+  if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.hostname) {
     throw new TypeError('Invalid login url');
   }
   return trimmed;
