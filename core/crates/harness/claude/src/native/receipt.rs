@@ -260,3 +260,49 @@ fn is_image_path(token: &str) -> bool {
                 .any(|known| extension.eq_ignore_ascii_case(known))
     })
 }
+
+/// Immediate post-driver admission outcome for headed Claude prompts before entering any
+/// bounded receipt wait.
+///
+/// Modern headed Claude fires `UserPromptSubmit` immediately on mid-turn native enqueue while
+/// deferring the `.jsonl` `attachment: queued_command` row until Claude absorbs the prompt
+/// between tool calls or at turn end (often >30s). When native evidence proves the prompt entered
+/// Claude's queue during an active turn (`OperatorPromptAdmission::NativeQueued` or
+/// `is_queued_in_active_turn`), both operator and bus paths retain immediately on the unbounded
+/// native-queue settlement path with no shorter timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostDriverAdmissionDecision {
+    Written,
+    Accepted,
+    NativeQueued,
+    WaitForReceipt,
+}
+
+/// Classify the immediate post-driver admission state for a headed Claude prompt so operator
+/// (inline + held) and bus deliveries share one admission rule.
+pub fn classify_post_driver_admission(
+    admission: nexus_contracts::OperatorPromptAdmission,
+    was_accepted: bool,
+    is_queued_in_active_turn: bool,
+) -> PostDriverAdmissionDecision {
+    use nexus_contracts::OperatorPromptAdmission as Admission;
+    match admission {
+        Admission::Written => PostDriverAdmissionDecision::Written,
+        Admission::NativeQueued => {
+            if was_accepted {
+                PostDriverAdmissionDecision::Accepted
+            } else {
+                PostDriverAdmissionDecision::NativeQueued
+            }
+        }
+        Admission::Submitted => {
+            if was_accepted {
+                PostDriverAdmissionDecision::Accepted
+            } else if is_queued_in_active_turn {
+                PostDriverAdmissionDecision::NativeQueued
+            } else {
+                PostDriverAdmissionDecision::WaitForReceipt
+            }
+        }
+    }
+}

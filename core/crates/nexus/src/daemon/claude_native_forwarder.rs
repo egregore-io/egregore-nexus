@@ -425,8 +425,8 @@ pub(super) struct PendingAcceptedInput {
     pub(super) observer: Arc<dyn TurnAcceptanceObserver>,
     pub(super) accepted: Arc<AtomicBool>,
     pub(super) receipt_bound: Arc<AtomicBool>,
-    /// True once native evidence proves this prompt was queued into an already-running Claude
-    /// turn (either `UserPromptSubmit` bound while an active foreground turn was already open, or
+    /// True once native evidence proves this prompt was queued into an already-running turn
+    /// (either `UserPromptSubmit` bound while an active foreground turn was already open, or
     /// a fresh transcript `queue-operation: enqueue` matched this registration).
     pub(super) queued_in_active_turn: Arc<AtomicBool>,
     pub(super) owner: uuid::Uuid,
@@ -697,7 +697,7 @@ impl ClaudeAcceptedInputRegistration {
 
     /// Wait up to `timeout` for native `.jsonl` acceptance, returning early with
     /// [`ClaudeReceiptWaitOutcome::Queued`] if fresh native evidence proves the prompt entered
-    /// Claude's mid-turn queue while waiting.
+    /// the mid-turn native queue while waiting.
     pub(crate) async fn wait_accepted_or_queued(
         &self,
         timeout: Duration,
@@ -2887,8 +2887,8 @@ impl ClaudeTurnCompletion {
         }
     }
 
-    /// Mark pending registrations as mid-turn natively queued when Claude appends a fresh
-    /// transcript `queue-operation: enqueue` record matching them.
+    /// Mark pending registrations as mid-turn natively queued when the transcript appends a fresh
+    /// `queue-operation: enqueue` record matching them.
     pub(crate) fn bind_enqueued_queue_operations(&self, ops: &[TranscriptQueueOperation]) -> bool {
         let current_file_id = self
             .transcript_source
