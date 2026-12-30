@@ -21,7 +21,13 @@ import { materializeNativeBinary } from "../packages/nexus-cli/lib/native-packag
 import { platformTarget } from "../packages/nexus-cli/lib/platform-target.mjs";
 import { acpFixture } from "../packages/nexus-cli/tests/acp-fixture.mjs";
 import { provisionRuntimeSubsystems } from "../packages/nexus/scripts/provision-runtime.mjs";
-import { stageRuntimeSubsystems, verifyRuntimeSubsystems } from "./stage-runtime-subsystems.mjs";
+import {
+  resolveOfficialPluginPin,
+  SAME_AS_BUILD,
+  stageRuntimeSubsystems,
+  validateOfficialPluginPins,
+  verifyRuntimeSubsystems,
+} from "./stage-runtime-subsystems.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -65,21 +71,39 @@ test("stages, verifies, and tamper-detects runtime subsystems without the option
       proxyDir,
       accountsBinary: accountsBin,
       accountsManifest: accountsTpl,
-      memoryBinary: memoryBin,
       repoRoot: REPO_ROOT,
     });
 
     assert.equal(manifest.schemaVersion, 1);
     assert.ok(manifest.subsystems.proxy);
+    assert.match(manifest.subsystems.proxy.catalogCommit, /^[a-f0-9]{40}$/);
+    assert.equal(manifest.subsystems.proxy.commit, null);
+    assert.equal(manifest.subsystems.proxy.provenance, "unverified");
     assert.ok(manifest.subsystems.accounts);
-    assert.ok(manifest.subsystems.memory);
+    assert.match(manifest.subsystems.accounts.catalogCommit, /^[a-f0-9]{40}$/);
+    assert.equal(manifest.subsystems.accounts.commit, null);
+    assert.equal(manifest.subsystems.accounts.provenance, "unverified");
+    assert.equal(manifest.subsystems.memory, undefined);
     assert.equal(manifest.subsystems.recordingWorker, undefined);
-    assert.ok(existsSync(join(dest, "bin", "pact-memory-mcp")));
+    assert.ok(!existsSync(join(dest, "bin", "pact-memory-mcp")));
     assert.ok(existsSync(join(dest, "bin", "nexus-accounts")));
     assert.ok(existsSync(join(dest, "share", "nexus-proxy", "package.json")));
     assert.ok(!existsSync(join(dest, "share", "recording-worker")));
 
     verifyRuntimeSubsystems(dest);
+
+    // pact-memory is excluded from 0.3.10 and must be refused without a commit pin.
+    assert.throws(
+      () =>
+        stageRuntimeSubsystems({
+          dest: join(root, "pkg-mem"),
+          target: "linux-x64-gnu",
+          proxyDir,
+          memoryBinary: memoryBin,
+          repoRoot: REPO_ROOT,
+        }),
+      /missing a pinned 40-char commit/,
+    );
 
     // Tampering any staged file fails verification.
     writeFileSync(join(dest, "share", "nexus-proxy", "src", "model-http.mjs"), "tampered\n");
@@ -182,22 +206,20 @@ test("materializeNativeBinary + provisionRuntimeSubsystems deliver bundled subsy
       proxyDir,
       accountsBinary: accountsBin,
       accountsManifest: accountsTpl,
-      memoryBinary: memoryBin,
       repoRoot: REPO_ROOT,
     });
 
     const materializedExe = materializeNativeBinary({ packageRoot: facadeRoot, ...host });
     const nativeDir = dirname(materializedExe);
-    assert.ok(existsSync(join(nativeDir, "pact-memory-mcp")), "pact-memory-mcp sibling materialized");
     assert.ok(existsSync(join(nativeDir, "nexus-accounts")), "nexus-accounts sibling materialized");
     assert.ok(existsSync(join(nativeDir, "share", "nexus-proxy", "package.json")), "nexus-proxy materialized");
 
     // Fast-path re-materialization reconciles missing share/ and sibling binaries.
     rmSync(join(nativeDir, "share"), { recursive: true, force: true });
-    rmSync(join(nativeDir, "pact-memory-mcp"), { force: true });
+    rmSync(join(nativeDir, "nexus-accounts"), { force: true });
     materializeNativeBinary({ packageRoot: facadeRoot, ...host });
     assert.ok(existsSync(join(nativeDir, "share", "nexus-proxy", "package.json")), "fast-path restored share/");
-    assert.ok(existsSync(join(nativeDir, "pact-memory-mcp")), "fast-path restored pact-memory-mcp");
+    assert.ok(existsSync(join(nativeDir, "nexus-accounts")), "fast-path restored nexus-accounts");
 
     const nexusHome = join(root, ".nexus");
     // Pre-seed another plugin in registry.json to verify preservation.
@@ -325,7 +347,7 @@ test("worker staging requires a matching clean recorder checkout and removes sta
     git("add", ".");
     git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Fixture");
     const pin = commit => writeFileSync(join(repoRoot, "plugins/official.json"), JSON.stringify([
-      { name: "pact-recorder", distribution: "optional", commit },
+      { name: "pact-recorder", repo: "egregore-io/egregore-lens", distribution: "optional", commit },
     ]));
     const stage = () => stageRuntimeSubsystems({ repoRoot, dest, recorderDir });
     pin("0".repeat(40));
@@ -359,13 +381,361 @@ test("worker staging honors a monorepo plugin path and rejects escaping paths", 
     git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Fixture");
     const commit = git("rev-parse", "HEAD");
     const pin = path => writeFileSync(join(repoRoot, "plugins/official.json"), JSON.stringify([
-      { name: "pact-recorder", distribution: "optional", path, commit },
+      { name: "pact-recorder", repo: "egregore-io/egregore-lens", distribution: "optional", path, commit },
     ]));
     pin("../escape");
     assert.throws(() => stageRuntimeSubsystems({ repoRoot, dest, recorderDir: monorepoDir }), /inside the checkout/);
     pin("nexus-pact-recorder");
     assert.equal(stageRuntimeSubsystems({ repoRoot, dest, recorderDir: monorepoDir }).subsystems.recordingWorker.commit, commit);
     verifyRuntimeSubsystems(dest);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("official plugin pin resolution validates SHAs, resolves same-as-build mcp-hub, and enforces remote checks", () => {
+  const head = execFileSync("git", ["-C", REPO_ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const checked = [];
+  const resolved = validateOfficialPluginPins(REPO_ROOT, {
+    names: ["lens", "pact-recorder", "accounts", "identities", "mcp-hub", "proxy"],
+    verifyRemote: true,
+    checkRemoteCommit: (repo, commit) => checked.push([repo, commit]),
+    log: () => {},
+  });
+  assert.equal(resolved["mcp-hub"].commit, head);
+  assert.equal(resolved["mcp-hub"].path, "core/crates/nexus-mcp-hub");
+  assert.equal(checked.length, 6);
+
+  assert.throws(
+    () =>
+      resolveOfficialPluginPin(REPO_ROOT, "pact-memory", {
+        verifyRemote: true,
+        checkRemoteCommit: () => {},
+      }),
+    /missing a pinned 40-char commit/,
+  );
+
+  assert.throws(
+    () =>
+      resolveOfficialPluginPin(REPO_ROOT, "proxy", {
+        verifyRemote: true,
+        checkRemoteCommit: () => {
+          throw new Error("HTTP 422");
+        },
+      }),
+    /not reachable on GitHub/,
+  );
+
+  const root = mkdtempSync(join(tmpdir(), "official-pin-self-"));
+  try {
+    mkdirSync(join(root, "plugins"), { recursive: true });
+    writeFileSync(
+      join(root, "plugins", "official.json"),
+      JSON.stringify([
+        { name: "external", repo: "egregore-io/other", commit: SAME_AS_BUILD },
+      ]),
+    );
+    assert.throws(
+      () => resolveOfficialPluginPin(root, "external"),
+      /cannot use 'same as this build' for external repo/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("artifact provenance rejects stale checkouts, dirty trees, bad receipts, and unverified artifacts under strict mode", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "official-pin-prov-")));
+  try {
+    const repoRoot = join(root, "core");
+    const dest = join(root, "dest");
+    const proxyDir = join(root, "proxy");
+    makeFakeProxy(proxyDir);
+    mkdirSync(join(repoRoot, "plugins"), { recursive: true });
+    const git = (...args) =>
+      execFileSync("git", args, { cwd: proxyDir, encoding: "utf8" }).trim();
+    git("init", "-q");
+    git("add", ".");
+    git(
+      "-c", "user.name=Test",
+      "-c", "user.email=test@example.invalid",
+      "commit", "-qm", "Fixture",
+    );
+    const actualSha = git("rev-parse", "HEAD");
+    const writeCatalog = commit =>
+      writeFileSync(
+        join(repoRoot, "plugins", "official.json"),
+        JSON.stringify([{ name: "proxy", repo: "egregore-io/nexus-proxy", distribution: "bundled", commit }]),
+      );
+
+    // 1. Clean git checkout matching pin succeeds with provenance="git".
+    writeCatalog(actualSha);
+    const okGit = stageRuntimeSubsystems({
+      dest,
+      proxyDir,
+      repoRoot,
+      requireProvenance: true,
+    });
+    assert.equal(okGit.subsystems.proxy.commit, actualSha);
+    assert.equal(okGit.subsystems.proxy.provenance, "git");
+
+    // 2. Stale git checkout fails loudly.
+    writeCatalog("0".repeat(40));
+    assert.throws(
+      () => stageRuntimeSubsystems({ dest, proxyDir, repoRoot, requireProvenance: true }),
+      /commit mismatch/,
+    );
+
+    // 3. Dirty git checkout fails loudly even at the matching commit.
+    writeCatalog(actualSha);
+    writeFileSync(join(proxyDir, "src", "model-http.mjs"), "export const ok = false;\n");
+    assert.throws(
+      () => stageRuntimeSubsystems({ dest, proxyDir, repoRoot, requireProvenance: true }),
+      /uncommitted or untracked/,
+    );
+
+    // 4. Plain directory without .git or receipt fails under requireProvenance.
+    const plainProxy = join(root, "plain-proxy");
+    makeFakeProxy(plainProxy);
+    assert.throws(
+      () => stageRuntimeSubsystems({ dest, proxyDir: plainProxy, repoRoot, requireProvenance: true }),
+      /cannot verify provenance/,
+    );
+
+    // 5. Valid build receipt tying exact digests to pin succeeds with provenance="receipt".
+    const shaOf = rel => createHash("sha256").update(readFileSync(join(plainProxy, rel))).digest("hex");
+    const receiptPath = join(root, "proxy.build-receipt.json");
+    writeFileSync(
+      receiptPath,
+      JSON.stringify({
+        commit: actualSha,
+        files: {
+          "package.json": shaOf("package.json"),
+          "bin/nexus-proxy.mjs": shaOf("bin/nexus-proxy.mjs"),
+          "src/model-http.mjs": shaOf("src/model-http.mjs"),
+        },
+      }),
+    );
+    const okReceipt = stageRuntimeSubsystems({
+      dest,
+      proxyDir: plainProxy,
+      proxyReceipt: receiptPath,
+      repoRoot,
+      requireProvenance: true,
+    });
+    assert.equal(okReceipt.subsystems.proxy.commit, actualSha);
+    assert.equal(okReceipt.subsystems.proxy.provenance, "receipt");
+
+    // 6. Mismatched receipt commit fails loudly.
+    writeFileSync(
+      receiptPath,
+      JSON.stringify({
+        commit: "1".repeat(40),
+        files: {
+          "package.json": shaOf("package.json"),
+          "bin/nexus-proxy.mjs": shaOf("bin/nexus-proxy.mjs"),
+          "src/model-http.mjs": shaOf("src/model-http.mjs"),
+        },
+      }),
+    );
+    assert.throws(
+      () =>
+        stageRuntimeSubsystems({
+          dest,
+          proxyDir: plainProxy,
+          proxyReceipt: receiptPath,
+          repoRoot,
+          requireProvenance: true,
+        }),
+      /receipt commit mismatch/,
+    );
+
+    // 7. Mismatched receipt digest fails loudly.
+    writeFileSync(
+      receiptPath,
+      JSON.stringify({
+        commit: actualSha,
+        files: {
+          "package.json": shaOf("package.json"),
+          "bin/nexus-proxy.mjs": shaOf("bin/nexus-proxy.mjs"),
+          "src/model-http.mjs": "f".repeat(64),
+        },
+      }),
+    );
+    assert.throws(
+      () =>
+        stageRuntimeSubsystems({
+          dest,
+          proxyDir: plainProxy,
+          proxyReceipt: receiptPath,
+          repoRoot,
+          requireProvenance: true,
+        }),
+      /receipt digest mismatch/,
+    );
+
+    // 8. Accounts binary + manifest template receipt checks (both must be covered).
+    const accountsBin = join(root, "nexus-accounts");
+    const accountsTpl = join(root, "nexus-plugin.json.template");
+    writeFileSync(accountsBin, "#!/bin/sh\nexit 0\n");
+    chmodSync(accountsBin, 0o755);
+    writeFileSync(accountsTpl, JSON.stringify({ id: "accounts" }));
+    const accSha = createHash("sha256").update(readFileSync(accountsBin)).digest("hex");
+    const tplSha = createHash("sha256").update(readFileSync(accountsTpl)).digest("hex");
+    const accPin = "2".repeat(40);
+    writeFileSync(
+      join(repoRoot, "plugins", "official.json"),
+      JSON.stringify([{ name: "accounts", repo: "egregore-io/nexus-accounts", distribution: "optional", commit: accPin }]),
+    );
+    const accReceipt = join(root, "accounts.build-receipt.json");
+    writeFileSync(
+      accReceipt,
+      JSON.stringify({
+        commit: accPin,
+        files: {
+          "bin/nexus-accounts": accSha,
+          "share/nexus-accounts/nexus-plugin.json.template": tplSha,
+        },
+      }),
+    );
+    const okAcc = stageRuntimeSubsystems({
+      dest,
+      accountsBinary: accountsBin,
+      accountsManifest: accountsTpl,
+      accountsReceipt: accReceipt,
+      repoRoot,
+      requireProvenance: true,
+    });
+    assert.equal(okAcc.subsystems.accounts.commit, accPin);
+    assert.equal(okAcc.subsystems.accounts.provenance, "receipt");
+
+    // Single-binary sha256 receipt must be rejected when manifest template is also staged.
+    writeFileSync(accReceipt, JSON.stringify({ commit: accPin, sha256: accSha }));
+    assert.throws(
+      () =>
+        stageRuntimeSubsystems({
+          dest,
+          accountsBinary: accountsBin,
+          accountsManifest: accountsTpl,
+          accountsReceipt: accReceipt,
+          repoRoot,
+          requireProvenance: true,
+        }),
+      /must contain 'files'/,
+    );
+
+    // Receipt covering only the binary (missing manifest template digest) must fail.
+    writeFileSync(
+      accReceipt,
+      JSON.stringify({ commit: accPin, files: { "bin/nexus-accounts": accSha } }),
+    );
+    assert.throws(
+      () =>
+        stageRuntimeSubsystems({
+          dest,
+          accountsBinary: accountsBin,
+          accountsManifest: accountsTpl,
+          accountsReceipt: accReceipt,
+          repoRoot,
+          requireProvenance: true,
+        }),
+      /receipt digest mismatch/,
+    );
+
+    // Mixed manifest template digest must fail.
+    writeFileSync(
+      accReceipt,
+      JSON.stringify({
+        commit: accPin,
+        files: {
+          "bin/nexus-accounts": accSha,
+          "share/nexus-accounts/nexus-plugin.json.template": "3".repeat(64),
+        },
+      }),
+    );
+    assert.throws(
+      () =>
+        stageRuntimeSubsystems({
+          dest,
+          accountsBinary: accountsBin,
+          accountsManifest: accountsTpl,
+          accountsReceipt: accReceipt,
+          repoRoot,
+          requireProvenance: true,
+        }),
+      /receipt digest mismatch/,
+    );
+
+    // 9. Ignored generated file inside a clean git checkout at matching HEAD must fail.
+    const ignoredProxy = join(root, "ignored-proxy");
+    makeFakeProxy(ignoredProxy);
+    writeFileSync(join(ignoredProxy, ".gitignore"), "bin/stale.bin\n");
+    const igGit = (...args) =>
+      execFileSync("git", args, { cwd: ignoredProxy, encoding: "utf8" }).trim();
+    igGit("init", "-q");
+    igGit("add", ".");
+    igGit(
+      "-c", "user.name=Test",
+      "-c", "user.email=test@example.invalid",
+      "commit", "-qm", "Fixture",
+    );
+    const igSha = igGit("rev-parse", "HEAD");
+    writeFileSync(join(ignoredProxy, "bin", "stale.bin"), "stale-generated-bytes");
+    writeFileSync(
+      join(repoRoot, "plugins", "official.json"),
+      JSON.stringify([{ name: "proxy", repo: "egregore-io/nexus-proxy", distribution: "bundled", commit: igSha }]),
+    );
+    assert.throws(
+      () =>
+        stageRuntimeSubsystems({
+          dest,
+          proxyDir: ignoredProxy,
+          repoRoot,
+          requireProvenance: true,
+        }),
+      /not tracked at pinned commit/,
+    );
+
+    // 10. Auto-discovered root build-receipt.json in a bundled plugin is NOT copied into staged output.
+    const bundledSrc = join(root, "bundled-proxy");
+    mkdirSync(join(bundledSrc, "bin"), { recursive: true });
+    writeFileSync(join(bundledSrc, "bin", "nexus-proxy.mjs"), "#!/usr/bin/env node\n");
+    const bpSha = createHash("sha256").update(readFileSync(join(bundledSrc, "bin", "nexus-proxy.mjs"))).digest("hex");
+    writeFileSync(
+      join(bundledSrc, "nexus-plugin.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "proxy",
+        version: "0.3.0",
+        binary: "bin/nexus-proxy.mjs",
+        files: { "bin/nexus-proxy.mjs": bpSha },
+      }),
+    );
+    const manifestSha = createHash("sha256").update(readFileSync(join(bundledSrc, "nexus-plugin.json"))).digest("hex");
+    const bpPin = "4".repeat(40);
+    writeFileSync(
+      join(bundledSrc, "build-receipt.json"),
+      JSON.stringify({
+        commit: bpPin,
+        files: {
+          "bin/nexus-proxy.mjs": bpSha,
+          "nexus-plugin.json": manifestSha,
+        },
+      }),
+    );
+    writeFileSync(
+      join(repoRoot, "plugins", "official.json"),
+      JSON.stringify([{ name: "proxy", repo: "egregore-io/nexus-proxy", distribution: "bundled", commit: bpPin }]),
+    );
+    const okBundled = stageRuntimeSubsystems({
+      dest,
+      proxyPluginDir: bundledSrc,
+      repoRoot,
+      requireProvenance: true,
+    });
+    assert.equal(okBundled.subsystems.proxyPlugin.commit, bpPin);
+    assert.equal(okBundled.subsystems.proxyPlugin.provenance, "receipt");
+    assert.ok(!existsSync(join(dest, "plugins", "proxy", "build-receipt.json")), "build-receipt.json must not be copied into staged plugin");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
