@@ -1640,7 +1640,7 @@ async fn unstamped_sql_and_pact_pagination_with_limit_one_preserves_order_and_de
 }
 
 #[tokio::test]
-async fn split_store_ws_sink_skips_sql_materialization_and_turn_recorded() {
+async fn split_store_ws_sink_records_one_plain_turn_without_legacy_materialization() {
     use std::time::Duration;
     use nexus::daemon::core_events::{CoreEventFilter, CoreEventHub, SubscriberDelivery};
     use nexus::daemon::services::ws_sink::WsSink;
@@ -1698,18 +1698,30 @@ async fn split_store_ws_sink_skips_sql_materialization_and_turn_recorded() {
         "split-authority WsSink must not write turns into agent_session_turns"
     );
 
-    let mut saw_turn_recorded = false;
+    let mut receipts = Vec::new();
     while let Ok(delivery) = tokio::time::timeout(Duration::from_millis(50), live_sub.next()).await {
         if let SubscriberDelivery::Frame { frame, .. } = delivery {
             if frame.data["pieceKind"] == "turn_recorded" {
-                saw_turn_recorded = true;
+                assert_eq!(frame.session_id.as_deref(), Some(sid.0.as_str()));
+                receipts.push(frame.data);
             }
         }
     }
-    assert!(
-        !saw_turn_recorded,
-        "split-authority WsSink must not emit live.turn_recorded from SQL folding"
-    );
+    assert_eq!(receipts.len(), 1, "expected one plain turn receipt");
+    let receipt = &receipts[0];
+    assert_eq!(receipt["complete"], true);
+    assert_eq!(receipt["recordedPieces"], 3);
+
+    // No live session row or recorder is needed to read the plain copy.
+    let state = fixture.state_with(store);
+    let page = call_rpc(&state, "session.history", json!({"sessionId": sid.0})).await;
+    assert_eq!(page["recordingSource"], "sqlite");
+    assert_eq!(page["turns"].as_array().unwrap().len(), 1);
+    let turn = &page["turns"][0];
+    assert_eq!(turn["turnId"], receipt["turnId"].as_str().unwrap());
+    assert_eq!(turn["complete"], true);
+    assert_eq!(turn["messages"][0]["blocks"][0]["text"], "hello split");
+    assert_eq!(turn["messages"][1]["blocks"][0]["text"], "answer split");
 }
 
 #[tokio::test]
