@@ -8,7 +8,8 @@ import { gatewayChangeBus } from "@server/store/changeBus";
 import { handleMemberEvents } from "@server/stream/memberEvents";
 import { classifyTunnelHttpRoute } from "@server/remote/tunnelProtocol";
 import { checkDevicePrincipalApiRoute } from "@server/devices/auth";
-import { deliveryFailureItemId, type NotificationFeedResponse } from "@server/read/notificationsFeed";
+import { bindLocalMessagesPageReader } from "@server/read/canonical";
+import { deliveryFailureItemId, MAX_NOTIFICATION_ERROR_CHARS, type NotificationFeedResponse } from "@server/read/notificationsFeed";
 import { Tier } from "@shared/types";
 
 const ADMIN_CALLER = {
@@ -358,5 +359,160 @@ describe("cross-session notification feed, mark-read, mobile scope & SSE", () =>
     expect(checkDevicePrincipalApiRoute(readDevice, "POST", "/api/v1/notifications/read")).toBeNull();
     expect(checkDevicePrincipalApiRoute(noReadDevice, "GET", "/api/v1/notifications/feed")?.status).toBe(403);
     expect(checkDevicePrincipalApiRoute(noReadDevice, "POST", "/api/v1/notifications/read")?.status).toBe(403);
+  });
+
+  it("projects per-recipient bounded delivery errors for notifications and standalone DMs while keeping absent reasons unknown", async () => {
+    const longUnsafeReason = `recipient\n\tsession\x00closed ${"x".repeat(400)}`;
+    await db.batch(
+      [
+        {
+          sql: `INSERT INTO gateway_notifications
+                  (notification_id, message_id, source, target_json, summary, body, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            "n_shared_triage",
+            "m_shared_notif",
+            "dispatch",
+            JSON.stringify({ kind: "agent", agentId: "a_triage" }),
+            "Shared notice",
+            "Check deployment status.",
+            50_000,
+          ],
+        },
+        {
+          sql: `INSERT INTO gateway_notifications
+                  (notification_id, message_id, source, target_json, summary, body, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            "n_shared_other",
+            "m_shared_notif",
+            "dispatch",
+            JSON.stringify({ kind: "agent", name: "other" }),
+            "Shared notice",
+            "Check deployment status.",
+            50_000,
+          ],
+        },
+        {
+          sql: `INSERT INTO core_shared_delivery_v1
+                  (message_id, recipient_agent_id, recipient_runtime_id, state, error_json, attempt, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            "m_shared_notif",
+            "a_triage",
+            "s_triage_live",
+            "error",
+            JSON.stringify({ code: "target_unreachable", reason: longUnsafeReason }),
+            1,
+            50_100,
+            50_200,
+          ],
+        },
+        {
+          sql: `INSERT INTO core_shared_delivery_v1
+                  (message_id, recipient_agent_id, recipient_runtime_id, state, error_json, attempt, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            "m_shared_notif",
+            "a_other",
+            "s_other_1",
+            "error",
+            JSON.stringify({ code: "provider_limit", reason: "quota exhausted" }),
+            1,
+            50_100,
+            50_250,
+          ],
+        },
+        {
+          sql: `INSERT INTO core_shared_delivery_v1
+                  (message_id, recipient_agent_id, recipient_runtime_id, state, error_json, attempt, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            "m_dm_two_recipients",
+            "a_triage",
+            "s_triage_live",
+            "error",
+            JSON.stringify({ code: "target_dead", reason: "runtime exited\r\nbefore delivery" }),
+            1,
+            60_100,
+            60_200,
+          ],
+        },
+        {
+          sql: `INSERT INTO core_shared_delivery_v1
+                  (message_id, recipient_agent_id, recipient_runtime_id, state, error_json, attempt, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            "m_dm_two_recipients",
+            "a_other",
+            "s_other_1",
+            "unknown",
+            null,
+            1,
+            60_100,
+            60_210,
+          ],
+        },
+      ],
+      "write",
+    );
+
+    bindLocalMessagesPageReader(db, async (params) => {
+      if (params.messageId !== "m_dm_two_recipients") return [];
+      return [
+        {
+          messageId: "m_dm_two_recipients",
+          kind: "dm",
+          fromName: "owner",
+          fromAgentId: "a_owner",
+          toName: "triage",
+          toAgentId: "a_triage",
+          threadId: null,
+          topic: null,
+          summary: null,
+          body: "Original DM body recovered from daemon IPC",
+          provenanceJson: "{}",
+          metadataJson: "{}",
+          mentionJson: "[]",
+          project: null,
+          createdAt: 60_000,
+        },
+      ];
+    });
+
+    const res = await handle(req({ path: "/api/v1/notifications/feed" }), makeDeps());
+    expect(res.status).toBe(200);
+    const body = res.body as NotificationFeedResponse;
+
+    const notifTriage = body.items.find((item) => item.id === "n_shared_triage");
+    expect(notifTriage?.deliveryState).toBe("error");
+    expect(notifTriage?.deliveryError).toBeTruthy();
+    expect(notifTriage?.deliveryError?.length).toBeLessThanOrEqual(MAX_NOTIFICATION_ERROR_CHARS);
+    expect(notifTriage?.deliveryError).not.toMatch(/[\u0000-\u001f\u007f]/);
+    expect(notifTriage?.deliveryError?.startsWith("recipient session closed ")).toBe(true);
+
+    const notifOther = body.items.find((item) => item.id === "n_shared_other");
+    expect(notifOther?.deliveryState).toBe("error");
+    expect(notifOther?.deliveryError).toBe("quota exhausted");
+
+    const dmTriage = body.items.find(
+      (item) => item.id === deliveryFailureItemId("m_dm_two_recipients", "a_triage", "s_triage_live"),
+    );
+    expect(dmTriage).toMatchObject({
+      kind: "delivery_failure",
+      body: "Original DM body recovered from daemon IPC",
+      deliveryState: "error",
+      deliveryError: "runtime exited before delivery",
+    });
+
+    const dmOther = body.items.find(
+      (item) => item.id === deliveryFailureItemId("m_dm_two_recipients", "a_other", "s_other_1"),
+    );
+    expect(dmOther).toMatchObject({
+      kind: "delivery_failure",
+      body: "Original DM body recovered from daemon IPC",
+      deliveryState: "unknown",
+      deliveryError: null,
+    });
   });
 });

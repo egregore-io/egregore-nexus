@@ -2263,3 +2263,250 @@ async fn rename_and_create_cannot_both_claim_the_same_name() {
     assert_eq!(threads.find_any_by_name("after").await.unwrap().unwrap().thread_id, id);
     assert_eq!(RoutingThreads::new(&store).find_by_name("after").await.unwrap().unwrap().thread_id, id);
 }
+
+#[tokio::test]
+async fn split_store_preserves_bounded_per_recipient_delivery_error_without_requeueing() {
+    let path = unique_store_path("delivery-error-projection");
+    let message_id = MessageId("m_split_multi_recipient".into());
+    let unknown_message_id = MessageId("m_split_unknown_reason".into());
+    {
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("open split daemon store");
+        let store = daemon.compatibility_store();
+
+        for (agent_id, name, runtime_id) in [
+            ("a_alpha_err", "alpha", "s_alpha_err"),
+            ("a_beta_err", "beta", "s_beta_err"),
+            ("a_gamma_err", "gamma", "s_gamma_err"),
+        ] {
+            Agents::new(&store)
+                .create(NewAgent {
+                    agent_id: agent_id.into(),
+                    project: "default".into(),
+                    name: Some(name.into()),
+                    default_harness: Some("codex".into()),
+                    role: None,
+                    tier: Some("agent".into()),
+                    owner: None,
+                })
+                .await
+                .expect("create agent");
+            AgentRuntimes::new(&store)
+                .create(NewAgentRuntime {
+                    runtime_id: runtime_id.into(),
+                    agent_id: agent_id.into(),
+                    harness: "codex".into(),
+                    cwd: Some("/tmp".into()),
+                    transport: Some("acp".into()),
+                    presence: Some("online".into()),
+                    active: true,
+                })
+                .await
+                .expect("create runtime");
+            Sessions::new(&store)
+                .create(NewSession {
+                    session_id: SessionId(runtime_id.into()),
+                    name: Some(name.into()),
+                    agent: Some("codex".into()),
+                    kind: "agent".into(),
+                    role: None,
+                    tier: "agent".into(),
+                    harness_session_id: None,
+                    client_key: Some(format!("{name}-client")),
+                    cwd: Some("/tmp".into()),
+                    project: "default".into(),
+                    transport: Some("acp".into()),
+                })
+                .await
+                .expect("create live session");
+            Sessions::new(&store)
+                .set_agent_id(&SessionId(runtime_id.into()), agent_id)
+                .await
+                .expect("bind live session to agent");
+        }
+
+        for mid in [&message_id, &unknown_message_id] {
+            Messages::new(&store)
+                .insert(&Message {
+                    id: mid.clone(),
+                    project: ProjectId("default".into()),
+                    from: "operator".into(),
+                    scope: Scope::Dm,
+                    thread: None,
+                    topic: None,
+                    body: "Original split-store message body".into(),
+                    summary: None,
+                    provenance: Provenance {
+                        from: "operator".into(),
+                        kind: Kind::Human,
+                        locality: Default::default(),
+                        access: None,
+                        via: None,
+                        node: None,
+                        thread: None,
+                        topic: None,
+                        stamp: None,
+                    },
+                    created_at: 1000,
+                    auto_reply: false,
+                    relay: None,
+                })
+                .await
+                .expect("insert transport message");
+        }
+
+        DeliveryObligations::new(daemon.identity())
+            .insert_batch(&[
+                NewDeliveryObligation {
+                    message_id: message_id.0.clone(),
+                    recipient_agent_id: "a_alpha_err".into(),
+                    recipient_runtime_id: Some("s_alpha_err".into()),
+                    payload_json: r#"{"body":"Original split-store message body"}"#.into(),
+                    dedupe_key: "delivery:m_split_multi_recipient:a_alpha_err".into(),
+                    attempt: 1,
+                    state: "pending".into(),
+                    created_at: 1000,
+                },
+                NewDeliveryObligation {
+                    message_id: message_id.0.clone(),
+                    recipient_agent_id: "a_beta_err".into(),
+                    recipient_runtime_id: Some("s_beta_err".into()),
+                    payload_json: r#"{"body":"Original split-store message body"}"#.into(),
+                    dedupe_key: "delivery:m_split_multi_recipient:a_beta_err".into(),
+                    attempt: 1,
+                    state: "pending".into(),
+                    created_at: 1000,
+                },
+                NewDeliveryObligation {
+                    message_id: unknown_message_id.0.clone(),
+                    recipient_agent_id: "a_gamma_err".into(),
+                    recipient_runtime_id: Some("s_gamma_err".into()),
+                    payload_json: r#"{"body":"Original split-store message body"}"#.into(),
+                    dedupe_key: "delivery:m_split_unknown_reason:a_gamma_err".into(),
+                    attempt: 1,
+                    state: "pending".into(),
+                    created_at: 1000,
+                },
+            ])
+            .await
+            .expect("insert delivery obligations");
+
+        for (mid, runtime_id) in [
+            (&message_id, "s_alpha_err"),
+            (&message_id, "s_beta_err"),
+            (&unknown_message_id, "s_gamma_err"),
+        ] {
+            Inbox::new(&store)
+                .enqueue(mid, &SessionId(runtime_id.into()))
+                .await
+                .expect("enqueue in_flight row");
+        }
+
+        let long_reason = format!("socket\n\tclosed\x00unexpectedly {}", "z".repeat(400));
+        let inbox = Inbox::new(&store);
+        assert_eq!(
+            inbox
+                .mark_delivery_error(
+                    &message_id,
+                    &SessionId("s_alpha_err".into()),
+                    "target_unreachable",
+                    &long_reason,
+                    None,
+                )
+                .await
+                .expect("mark alpha error"),
+            1
+        );
+        assert_eq!(
+            inbox
+                .mark_delivery_error(
+                    &message_id,
+                    &SessionId("s_beta_err".into()),
+                    "provider_limit",
+                    "quota exhausted for beta",
+                    None,
+                )
+                .await
+                .expect("mark beta error"),
+            1
+        );
+        assert_eq!(
+            inbox
+                .mark_delivery_error(
+                    &unknown_message_id,
+                    &SessionId("s_gamma_err".into()),
+                    "delivery_outcome_unknown",
+                    "   ",
+                    None,
+                )
+                .await
+                .expect("mark gamma unknown"),
+            1
+        );
+    }
+
+    let reopened = DaemonStore::open(path.to_string_lossy().as_ref())
+        .await
+        .expect("reopen split daemon store");
+    assert!(
+        DeliveryObligations::new(reopened.identity())
+            .pending()
+            .await
+            .expect("pending after errors")
+            .is_empty(),
+        "terminal delivery errors must not be treated as unsettled obligations on restart"
+    );
+
+    let mut rows = reopened
+        .identity()
+        .conn
+        .query(
+            "SELECT message_id, recipient_agent_id, state, error_json
+             FROM core_shared_delivery_v1
+             ORDER BY message_id, recipient_agent_id",
+            (),
+        )
+        .await
+        .expect("query core_shared_delivery_v1");
+    let mut observed = Vec::new();
+    while let Some(row) = rows.next().await.expect("delivery row") {
+        observed.push((
+            row.get::<String>(0).expect("message_id"),
+            row.get::<String>(1).expect("recipient_agent_id"),
+            row.get::<String>(2).expect("state"),
+            row.get::<Option<String>>(3).expect("error_json"),
+        ));
+    }
+    assert_eq!(observed.len(), 3);
+    assert_eq!(observed[0].0, message_id.0);
+    assert_eq!(observed[0].1, "a_alpha_err");
+    assert_eq!(observed[0].2, "error");
+    let alpha_json: serde_json::Value =
+        serde_json::from_str(observed[0].3.as_deref().expect("alpha error_json"))
+            .expect("valid alpha error json");
+    let alpha_reason = alpha_json["reason"].as_str().expect("alpha reason");
+    assert!(alpha_reason.starts_with("socket closed unexpectedly "));
+    assert!(alpha_reason.chars().count() <= 300);
+    assert!(!alpha_reason.chars().any(|c| c.is_control()));
+
+    assert_eq!(observed[1].0, message_id.0);
+    assert_eq!(observed[1].1, "a_beta_err");
+    assert_eq!(observed[1].2, "error");
+    let beta_json: serde_json::Value =
+        serde_json::from_str(observed[1].3.as_deref().expect("beta error_json"))
+            .expect("valid beta error json");
+    assert_eq!(beta_json["code"], "provider_limit");
+    assert_eq!(beta_json["reason"], "quota exhausted for beta");
+
+    assert_eq!(observed[2].0, unknown_message_id.0);
+    assert_eq!(observed[2].1, "a_gamma_err");
+    assert_eq!(observed[2].2, "unknown");
+    assert_eq!(observed[2].3, None);
+
+    drop(rows);
+    drop(reopened);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}

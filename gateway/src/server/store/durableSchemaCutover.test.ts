@@ -311,7 +311,7 @@ describe("Gateway durable schema, durable repos, and shared-views reader", () =>
       );
       CREATE TABLE core_shared_delivery_v1 (
         message_id TEXT, recipient_agent_id TEXT, recipient_runtime_id TEXT,
-        state TEXT, attempt BIGINT, created_at BIGINT, updated_at BIGINT
+        state TEXT, error_json TEXT, attempt BIGINT, created_at BIGINT, updated_at BIGINT
       );
       CREATE TABLE identities_mcp_acl_v1 (
         id BIGINT, revision BIGINT, doc_json TEXT, updated_at BIGINT, updated_by TEXT
@@ -327,7 +327,7 @@ describe("Gateway durable schema, durable repos, and shared-views reader", () =>
         ('b', 'thread', 'owner', NULL, NULL, NULL, 'th_1', NULL, NULL, 'second', NULL, 10, NULL, NULL, 'default'),
         ('c', 'thread', 'owner', NULL, NULL, NULL, 'th_1', NULL, NULL, 'third', NULL, 11, NULL, NULL, 'default');
       INSERT INTO core_shared_delivery_v1 VALUES
-        ('a', 'a_rover', 'rt_1', 'delivered', 1, 10, 11);
+        ('a', 'a_rover', 'rt_1', 'delivered', NULL, 1, 10, 11);
       INSERT INTO identities_mcp_acl_v1 VALUES (1, 2, '{"allow":[]}', 1766200000000, 'operator');
       INSERT INTO identities_mcp_acl_audit_v1 VALUES (5, 2, 'operator', 1766200000000, '{}', '[]');
       INSERT INTO identities_mcp_access_denials_v1 VALUES (9, 1766200000000, 'a_rover', 'tool/x', 'call', 'denied', NULL);

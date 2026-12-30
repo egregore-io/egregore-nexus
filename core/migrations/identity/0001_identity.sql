@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS delivery_obligations (
   dedupe_key            TEXT NOT NULL UNIQUE,
   attempt               INTEGER NOT NULL DEFAULT 0,
   state                 TEXT NOT NULL,
+  error_json            TEXT,
   created_at            INTEGER NOT NULL,
   updated_at            INTEGER NOT NULL,
   PRIMARY KEY (message_id, recipient_agent_id)
@@ -54,7 +55,7 @@ CREATE TABLE IF NOT EXISTS delivery_obligations (
 
 CREATE INDEX IF NOT EXISTS idx_delivery_obligations_pending
   ON delivery_obligations(state, created_at)
-  WHERE state NOT IN ('delivered', 'rejected');
+  WHERE state NOT IN ('delivered', 'rejected', 'error', 'unknown', 'failed');
 
 CREATE INDEX IF NOT EXISTS idx_command_intents_kind_created
   ON command_intents(kind, created_at);
