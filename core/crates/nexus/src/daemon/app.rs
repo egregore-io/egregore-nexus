@@ -1363,19 +1363,52 @@ impl AppState {
                     return status;
                 }
 
-                // Tear down any superseded feeder (e.g., upgraded plugin binary or changed root)
-                // before acquiring `.gateway-owner.fence` for the new writer.
-                if let Some(old) = gateway_stream.detach_daemon_pact_recorder() {
-                    *self
-                        .pact_recorder_active_fingerprint
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = None;
+                // Check any currently attached feeder before replacing it.
+                let previous_feeder = gateway_stream.daemon_pact_feeder();
+                if let Some(ref old) = previous_feeder {
+                    if old.config().root != writer_cfg.root {
+                        let has_backlog = match old.spool().stats().await {
+                            Ok(stats) => {
+                                stats.pending_pieces > 0
+                                    || stats.pending_batches > 0
+                                    || old.tracked_open_turn_count() > 0
+                            }
+                            Err(_) => true,
+                        };
+                        if has_backlog {
+                            let acquired = old.is_healthy();
+                            let prev_root = old.config().root.display().to_string();
+                            let next_root = writer_cfg.root.display().to_string();
+                            let status = DaemonPactRecorderStatus {
+                                state: if acquired { "running" } else { "acquiring" }.to_string(),
+                                reason: Some("root_switch_deferred_pending_backlog".to_string()),
+                                message: Some(format!(
+                                    "deferring PACT root switch from {prev_root} to {next_root} while previous root still has pending spool backlog"
+                                )),
+                                root: Some(prev_root.clone()),
+                                acquired,
+                            };
+                            if self.update_pact_recorder_status(status.clone()) {
+                                tracing::warn!(
+                                    target: "nexus::pact_recorder",
+                                    previous_root = %prev_root,
+                                    requested_root = %next_root,
+                                    "deferring daemon-owned PACT recorder root switch while previous root has pending spool backlog"
+                                );
+                            }
+                            return status;
+                        }
+                    }
+
+                    // Keep `old` attached on `gateway_stream` in handoff mode so in-flight PACT
+                    // turns keep writing durably into `pact-spool.db` while `old` releases
+                    // `.gateway-owner.fence` and the replacement feeder starts on the same spool.
                     tracing::info!(
                         target: "nexus::pact_recorder",
                         previous_root = %old.config().root.display(),
                         "restarting daemon-owned PACT recorder after plugin or configuration change"
                     );
-                    old.shutdown().await;
+                    old.shutdown_for_handoff().await;
                 }
 
                 match PactRecorderFeeder::start_or_reacquire(writer_cfg.clone()).await {
@@ -1383,7 +1416,14 @@ impl AppState {
                         feeder.attach_store(self.store.clone());
                         let acquired = feeder.is_healthy();
                         let root_str = feeder.config().root.display().to_string();
-                        gateway_stream.attach_daemon_pact_recorder(feeder);
+                        // Atomically swap `Some(old)` -> `Some(feeder)` with zero unattached gap,
+                        // then wake the new feeder's drain loop to pick up any pieces spooled
+                        // during handoff.
+                        gateway_stream.attach_daemon_pact_recorder(feeder.clone());
+                        feeder.wake_drain();
+                        if let Some(old) = previous_feeder {
+                            old.cancel_handoff();
+                        }
                         *self
                             .pact_recorder_active_fingerprint
                             .lock()
@@ -1405,6 +1445,14 @@ impl AppState {
                         status
                     }
                     Err(error) => {
+                        if let Some(old) = previous_feeder {
+                            old.cancel_handoff();
+                            let _ = gateway_stream.detach_daemon_pact_recorder();
+                        }
+                        *self
+                            .pact_recorder_active_fingerprint
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = None;
                         gateway_stream.set_agent_hook_superseded_by_daemon(false);
                         let err_msg = error.to_string();
                         let status = DaemonPactRecorderStatus {
@@ -1425,12 +1473,13 @@ impl AppState {
                 }
             }
             Ok(PactWriterResolution::NotConfigured(reason)) => {
-                if let Some(old) = gateway_stream.detach_daemon_pact_recorder() {
+                if let Some(old) = gateway_stream.daemon_pact_feeder() {
+                    old.shutdown().await;
+                    let _ = gateway_stream.detach_daemon_pact_recorder();
                     *self
                         .pact_recorder_active_fingerprint
                         .lock()
                         .unwrap_or_else(|p| p.into_inner()) = None;
-                    old.shutdown().await;
                     tracing::info!(
                         target: "nexus::pact_recorder",
                         reason = reason.as_str(),
@@ -1470,12 +1519,13 @@ impl AppState {
                 status
             }
             Err(error) => {
-                if let Some(old) = gateway_stream.detach_daemon_pact_recorder() {
+                if let Some(old) = gateway_stream.daemon_pact_feeder() {
+                    old.shutdown().await;
+                    let _ = gateway_stream.detach_daemon_pact_recorder();
                     *self
                         .pact_recorder_active_fingerprint
                         .lock()
                         .unwrap_or_else(|p| p.into_inner()) = None;
-                    old.shutdown().await;
                 }
                 gateway_stream.set_agent_hook_superseded_by_daemon(false);
                 let err_msg = error.to_string();

@@ -1906,6 +1906,10 @@ pub struct PactRecorderFeeder {
     spool: PactWaystationSpool,
     wake: Arc<Notify>,
     draining: Arc<AtomicBool>,
+    /// True during a live hot-replacement handoff (`shutdown_for_handoff`) so in-flight PACT
+    /// turns continue writing pieces durably into `pact-spool.db` for the successor feeder to
+    /// drain without dropping any piece during replacement.
+    handing_off: Arc<AtomicBool>,
     reacquire_terminal_failed: Arc<AtomicBool>,
     fallback_notice_count: Arc<AtomicU64>,
     supervisor: Arc<Mutex<Option<Arc<PactRecorderSupervisor>>>>,
@@ -2048,7 +2052,8 @@ impl PactRecorderFeeder {
         let shutdown_token = CancellationToken::new();
         let wake = Arc::new(Notify::new());
         let draining = Arc::new(AtomicBool::new(false));
-        let reacquire_terminal_failed = Arc::new(AtomicBool::new(false));
+        let handing_off = Arc::new(AtomicBool::new(false));
+        let reacquire_terminal_failed = Arc<AtomicBool>::new(false);
         let fallback_notice_count = Arc::new(AtomicU64::new(0));
         let store: Arc<Mutex<Option<Arc<Store>>>> = Arc::new(Mutex::new(initial_store));
         let core_events: Arc<Mutex<Option<Arc<CoreEventHub>>>> =
@@ -2072,6 +2077,7 @@ impl PactRecorderFeeder {
             spool,
             wake,
             draining,
+            handing_off,
             reacquire_terminal_failed,
             fallback_notice_count,
             supervisor: supervisor_slot,
@@ -2141,6 +2147,24 @@ impl PactRecorderFeeder {
             .core_events
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(hub);
+    }
+
+    /// Wake the background spool drain worker (used right after a live handoff swap so pieces
+    /// enqueued into `pact-spool.db` during replacement drain immediately to the new writer).
+    pub fn wake_drain(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Shut down this feeder's worker and child processes while keeping `pact-spool.db` ingestion
+    /// open for in-flight PACT turns until the replacement feeder attaches and takes over draining.
+    pub async fn shutdown_for_handoff(&self) {
+        self.handing_off.store(true, Ordering::Release);
+        self.shutdown().await;
+    }
+
+    /// End the handoff ingestion window (after atomic swap to the new feeder or on failed handoff).
+    pub fn cancel_handoff(&self) {
+        self.handing_off.store(false, Ordering::Release);
     }
 
     pub fn subscribe_compact_finished(&self) -> broadcast::Receiver<CompactFinishedEvent> {
@@ -2239,7 +2263,9 @@ impl PactRecorderFeeder {
             data.get("lateAfterEnd") == Some(&Value::Bool(true))
                 || data.get("scopedAfterEnd") == Some(&Value::Bool(true));
 
-        if self.draining.load(Ordering::Acquire) || self.shutdown_token.is_cancelled() {
+        if (self.draining.load(Ordering::Acquire) || self.shutdown_token.is_cancelled())
+            && !self.handing_off.load(Ordering::Acquire)
+        {
             self.notify_turn_dropped(
                 extract_trimmed_str(data, &["agentId", "agent_id"]),
                 &session_id.0,
@@ -2642,6 +2668,10 @@ async fn run_feeder_loop(
     spool: PactWaystationSpool,
     wake: Arc<Notify>,
     draining: Arc<AtomicBool>,
+    /// True during a live hot-replacement handoff (`shutdown_for_handoff`) so in-flight PACT
+    /// turns continue writing pieces durably into `pact-spool.db` for the successor feeder to
+    /// drain without dropping any piece during replacement.
+    handing_off: Arc<AtomicBool>,
     reacquire_terminal_failed: Arc<AtomicBool>,
     supervisor_slot: Arc<Mutex<Option<Arc<PactRecorderSupervisor>>>>,
     compact_tx: broadcast::Sender<CompactFinishedEvent>,
