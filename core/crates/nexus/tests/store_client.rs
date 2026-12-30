@@ -1349,6 +1349,7 @@ async fn default_harness_launch_wait_outlives_the_generic_ten_second_budget() {
                     launch_config: None,
                     model: None,
                     effort: None,
+                    return_when_starting: false,
                 },
             )
             .await
@@ -1358,6 +1359,8 @@ async fn default_harness_launch_wait_outlives_the_generic_ten_second_budget() {
     tokio::time::sleep(Duration::from_millis(10_250)).await;
     let response = SpawnResponse {
         session_id: nexus_contracts::SessionId("s_slow_launch".into()),
+        agent_id: None,
+        state: None,
     };
     CommandIntents::new(&store)
         .mark_done(

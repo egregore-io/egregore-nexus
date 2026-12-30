@@ -2262,6 +2262,70 @@ async fn execute_prompt_attempt(
         started_at,
     ));
     let is_steer = row.kind == command_kinds::harness::STEER;
+    {
+        let ready_epoch = state.store.events().runtime_activated().epoch();
+        let resolved_launch = match resolve_harness_prompt_target_session(state, &row).await {
+            Ok(Some(target_sid)) => {
+                let sid = SessionId(target_sid);
+                state
+                    .starting_launch_state(&sid)
+                    .map(|launch_state| (sid, launch_state))
+            }
+            Ok(None) => {
+                let parsed_req = serde_json::from_str::<Value>(&row.request_json).ok();
+                let req_agent_id = parsed_req
+                    .as_ref()
+                    .and_then(|v| v.get("agentId").or_else(|| v.get("agent_id")))
+                    .and_then(Value::as_str);
+                let req_name = parsed_req
+                    .as_ref()
+                    .and_then(|v| v.get("name").or_else(|| v.get("sessionId")))
+                    .and_then(Value::as_str);
+                state.starting_launch_state_for_target(req_agent_id, req_name)
+            }
+            Err(_) => None,
+        };
+        if let Some((sid, launch_state)) = resolved_launch {
+            match launch_state {
+                crate::daemon::app::StartingLaunchState::Starting => {
+                    let wait_window_ms = state.starting_launch_prompt_wait_window().as_millis() as i64;
+                    let deadline_ms = row_created_at.saturating_add(wait_window_ms);
+                    let current_ms = now();
+                    if current_ms < deadline_ms {
+                        let remaining = Duration::from_millis((deadline_ms - current_ms) as u64);
+                        timing.finish_and_log("boot_wait_deferred");
+                        return (
+                            PromptAttemptOutcome::BootWaitDeferred {
+                                session_id: sid,
+                                deadline: std::time::Instant::now() + remaining,
+                                ready_epoch,
+                            },
+                            None,
+                        );
+                    }
+                    timing.finish_and_log("rejected");
+                    return (
+                        PromptAttemptOutcome::Rejected(ContractError {
+                            code: codes::INTERNAL_ERROR,
+                            message: "agent did not finish starting before the startup wait expired"
+                                .into(),
+                        }),
+                        None,
+                    );
+                }
+                crate::daemon::app::StartingLaunchState::Failed(reason) => {
+                    timing.finish_and_log("rejected");
+                    return (
+                        PromptAttemptOutcome::Rejected(ContractError {
+                            code: codes::INTERNAL_ERROR,
+                            message: format!("agent failed to start: {reason}"),
+                        }),
+                        None,
+                    );
+                }
+            }
+        }
+    }
     // Any/process_next claims use the generic lease. Never keep their preflight permission
     // open beyond that captured lease, even though the dedicated prompt lane has a longer lease.
     let lease_remaining =

@@ -3419,6 +3419,8 @@ impl AgentTurnExecutionPort for Agent {
                     .await;
                 Ok(SpawnResponse {
                     session_id: session,
+                    agent_id: None,
+                    state: None,
                 })
             }
             Err(e) => {

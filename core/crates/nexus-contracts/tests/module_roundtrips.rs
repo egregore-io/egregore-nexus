@@ -88,6 +88,7 @@ mod admin {
             launch_config: None,
             model: None,
             effort: None,
+            return_when_starting: false,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["kind"], "codex");
@@ -97,6 +98,8 @@ mod admin {
 
         let resp = SpawnResponse {
             session_id: SessionId("s_02".into()),
+            agent_id: None,
+            state: None,
         };
         assert_eq!(serde_json::to_value(&resp).unwrap()["sessionId"], "s_02");
     }
@@ -141,6 +144,7 @@ mod admin {
             launch_config: None,
             model: None,
             effort: None,
+            return_when_starting: false,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["headless"], true);
@@ -166,6 +170,7 @@ mod admin {
             launch_config: None,
             model: None,
             effort: None,
+            return_when_starting: false,
         };
 
         let json = serde_json::to_value(&req).unwrap();

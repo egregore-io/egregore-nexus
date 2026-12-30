@@ -421,6 +421,7 @@ async fn adapter_init_failure_surfaces_errored_status_and_retains_session() {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     };
     let err = agent
         .launch(req)

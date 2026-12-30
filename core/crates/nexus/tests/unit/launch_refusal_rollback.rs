@@ -126,6 +126,7 @@ async fn rollback_purges_exact_new_reservation_on_provider_limit_and_signin_refu
             launch_config: None,
             model: None,
             effort: None,
+            return_when_starting: false,
         };
         let identity = state
             .resolve_launch_identity_for_session(&req, "default", &sid)
@@ -222,6 +223,7 @@ async fn rollback_purges_exact_new_reservation_on_provider_limit_and_signin_refu
             launch_config: None,
             model: None,
             effort: None,
+            return_when_starting: false,
         };
         let identity = state
             .resolve_launch_identity_for_session(&req, "default", &sid)
@@ -287,6 +289,7 @@ async fn rollback_purges_exact_new_reservation_on_provider_limit_and_signin_refu
             launch_config: None,
             model: None,
             effort: None,
+            return_when_starting: false,
         };
         let identity = state
             .resolve_launch_identity_for_session(&req, "default", &sid)
@@ -368,6 +371,7 @@ async fn rollback_purges_exact_new_reservation_on_provider_limit_and_signin_refu
             launch_config: None,
             model: None,
             effort: None,
+            return_when_starting: false,
         };
         let identity = state
             .resolve_launch_identity_for_session(&req, "default", &sid)

@@ -449,6 +449,7 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
         launch_config,
         model: None,
         effort: None,
+        return_when_starting: false,
     };
     let session_id = match store
         .command::<_, SpawnResponse>(nexus_store::command_kinds::harness::LAUNCH, &spawn_req)
@@ -963,6 +964,7 @@ pub fn build_spawn_request(
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 

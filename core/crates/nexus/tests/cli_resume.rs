@@ -208,6 +208,8 @@ async fn cli_resume_submits_exact_canonical_revive_without_launch_attach_or_prom
             &row.command_id,
             &serde_json::to_string(&SpawnResponse {
                 session_id: original.clone(),
+                agent_id: None,
+                state: None,
             })
             .unwrap(),
             2,
@@ -277,6 +279,8 @@ async fn cli_resume_by_headed_opencode_session_keeps_that_exact_identity() {
             &row.command_id,
             &serde_json::to_string(&SpawnResponse {
                 session_id: registered.session_id.clone(),
+                agent_id: None,
+                state: None,
             })
             .unwrap(),
             2,
@@ -323,6 +327,8 @@ async fn cli_resume_rejects_a_daemon_success_that_replaces_the_selected_session(
             &row.command_id,
             &serde_json::to_string(&SpawnResponse {
                 session_id: SessionId("s_unannounced_replacement".into()),
+                agent_id: None,
+                state: None,
             })
             .unwrap(),
             2,
@@ -461,6 +467,8 @@ async fn cli_resume_preserves_headless_acp_agy_transport_and_cwd() {
             &row.command_id,
             &serde_json::to_string(&SpawnResponse {
                 session_id: registered.session_id.clone(),
+                agent_id: None,
+                state: None,
             })
             .unwrap(),
             2,
@@ -874,6 +882,7 @@ async fn daemon_headless_resume_fails_closed_when_unmatched_instead_of_fresh_ses
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             "default",
             None,
@@ -1121,6 +1130,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             "default",
             None,
@@ -1148,6 +1158,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             "default",
             None,
@@ -1175,6 +1186,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             "default",
             None,
@@ -1235,6 +1247,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             "default",
             None,
@@ -1269,6 +1282,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             "default",
             None,
@@ -1377,6 +1391,7 @@ async fn acp_resume_checks_requested_key_under_lifecycle_lease_and_rejects_rebin
                     launch_config: None,
                     model: None,
                     effort: None,
+                    return_when_starting: false,
                 },
                 "default",
                 None,
@@ -1435,6 +1450,7 @@ async fn acp_resume_checks_requested_key_under_lifecycle_lease_and_rejects_rebin
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             "default",
             None,

@@ -834,6 +834,11 @@ impl AppState {
         self.stamp_selected_session_agent_id(&mut row, agent_id)
             .await?;
         let purge_agent_id = self.agent_id_for_selected_session(&row).await?;
+        self.clear_launch_state(
+            &row.session_id,
+            purge_agent_id.as_deref(),
+            row.name.as_deref(),
+        );
         let lease = self
             .runtime_revive_gate
             .acquire_for_runtime(purge_agent_id.as_deref(), &row.session_id)

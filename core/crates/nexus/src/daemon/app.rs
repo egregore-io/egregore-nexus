@@ -444,6 +444,287 @@ pub struct ProviderRecoveryHold {
     pub reason: String,
 }
 
+const STARTING_LAUNCH_FAILED_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const STARTING_LAUNCH_MAX_FAILED: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartingLaunchState {
+    Starting,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct StartingLaunchEntry {
+    state: StartingLaunchState,
+    generation: u64,
+    agent_id: Option<String>,
+    name: Option<String>,
+    updated_at: std::time::Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct StartingLaunchRegistry {
+    next_generation: u64,
+    by_session: HashMap<SessionId, StartingLaunchEntry>,
+    by_agent_id: HashMap<String, SessionId>,
+    by_name: HashMap<String, SessionId>,
+}
+
+impl StartingLaunchRegistry {
+    fn prune_expired(&mut self) {
+        let now = std::time::Instant::now();
+        self.by_session.retain(|_, entry| match entry.state {
+            StartingLaunchState::Starting => true,
+            StartingLaunchState::Failed(_) => {
+                now.saturating_duration_since(entry.updated_at) < STARTING_LAUNCH_FAILED_TTL
+            }
+        });
+        let failed_count = self
+            .by_session
+            .values()
+            .filter(|e| matches!(e.state, StartingLaunchState::Failed(_)))
+            .count();
+        if failed_count > STARTING_LAUNCH_MAX_FAILED {
+            let mut failed: Vec<(SessionId, std::time::Instant)> = self
+                .by_session
+                .iter()
+                .filter_map(|(sid, e)| {
+                    matches!(e.state, StartingLaunchState::Failed(_))
+                        .then(|| (sid.clone(), e.updated_at))
+                })
+                .collect();
+            failed.sort_by_key(|(_, ts)| *ts);
+            let to_remove = failed_count - STARTING_LAUNCH_MAX_FAILED;
+            for (sid, _) in failed.into_iter().take(to_remove) {
+                self.by_session.remove(&sid);
+            }
+        }
+        self.by_agent_id
+            .retain(|_, sid| self.by_session.contains_key(sid));
+        self.by_name
+            .retain(|_, sid| self.by_session.contains_key(sid));
+    }
+
+    fn mark_starting(
+        &mut self,
+        session: SessionId,
+        agent_id: Option<String>,
+        name: Option<String>,
+    ) -> u64 {
+        self.prune_expired();
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation.max(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
+        if let Some(aid) = agent_id.as_deref() {
+            if let Some(prev) = self.by_agent_id.get(aid).cloned() {
+                if self
+                    .by_session
+                    .get(&prev)
+                    .is_some_and(|e| matches!(e.state, StartingLaunchState::Failed(_)))
+                {
+                    self.by_session.remove(&prev);
+                }
+            }
+            self.by_agent_id.insert(aid.to_string(), session.clone());
+        }
+        if let Some(n) = name.as_deref() {
+            if let Some(prev) = self.by_name.get(n).cloned() {
+                if self
+                    .by_session
+                    .get(&prev)
+                    .is_some_and(|e| matches!(e.state, StartingLaunchState::Failed(_)))
+                {
+                    self.by_session.remove(&prev);
+                }
+            }
+            self.by_name.insert(n.to_string(), session.clone());
+        }
+        self.by_session.insert(
+            session,
+            StartingLaunchEntry {
+                state: StartingLaunchState::Starting,
+                generation,
+                agent_id,
+                name,
+                updated_at: std::time::Instant::now(),
+            },
+        );
+        generation
+    }
+
+    fn mark_failed(&mut self, session: &SessionId, error: String) {
+        self.prune_expired();
+        if let Some(entry) = self.by_session.get_mut(session) {
+            entry.state = StartingLaunchState::Failed(error);
+            entry.updated_at = std::time::Instant::now();
+        } else {
+            self.next_generation = self.next_generation.wrapping_add(1);
+            if self.next_generation == 0 {
+                self.next_generation = 1;
+            }
+            self.by_session.insert(
+                session.clone(),
+                StartingLaunchEntry {
+                    state: StartingLaunchState::Failed(error),
+                    generation: self.next_generation,
+                    agent_id: None,
+                    name: None,
+                    updated_at: std::time::Instant::now(),
+                },
+            );
+        }
+        self.prune_expired();
+    }
+
+    fn mark_failed_if_generation(
+        &mut self,
+        session: &SessionId,
+        expected_generation: u64,
+        error: String,
+    ) -> bool {
+        self.prune_expired();
+        let Some(entry) = self.by_session.get_mut(session) else {
+            return false;
+        };
+        if entry.generation != expected_generation {
+            return false;
+        }
+        entry.state = StartingLaunchState::Failed(error);
+        entry.updated_at = std::time::Instant::now();
+        self.prune_expired();
+        true
+    }
+
+    fn clear_if_generation(&mut self, session: &SessionId, expected_generation: u64) -> bool {
+        if self
+            .by_session
+            .get(session)
+            .is_none_or(|e| e.generation != expected_generation)
+        {
+            return false;
+        }
+        self.by_session.remove(session);
+        self.by_agent_id
+            .retain(|_, sid| self.by_session.contains_key(sid));
+        self.by_name
+            .retain(|_, sid| self.by_session.contains_key(sid));
+        true
+    }
+
+    /// Clears only `Failed(_)` launch entries (never an active `Starting` launch).
+    /// Returns true if an active `Starting` entry remains for `session`.
+    fn clear_failed_only(
+        &mut self,
+        session: &SessionId,
+        agent_id: Option<&str>,
+        name: Option<&str>,
+    ) -> bool {
+        let still_starting = self
+            .by_session
+            .get(session)
+            .is_some_and(|e| matches!(e.state, StartingLaunchState::Starting));
+        if !still_starting {
+            self.by_session.remove(session);
+        }
+        if let Some(aid) = agent_id {
+            if let Some(prev) = self.by_agent_id.get(aid).cloned() {
+                if self
+                    .by_session
+                    .get(&prev)
+                    .is_some_and(|e| matches!(e.state, StartingLaunchState::Failed(_)))
+                {
+                    self.by_session.remove(&prev);
+                }
+            }
+        }
+        if let Some(n) = name {
+            if let Some(prev) = self.by_name.get(n).cloned() {
+                if self
+                    .by_session
+                    .get(&prev)
+                    .is_some_and(|e| matches!(e.state, StartingLaunchState::Failed(_)))
+                {
+                    self.by_session.remove(&prev);
+                }
+            }
+        }
+        self.by_agent_id
+            .retain(|_, sid| self.by_session.contains_key(sid));
+        self.by_name
+            .retain(|_, sid| self.by_session.contains_key(sid));
+        still_starting
+    }
+
+    fn clear(&mut self, session: &SessionId, agent_id: Option<&str>, name: Option<&str>) {
+        self.by_session.remove(session);
+        if let Some(aid) = agent_id {
+            if let Some(prev) = self.by_agent_id.get(aid).cloned() {
+                if self
+                    .by_session
+                    .get(&prev)
+                    .is_some_and(|e| matches!(e.state, StartingLaunchState::Failed(_)))
+                {
+                    self.by_session.remove(&prev);
+                }
+            }
+        }
+        if let Some(n) = name {
+            if let Some(prev) = self.by_name.get(n).cloned() {
+                if self
+                    .by_session
+                    .get(&prev)
+                    .is_some_and(|e| matches!(e.state, StartingLaunchState::Failed(_)))
+                {
+                    self.by_session.remove(&prev);
+                }
+            }
+        }
+        self.by_agent_id
+            .retain(|_, sid| self.by_session.contains_key(sid));
+        self.by_name
+            .retain(|_, sid| self.by_session.contains_key(sid));
+    }
+
+    fn get_by_session(&mut self, session: &SessionId) -> Option<StartingLaunchState> {
+        self.prune_expired();
+        self.by_session.get(session).map(|e| e.state.clone())
+    }
+
+    fn get_by_target(
+        &mut self,
+        agent_id: Option<&str>,
+        name: Option<&str>,
+    ) -> Option<(SessionId, StartingLaunchState)> {
+        self.prune_expired();
+        if let Some(aid) = agent_id {
+            if let Some(sid) = self.by_agent_id.get(aid).cloned() {
+                if let Some(entry) = self.by_session.get(&sid) {
+                    return Some((sid, entry.state.clone()));
+                }
+            }
+        }
+        if let Some(n) = name {
+            let as_sid = SessionId(n.to_string());
+            if let Some(entry) = self.by_session.get(&as_sid) {
+                return Some((as_sid, entry.state.clone()));
+            }
+            if let Some(sid) = self.by_agent_id.get(n).cloned() {
+                if let Some(entry) = self.by_session.get(&sid) {
+                    return Some((sid, entry.state.clone()));
+                }
+            }
+            if let Some(sid) = self.by_name.get(n).cloned() {
+                if let Some(entry) = self.by_session.get(&sid) {
+                    return Some((sid, entry.state.clone()));
+                }
+            }
+        }
+        None
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     /// The durable store (sole writer); also used directly for the `read` registry method.
@@ -513,6 +794,10 @@ pub struct AppState {
     pub(crate) boot_prompt_wait_window: Option<std::time::Duration>,
     /// Optional test override for the pre-handover initial-prompt bus-delivery hold upper limit.
     pub(crate) initial_prompt_bus_hold_timeout: Option<std::time::Duration>,
+    /// Sessions whose `returnWhenStarting` fresh launch is still opening in the background
+    /// (`Starting`) or failed before becoming ready (`Failed(reason)`), indexed by session,
+    /// agent id, and name so rolled-back fresh launches preserve their boot error.
+    pub(crate) starting_launches: Arc<Mutex<StartingLaunchRegistry>>,
     /// Deferred `harness.compact` commands waiting out bounded per-session retry backoff after
     /// pre-entry deferral (e.g. human draft or transient dialog). Pending durably in SQLite so a
     /// restart retries cleanly without stranding.
@@ -898,6 +1183,7 @@ impl AppState {
             pending_stop_observation_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             stop_error_settle_window: None,
             prompt_execution_timeout: None,
+            starting_launches: Arc::new(Mutex::new(StartingLaunchRegistry::default())),
             agent_concrete: None,
             pty: None,
             hook_decisions: None,
@@ -1707,6 +1993,162 @@ impl AppState {
         }
         let mut held = self.boot_wait_prompt_holds.lock().unwrap();
         held.insert(session, (until, ready_epoch));
+    }
+
+    /// Maximum time a prompt targeting an active `returnWhenStarting` launch waits in `pending`
+    /// state before failing. Defaults to 120 seconds (aligned with the slow headless ACP boot
+    /// ceiling), while still honoring explicit test overrides and `NEXUS_BOOT_PROMPT_WAIT_MS`.
+    pub(crate) fn starting_launch_prompt_wait_window(&self) -> std::time::Duration {
+        if let Some(window) = self.boot_prompt_wait_window {
+            return window;
+        }
+        std::env::var("NEXUS_BOOT_PROMPT_WAIT_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(std::time::Duration::from_millis)
+            .unwrap_or_else(|| std::time::Duration::from_secs(120))
+    }
+
+    pub(crate) fn mark_launch_starting(
+        &self,
+        session: &SessionId,
+        agent_id: Option<&str>,
+        name: Option<&str>,
+    ) -> u64 {
+        let mut reg = self.starting_launches.lock().unwrap();
+        reg.mark_starting(
+            session.clone(),
+            agent_id.map(str::to_string),
+            name.map(str::to_string),
+        )
+    }
+
+    pub(crate) fn mark_launch_ready(&self, session: &SessionId) {
+        {
+            let mut reg = self.starting_launches.lock().unwrap();
+            reg.clear(session, None, None);
+        }
+        {
+            let mut held = self.boot_wait_prompt_holds.lock().unwrap();
+            held.remove(&session.0);
+        }
+        self.store.events().runtime_activated().signal();
+        self.store.notify_command_intent_inserted();
+    }
+
+    pub(crate) fn mark_launch_ready_if_gen(&self, session: &SessionId, launch_gen: u64) -> bool {
+        let cleared = {
+            let mut reg = self.starting_launches.lock().unwrap();
+            reg.clear_if_generation(session, launch_gen)
+        };
+        if !cleared {
+            return false;
+        }
+        {
+            let mut held = self.boot_wait_prompt_holds.lock().unwrap();
+            held.remove(&session.0);
+        }
+        self.store.events().runtime_activated().signal();
+        self.store.notify_command_intent_inserted();
+        true
+    }
+
+    pub(crate) fn mark_launch_failed(&self, session: &SessionId, error: String) {
+        {
+            let mut reg = self.starting_launches.lock().unwrap();
+            reg.mark_failed(session, error);
+        }
+        {
+            let mut held = self.boot_wait_prompt_holds.lock().unwrap();
+            held.remove(&session.0);
+        }
+        self.store.events().runtime_activated().signal();
+        self.store.notify_command_intent_inserted();
+    }
+
+    pub(crate) fn mark_launch_failed_if_gen(
+        &self,
+        session: &SessionId,
+        launch_gen: u64,
+        error: String,
+    ) -> bool {
+        let updated = {
+            let mut reg = self.starting_launches.lock().unwrap();
+            reg.mark_failed_if_generation(session, launch_gen, error)
+        };
+        if !updated {
+            return false;
+        }
+        {
+            let mut held = self.boot_wait_prompt_holds.lock().unwrap();
+            held.remove(&session.0);
+        }
+        self.store.events().runtime_activated().signal();
+        self.store.notify_command_intent_inserted();
+        true
+    }
+
+    pub(crate) fn clear_launch_state_if_gen(&self, session: &SessionId, launch_gen: u64) -> bool {
+        let cleared = {
+            let mut reg = self.starting_launches.lock().unwrap();
+            reg.clear_if_generation(session, launch_gen)
+        };
+        if cleared {
+            let mut held = self.boot_wait_prompt_holds.lock().unwrap();
+            held.remove(&session.0);
+        }
+        cleared
+    }
+
+    pub(crate) fn clear_failed_launch_state(
+        &self,
+        session: &SessionId,
+        agent_id: Option<&str>,
+        name: Option<&str>,
+    ) {
+        let still_starting = {
+            let mut reg = self.starting_launches.lock().unwrap();
+            reg.clear_failed_only(session, agent_id, name)
+        };
+        if !still_starting {
+            let mut held = self.boot_wait_prompt_holds.lock().unwrap();
+            held.remove(&session.0);
+        }
+    }
+
+    pub(crate) fn clear_launch_state(
+        &self,
+        session: &SessionId,
+        agent_id: Option<&str>,
+        name: Option<&str>,
+    ) {
+        {
+            let mut reg = self.starting_launches.lock().unwrap();
+            reg.clear(session, agent_id, name);
+        }
+        {
+            let mut held = self.boot_wait_prompt_holds.lock().unwrap();
+            held.remove(&session.0);
+        }
+    }
+
+    pub(crate) fn starting_launch_state(&self, session: &SessionId) -> Option<StartingLaunchState> {
+        self.starting_launches
+            .lock()
+            .unwrap()
+            .get_by_session(session)
+    }
+
+    pub(crate) fn starting_launch_state_for_target(
+        &self,
+        agent_id: Option<&str>,
+        name: Option<&str>,
+    ) -> Option<(SessionId, StartingLaunchState)> {
+        self.starting_launches
+            .lock()
+            .unwrap()
+            .get_by_target(agent_id, name)
     }
 
     /// A retried `harness.compact` command for `session` is claimed no sooner than `until`.

@@ -106,6 +106,8 @@ impl nexus_contracts::AgentTurnExecutionPort for MockAgent {
     async fn launch(&self, _req: SpawnRequest) -> PortResult<SpawnResponse> {
         Ok(SpawnResponse {
             session_id: SessionId("s_launched".into()),
+            agent_id: None,
+            state: None,
         })
     }
     async fn remove(&self, _req: RemoveRequest) -> PortResult<RemoveResponse> {

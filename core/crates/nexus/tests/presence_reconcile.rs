@@ -497,6 +497,8 @@ impl AgentTurnExecutionPort for AcpNoProbeExec {
                 .name
                 .map(SessionId)
                 .unwrap_or_else(|| SessionId("s_acp_projection".to_string())),
+                agent_id: None,
+                state: None,
         })
     }
 

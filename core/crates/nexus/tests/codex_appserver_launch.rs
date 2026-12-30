@@ -160,6 +160,7 @@ fn headed_codex_boot_precedes_saved_read_and_viewer() {
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             }, "default", "codex", None).await
         });
         if is_resume || case == "empty" {
@@ -731,6 +732,7 @@ fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule(
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             "default",
             "codex",
@@ -871,6 +873,7 @@ fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule(
                     launch_config: None,
                     model: None,
                     effort: None,
+                    return_when_starting: false,
                 },
                 "default",
                 "codex",

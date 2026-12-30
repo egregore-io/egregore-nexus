@@ -48,6 +48,8 @@ impl AgentTurnExecutionPort for RecordingTurnExec {
     async fn launch(&self, _req: SpawnRequest) -> PortResult<SpawnResponse> {
         Ok(SpawnResponse {
             session_id: SessionId("s_unused_launch".into()),
+            agent_id: None,
+            state: None,
         })
     }
 

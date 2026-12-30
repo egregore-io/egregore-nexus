@@ -261,6 +261,7 @@ fn spawn_req(harness: &str, name: &str, cwd: &Path, initial_prompt: &str) -> Spa
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 

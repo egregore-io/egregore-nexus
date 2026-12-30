@@ -1477,6 +1477,7 @@ mod tests {
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             })
             .await
             .unwrap_err();

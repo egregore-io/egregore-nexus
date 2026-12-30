@@ -549,8 +549,13 @@ impl AppState {
         agent_id: &str,
         harness: &str,
     ) -> Result<bool, nexus_contracts::ContractError> {
-        let _ = self.wait_for_agent_proxy_settled(agent_id).await;
-        let enabled = self.agent_proxy_enabled(agent_id).await;
+        let (slot, _mode) = self.wait_for_agent_proxy_settled(agent_id).await;
+        let slot_lifecycle = self.proxy_lifecycle_for(slot);
+        let enabled = if !slot_lifecycle.is_global_enabled() {
+            false
+        } else {
+            crate::daemon::account_launch::agent_proxy_enabled_in_store(&self.store, agent_id).await
+        };
         if !enabled {
             crate::daemon::account_launch::validate_agent_proxy_disable_allowed(
                 &self.store,
@@ -1042,6 +1047,8 @@ impl AppState {
                             }
                             return Ok(SpawnResponse {
                                 session_id: session,
+                                agent_id: None,
+                                state: None,
                             });
                         }
                     }
@@ -1075,6 +1082,8 @@ impl AppState {
                         }
                         return Ok(SpawnResponse {
                             session_id: session,
+                            agent_id: None,
+                            state: None,
                         });
                     }
                 }
@@ -1129,6 +1138,8 @@ impl AppState {
                     }
                     return Ok(SpawnResponse {
                         session_id: session,
+                        agent_id: None,
+                        state: None,
                     });
                 }
                 project = identity.project.clone();
@@ -1149,6 +1160,8 @@ impl AppState {
             }
             return Ok(SpawnResponse {
                 session_id: session,
+                agent_id: None,
+                state: None,
             });
         }
 
@@ -1184,6 +1197,7 @@ impl AppState {
 
         // (1) Mint the canonical session id daemon-side so the member row, the adapter binding, and
         // the event loop all key on the SAME id.
+        let launch_phase_start = std::time::Instant::now();
         let session = crate::daemon::daemon_ipc::live_command::take_reserved_live_spawn_session()
             .unwrap_or_else(nexus_common::new_session_id);
         let client_key = Self::new_client_key();
@@ -1197,16 +1211,18 @@ impl AppState {
         req.name = identity.name.clone();
         req.project = Some(identity.project.clone());
         let launch_label = identity.launch_label().to_string();
+        let mut plugin_context_ms: u64 = 0;
         let mut launch_cfg_guard = if let Some(cfg) = req.launch_config.as_ref() {
-            Some(
-                crate::daemon::launch_config::apply_launch_config_before_spawn(
-                    std::path::Path::new(&self.nexus_home),
-                    &session,
-                    &identity.agent_id,
-                    cfg,
-                )
-                .await?,
+            let cfg_started = std::time::Instant::now();
+            let guard = crate::daemon::launch_config::apply_launch_config_before_spawn(
+                std::path::Path::new(&self.nexus_home),
+                &session,
+                &identity.agent_id,
+                cfg,
             )
+            .await?;
+            plugin_context_ms = plugin_context_ms.saturating_add(cfg_started.elapsed().as_millis() as u64);
+            Some(guard)
         } else {
             None
         };
@@ -1243,13 +1259,18 @@ impl AppState {
             cwd.clone(),
         );
         let prepared_initial_prompt = if let Some(template) = req.initial_prompt.as_deref() {
-            match self.prepare_initial_prompt(&registered, template).await {
+            let prompt_prep_started = std::time::Instant::now();
+            let prepared = match self.prepare_initial_prompt(&registered, template).await {
                 Ok(prepared) => prepared,
                 Err(error) => return Err(error),
-            }
+            };
+            plugin_context_ms = plugin_context_ms
+                .saturating_add(prompt_prep_started.elapsed().as_millis() as u64);
+            prepared
         } else {
             None
         };
+        let tools_started = std::time::Instant::now();
         let mcp_hub = self
             .issue_mcp_hub_launch_config(
                 &identity.agent_id,
@@ -1263,7 +1284,39 @@ impl AppState {
                 cwd.as_deref().map(std::path::Path::new),
             )
             .await?;
+        let tools_ms = tools_started.elapsed().as_millis() as u64;
         let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
+        let return_when_starting = req.return_when_starting;
+        struct PreSpawnStartingGuard {
+            state: AppState,
+            session: SessionId,
+            launch_gen: u64,
+            armed: bool,
+        }
+        impl Drop for PreSpawnStartingGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.state
+                        .clear_launch_state_if_gen(&self.session, self.launch_gen);
+                }
+            }
+        }
+        let mut pre_spawn_starting_guard = if return_when_starting {
+            let launch_gen = self.mark_launch_starting(
+                &session,
+                Some(&identity.agent_id),
+                identity.name.as_deref(),
+            );
+            Some(PreSpawnStartingGuard {
+                state: self.clone(),
+                session: session.clone(),
+                launch_gen,
+                armed: true,
+            })
+        } else {
+            None
+        };
+        let registration_started = std::time::Instant::now();
         if prepared_initial_prompt.is_some() {
             if let Err(error) = self
                 .register_prepared_initial_prompt_runtime(&registered, &client_key, "acp", owner)
@@ -1321,6 +1374,8 @@ impl AppState {
         let initial_session_mode = self
             .acp_initial_mode(Some(identity.agent_id.as_str()), req.kind.as_str(), None)
             .await;
+        let registration_ms = registration_started.elapsed().as_millis() as u64;
+        let accounts_started = std::time::Instant::now();
         let headless_proxy_attached = match self
             .prepare_headless_proxy_env(&req.kind, &identity.agent_id, &session, &mut env)
             .await
@@ -1336,7 +1391,16 @@ impl AppState {
                 return Err(error);
             }
         };
-        let launch_phase_start = std::time::Instant::now();
+        let accounts_ms = accounts_started.elapsed().as_millis() as u64;
+        let bg_state = self.clone();
+        let bg_agent = Arc::clone(agent);
+        let bg_session = session.clone();
+        let bg_agent_id = identity.agent_id.clone();
+        enum HeadlessLaunchFinish {
+            Ready(SpawnResponse),
+            AwaitingAuthentication(SpawnResponse),
+        }
+        let finish_launch = async move {
         let open_started = std::time::Instant::now();
         // Keep the freshly registered runtime's heartbeat alive while a slow ACP harness
         // completes initialize + session/new, so the presence reconciler cannot retire the
@@ -1347,9 +1411,9 @@ impl AppState {
                 self.0.abort();
             }
         }
-        let heartbeat_interval_ms = (self.heartbeat_ttl_ms.max(150) / 3).clamp(50, 15_000) as u64;
-        let heartbeat_store = self.store.clone();
-        let heartbeat_session = session.clone();
+        let heartbeat_interval_ms = (bg_state.heartbeat_ttl_ms.max(150) / 3).clamp(50, 15_000) as u64;
+        let heartbeat_store = bg_state.store.clone();
+        let heartbeat_session = bg_session.clone();
         let _launch_heartbeat_guard = LaunchHeartbeatGuard(tokio::spawn(async move {
             let mut ticker =
                 tokio::time::interval(std::time::Duration::from_millis(heartbeat_interval_ms));
@@ -1364,9 +1428,9 @@ impl AppState {
         }));
         let opened = match committed {
             Ok(()) => {
-                agent
+                bg_agent
                     .open_initial_session_for_with_mcp_hub(
-                        session.clone(),
+                        bg_session.clone(),
                         &launch_label,
                         &identity.project,
                         prepared_adapter,
@@ -1386,34 +1450,36 @@ impl AppState {
         let open_session_ms = open_started.elapsed().as_millis() as u64;
         let process_ledger = match opened {
             Ok(nexus_agent::service::InitialLaunchOpen::AwaitingAuthentication(pending)) => {
-                let lease = self
+                let lease = bg_state
                     .runtime_revive_gate
-                    .acquire_for_runtime(Some(&identity.agent_id), &session)
+                    .acquire_for_runtime(Some(&identity.agent_id), &bg_session)
                     .await;
-                let session_exists = Sessions::new(&self.store)
-                    .find_by_session_id(&session)
+                let session_exists = Sessions::new(&bg_state.store)
+                    .find_by_session_id(&bg_session)
                     .await
                     .ok()
                     .flatten()
                     .is_some();
                 if lease.revocation_epoch() != admission_fence.admission_epoch || !session_exists {
                     drop(lease);
-                    let _ = agent.detach_session(&session, true).await;
+                    let _ = bg_agent.detach_session(&bg_session, true).await;
                     if headless_proxy_attached {
-                        self.detach_headless_proxy_route(req.kind.as_str(), &session)
+                        bg_state
+                            .detach_headless_proxy_route(req.kind.as_str(), &bg_session)
                             .await;
                     }
                     hub_guard.revoke_now().await;
-                    self.teardown_failed_operator_stop_clear(&session).await;
+                    bg_state.teardown_failed_operator_stop_clear(&bg_session).await;
                     return Err(ContractError {
                         code: -32004,
                         message: "runtime lifecycle was stopped or replaced during launch".into(),
                     });
                 }
-                if let Err(error) = lifecycle.persist_pending(agent, &pending).await {
+                if let Err(error) = lifecycle.persist_pending(&bg_agent, &pending).await {
                     drop(lease);
                     if headless_proxy_attached {
-                        self.detach_headless_proxy_route(req.kind.as_str(), &session)
+                        bg_state
+                            .detach_headless_proxy_route(req.kind.as_str(), &bg_session)
                             .await;
                     }
                     hub_guard.revoke_now().await;
@@ -1426,9 +1492,11 @@ impl AppState {
                 if let Some(ref mut guard) = launch_cfg_guard {
                     guard.commit();
                 }
-                return Ok(SpawnResponse {
-                    session_id: session,
-                });
+                return Ok(HeadlessLaunchFinish::AwaitingAuthentication(SpawnResponse {
+                    session_id: bg_session,
+                    agent_id: Some(nexus_contracts::AgentId(identity.agent_id)),
+                    state: None,
+                }));
             }
             Ok(nexus_agent::service::InitialLaunchOpen::Ready(receipt)) => {
                 observation = lifecycle.take_observation();
@@ -1440,46 +1508,54 @@ impl AppState {
             }
             Err(error) => {
                 if headless_proxy_attached {
-                    self.detach_headless_proxy_route(req.kind.as_str(), &session).await;
+                    bg_state
+                        .detach_headless_proxy_route(req.kind.as_str(), &bg_session)
+                        .await;
                 }
                 hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
-                    self.mark_initial_prompt_failed(&registered, &error.message)
+                    bg_state
+                        .mark_initial_prompt_failed(&registered, &error.message)
                         .await;
                 }
                 if req.initial_prompt.is_some()
                     || Self::is_launch_reservation_rollback_error(&error)
                 {
-                    self.fail_initial_prompt_runtime(&registered).await;
+                    bg_state.fail_initial_prompt_runtime(&registered).await;
                 }
-                self.rollback_new_launch_reservation_if_refused(
-                    &registered,
-                    identity.created_new_agent,
-                    &error,
-                )
-                .await;
+                bg_state
+                    .rollback_new_launch_reservation_if_refused(
+                        &registered,
+                        identity.created_new_agent,
+                        &error,
+                    )
+                    .await;
                 return Err(error);
             }
         };
         if let Some(entry) = process_ledger {
-            self.set_runtime_process_ledger_best_effort(&session, entry, "acp launch")
+            bg_state
+                .set_runtime_process_ledger_best_effort(&bg_session, entry, "acp launch")
                 .await;
         }
 
         if let Some(observation) = observation.as_mut() {
             // Registration already materialized this fresh runtime. Revalidate its exact active
             // binding under presence before accepting native observations or delivering a prompt.
-            if let Err(error) = observation.activate(self, agent).await {
+            if let Err(error) = observation.activate(&bg_state, &bg_agent).await {
                 if headless_proxy_attached {
-                    self.detach_headless_proxy_route(req.kind.as_str(), &session).await;
+                    bg_state
+                        .detach_headless_proxy_route(req.kind.as_str(), &bg_session)
+                        .await;
                 }
                 hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
-                    self.mark_initial_prompt_failed(&registered, &error.message)
+                    bg_state
+                        .mark_initial_prompt_failed(&registered, &error.message)
                         .await;
-                    self.fail_initial_prompt_runtime(&registered).await;
+                    bg_state.fail_initial_prompt_runtime(&registered).await;
                 } else {
-                    let _ = agent.detach_session(&session, true).await;
+                    let _ = bg_agent.detach_session(&bg_session, true).await;
                 }
                 return Err(error);
             }
@@ -1487,9 +1563,9 @@ impl AppState {
 
         let model_apply_ms = if req.model.is_some() || req.effort.is_some() {
             let model_started = std::time::Instant::now();
-            if let Err(error) = self
+            if let Err(error) = bg_state
                 .apply_acp_launch_model_and_effort(
-                    &session,
+                    &bg_session,
                     req.kind.as_str(),
                     req.model.as_deref(),
                     req.effort.as_deref(),
@@ -1497,16 +1573,20 @@ impl AppState {
                 .await
             {
                 if headless_proxy_attached {
-                    self.detach_headless_proxy_route(req.kind.as_str(), &session)
+                    bg_state
+                        .detach_headless_proxy_route(req.kind.as_str(), &bg_session)
                         .await;
                 }
                 hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
-                    self.mark_initial_prompt_failed(&registered, &error.message)
+                    bg_state
+                        .mark_initial_prompt_failed(&registered, &error.message)
                         .await;
                 }
-                self.fail_initial_prompt_runtime(&registered).await;
-                self.purge_failed_fresh_launch_reservation(&registered).await;
+                bg_state.fail_initial_prompt_runtime(&registered).await;
+                bg_state
+                    .purge_failed_fresh_launch_reservation(&registered)
+                    .await;
                 return Err(error);
             }
             model_started.elapsed().as_millis() as u64
@@ -1515,14 +1595,14 @@ impl AppState {
         };
 
         let prompt_handoff_ms = if let Some(prepared) = prepared_initial_prompt {
-            let ring_cb: Option<Arc<dyn Fn() + Send + Sync>> = self.loop_wiring.as_ref().map(|w| {
+            let ring_cb: Option<Arc<dyn Fn() + Send + Sync>> = bg_state.loop_wiring.as_ref().map(|w| {
                 let w = w.clone();
                 let sid = registered.session.clone();
                 Arc::new(move || w.ring(&sid)) as Arc<dyn Fn() + Send + Sync>
             });
-            let bus_hold = agent.arm_initial_prompt_bus_hold(
+            let bus_hold = bg_agent.arm_initial_prompt_bus_hold(
                 &registered.session,
-                self.initial_prompt_bus_hold_timeout(),
+                bg_state.initial_prompt_bus_hold_timeout(),
                 ring_cb,
             );
             // Start the per-agent event loop BEFORE handing over the first prompt so live
@@ -1530,19 +1610,20 @@ impl AppState {
             // The bounded RAII `bus_hold` prevents concurrent bus mail from overtaking Turn 1
             // during the brief handover window, and always releases on acceptance, failure,
             // cancellation, or timeout.
-            if let Err(error) = self
+            if let Err(error) = bg_state
                 .wake_registered_runtime_if_admitted(&registered, admission_fence)
                 .await
             {
                 hub_guard.revoke_now().await;
-                self.mark_initial_prompt_failed(&registered, &error.message)
+                bg_state
+                    .mark_initial_prompt_failed(&registered, &error.message)
                     .await;
-                self.fail_initial_prompt_runtime(&registered).await;
+                bg_state.fail_initial_prompt_runtime(&registered).await;
                 bus_hold.release_without_ring();
                 return Err(error);
             }
             let prompt_started = std::time::Instant::now();
-            if let Err(error) = self
+            if let Err(error) = bg_state
                 .deliver_prepared_initial_prompt_for_acceptance(
                     &registered,
                     prepared,
@@ -1551,14 +1632,15 @@ impl AppState {
                 .await
             {
                 hub_guard.revoke_now().await;
-                self.fail_initial_prompt_runtime(&registered).await;
+                bg_state.fail_initial_prompt_runtime(&registered).await;
                 bus_hold.release_without_ring();
-                self.rollback_new_launch_reservation_if_refused(
-                    &registered,
-                    identity.created_new_agent,
-                    &error,
-                )
-                .await;
+                bg_state
+                    .rollback_new_launch_reservation_if_refused(
+                        &registered,
+                        identity.created_new_agent,
+                        &error,
+                    )
+                    .await;
                 return Err(error);
             }
             // Turn 1 now holds `active_turns` + `turn_lock`; release the pre-handover hold and
@@ -1566,7 +1648,7 @@ impl AppState {
             bus_hold.release_and_ring();
             prompt_started.elapsed().as_millis() as u64
         } else {
-            if let Err(error) = self
+            if let Err(error) = bg_state
                 .wake_registered_runtime_if_admitted(&registered, admission_fence)
                 .await
             {
@@ -1577,11 +1659,18 @@ impl AppState {
         };
 
         tracing::info!(
-            target: "nexus::launch",
+            target: nexus_common::STRUCTURED_EVENT_TARGET,
             event = "agent.launch.phases",
             outcome = "ok",
-            session_id = %session,
+            agent = %launch_label,
+            agent_id = %identity.agent_id,
+            session_id = %bg_session,
             harness = %req.kind,
+            mode = "headless",
+            accounts_ms,
+            tools_ms,
+            plugin_context_ms,
+            registration_ms,
             open_session_ms,
             model_apply_ms,
             prompt_handoff_ms,
@@ -1589,9 +1678,9 @@ impl AppState {
             "headless ACP launch phase timings"
         );
 
-        self.kick_setup_monitor();
-        let result = self
-            .finish_fresh_launch(&identity.agent_id, session, admission_fence)
+        bg_state.kick_setup_monitor();
+        let result = bg_state
+            .finish_fresh_launch(&identity.agent_id, bg_session, admission_fence)
             .await;
         if result.is_ok() {
             hub_guard.disarm();
@@ -1599,7 +1688,98 @@ impl AppState {
                 guard.commit();
             }
         }
-        result
+        result.map(HeadlessLaunchFinish::Ready)
+        };
+
+        if return_when_starting {
+            let bg_launch_gen = pre_spawn_starting_guard.as_ref().map(|g| g.launch_gen);
+            if let Some(ref mut guard) = pre_spawn_starting_guard {
+                guard.armed = false;
+            }
+            struct BackgroundLaunchDropGuard {
+                state: AppState,
+                session: SessionId,
+                launch_gen: Option<u64>,
+                armed: bool,
+            }
+            impl Drop for BackgroundLaunchDropGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        if let Some(launch_gen) = self.launch_gen {
+                            self.state.mark_launch_failed_if_gen(
+                                &self.session,
+                                launch_gen,
+                                "background launch aborted unexpectedly".into(),
+                            );
+                        } else {
+                            self.state.mark_launch_failed(
+                                &self.session,
+                                "background launch aborted unexpectedly".into(),
+                            );
+                        }
+                    }
+                }
+            }
+            let notify_state = self.clone();
+            let notify_session = session.clone();
+            tokio::spawn(async move {
+                let mut drop_guard = BackgroundLaunchDropGuard {
+                    state: notify_state.clone(),
+                    session: notify_session.clone(),
+                    launch_gen: bg_launch_gen,
+                    armed: true,
+                };
+                match finish_launch.await {
+                    Ok(HeadlessLaunchFinish::Ready(_)) => {
+                        drop_guard.armed = false;
+                        if let Some(launch_gen) = bg_launch_gen {
+                            notify_state.mark_launch_ready_if_gen(&notify_session, launch_gen);
+                        } else {
+                            notify_state.mark_launch_ready(&notify_session);
+                        }
+                    }
+                    Ok(HeadlessLaunchFinish::AwaitingAuthentication(_)) => {
+                        drop_guard.armed = false;
+                        let msg = "agent requires authentication before accepting prompts".to_string();
+                        if let Some(launch_gen) = bg_launch_gen {
+                            notify_state.mark_launch_failed_if_gen(&notify_session, launch_gen, msg);
+                        } else {
+                            notify_state.mark_launch_failed(&notify_session, msg);
+                        }
+                    }
+                    Err(error) => {
+                        drop_guard.armed = false;
+                        tracing::warn!(
+                            target: nexus_common::STRUCTURED_EVENT_TARGET,
+                            event = "agent.launch.phases",
+                            outcome = "error",
+                            session_id = %notify_session,
+                            error = %error.message,
+                            "background headless ACP launch failed"
+                        );
+                        if let Some(launch_gen) = bg_launch_gen {
+                            notify_state.mark_launch_failed_if_gen(
+                                &notify_session,
+                                launch_gen,
+                                error.message,
+                            );
+                        } else {
+                            notify_state.mark_launch_failed(&notify_session, error.message);
+                        }
+                    }
+                }
+            });
+            return Ok(SpawnResponse {
+                session_id: session,
+                agent_id: Some(nexus_contracts::AgentId(bg_agent_id)),
+                state: Some("starting".into()),
+            });
+        }
+
+        match finish_launch.await? {
+            HeadlessLaunchFinish::Ready(resp)
+            | HeadlessLaunchFinish::AwaitingAuthentication(resp) => Ok(resp),
+        }
     }
 
     /// PTY-native launch: spawn `program` in a daemon-owned PTY via the [`PtySupervisor`],
@@ -1618,6 +1798,7 @@ impl AppState {
         program: &str,
         owner: Option<&Caller>,
     ) -> Result<SpawnResponse, nexus_contracts::ContractError> {
+        let headed_launch_start = std::time::Instant::now();
         self.plugin_manager
             .ensure_boot_migrations_ready(std::time::Duration::from_secs(30))
             .await?;
@@ -1655,6 +1836,8 @@ impl AppState {
                         }
                         return Ok(SpawnResponse {
                             session_id: session,
+                            agent_id: None,
+                            state: None,
                         });
                     }
                     resume_identity = Some(identity.identity);
@@ -1681,6 +1864,8 @@ impl AppState {
                     }
                     return Ok(SpawnResponse {
                         session_id: session,
+                        agent_id: None,
+                        state: None,
                     });
                 }
             }
@@ -1692,16 +1877,19 @@ impl AppState {
                 .await
                 .map_err(|e| e.to_contract_error())?,
         };
+        let mut headed_plugin_context_ms: u64 = 0;
         let mut launch_cfg_guard = if let Some(cfg) = req.launch_config.as_ref() {
-            Some(
-                crate::daemon::launch_config::apply_launch_config_before_spawn(
-                    std::path::Path::new(&self.nexus_home),
-                    &session,
-                    &identity.agent_id,
-                    cfg,
-                )
-                .await?,
+            let cfg_started = std::time::Instant::now();
+            let guard = crate::daemon::launch_config::apply_launch_config_before_spawn(
+                std::path::Path::new(&self.nexus_home),
+                &session,
+                &identity.agent_id,
+                cfg,
             )
+            .await?;
+            headed_plugin_context_ms = headed_plugin_context_ms
+                .saturating_add(cfg_started.elapsed().as_millis() as u64);
+            Some(guard)
         } else {
             None
         };
@@ -1867,6 +2055,8 @@ impl AppState {
                     }
                     return Ok(SpawnResponse {
                         session_id: session,
+                        agent_id: None,
+                        state: None,
                     });
                 }
             }
@@ -1912,10 +2102,14 @@ impl AppState {
                 .initial_prompt
                 .as_deref()
                 .or_else(|| req.resume.is_none().then_some("Connected to Nexus."));
+            let prompt_prep_started = std::time::Instant::now();
             let prepared = match initial_prompt {
                 Some(template) => self.prepare_initial_prompt(&registered, template).await?,
                 None => None,
             };
+            let codex_plugin_context_ms = headed_plugin_context_ms
+                .saturating_add(prompt_prep_started.elapsed().as_millis() as u64);
+            let codex_reg_started = std::time::Instant::now();
             if initial_prompt.is_some() {
                 self.register_prepared_initial_prompt_runtime(
                     &registered,
@@ -1949,6 +2143,7 @@ impl AppState {
             )
             .await
             .map_err(|e| e.to_contract_error())?;
+            let codex_registration_ms = codex_reg_started.elapsed().as_millis() as u64;
             let events = self
                 .loop_wiring
                 .as_ref()
@@ -1966,6 +2161,7 @@ impl AppState {
                 nexus_harness_core::NativeProcessPlatform::current(),
             )
             .unwrap_or("codex");
+            let codex_tools_started = std::time::Instant::now();
             let mcp_hub = self
                 .issue_mcp_hub_launch_config(
                     &identity.agent_id,
@@ -1979,7 +2175,9 @@ impl AppState {
                     Some(std::path::Path::new(&cwd)),
                 )
                 .await?;
+            let codex_tools_ms = codex_tools_started.elapsed().as_millis() as u64;
             let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
+            let codex_accounts_started = std::time::Instant::now();
             let mut codex_proxy_attached = false;
             let codex_proxy_enabled = match self
                 .resolve_and_validate_agent_proxy_enabled(&identity.agent_id, "codex")
@@ -2027,6 +2225,8 @@ impl AppState {
                     return Err(error);
                 }
             }
+            let codex_accounts_ms = codex_accounts_started.elapsed().as_millis() as u64;
+            let codex_program_started = std::time::Instant::now();
             let launch_result = supervisor
                 .launch_codex_appserver_with_mcp_hub(
                     &session,
@@ -2094,6 +2294,24 @@ impl AppState {
                 .await;
                 return Err(error);
             }
+            let codex_program_start_ms = codex_program_started.elapsed().as_millis() as u64;
+            tracing::info!(
+                target: nexus_common::STRUCTURED_EVENT_TARGET,
+                event = "agent.launch.phases",
+                outcome = "ok",
+                agent = %identity.launch_label(),
+                agent_id = %identity.agent_id,
+                session_id = %session,
+                harness = %req.kind,
+                mode = "headed",
+                accounts_ms = codex_accounts_ms,
+                tools_ms = codex_tools_ms,
+                plugin_context_ms = codex_plugin_context_ms,
+                registration_ms = codex_registration_ms,
+                program_start_ms = codex_program_start_ms,
+                total_ms = headed_launch_start.elapsed().as_millis() as u64,
+                "headed launch phase timings"
+            );
             self.kick_setup_monitor();
             if let Err(error) = self
                 .wake_registered_runtime_if_admitted(&registered, admission_fence)
@@ -2395,6 +2613,7 @@ impl AppState {
         let persisted_resume_key = claude_resume_session_id(&effective_harness_args)
             .or(requested_native_key)
             .map(str::to_string);
+        let headed_reg_started = std::time::Instant::now();
         let (registered, mut gateway_observation) = self
             .prepare_terminal_reporting(
                 descriptor.clone(),
@@ -2415,12 +2634,17 @@ impl AppState {
         )
         .await
         .map_err(|e| e.to_contract_error())?;
+        let headed_registration_ms = headed_reg_started.elapsed().as_millis() as u64;
         let size = default_unattached_pty_size();
         let mut hub_guard = self.guard_issued_mcp_hub_token(None);
+        let mut headed_tools_ms: u64 = 0;
+        let mut headed_accounts_ms: u64 = 0;
+        let mut headed_program_start_ms: u64 = 0;
         let pty_output_result: Result<
             Option<broadcast::Receiver<Vec<u8>>>,
             nexus_contracts::ContractError,
         > = if passive_test_program {
+            let pty_started = std::time::Instant::now();
             let launch_result = supervisor
                 .launch(
                     &session,
@@ -2438,8 +2662,10 @@ impl AppState {
                     code: nexus_contracts::codes::INTERNAL_ERROR,
                     message: format!("pty launch failed: {e}"),
                 });
+            headed_program_start_ms = pty_started.elapsed().as_millis() as u64;
             launch_result.map(|_| supervisor.pty_output(&session))
         } else {
+            let tools_started = std::time::Instant::now();
             let mcp_hub = self
                 .issue_mcp_hub_launch_config(
                     &identity.agent_id,
@@ -2453,7 +2679,9 @@ impl AppState {
                     Some(std::path::Path::new(&cwd)),
                 )
                 .await?;
+            headed_tools_ms = tools_started.elapsed().as_millis() as u64;
             hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
+            let accounts_started = std::time::Instant::now();
             let mut claude_proxy_attached = false;
             let mut agy_proxy_attached = false;
             let mut codex_proxy_attached = false;
@@ -2639,6 +2867,8 @@ impl AppState {
                     }
                 }
             }
+            headed_accounts_ms = accounts_started.elapsed().as_millis() as u64;
+            let pty_started = std::time::Instant::now();
             let launch_result = supervisor
                 .launch_headed_pty_observed_with_mcp_hub(
                     &session,
@@ -2663,6 +2893,7 @@ impl AppState {
                     code: nexus_contracts::codes::INTERNAL_ERROR,
                     message: format!("headed mux harness launch failed: {e}"),
                 });
+            headed_program_start_ms = pty_started.elapsed().as_millis() as u64;
             if launch_result.is_err() && claude_proxy_attached {
                 if let Some(route) = supervisor.detach_claude_proxy_route(&session) {
                     let _ = route.retire().await;
@@ -2857,6 +3088,24 @@ impl AppState {
                 HeadedRuntimeKind::CodexAppServer | HeadedRuntimeKind::HermesGateway => {}
             }
         }
+
+        tracing::info!(
+            target: nexus_common::STRUCTURED_EVENT_TARGET,
+            event = "agent.launch.phases",
+            outcome = "ok",
+            agent = %identity.launch_label(),
+            agent_id = %identity.agent_id,
+            session_id = %session,
+            harness = %req.kind,
+            mode = "headed",
+            accounts_ms = headed_accounts_ms,
+            tools_ms = headed_tools_ms,
+            plugin_context_ms = headed_plugin_context_ms,
+            registration_ms = headed_registration_ms,
+            program_start_ms = headed_program_start_ms,
+            total_ms = headed_launch_start.elapsed().as_millis() as u64,
+            "headed launch phase timings"
+        );
 
         self.kick_setup_monitor();
         let result = self

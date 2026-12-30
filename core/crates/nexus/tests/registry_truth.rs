@@ -751,6 +751,7 @@ async fn real_routing_codex_pid_only_acp_same_mode_resume_and_worker_agent_unrec
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             PROJECT,
             Some(&operator),

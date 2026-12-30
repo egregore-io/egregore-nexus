@@ -1806,6 +1806,36 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
     expect(res.body).toMatchObject({ sessionId: expect.any(String) });
   });
 
+  it("POST /api/v1/agents forwards opt-in returnWhenStarting to admin.spawn", async () => {
+    const commands = makeCommandSpy();
+    const res = await handle(
+      req({
+        method: "POST",
+        path: "/api/v1/agents",
+        body: {
+          kind: "agy",
+          name: "fast-worker",
+          headless: true,
+          returnWhenStarting: true,
+        },
+      }),
+      deps(undefined, commands),
+    );
+    expect([200, 201]).toContain(res.status);
+    expect(commands.calls).toEqual([
+      {
+        kind: COMMAND_KINDS.adminSpawn,
+        req: {
+          kind: "agy",
+          name: "fast-worker",
+          headless: true,
+          returnWhenStarting: true,
+        },
+        caller: API_CALLER,
+      },
+    ]);
+  });
+
   it("POST /api/v1/agents returns 403 when devicePrincipal supplies launchConfig", async () => {
     const commands = makeCommandSpy();
     const res = await handle(
@@ -3410,5 +3440,39 @@ describe("agent metadata canonical read, merge patch, and ETag/If-Match optimist
     });
 
     canonicalDb.close();
+  });
+
+  it("advertises features.returnWhenStarting and passes returnWhenStarting through POST /api/v1/agents", async () => {
+    const commands = makeCommandSpy();
+    const testDeps: ApiDeps = { ...deps(), commands };
+    const capRes = await handle(
+      req({ method: "GET", path: "/api/v1/capabilities" }),
+      testDeps,
+    );
+    expect(capRes.status).toBe(200);
+    expect((capRes.body as { features?: Record<string, unknown> }).features?.returnWhenStarting).toBe(true);
+
+    const spawnRes = await handle(
+      req({
+        method: "POST",
+        path: "/api/v1/agents",
+        body: {
+          kind: "agy",
+          name: "fast-worker",
+          headless: true,
+          returnWhenStarting: true,
+        },
+      }),
+      testDeps,
+    );
+    expect(spawnRes.status).toBe(201);
+    const spawnCall = commands.calls.find((c) => c.kind === COMMAND_KINDS.adminSpawn);
+    expect(spawnCall).toBeDefined();
+    expect(spawnCall?.req).toMatchObject({
+      kind: "agy",
+      name: "fast-worker",
+      headless: true,
+      returnWhenStarting: true,
+    });
   });
 });

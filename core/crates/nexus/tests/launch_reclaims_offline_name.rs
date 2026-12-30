@@ -69,6 +69,8 @@ impl nexus_contracts::AgentTurnExecutionPort for MockAgent {
     async fn launch(&self, _req: SpawnRequest) -> PortResult<SpawnResponse> {
         Ok(SpawnResponse {
             session_id: SessionId(NEW_SESSION.into()),
+            agent_id: None,
+            state: None,
         })
     }
 
@@ -353,6 +355,7 @@ fn spawn_request() -> SpawnRequest {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 
@@ -373,6 +376,7 @@ fn id_launch_request(agent_id: &str) -> SpawnRequest {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 
@@ -450,6 +454,7 @@ fn codex_resume_request(name: &str) -> SpawnRequest {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 
@@ -470,6 +475,7 @@ fn codex_resume_request_without_name() -> SpawnRequest {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 
@@ -490,6 +496,7 @@ fn claude_resume_request(name: &str) -> SpawnRequest {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 
@@ -510,6 +517,7 @@ fn opencode_resume_request(name: &str) -> SpawnRequest {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 
@@ -647,6 +655,7 @@ async fn explicit_launch_rejects_cross_project_name_collision() {
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             PROJECT,
             None,
@@ -1296,6 +1305,7 @@ async fn daemon_launch_without_cwd_uses_stable_agent_id_fallback_workspace() {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     };
 
     let response = state
@@ -2130,6 +2140,7 @@ async fn flag_resume_launch_for_dead_headed_hermes_does_not_revive_in_place() {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     };
 
     let response = state.launch_agent(request, PROJECT, None).await.unwrap();
@@ -2181,6 +2192,7 @@ fn fresh_request(name: &str) -> SpawnRequest {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 

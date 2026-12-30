@@ -578,6 +578,7 @@ async fn older_explicit_resume_cannot_outlive_later_stop() {
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             "proj",
             Some(&admin_caller()),

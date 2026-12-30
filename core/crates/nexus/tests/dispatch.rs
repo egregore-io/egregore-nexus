@@ -260,6 +260,8 @@ impl nexus_contracts::AgentTurnExecutionPort for MockAgent {
     async fn launch(&self, _req: SpawnRequest) -> PortResult<SpawnResponse> {
         Ok(SpawnResponse {
             session_id: SessionId("s_launched".into()),
+            agent_id: None,
+            state: None,
         })
     }
     async fn remove(&self, _req: RemoveRequest) -> PortResult<RemoveResponse> {
@@ -339,6 +341,8 @@ impl nexus_contracts::AgentTurnExecutionPort for RecordingAgent {
         self.launches.fetch_add(1, Ordering::SeqCst);
         Ok(SpawnResponse {
             session_id: SessionId("s_admin_spawned".into()),
+            agent_id: None,
+            state: None,
         })
     }
 
@@ -380,6 +384,8 @@ impl nexus_contracts::AdminPort for MockAdmin {
         gate(caller)?;
         Ok(SpawnResponse {
             session_id: SessionId("s_spawn".into()),
+            agent_id: None,
+            state: None,
         })
     }
     async fn remove(&self, caller: &Caller, _r: RemoveRequest) -> PortResult<RemoveResponse> {
@@ -918,6 +924,7 @@ async fn admin_method_from_agent_returns_unauthorized() {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     })
     .unwrap();
     let resp = dispatch(
@@ -948,6 +955,7 @@ async fn admin_spawn_uses_appstate_launch_path_not_admin_delegate() {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     })
     .unwrap();
 
@@ -1095,6 +1103,7 @@ async fn every_admin_method_from_agent_returns_unauthorized_before_lookup() {
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             })
             .unwrap(),
         ),
@@ -1650,6 +1659,7 @@ async fn admin_spawn_uses_daemon_launch_path_and_registers_member() {
                     launch_config: None,
                     model: None,
                     effort: None,
+                    return_when_starting: false,
                 })
                 .unwrap(),
             ),

@@ -313,6 +313,8 @@ async fn cold_external_provider_never_delays_builtin_tools_and_warms_in_backgrou
     hub.register_provider(ext.clone()).unwrap();
 
     let caller = test_caller();
+    let mcp_session_id = hub.sessions().create(&caller);
+    let mut rx = hub.sessions().subscribe(&mcp_session_id, &caller).unwrap();
     let t1 = std::time::Instant::now();
     let tools1 = hub.list_tools_for_caller(&caller).await;
     assert!(
@@ -325,7 +327,15 @@ async fn cold_external_provider_never_delays_builtin_tools_and_warms_in_backgrou
 
     // Concurrent second call while still warming must not duplicate the warm-up.
     let _ = hub.list_tools_for_caller(&caller).await;
-    tokio::time::sleep(Duration::from_millis(550)).await;
+    let note = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("active MCP session must receive tools/list_changed when cold provider finishes warming")
+        .expect("broadcast channel must remain open");
+    assert_eq!(
+        note.get("method").and_then(|v| v.as_str()),
+        Some("notifications/tools/list_changed"),
+        "expected notifications/tools/list_changed notification, got {note}"
+    );
     assert_eq!(
         ext.list_calls.load(std::sync::atomic::Ordering::SeqCst),
         1,

@@ -1084,6 +1084,7 @@ impl AppState {
             self.complete_supervision_resume_locked(&row)
                 .await
                 .map_err(|e| e.to_contract_error())?;
+            self.clear_launch_state(&sid, row.agent_id.as_deref(), row.name.as_deref());
             tracing::info!(
                 target: nexus_common::STRUCTURED_EVENT_TARGET,
                 event = "agent.resume.ok",
@@ -1167,6 +1168,7 @@ impl AppState {
                     );
                     return Err(err);
                 }
+                self.clear_launch_state(&sid, row.agent_id.as_deref(), row.name.as_deref());
                 tracing::info!(
                     target: nexus_common::STRUCTURED_EVENT_TARGET,
                     event = "agent.resume.ok",

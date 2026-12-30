@@ -270,6 +270,11 @@ impl AppState {
             .await
             .map_err(|error| error.to_contract_error())?;
         let epoch = lease.revocation_epoch();
+        self.clear_failed_launch_state(
+            &request.session_id,
+            row.agent_id.as_deref(),
+            row.name.as_deref(),
+        );
         drop(lease);
         crate::daemon::launch_config::clear_spawn_launch_config_read(
             std::path::Path::new(&self.nexus_home),
@@ -306,6 +311,10 @@ impl AppState {
                 &session_id,
             );
         }
-        Ok(SpawnResponse { session_id })
+        Ok(SpawnResponse {
+            session_id,
+            agent_id: None,
+            state: None,
+        })
     }
 }

@@ -105,6 +105,8 @@ impl AppState {
         } else {
             None
         };
+        let clear_agent_id = row.agent_id.clone();
+        let clear_name = row.name.clone();
         let respawned = std::sync::atomic::AtomicBool::new(false);
         let resumed = self
             .explicit_resume_row_with_authority_tracked(
@@ -118,6 +120,11 @@ impl AppState {
         if &resumed != session {
             return Err(invalid("resume returned a different canonical session"));
         }
+        self.clear_failed_launch_state(
+            session,
+            clear_agent_id.as_deref(),
+            clear_name.as_deref(),
+        );
         let did_respawn = respawned.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(ref mut guard) = launch_cfg_guard {
             guard.commit_with_respawn(did_respawn);
@@ -135,6 +142,8 @@ impl AppState {
         }
         Ok(nexus_contracts::SpawnResponse {
             session_id: resumed,
+            agent_id: None,
+            state: None,
         })
     }
 
@@ -237,6 +246,7 @@ impl AppState {
             headless: effective_transport.as_deref() == Some("acp"),
         };
         let (resp, did_respawn) = Box::pin(self.switch_runtime_mode_inner(req, true, force_now)).await?;
+        self.clear_failed_launch_state(session, row.agent_id.as_deref(), row.name.as_deref());
         if let Some(ref mut guard) = launch_cfg_guard {
             guard.commit_with_respawn(did_respawn);
         } else if did_respawn {
@@ -2895,6 +2905,8 @@ impl AppState {
         }
         Ok(SpawnResponse {
             session_id: session,
+            agent_id: Some(nexus_contracts::AgentId(agent_id.to_string())),
+            state: None,
         })
     }
 
