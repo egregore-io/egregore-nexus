@@ -128,10 +128,13 @@ pub(crate) enum TurnCompletionState {
     Missing,
 }
 
-/// Inspect the completion state of one exact proxy-owned PACT turn by `(session_id, turn_id)`.
+/// Inspect the completion state of one exact proxy-owned PACT turn by
+/// `(session_id, helper_id, turn_id)`. Requires `finished IS NOT NULL AND incomplete = 0`
+/// (PACT's durable acknowledgement) before reporting `Completed`.
 pub(crate) async fn seen_turn_completion_state(
     store: &Store,
     session_id: &str,
+    helper_id: &str,
     turn_id: &str,
 ) -> Result<TurnCompletionState, NexusError> {
     let tid = turn_id.trim();
@@ -141,10 +144,10 @@ pub(crate) async fn seen_turn_completion_state(
     let row = store
         .identity_conn()
         .query(
-            "SELECT finished FROM chat_turn_owners
-             WHERE session_id = ?1 AND owner = 'pact' AND turn_id = ?2
+            "SELECT finished, incomplete FROM chat_turn_owners
+             WHERE session_id = ?1 AND helper_id = ?2 AND owner = 'pact' AND turn_id = ?3
              ORDER BY position DESC LIMIT 1",
-            params![session_id, tid],
+            params![session_id, helper_id, tid],
         )
         .await
         .map_err(error)?
@@ -155,7 +158,8 @@ pub(crate) async fn seen_turn_completion_state(
         None => Ok(TurnCompletionState::Missing),
         Some(r) => {
             let finished: Option<i64> = r.get(0).map_err(error)?;
-            if finished.is_some() {
+            let incomplete: i64 = r.get(1).map_err(error)?;
+            if finished.is_some() && incomplete == 0 {
                 Ok(TurnCompletionState::Completed)
             } else {
                 Ok(TurnCompletionState::Open)
@@ -993,26 +997,48 @@ mod completion_state_tests {
             .execute(
                 "INSERT INTO chat_turn_owners(session_id,helper_id,turn_id,owner,segment,producer,client,started,finished,incomplete)
                  VALUES ('s_ab','', 'seen-turn-a', 'pact', 0, 'seen', 'cm_a', 1000, 1005, 0),
-                        ('s_ab','', 'seen-turn-b', 'pact', 1, 'seen', 'cm_b', 1006, NULL, 0)",
+                        ('s_ab','', 'seen-turn-unacked', 'pact', 1, 'seen', 'cm_u', 1005, 1006, 1),
+                        ('s_ab','', 'seen-turn-b', 'pact', 2, 'seen', 'cm_b', 1006, NULL, 0),
+                        ('s_ab','helper_x', 'seen-turn-h', 'pact', 3, 'seen', 'cm_h', 1007, 1008, 0)",
                 params![],
             )
             .await
             .unwrap();
 
         assert_eq!(
-            seen_turn_completion_state(&store, "s_ab", "seen-turn-a")
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-a")
                 .await
                 .unwrap(),
             TurnCompletionState::Completed
         );
+        // `finished IS NOT NULL` while `incomplete = 1` (before durable PACT ack) MUST stay Open.
         assert_eq!(
-            seen_turn_completion_state(&store, "s_ab", "seen-turn-b")
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-unacked")
                 .await
                 .unwrap(),
             TurnCompletionState::Open
         );
         assert_eq!(
-            seen_turn_completion_state(&store, "s_ab", "seen-turn-missing")
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-b")
+                .await
+                .unwrap(),
+            TurnCompletionState::Open
+        );
+        // Exact helper_id isolation.
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-h")
+                .await
+                .unwrap(),
+            TurnCompletionState::Missing
+        );
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "helper_x", "seen-turn-h")
+                .await
+                .unwrap(),
+            TurnCompletionState::Completed
+        );
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-missing")
                 .await
                 .unwrap(),
             TurnCompletionState::Missing
