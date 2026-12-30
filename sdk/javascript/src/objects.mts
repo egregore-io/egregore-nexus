@@ -30,8 +30,10 @@ export {
   permitsProgram,
   type ProgramAvailabilityEntry,
   type ProgramAvailabilityResult,
+  type ProgramLaunchability,
   type ProgramModelOption,
   type ProgramModelsResult,
+  type ProgramSignedInState,
 } from './harness.mjs';
 export {
   ScheduledJob,

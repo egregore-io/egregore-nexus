@@ -12,12 +12,19 @@ const nullableText = (v: unknown): string | null => {
   return trimmed ? trimmed : null;
 };
 
+export type ProgramSignedInState = 'signed_in' | 'signed_out' | 'unknown';
+
+export interface ProgramLaunchability {
+  readonly headed: boolean;
+  readonly headless: boolean;
+}
+
 export interface ProgramAvailabilityEntry {
   readonly kind: string;
   readonly installed: boolean;
   readonly version: string | null;
-  readonly launchable: string;
-  readonly signedInState: string;
+  readonly launchable: ProgramLaunchability;
+  readonly signedInState: ProgramSignedInState;
 }
 
 export interface ProgramAvailabilityResult {
@@ -39,22 +46,31 @@ export interface ProgramModelsResult {
   readonly raw: Readonly<Data>;
 }
 
+const SIGNED_IN_STATES = new Set<ProgramSignedInState>(['signed_in', 'signed_out', 'unknown']);
+
 function decodeAvailabilityEntry(value: unknown): ProgramAvailabilityEntry {
   if (
     !record(value) ||
     !text(value.kind) ||
     typeof value.installed !== 'boolean' ||
-    !text(value.launchable) ||
-    !text(value.signedInState)
+    !record(value.launchable) ||
+    typeof value.launchable.headed !== 'boolean' ||
+    typeof value.launchable.headless !== 'boolean' ||
+    typeof value.signedInState !== 'string' ||
+    !SIGNED_IN_STATES.has(value.signedInState as ProgramSignedInState)
   ) {
     throw new TypeError('Invalid harness availability entry');
   }
+  const signedInState: ProgramSignedInState = value.signedInState as ProgramSignedInState;
   return Object.freeze({
     kind: value.kind.trim(),
     installed: value.installed,
     version: nullableText(value.version),
-    launchable: value.launchable.trim(),
-    signedInState: value.signedInState.trim(),
+    launchable: Object.freeze({
+      headed: value.launchable.headed,
+      headless: value.launchable.headless,
+    }),
+    signedInState,
   });
 }
 

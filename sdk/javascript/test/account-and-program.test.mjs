@@ -160,6 +160,18 @@ test('Program reads harness.availability and harness.models over local daemon IP
   const { Nexus } = await import('../src/connection.mjs');
   const { Program, permits } = await import('../dist/objects.mjs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-prog-'));
+  let nextAvailability = {
+    checkedAtMs: 1798500000000,
+    harnesses: [
+      {
+        kind: 'codex',
+        installed: true,
+        version: '0.1.0',
+        launchable: { headed: true, headless: true },
+        signedInState: 'signed_in',
+      },
+    ],
+  };
   const daemon = await startFakeDaemon(dir, ({ requestId, call, caller }) => {
     const ok = result => ({ version: 1, requestId, result });
     if (call.method === 'local.operator.session.status') {
@@ -167,18 +179,7 @@ test('Program reads harness.availability and harness.models over local daemon IP
     }
     if (call.method === 'harness.availability') {
       assert.equal(caller?.sessionId, 'local-operator');
-      return ok({
-        checkedAtMs: 1798500000000,
-        harnesses: [
-          {
-            kind: 'codex',
-            installed: true,
-            version: '0.1.0',
-            launchable: 'ready',
-            signedInState: 'signed_in',
-          },
-        ],
-      });
+      return ok(nextAvailability);
     }
     if (call.method === 'harness.models') {
       return ok({
@@ -217,6 +218,22 @@ test('Program reads harness.availability and harness.models over local daemon IP
   const avail = await Program.list(binding);
   assert.equal(avail.state, 'done');
   assert.equal(avail.value.harnesses[0].kind, 'codex');
+  assert.deepEqual(avail.value.harnesses[0].launchable, { headed: true, headless: true });
+
+  // Non-object launchable (legacy string) is rejected instead of accepted as done.
+  nextAvailability = {
+    checkedAtMs: 1798500000000,
+    harnesses: [
+      {
+        kind: 'codex',
+        installed: true,
+        version: '0.1.0',
+        launchable: 'ready',
+        signedInState: 'signed_in',
+      },
+    ],
+  };
+  assert.equal((await Program.list(binding)).state, 'unknown');
 
   const models = await new Program(binding, { kind: 'codex' }).models({ refresh: true });
   assert.equal(models.state, 'done');
@@ -297,6 +314,8 @@ test('Account loginStatus, startLogin, and cancelLogin strictly validate LoginSe
   nextReply = { ...validSnapshot, loginId: 'login_other999' };
   assert.equal((await Account.loginStatus(binding, 'login_12345678')).state, 'unknown');
   nextReply = { ...validSnapshot, url: 'javascript:alert(1)' };
+  assert.equal((await Account.loginStatus(binding, 'login_12345678')).state, 'unknown');
+  nextReply = { ...validSnapshot, url: 'https://' };
   assert.equal((await Account.loginStatus(binding, 'login_12345678')).state, 'unknown');
   nextReply = validSnapshot;
   const statusOk = await Account.loginStatus(binding, 'login_12345678');
