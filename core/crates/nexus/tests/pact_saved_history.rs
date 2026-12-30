@@ -280,7 +280,15 @@ fn start_fake_read_server(
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
-    let sock_path = hooks_root.join("recorder-read.sock");
+    let candidate_sock = hooks_root.join("recorder-read.sock");
+    let sock_path = if candidate_sock.as_os_str().len() > 96 {
+        std::env::temp_dir().join(format!(
+            "nexus-fake-rr-{}.sock",
+            uuid::Uuid::new_v4().simple()
+        ))
+    } else {
+        candidate_sock
+    };
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).expect("bind fake recorder read sock");
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -514,6 +522,7 @@ impl PactTestFixture {
         read_started: Option<Arc<AtomicBool>>,
         disconnect_observed: Option<Arc<AtomicBool>>,
     ) {
+        self.read_server.take();
         self.read_server = Some(start_fake_read_server(
             &self.hooks_root,
             Arc::clone(&self.kill_mid_read),
@@ -2296,8 +2305,14 @@ async fn giant_single_turn_over_32x60_records_returns_newest_slice_immediately_a
     )
     .await;
     assert!(
-        t0.elapsed() < Duration::from_millis(250),
-        "first page of giant turn must return immediately without scanning all chunks"
+        fx.read_query_log().len() <= 5,
+        "first page of giant turn must return within page chunk budget without scanning all chunks, saw {} queries",
+        fx.read_query_log().len()
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "first page of giant turn took too long: {:?}",
+        t0.elapsed()
     );
     assert_eq!(page1["historySource"], "recorder");
     assert_eq!(page1["hasMore"], true);
@@ -4048,12 +4063,63 @@ async fn legacy_sql_helper_matches_only_its_own_pact_prompt_without_step_keys() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mid_read() {
     use nexus_contracts::{AgentUpdateKind, EventSink, WsEvent};
+    use nexus_store::repos::{
+        AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
+    };
 
     let mut fx = PactTestFixture::create();
     let settings = fx.nexus_home.join("nexus.toml");
-    let store = migrated().await;
+    let db = fx.nexus_home.join("nexus.db");
+    let split = nexus_store::DaemonStore::open(db.to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(split.compatibility_store());
     let sid = SessionId("sess_toggle_live".into());
-    insert_session(&store, &sid.0, "ag_toggle", "togglechat").await;
+    let aid = "ag_toggle";
+    Agents::new(&store)
+        .create(NewAgent {
+            agent_id: aid.into(),
+            project: "default".into(),
+            name: Some("togglechat".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .create(NewSession {
+            session_id: sid.clone(),
+            name: Some("togglechat".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: Some("toggle-fixture-key".into()),
+            cwd: None,
+            project: "default".into(),
+            transport: None,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .set_agent_id(&sid, aid)
+        .await
+        .unwrap();
+    AgentRuntimes::new(&store)
+        .create(NewAgentRuntime {
+            runtime_id: sid.0.clone(),
+            agent_id: aid.into(),
+            harness: "claude".into(),
+            cwd: None,
+            transport: None,
+            presence: Some("busy".into()),
+            active: true,
+        })
+        .await
+        .unwrap();
 
     let mut state = fx.state_with(store.clone());
     let _recorder = attach_recorder(&mut state).await;
