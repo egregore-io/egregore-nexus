@@ -64,21 +64,42 @@ async fn invoke_switch(state: &AppState, caller: Option<Caller>, params: Value) 
 
 struct EnvGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
-    previous: [(&'static str, Option<std::ffi::OsString>); 2],
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
 impl EnvGuard {
     async fn set(nexus_home: &Path, fake_agy: &Path) -> Self {
+        Self::set_with_home(nexus_home, fake_agy, None).await
+    }
+
+    async fn set_with_home(nexus_home: &Path, fake_agy: &Path, home: Option<&Path>) -> Self {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
         let lock = LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
-        let previous = ["NEXUS_HOME", "NEXUS_AGY_BIN"].map(|key| (key, std::env::var_os(key)));
+        let mut previous = vec![
+            ("NEXUS_HOME", std::env::var_os("NEXUS_HOME")),
+            ("NEXUS_AGY_BIN", std::env::var_os("NEXUS_AGY_BIN")),
+        ];
         std::env::set_var("NEXUS_HOME", nexus_home);
         std::env::set_var("NEXUS_AGY_BIN", fake_agy);
+        if let Some(home) = home {
+            previous.push(("HOME", std::env::var_os("HOME")));
+            std::env::set_var("HOME", home);
+        }
         Self {
             _lock: lock,
             previous,
         }
     }
+}
+
+fn seed_brain_transcript(home: &Path, native_key: &str, contents: &str) -> PathBuf {
+    let path = nexus_harness_antigravity::native::bridge::default_transcript_path_for_conversation(
+        home, native_key,
+    )
+    .expect("test native conversation id must be valid");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, contents).unwrap();
+    path
 }
 
 impl Drop for EnvGuard {
@@ -373,13 +394,15 @@ async fn register_split_agy_runtime(
 #[tokio::test]
 async fn agy_bidirectional_switch_preserves_identity_conversation_workspace_and_cursors() {
     let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
     let nexus_home = root.path().join("nexus-home");
     let workspace = root.path().join("user-repo");
+    std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&nexus_home).unwrap();
     std::fs::create_dir_all(&workspace).unwrap();
     let args_log = root.path().join("fake-agy-args.log");
     let fake_agy = write_fake_agy_script(root.path(), &args_log);
-    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+    let _env = EnvGuard::set_with_home(&nexus_home, &fake_agy, Some(&home)).await;
 
     let daemon_store =
         DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
@@ -461,8 +484,7 @@ async fn agy_bidirectional_switch_preserves_identity_conversation_workspace_and_
         .join(session_id)
         .join("bridge");
     std::fs::create_dir_all(&bridge_dir).unwrap();
-    let transcript_path = root.path().join("transcript_full.jsonl");
-    std::fs::write(&transcript_path, "{\"turn\":1}\n").unwrap();
+    let transcript_path = seed_brain_transcript(&home, native_key, "{\"turn\":1}\n");
     let repo = AntigravityRuntimeStateRepo::new(&store);
     repo.upsert_launch(AntigravityRuntimeLaunch {
         runtime_id: sid.clone(),
@@ -1106,11 +1128,13 @@ fn single_dm_batch(id: &str, body: &str) -> NexusBatch {
 #[tokio::test]
 async fn acp_readiness_barrier_refuses_concurrent_owned_turn_and_unknown_state() {
     let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
     let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&nexus_home).unwrap();
     let args_log = root.path().join("fake-agy-args.log");
     let fake_agy = write_fake_agy_script(root.path(), &args_log);
-    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+    let _env = EnvGuard::set_with_home(&nexus_home, &fake_agy, Some(&home)).await;
 
     let daemon_store =
         DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
@@ -1176,8 +1200,7 @@ async fn acp_readiness_barrier_refuses_concurrent_owned_turn_and_unknown_state()
         .join(sid_str)
         .join("bridge");
     std::fs::create_dir_all(&bridge_dir).unwrap();
-    let transcript_path = root.path().join("r1_transcript.jsonl");
-    std::fs::write(&transcript_path, "{\"turn\":1}\n{\"turn\":2}\n").unwrap();
+    let transcript_path = seed_brain_transcript(&home, native_key, "{\"turn\":1}\n{\"turn\":2}\n");
     let repo = AntigravityRuntimeStateRepo::new(&store);
     repo.upsert_launch(AntigravityRuntimeLaunch {
         runtime_id: sid.clone(),
@@ -1191,7 +1214,7 @@ async fn acp_readiness_barrier_refuses_concurrent_owned_turn_and_unknown_state()
     })
     .await
     .unwrap();
-    repo.set_transcript_path_and_cursor(&sid, transcript_path, 5)
+    repo.set_transcript_path_and_cursor(&sid, transcript_path.clone(), 5)
         .await
         .unwrap();
 
@@ -1208,6 +1231,22 @@ async fn acp_readiness_barrier_refuses_concurrent_owned_turn_and_unknown_state()
     )
     .await;
     assert!(to_acp.error.is_none(), "{:?}", to_acp.error);
+    let cursor_before_refusal = repo
+        .find_by_runtime_id(&sid)
+        .await
+        .unwrap()
+        .unwrap()
+        .transcript_cursor;
+    assert_eq!(
+        cursor_before_refusal, 22,
+        "initial headed->headless switch should drain seeded transcript to EOF"
+    );
+    // Append unread bytes after ACP starts so a refused switch that mistakenly drains is caught.
+    std::fs::write(
+        &transcript_path,
+        "{\"turn\":1}\n{\"turn\":2}\n{\"turn\":3}\n",
+    )
+    .unwrap();
 
     // 1. Unknown / Unavailable initial turn observation MUST fail closed without killing or switching.
     for state_val in [TurnState::Unknown, TurnState::Unavailable] {
@@ -1225,7 +1264,7 @@ async fn acp_readiness_barrier_refuses_concurrent_owned_turn_and_unknown_state()
         assert_eq!(log.lock().unwrap().kills, 0, "must not kill on {state_val:?}");
         assert_eq!(
             repo.find_by_runtime_id(&sid).await.unwrap().unwrap().transcript_cursor,
-            5,
+            cursor_before_refusal,
             "must not advance transcript cursor on refused switch"
         );
     }
@@ -1328,7 +1367,7 @@ async fn acp_readiness_barrier_refuses_concurrent_owned_turn_and_unknown_state()
     );
     assert_eq!(
         repo.find_by_runtime_id(&sid).await.unwrap().unwrap().transcript_cursor,
-        5,
+        cursor_before_refusal,
         "refused switch must not advance transcript cursor"
     );
 
