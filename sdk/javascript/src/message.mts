@@ -259,16 +259,19 @@ export class Message extends NexusObject {
     },
     callId: string = crypto.randomUUID(),
   ): Promise<Answer<SeenResult>> {
-    const collection = new Message(binding, { messageId: input.threadId ?? binding.daemonBootId });
-    const params: Data = { scope: input.scope, target: input.target };
-    if (input.threadId !== undefined) params.threadId = input.threadId;
+    const scope = input.scope;
+    const target = input.target;
+    const threadId = input.threadId;
+    const collection = new Message(binding, { messageId: threadId ?? binding.daemonBootId });
+    const params: Data = { scope, target };
+    if (threadId !== undefined) params.threadId = threadId;
     if (input.lastMessageId !== undefined) params.lastMessageId = input.lastMessageId;
     if (input.lastAt !== undefined) params.lastAt = input.lastAt;
-    if (input.messageIds !== undefined) params.messageIds = input.messageIds;
+    if (input.messageIds !== undefined) params.messageIds = [...input.messageIds];
     return collection.call(
       Message.seenMethod,
       params,
-      value => decodeSeen(input.scope, input.target, value),
+      value => decodeSeen(scope, target, value),
       { callId },
     );
   }

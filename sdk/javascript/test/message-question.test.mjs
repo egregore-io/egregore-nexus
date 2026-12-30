@@ -224,6 +224,25 @@ test('Message reads, searches, lists DM history/recency, sends pinned DM/post/se
   assert.equal((await Message.seen(binding, { scope: 'thread', target: 'ops', threadId: 't_ops' })).state, 'unknown');
   seenMismatch = false;
 
+  // Mutating input.target while Message.seen is in flight cannot make a B reply pass for an A request.
+  const mutableSeenBad = { scope: 'thread', target: 'ops', threadId: 't_ops' };
+  seenMismatch = true;
+  const badSeenPending = Message.seen(binding, mutableSeenBad);
+  mutableSeenBad.target = 'other';
+  mutableSeenBad.scope = 'dm';
+  assert.equal((await badSeenPending).state, 'unknown');
+  seenMismatch = false;
+
+  // Valid A reply still settles done even when caller mutates input after dispatch.
+  const mutableSeenGood = { scope: 'thread', target: 'ops', threadId: 't_ops' };
+  const goodSeenPending = Message.seen(binding, mutableSeenGood);
+  mutableSeenGood.target = 'other';
+  mutableSeenGood.scope = 'dm';
+  const goodSeen = await goodSeenPending;
+  assert.equal(goodSeen.state, 'done');
+  assert.equal(goodSeen.value.scope, 'thread');
+  assert.equal(goodSeen.value.target, 'ops');
+
   // Mismatched live stream epoch in reply yields unknown instead of trusting mixed rows.
   assert.equal((await Message.dmHistory(binding, 'bad-epoch')).state, 'unknown');
 
@@ -232,7 +251,7 @@ test('Message reads, searches, lists DM history/recency, sends pinned DM/post/se
   assert.equal((await Message.dmHistory(binding, 'worker')).state, 'refused');
   assert.deepEqual(
     seen.map(([m]) => m),
-    ['read', 'read', 'search', 'dm.history', 'dm.recency', 'message.dm', 'message.post', 'unread.seen', 'unread.seen', 'dm.history'],
+    ['read', 'read', 'search', 'dm.history', 'dm.recency', 'message.dm', 'message.post', 'unread.seen', 'unread.seen', 'unread.seen', 'unread.seen', 'dm.history'],
   );
 });
 
@@ -357,7 +376,40 @@ test('Question validates session filter, real DecisionReplyPayload/DecisionReply
   // Session-filtered pending returning a foreign session settles unknown.
   pendingLeakOtherSession = true;
   assert.equal((await Question.pending(binding, { sessionId: 's_worker' })).state, 'unknown');
+
+  // Mutating options.sessionId while Question.pending is in flight cannot make B pass for A.
+  const mutablePendingBad = { sessionId: 's_worker' };
+  const badPendingCall = Question.pending(binding, mutablePendingBad);
+  mutablePendingBad.sessionId = 's_other';
+  assert.equal((await badPendingCall).state, 'unknown');
   pendingLeakOtherSession = false;
+
+  // Valid A reply stays done even when caller mutates options.sessionId after dispatch.
+  const mutablePendingGood = { sessionId: 's_worker' };
+  const goodPendingCall = Question.pending(binding, mutablePendingGood);
+  mutablePendingGood.sessionId = 's_other';
+  const goodPendingRes = await goodPendingCall;
+  assert.equal(goodPendingRes.state, 'done');
+  assert.equal(goodPendingRes.value.items.length, 2);
+
+  // Incomplete question grant without method/runtimeId (e.g. job_proposal or partial row) cannot permit answers.
+  snapshots.set('q_incomplete', { requestId: 'q_incomplete', sessionId: 's_worker' });
+  assert.equal(
+    permits({
+      mode: 'query',
+      method: 'live.command',
+      params: {
+        callId: 'c_inc',
+        method: 'question.answer',
+        params: {
+          sessionId: 's_worker',
+          requestId: 'q_incomplete',
+          payload: { method: 'session/request_permission', runtimeId: 'rt_worker', outcome: { outcome: 'cancelled' } },
+        },
+      },
+    }, scope),
+    false,
+  );
 
   // 1. Permission payload with real DecisionReplyOk receipt.
   const qPerm = new Question(binding, { requestId: 'q_perm_1', sessionId: 's_worker' });
@@ -412,7 +464,7 @@ test('Question validates session filter, real DecisionReplyPayload/DecisionReply
   );
   assert.deepEqual(
     calls.map(([m]) => m),
-    ['questions.pending', 'questions.pending', 'question.answer', 'question.answer', 'question.answer', 'question.answer'],
+    ['questions.pending', 'questions.pending', 'questions.pending', 'questions.pending', 'question.answer', 'question.answer', 'question.answer', 'question.answer'],
   );
 });
 

@@ -119,16 +119,17 @@ export class Question extends NexusObject {
     binding: ObjectBinding,
     options: { sessionId?: string } = {},
   ): Promise<Answer<PendingQuestionsResult>> {
+    const sessionId = options.sessionId;
     const collection = new Question(binding, {
       requestId: binding.daemonBootId,
       sessionId: binding.daemonBootId,
     });
     const params: Data = {};
-    if (options.sessionId !== undefined) params.sessionId = options.sessionId;
+    if (sessionId !== undefined) params.sessionId = sessionId;
     return collection.call(
       Question.pendingMethod,
       params,
-      value => decodePendingQuestions(value, options.sessionId),
+      value => decodePendingQuestions(value, sessionId),
       { query: true },
     );
   }
@@ -173,7 +174,6 @@ export function permitsQuestion(call: Data, scope: Scope): boolean {
   if (p.reason !== undefined && !text(p.reason, 4096)) return false;
   const row = scope.lookup('Question', p.requestId);
   if (!row || row.requestId !== p.requestId || row.sessionId !== p.sessionId) return false;
-  if (text(row.method, 128) && row.method !== p.payload.method) return false;
-  if (text(row.runtimeId, 256) && row.runtimeId !== p.payload.runtimeId) return false;
-  return true;
+  return text(row.method, 128) && row.method === p.payload.method
+    && text(row.runtimeId, 256) && row.runtimeId === p.payload.runtimeId;
 }
