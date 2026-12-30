@@ -554,6 +554,9 @@ impl PluginWorkerPool {
             .get(plugin_id)
             .cloned();
         let Some(slot) = slot else { return Ok(()) };
+        // An RPC borrows the child out of the slot and kills it when it sees
+        // the fence. Remember that listener even if the lock returns empty.
+        let busy = slot.worker.try_lock().is_err();
         slot.generation.fetch_add(1, Ordering::SeqCst);
         let mut guard = slot.worker.lock().await;
         let previous = guard.take();
@@ -562,8 +565,11 @@ impl PluginWorkerPool {
             worker.kill().await;
         }
         drop(idle);
-        let Some(mut worker) = previous else { return Ok(()) };
-        worker.kill().await;
+        if let Some(mut worker) = previous {
+            worker.kill().await;
+        } else if !busy {
+            return Ok(());
+        }
         let Some((home, active)) = replacement else { return Ok(()) };
         let manifest = &active.manifest;
         if !manifest.provides.iter().any(|b| b.transport == PluginTransportMode::Worker)

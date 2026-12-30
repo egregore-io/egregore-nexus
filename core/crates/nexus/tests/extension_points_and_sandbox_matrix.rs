@@ -395,7 +395,7 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         files: BTreeMap::new(),
         provider_protocol: None,
     };
-    let pkg_a = build_plugin_pkg(dir.path(), "pkg-ref-a", manifest_a, REFERENCE_PLUGIN_PY);
+    let pkg_a = build_plugin_pkg(dir.path(), "pkg-ref-a", manifest_a.clone(), REFERENCE_PLUGIN_PY);
     add_plugin(&nexus_home, pkg_a.to_str().unwrap(), None, true, true, &nexus_bin)
         .await
         .unwrap();
@@ -621,7 +621,16 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         fs::remove_file(&marker).unwrap();
         let source = pkg_a.to_str().unwrap();
         if action == "upgrade" {
-            state.plugin_manager.upgrade_plugin("ref-a", source, None, true, &nexus_bin)
+            let mut updated = manifest_a.clone();
+            updated.version = "1.1.0".into();
+            let package = build_plugin_pkg(
+                dir.path(),
+                "updated-ref-a",
+                updated,
+                &REFERENCE_PLUGIN_PY.replace("\"pid\": os.getpid()", "\"updated\": True, \"pid\": os.getpid()"),
+            );
+            state.plugin_manager
+                .upgrade_plugin("ref-a", package.to_str().unwrap(), None, true, &nexus_bin)
                 .await.unwrap();
         } else {
             if action == "add" {
@@ -647,7 +656,9 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
                 Some(local_operator_caller()),
             ),
         ).await;
-        assert_eq!(reply.result.unwrap()["result"]["pid"], json!(pid));
+        let response = reply.result.unwrap();
+        assert_eq!(response["result"]["pid"], json!(pid));
+        assert_eq!(response["result"]["updated"] == json!(true), action != "add");
         previous = pid;
     }
 
