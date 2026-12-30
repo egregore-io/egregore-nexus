@@ -135,15 +135,14 @@ where
         }
     };
 
-    if requested_events
-        .iter()
-        .any(|event| event == EVENT_LIVE_AGENT_HEALTH)
-    {
-        state.publish_agent_health_snapshot(None).await;
+    // Register before scanning so changes during the first scan wake the
+    // watcher too. Advance the snapshot floor past the initial health frames.
+    let (live_sub, mut initial_snapshot) = state.core_events.subscribe(filter);
+    if requested_events.iter().any(|event| event == EVENT_LIVE_AGENT_HEALTH) {
         state.ensure_agent_health_watcher();
+        state.publish_agent_health_snapshot(None).await;
+        initial_snapshot = live_sub.snapshot_after_gap();
     }
-
-    let (live_sub, initial_snapshot) = state.core_events.subscribe(filter);
     log(&subscriber, "subscribed", &requested_events.join(","));
 
     let (reader, mut writer) = tokio::io::split(stream);

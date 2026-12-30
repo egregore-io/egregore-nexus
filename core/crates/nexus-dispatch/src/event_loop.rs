@@ -1190,6 +1190,8 @@ impl DeferredLoopTracker {
                 .await
             {
                 tracing::warn!(%session, message_id, %error, "failed to append delivery_stalled lifecycle event");
+            } else {
+                deps.events.delivery_health_changed();
             }
         } else if self.consecutive_deferrals >= REPEATED_DEFERRED_WARN_THRESHOLD
             && self
@@ -2448,6 +2450,7 @@ async fn project_delivery_settlement(
     inbox: &Inbox<'_>,
     message: &nexus_contracts::ids::MessageId,
 ) {
+    deps.events.delivery_health_changed();
     match inbox.gateway_delivery_effect(message, session).await {
         Ok(Some(effect)) => {
             deps.events.project(effect).await;

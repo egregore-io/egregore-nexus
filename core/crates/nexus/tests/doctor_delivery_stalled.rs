@@ -156,6 +156,41 @@ async fn delivery_stalled_clears_once_stalled_message_is_delivered() {
         "expected deliveryStalled=true while stalled message is still pending"
     );
 
+    assert_eq!(while_pending.agents[0].pending_deliveries, 1);
+    assert_eq!(
+        while_pending.agents[0].oldest_pending_age_ms,
+        Some(while_pending.checked_at_ms - (now_ms - 5_000))
+    );
+
+    // A verified read-only local program can see the warning, without admin
+    // authority or access to doctor details.
+    let reader = nexus_contracts::Caller {
+        agent_id: Some("a_reader".into()),
+        session: SessionId("s_reader".into()),
+        name: "reader".into(),
+        project: PROJECT.into(),
+        tier: nexus_contracts::Tier::System,
+        locality: nexus_contracts::Locality::Local,
+        access: Some("system:local_program_read".into()),
+        principal_id: None,
+    };
+    let roster = || nexus::daemon::routing::route_request(
+        &state, Some(reader.clone()), nexus_contracts::Request {
+            jsonrpc: nexus_contracts::JSONRPC_VERSION.into(),
+            id: None,
+            method: "agents.roster".into(),
+            params: None,
+        },
+    );
+    let read_health = |result: serde_json::Value| {
+        result["agents"].as_array().unwrap().iter()
+            .find(|r| r["sessionId"] == sid.0).unwrap()["health"].clone()
+    };
+    let health = read_health(roster().await.result.unwrap());
+    assert_eq!(health["state"], "unhealthy");
+    assert_eq!(health["pendingDeliveries"], 1);
+    assert!(health["reasons"].as_array().unwrap().contains(&serde_json::json!("delivery_stalled")));
+
     // Once the message is delivered, the recent stall row must no longer hold deliveryStalled=true.
     store
         .conn
@@ -177,6 +212,10 @@ async fn delivery_stalled_clears_once_stalled_message_is_delivered() {
         !after_delivery.agents[0].delivery_stalled,
         "expected deliveryStalled=false after stalled message was delivered"
     );
+
+    let recovered = read_health(roster().await.result.unwrap());
+    assert!(recovered.get("pendingDeliveries").is_none());
+    assert!(!recovered["reasons"].as_array().unwrap().contains(&serde_json::json!("delivery_stalled")));
 
     // Also verify acked state remains cleared.
     store
@@ -334,5 +373,32 @@ async fn delivery_stalled_ignores_message_pending_on_other_session() {
         "stall row on first session must not count when message is only pending on another session"
     );
 
+    state.teardown_owned_transports_for_shutdown().await;
+}
+
+#[tokio::test]
+async fn live_stall_expires_without_another_delivery_or_roster_read() {
+    use nexus::daemon::core_events::{CoreEventFilter, SubscriberDelivery, EVENT_LIVE_AGENT_HEALTH};
+    let (_dir, store, state) = open_split_state("doctor-stall-expiry").await;
+    let sid = SessionId("s_stall_expiry".into());
+    register_agent(&state, &store, "a_stall_expiry", &sid, "worker", "ck_expiry").await;
+    let at = nexus_common::now() - 30 * 60 * 1_000 + 2_000;
+    insert_message_and_enqueue(&store, "m_expiry", &sid, at - 1, "pending").await;
+    record_stall_event(&store, "worker", &sid, "m_expiry", at).await;
+    let (sub, _) = state.core_events.subscribe(CoreEventFilter {
+        events: [EVENT_LIVE_AGENT_HEALTH.into()].into(),
+        sessions: Some([sid.0.clone()].into()),
+        ..Default::default()
+    });
+    state.ensure_agent_health_watcher();
+    state.publish_agent_health_snapshot(None).await;
+    let next = || async {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(6), sub.next())
+            .await.expect("health event before timeout");
+        let SubscriberDelivery::Frame { frame, .. } = event else { panic!("health gap") };
+        frame.data["health"]["reasons"].as_array().unwrap().clone()
+    };
+    assert!(next().await.contains(&serde_json::json!("delivery_stalled")));
+    assert!(!next().await.contains(&serde_json::json!("delivery_stalled")));
     state.teardown_owned_transports_for_shutdown().await;
 }

@@ -508,6 +508,31 @@ test('losing one grant after write leaves its sibling intact and idle sockets re
   }
 });
 
+test('Agent exposes bounded health without leaking raw diagnostics or assuming old daemons are healthy', async () => {
+  const { Agent } = await import('@egregore/nexus-sdk/objects');
+  const reasons = ['delivery_stalled', 'external_holder', 'quota_exhausted', 'process_dead'];
+  const health = { state: 'unhealthy', reasons, pendingDeliveries: 2, command: '/private/secret' };
+  const agent = { agentId: 'a', name: 'worker', sessionId: 's' };
+  const roster = Agent.decodeRoster({
+    daemonBootId: 'live', livePosition: { bootId: 'live', liveSeq: 3 },
+    agents: [{ ...agent, health }, { ...agent, agentId: 'b' }],
+  });
+  const copy = new Agent({ daemonBootId: 'live' }, roster.agents[0]);
+  assert.deepEqual(copy.health, { state: 'unhealthy', reasons, pendingDeliveries: 2 });
+  assert.deepEqual(copy.health, roster.agents[0].health);
+  reasons.length = 0;
+  assert.equal(copy.health.reasons.length, 4);
+  const unknown = { state: 'unknown', reasons: [] };
+  assert.deepEqual(roster.agents[1].health, unknown);
+  for (const raw of [health, null, { state: 'healthy', reasons: ['delivery_stalled'] },
+    { state: 'unhealthy', reasons: ['prompt_not_ready:/private/secret'] },
+    { state: 'unhealthy', reasons: ['delivery_stalled'], pendingDeliveries: -1 }]) {
+    assert.deepEqual(Agent.decodeHealth(raw), unknown);
+  }
+  const oldBuild = { state: 'healthy', reasons: [], previousBuild: true };
+  assert.deepEqual(Agent.decodeHealth(oldBuild), oldBuild);
+});
+
 test('one-shot daemon receives no unguarded rename and accepts only signed, bound agent calls', async t => {
   const { Nexus } = await import('../src/connection.mjs');
   const { Thread, Agent, permits } = await import('../dist/objects.mjs');

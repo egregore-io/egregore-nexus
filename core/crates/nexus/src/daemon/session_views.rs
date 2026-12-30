@@ -134,6 +134,14 @@ pub async fn handle_agents_roster(
             data: None,
         })?;
 
+    // Live readers already share a single event-driven doctor scan. A standalone
+    // roster still needs a snapshot, without any per-chat privileged request.
+    let expired = state.core_events.health_deadline.borrow()
+        .is_some_and(|due| due <= nexus_common::now());
+    if expired || !state.core_events.has_health_subscriber() {
+        Box::pin(state.publish_agent_health_snapshot(None)).await;
+    }
+
     let runtime_roots = runtimes_repo
         .list_active_runtime_pids()
         .await
@@ -362,6 +370,12 @@ pub async fn handle_agents_roster(
         entry.insert("agentId".into(), json!(row.agent_id));
         entry.insert("sessionId".into(), json!(session_id));
         entry.insert("runtimeId".into(), json!(session_id));
+        if kind == "agent" && computer == "local" {
+            let health = session_id.as_deref()
+                .and_then(|sid| state.core_events.health_for(&row.agent_id, sid))
+                .unwrap_or_else(|| json!({"state":"unknown","reasons":[]}));
+            entry.insert("health".into(), health);
+        }
         entry.insert("identity".into(), json!(row.agent_id));
         entry.insert("kind".into(), json!(kind));
         entry.insert("name".into(), json!(row.name.unwrap_or_default()));

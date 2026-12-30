@@ -80,6 +80,45 @@ pub struct AgentDoctorEntry {
     pub healthy: bool,
 }
 
+impl AgentDoctorEntry {
+    // Only these codes cross the roster/live boundary. Doctor diagnostics may
+    // contain command lines, account names, paths and arbitrary terminal text.
+    fn public_health(&self) -> serde_json::Value {
+        let mut reasons = Vec::new();
+        for detail in &self.discrepancies {
+            let code = match detail.split(':').next().unwrap_or_default() {
+                "delivery_stalled" | "orphaned_initial_prompts" | "stale_queued_commands" => "delivery_stalled",
+                "quota_exhausted" => "quota_exhausted",
+                "active_with_dead_os_pid" => "process_dead",
+                "active_with_dead_backend" => "backend_unavailable",
+                "active_with_unbound_backend" | "unadopted_live_mux_owner" => "backend_unavailable",
+                "input_unresponsive" => "input_unresponsive",
+                "prompt_not_ready" => "prompt_not_ready",
+                "mux_host_build_mismatch" => continue,
+                key if key.starts_with("conversation_held_by_pid_") => "external_holder",
+                _ => "inconsistent_state",
+            };
+            if !reasons.contains(&code) {
+                reasons.push(code);
+            }
+        }
+        let mut health = serde_json::json!({
+            "state": if reasons.is_empty() { "healthy" } else { "unhealthy" },
+            "reasons": reasons,
+        });
+        if reasons.contains(&"delivery_stalled") {
+            let count = self.pending_deliveries.saturating_add(self.injecting_deliveries);
+            if count > 0 {
+                health["pendingDeliveries"] = count.into();
+            }
+        }
+        if self.mux_build_matches_daemon == Some(false) {
+            health["previousBuild"] = true.into();
+        }
+        health
+    }
+}
+
 /// Top-level response for `nexus agents doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,7 +176,16 @@ impl AppState {
         &self,
         req: AgentsDoctorRequest,
     ) -> Result<AgentsDoctorResponse, ContractError> {
+        self.inspect_agents(req, false).await.map(|(report, _)| report)
+    }
+
+    async fn inspect_agents(
+        &self,
+        req: AgentsDoctorRequest,
+        include_held: bool,
+    ) -> Result<(AgentsDoctorResponse, Option<i64>), ContractError> {
         let now_ms = now();
+        let mut deadline: Option<i64> = None;
         let daemon_exe = current_daemon_exe();
         let daemon_version = env!("CARGO_PKG_VERSION").to_string();
         let sessions = Sessions::new(&self.store)
@@ -170,7 +218,12 @@ impl AppState {
                 .await
                 .map_err(|e| e.to_contract_error())?;
             let registry_active = rt.as_ref().map(|r| r.active).unwrap_or(false);
-            if !req.include_stopped && !registry_active && name_filter.is_none() {
+            // An external process can block a stopped session from resuming.
+            let external_holder = crate::daemon::external_holder::active_for_session(sid)
+                .map(|record| record.holder);
+            if !req.include_stopped && !registry_active && name_filter.is_none()
+                && !(include_held && external_holder.is_some())
+            {
                 continue;
             }
 
@@ -361,9 +414,15 @@ impl AppState {
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
-            let delivery_stalled = self
-                .doctor_has_recent_stalled_delivery(sid, &agent_id, now_ms)
-                .await;
+            let stall_expiry = self.doctor_stall_expiry(sid, &agent_id, now_ms).await;
+            let delivery_stalled = stall_expiry.is_some();
+            if registry_active {
+                let ttl = nexus_store::repos::CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS;
+                let stale_at = oldest_queued_command_age_ms
+                    .filter(|age| queued_commands > 0 && *age < ttl)
+                    .map(|age| now_ms.saturating_add(ttl - age));
+                deadline = deadline.into_iter().chain(stale_at).chain(stall_expiry).min();
+            }
 
             let mut discrepancies = Vec::new();
             if registry_active {
@@ -471,8 +530,6 @@ impl AppState {
                 discrepancies.push("stopped_but_live_mux_owner_exists".into());
             }
 
-            let external_holder = crate::daemon::external_holder::active_for_session(sid)
-                .map(|rec| rec.holder);
             if let Some(ref holder) = external_holder {
                 discrepancies.push(format!("conversation_held_by_pid_{}", holder.pid));
             }
@@ -529,7 +586,7 @@ impl AppState {
             unhealthy_agents,
             "agents doctor registry truth check completed"
         );
-        Ok(AgentsDoctorResponse {
+        Ok((AgentsDoctorResponse {
             checked_at_ms: now_ms,
             daemon_exe,
             daemon_version,
@@ -537,7 +594,7 @@ impl AppState {
             total_agents: entries.len(),
             unhealthy_agents,
             agents: entries,
-        })
+        }, deadline))
     }
 
     pub(crate) async fn doctor_pending_deliveries(
@@ -555,10 +612,11 @@ impl AppState {
             .store
             .conn
             .query(
-                "SELECT state, COUNT(*), MIN(created_at) FROM in_flight \
-                 WHERE (recipient_session = ?1 OR (?2 IS NOT NULL AND recipient_agent_id = ?2)) \
-                   AND state IN ('pending', 'notified', 'injecting') \
-                 GROUP BY state",
+                "SELECT f.state, COUNT(*), MIN(m.created_at) FROM in_flight f \
+                 LEFT JOIN messages m ON m.message_id = f.message_id \
+                 WHERE (f.recipient_session = ?1 OR (?2 IS NOT NULL AND f.recipient_agent_id = ?2)) \
+                   AND f.state IN ('pending', 'notified', 'injecting') \
+                 GROUP BY f.state",
                 libsql::params![sid.0.clone(), aid_param],
             )
             .await
@@ -602,13 +660,16 @@ impl AppState {
         (count, oldest_age)
     }
 
-    async fn doctor_has_recent_stalled_delivery(
+    async fn doctor_stall_expiry(
         &self,
         sid: &SessionId,
         agent_id: &str,
         now_ms: i64,
-    ) -> bool {
-        let cutoff = now_ms.saturating_sub(30 * 60 * 1_000);
+    ) -> Option<i64> {
+        const WINDOW: i64 = 30 * 60 * 1_000;
+        let cutoff = now_ms.saturating_sub(WINDOW);
+        // The SQL cutoff is inclusive. Refresh on the first millisecond outside it.
+        let expiry = |at: i64| at.saturating_add(WINDOW + 1);
         let Ok(mut rows) = self
             .store
             .conn
@@ -620,10 +681,10 @@ impl AppState {
             )
             .await
         else {
-            return false;
+            return None;
         };
 
-        let mut specific_message_ids: Vec<String> = Vec::new();
+        let mut specific_message_ids: Vec<(String, i64)> = Vec::new();
         let mut latest_unattributed_stall_at: Option<i64> = None;
 
         while let Ok(Some(row)) = rows.next().await {
@@ -640,8 +701,8 @@ impl AppState {
                 });
             match parsed_message_id.as_deref() {
                 Some(id) if !id.is_empty() && id != "none" => {
-                    if !specific_message_ids.iter().any(|existing| existing == id) {
-                        specific_message_ids.push(id.to_string());
+                    if !specific_message_ids.iter().any(|(existing, _)| existing == id) {
+                        specific_message_ids.push((id.to_string(), created_at));
                     }
                 }
                 // Explicit handling for "none" (or rows without a concrete message_id): never
@@ -657,12 +718,12 @@ impl AppState {
         }
 
         if specific_message_ids.is_empty() && latest_unattributed_stall_at.is_none() {
-            return false;
+            return None;
         }
 
         let aid_param = (!agent_id.is_empty()).then(|| agent_id.to_string());
 
-        for message_id in &specific_message_ids {
+        for (message_id, at) in &specific_message_ids {
             let Ok(mut in_flight_rows) = self
                 .store
                 .conn
@@ -679,7 +740,7 @@ impl AppState {
                 continue;
             };
             if matches!(in_flight_rows.next().await, Ok(Some(_))) {
-                return true;
+                return Some(expiry(*at));
             }
         }
 
@@ -698,27 +759,33 @@ impl AppState {
                 )
                 .await
             else {
-                return false;
+                return None;
             };
             if matches!(in_flight_rows.next().await, Ok(Some(_))) {
-                return true;
+                return Some(expiry(stall_ts));
             }
         }
 
-        false
+        None
     }
 
     /// Evaluate agent health and emit `live.agent_health` frames only for sessions whose health
     /// state changed since the last publication.
     pub async fn publish_agent_health_snapshot(&self, name: Option<String>) {
+        // A slow initial scan must never overwrite a more recent change.
+        let _scan = self.core_events.health_scan.lock().await;
         let full_scan = name.is_none();
-        let Ok(resp) = self
-            .agents_doctor(AgentsDoctorRequest {
-                name,
-                include_stopped: false,
-            })
+        let Ok((resp, deadline)) = self
+            .inspect_agents(
+                AgentsDoctorRequest { name, include_stopped: false },
+                true,
+            )
             .await
         else {
+            if full_scan {
+                self.core_events.health_deadline.send_replace(None);
+                self.core_events.retain_agent_health_sessions(&HashSet::new(), now());
+            }
             return;
         };
         let mut active_sessions = std::collections::HashSet::with_capacity(resp.agents.len());
@@ -726,15 +793,21 @@ impl AppState {
             let aid = (!entry.agent_id.is_empty()).then(|| entry.agent_id.clone());
             let sid = entry.session_id.clone();
             active_sessions.insert(sid.clone());
-            if let Ok(mut payload) = serde_json::to_value(&entry) {
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("checkedAtMs".to_string(), serde_json::json!(resp.checked_at_ms));
-                }
-                self.core_events
-                    .publish_agent_health(aid, &sid, resp.checked_at_ms, payload);
-            }
+            let health = entry.public_health();
+            let payload = serde_json::json!({
+                "agentId": aid,
+                "sessionId": sid,
+                "checkedAtMs": resp.checked_at_ms,
+                "registryActive": entry.registry_active,
+                "healthy": health["state"] == "healthy",
+                "discrepancies": health["reasons"],
+                "health": health,
+            });
+            self.core_events
+                .publish_agent_health(aid, &sid, resp.checked_at_ms, payload);
         }
         if full_scan {
+            self.core_events.health_deadline.send_replace(deadline);
             self.core_events
                 .retain_agent_health_sessions(&active_sessions, resp.checked_at_ms);
         }
@@ -748,12 +821,29 @@ impl AppState {
         }
         let state = self.clone();
         let notify = self.core_events.health_refresh_notifier();
+        let mut deadlines = state.core_events.health_deadline.subscribe();
         tokio::spawn(async move {
             loop {
-                notify.notified().await;
-                // Coalesce bursts of status/queue events into one doctor pass.
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                if state.core_events.subscriber_count() == 0 {
+                // Only time-dependent facts need a timer. A new scan replaces
+                // the deadline, even if no visible health field has changed.
+                let due = *deadlines.borrow_and_update();
+                let wait = async {
+                    if let Some(at) = due {
+                        let delay = at.saturating_sub(now()).max(0) as u64;
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    _ = deadlines.changed() => continue,
+                    _ = notify.notified() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    _ = wait => {}
+                }
+                if !state.core_events.has_health_subscriber() {
+                    deadlines.changed().await.ok();
                     continue;
                 }
                 state.publish_agent_health_snapshot(None).await;
