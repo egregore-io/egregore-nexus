@@ -2042,17 +2042,32 @@ async fn agy_hook_accepts_a_transcript_credited_input_not_yet_accepted() {
     assert_eq!(observer.count.load(Ordering::SeqCst), 1, "accepted once");
 }
 
-// P2-8: an agy transcript row written before the input registered never credits it.
+// An agy transcript row at or before the pre-registration EOF fence never credits it,
+// while a post-fence append confirms delivery regardless of wall-clock timestamp.
 #[tokio::test]
 async fn agy_transcript_row_written_before_registration_never_credits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript_path = tmp.path().join("agy-transcript.jsonl");
+    std::fs::write(&transcript_path, vec![b'x'; 100]).unwrap();
+    let meta = std::fs::symlink_metadata(&transcript_path).unwrap();
+    let fid = nexus_harness_antigravity::native::forwarder::file_identity(&meta);
     let completion = Arc::new(AntigravityTurnCompletion::new(Some(CONV.into()), None));
+    completion.observe_transcript_source(&transcript_path, Some(&fid), meta.len());
     let observer = Arc::new(CountAcceptance::default());
     let pending = completion.register_accepted_input("same words", observer.clone());
     let now = u64::try_from(nexus_common::now()).unwrap();
-    completion.credit_transcript_user_input_rows(&[("same words".into(), Some(now - 5_000))]);
+    completion.credit_transcript_user_input_rows_with_offsets(&[(
+        "same words".into(),
+        Some(now + 10),
+        50,
+    )]);
     completion.accept_drained_inputs().await;
     assert!(!pending.was_accepted());
-    completion.credit_transcript_user_input_rows(&[("same words".into(), Some(now + 10))]);
+    completion.credit_transcript_user_input_rows_with_offsets(&[(
+        "same words".into(),
+        Some(now - 5_000),
+        150,
+    )]);
     completion.accept_drained_inputs().await;
     assert!(pending.was_accepted());
     assert_eq!(observer.count.load(Ordering::SeqCst), 1);

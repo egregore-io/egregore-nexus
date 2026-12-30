@@ -843,26 +843,45 @@ fn native_queue_entries_come_only_from_the_region_above_the_composer() {
 // ---- Receipts from the agent's own records ----
 
 fn transcript_row(text: &str, after_ms: i64) -> TranscriptUserInput {
+    static SYNTHETIC_END_OFFSET: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
     TranscriptUserInput {
         session_id: Some("native".into()),
         text: text.into(),
         at_ms: Some(u64::try_from(nexus_common::now() + after_ms).unwrap()),
-        end_offset: 0,
+        end_offset: SYNTHETIC_END_OFFSET.fetch_add(1, Ordering::Relaxed),
+    }
+}
+
+fn transcript_row_at_offset(text: &str, after_ms: i64, end_offset: u64) -> TranscriptUserInput {
+    TranscriptUserInput {
+        session_id: Some("native".into()),
+        text: text.into(),
+        at_ms: Some(u64::try_from(nexus_common::now() + after_ms).unwrap()),
+        end_offset,
     }
 }
 
 #[tokio::test]
 async fn transcript_record_confirms_delivery_when_the_hook_is_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript_path = tmp.path().join("transcript.jsonl");
+    std::fs::write(&transcript_path, vec![b'x'; 100]).unwrap();
+    let meta = std::fs::symlink_metadata(&transcript_path).unwrap();
+    let fid = nexus_harness_claude::native::forwarder::file_identity(&meta);
     let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    completion.observe_transcript_source(&transcript_path, Some(&fid), meta.len());
     let observer = Arc::new(CountAcceptance::default());
     let pending = completion.register_accepted_input("hello world", observer.clone());
-    // A row written before the input registered is history, never this input's receipt.
+    // A row at or before the pre-registration EOF fence is history, never this input's receipt,
+    // regardless of its wall-clock timestamp.
     completion
-        .accept_transcript_inputs(&[transcript_row("hello world", -5_000)])
+        .accept_transcript_inputs(&[transcript_row_at_offset("hello world", 10, 50)])
         .await;
     assert!(!pending.was_accepted());
+    // A post-fence append confirms delivery regardless of an earlier wall-clock timestamp.
     completion
-        .accept_transcript_inputs(&[transcript_row("hello world", 10)])
+        .accept_transcript_inputs(&[transcript_row_at_offset("hello world", -5_000, 150)])
         .await;
     assert!(pending.was_accepted());
     assert_eq!(observer.count.load(Ordering::SeqCst), 1);
@@ -1082,7 +1101,7 @@ async fn slash_command_is_confirmed_by_its_transcript_command_record() {
             session_id: Some("rotated".into()),
             text: "<command-name>/review</command-name>\n<command-message>review</command-message>\n<command-args>src/lib.rs</command-args>".into(),
             at_ms: Some(u64::try_from(nexus_common::now() + 10).unwrap()),
-            end_offset: 0,
+            end_offset: 100,
         }])
         .await;
     assert!(pending.was_accepted());
@@ -1109,7 +1128,7 @@ async fn slash_command_through_the_harness_needs_no_hook() {
                 session_id: Some("native".into()),
                 text: "<command-name>/review</command-name>\n<command-args></command-args>".into(),
                 at_ms: Some(u64::try_from(nexus_common::now()).unwrap()),
-                end_offset: 0,
+                end_offset: 100,
             }])
             .await;
     });
@@ -2770,7 +2789,7 @@ async fn claude_submits(completion: &ClaudeTurnCompletion, prompt: &str, offset:
     completion.observe_hooks(&[submit.clone()], Some(offset), true);
     let absorbed = completion.accept_native_user_input(&submit).await;
     completion
-        .accept_transcript_inputs(&[transcript_row(prompt, 10)])
+        .accept_transcript_inputs(&[transcript_row_at_offset(prompt, 10, offset.max(1))])
         .await;
     absorbed
 }
