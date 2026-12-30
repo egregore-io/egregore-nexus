@@ -2029,7 +2029,12 @@ async fn verify_request_process_identity(
                                     ));
                                 }
                                 if policy.enforce_script_identity
-                                    && matches!(reason, "peer_sha256_mismatch" | "content_changed")
+                                    && matches!(
+                                        reason,
+                                        "peer_sha256_mismatch"
+                                            | "content_changed"
+                                            | "peer_file_unreadable"
+                                    )
                                 {
                                     return Err((
                                         codes::FORBIDDEN,

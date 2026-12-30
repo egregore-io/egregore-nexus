@@ -3171,6 +3171,21 @@ pub(crate) async fn verify_peer_for_registered_system_agent(
         });
     };
     let Some(observed_sha) = compute_file_sha256(&matched_file) else {
+        if !record.content_changed {
+            let mut updated = record;
+            updated.content_changed = true;
+            updated.delegation_drop_reason = Some("content_changed".into());
+            updated.record(
+                "content_changed_detected",
+                json!({
+                    "registeredSha256": updated.fingerprint.sha256,
+                    "observedSha256": Value::Null,
+                    "path": matched_file.to_string_lossy(),
+                    "reason": "peer_file_unreadable",
+                }),
+            );
+            let _ = write_record(store, agent_id, &updated).await;
+        }
         return Some(SystemFingerprintVerification::Mismatch {
             reason: "peer_file_unreadable",
         });
@@ -3193,6 +3208,18 @@ pub(crate) async fn verify_peer_for_registered_system_agent(
     {
         Some(SystemFingerprintVerification::Matched)
     } else {
+        let mut updated = record;
+        updated.content_changed = true;
+        updated.delegation_drop_reason = Some("content_changed".into());
+        updated.record(
+            "content_changed_detected",
+            json!({
+                "registeredSha256": updated.fingerprint.sha256,
+                "observedSha256": observed_sha,
+                "path": matched_file.to_string_lossy(),
+            }),
+        );
+        let _ = write_record(store, agent_id, &updated).await;
         Some(SystemFingerprintVerification::Mismatch {
             reason: "peer_sha256_mismatch",
         })

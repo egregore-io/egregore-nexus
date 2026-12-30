@@ -1152,7 +1152,7 @@ async fn session_key_changed_script_refused_without_ancestry_or_systemd_and_reco
     let clean = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        session_req("sk-clean"),
+        session_req("sesskey-clean"),
         &script_peer,
         &probe,
         TEST_BOOT_ID,
@@ -1166,7 +1166,7 @@ async fn session_key_changed_script_refused_without_ancestry_or_systemd_and_reco
     let refused = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        session_req("sk-changed-on"),
+        session_req("sesskey-changed-on"),
         &script_peer,
         &probe,
         TEST_BOOT_ID,
@@ -1186,6 +1186,60 @@ async fn session_key_changed_script_refused_without_ancestry_or_systemd_and_reco
         "unexpected refusal message: {refused:?}"
     );
 
+    // Persisted flag must be visible via local.system.show.
+    let show_flagged = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("show-plain-flagged", "local.system.show", json!({ "name": "plain-helper" })),
+        &operator_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(show_flagged.result.as_ref().unwrap()["contentChanged"], true);
+
+    // Restoring original bytes must stay refused until explicit refresh re-approves it.
+    std::fs::write(&script_file, initial_script).unwrap();
+    let restored_still_refused = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        session_req("sesskey-restored-still-refused"),
+        &script_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(
+        restored_still_refused.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN),
+        "restoring original bytes must stay refused until refresh: {restored_still_refused:?}"
+    );
+    std::fs::write(&script_file, updated_script).unwrap();
+
+    // Unreadable file (>16 MiB cap) must also fail closed when enforcement is on.
+    std::fs::File::create(&script_file)
+        .unwrap()
+        .set_len(17 * 1024 * 1024)
+        .unwrap();
+    let unreadable = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        session_req("sesskey-unreadable-on"),
+        &script_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(
+        unreadable.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN),
+        "unreadable registered script must fail closed: {unreadable:?}"
+    );
+    std::fs::write(&script_file, updated_script).unwrap();
+
     {
         let mut p = state.process_identity_policy.write().unwrap();
         p.enforce_script_identity = false;
@@ -1193,7 +1247,7 @@ async fn session_key_changed_script_refused_without_ancestry_or_systemd_and_reco
     let report_only = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        session_req("sk-changed-off"),
+        session_req("sesskey-changed-off"),
         &script_peer,
         &probe,
         TEST_BOOT_ID,
@@ -1232,7 +1286,7 @@ async fn session_key_changed_script_refused_without_ancestry_or_systemd_and_reco
     let recovered = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        session_req("sk-recovered"),
+        session_req("sesskey-recovered"),
         &script_peer,
         &probe,
         TEST_BOOT_ID,
