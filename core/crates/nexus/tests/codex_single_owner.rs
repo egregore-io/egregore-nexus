@@ -339,9 +339,25 @@ fn spawn_child_case(test_name: &str, case: &str) {
     let root = tempfile::Builder::new().prefix("nx-owner-").tempdir_in("/tmp").unwrap();
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let exe = std::env::current_exe().unwrap();
+    let mut command = if cfg!(target_os = "linux") {
+        // Exercise the same owner signing policy as production, even for
+        // competing callers that reach the publication fence after boot.
+        let mut cmd = std::process::Command::new("dbus-run-session");
+        cmd.args(["--", "/bin/sh", "-euc", r#"
+            mkdir -p -m 700 "$HOME" "$TMPDIR" "$XDG_RUNTIME_DIR"
+            openssl rand -hex 32 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            test "$(busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/aliases/default org.freedesktop.Secret.Collection Locked)" = "b false"
+            exec "$@"
+        "#, "sh"]).arg(exe);
+        cmd
+    } else {
+        std::process::Command::new(exe)
+    };
+    let output = command
         .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
         .env_clear()
+        .env("XDG_RUNTIME_DIR", root.path().join("run"))
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", root.path().join("home"))
         .env("CODEX_HOME", root.path().join("home/.codex"))
@@ -1081,6 +1097,11 @@ fn boot_codex_adoption_fences_stop_competing_binding_and_shutdown_races() {
 
         let state = AppState::wire_pty(store.clone(), &fast_config(false));
         state.hold_automatic_supervision_for_test().await.unwrap();
+
+        state.ensure_signed_session_mint(
+            &sid.0, AGENT_ID, "codex", &format!("ck_{}", sid.0),
+            Some(nexus_store::repos::MintReason::Launch),
+        ).await.unwrap();
 
         // Mark runtime active as it would be at boot after an unclean restart.
         store
