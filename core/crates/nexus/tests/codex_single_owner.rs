@@ -1370,7 +1370,7 @@ fn surviving_server_keeps_its_ticket_when_the_viewer_is_replaced() {
         assert!(registered.is_some_and(|r| r.session_id == sid), "lost server registration: {result:?}");
         assert_eq!(result.unwrap(), sid);
         let sup = state.pty_supervisor().unwrap();
-        assert_eq!(sup.codex_transport().process_ledger(&sid).unwrap().os_pid, pid);
+        assert_eq!(sup.codex_bridge_for_test().process_ledger(&sid).unwrap().os_pid, pid);
         assert!(nexus_store::repos::SessionMints::new(&store)
             .list_ticket_rotations(&sid.0).await.unwrap().is_empty());
         sup.kill_all();
