@@ -5684,11 +5684,15 @@ else:
                             );
                             native_prompt_receipts += 1;
                         }
-                        if frame.data["sessionId"] == sid1.0 && frame.data["turnId"] == "seen-turn-ex-fb-inc" {
+                        if frame.session_id.as_deref() == Some(sid1.0.as_str())
+                            && frame.data["turnId"] == "seen-turn-ex-fb-inc"
+                        {
                             assert_eq!(frame.data["complete"], false);
                             saw_sid1_incomplete = true;
                         }
-                        if frame.data["sessionId"] == sid2.0 && frame.data["turnId"] == "seen-turn-ex-fb-ok" {
+                        if frame.session_id.as_deref() == Some(sid2.0.as_str())
+                            && frame.data["turnId"] == "seen-turn-ex-fb-ok"
+                        {
                             assert_eq!(frame.data["complete"], true);
                             saw_sid2_complete = true;
                         }
