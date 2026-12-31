@@ -328,7 +328,7 @@ fn install_codex_fork_trap(bin: &Path, fork_log: &Path) {
 }
 
 fn spawn_child_case(test_name: &str, case: &str) {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
     const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
     if std::env::var_os(ENV_ROOT).is_some() {
         return;
@@ -345,6 +345,7 @@ fn spawn_child_case(test_name: &str, case: &str) {
         .env("NEXUS_HOME", root.path().join("nexus-home"))
         .env("TMPDIR", root.path().join("tmp"))
         .env("NEXUS_NO_AUTOSTART", "1")
+        .env("NEXUS_E2E_BIN", env!("CARGO_BIN_EXE_nexus"))
         .env(NO_SYSTEMD_SCOPE_ENV, "1")
         .env(ENV_ROOT, root.path())
         .env(ENV_CASE, case)
@@ -360,7 +361,7 @@ fn spawn_child_case(test_name: &str, case: &str) {
 
 #[test]
 fn codex_legacy_live_viewer_with_live_upstream_adopts_both_without_spawning_second_host() {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         spawn_child_case(
             "codex_v1_live_viewer_with_live_upstream_adopts_both_without_spawning_second_host",
@@ -489,7 +490,7 @@ fn codex_legacy_live_viewer_with_live_upstream_adopts_both_without_spawning_seco
 
 #[test]
 fn codex_legacy_live_viewer_with_missing_upstream_holds_explicit_and_startup_revive_without_fork_or_ready() {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
     const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         for case in ["explicit", "startup_revive"] {
@@ -662,7 +663,7 @@ fn codex_legacy_live_viewer_with_missing_upstream_holds_explicit_and_startup_rev
 
 #[test]
 fn codex_unverified_live_mux_owner_holds_explicit_and_startup_revive_and_preserves_manifest() {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
     const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         for case in [
@@ -841,7 +842,7 @@ fn admin_caller(project: &str) -> Caller {
 
 #[test]
 fn codex_adopt_only_refuses_to_fork_when_upstream_disappears_after_probe() {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         spawn_child_case(
             "codex_adopt_only_refuses_to_fork_when_upstream_disappears_after_probe",
@@ -1002,7 +1003,7 @@ fn codex_adopt_only_refuses_to_fork_when_upstream_disappears_after_probe() {
 
 #[test]
 fn boot_codex_adoption_fences_stop_competing_binding_and_shutdown_races() {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
     const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         for case in [
@@ -1311,5 +1312,68 @@ fn boot_codex_adoption_fences_stop_competing_binding_and_shutdown_races() {
         state.teardown_owned_transports_for_shutdown().await;
         viewer.shutdown().await;
         upstream.shutdown().await;
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn surviving_server_keeps_its_ticket_when_the_viewer_is_replaced() {
+    let Some(root) = std::env::var_os("NEXUS_CODEX_OWNER_TEST_ROOT").map(PathBuf::from) else {
+        spawn_child_case("surviving_server_keeps_its_ticket_when_the_viewer_is_replaced", "server");
+        return;
+    };
+    let sid = SessionId("s_survivor".into());
+    let work = root.join("work");
+    let home = root.join("home/.codex");
+    let dir = root.join("nexus-home/codex-sessions").join(&sid.0);
+    for path in [&work, &home.join("sessions"), &dir, &root.join("tmp")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(home.join("sessions/rollout-resume.jsonl"),
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"fake-thread\"}}\n").unwrap();
+    let viewer = root.join("bin/codex");
+    std::fs::write(&viewer, "#!/bin/sh\n[ \"$1\" != app-server ] || exit 1\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(viewer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let server = CodexAppServer::start(SupervisorOpts {
+            codex_exe: FAKE_BIN.into(),
+            session_dir: dir,
+            codex_home: Some(home.clone()),
+            model: None,
+            bus_mcp: None,
+            mcp_hub: None,
+            cwd: Some(work.clone()),
+            env: Vec::new(),
+        }).await.unwrap();
+        let pid = server.process_ledger().unwrap().os_pid;
+        let daemon = DaemonStore::open(root.join("nexus.db").to_str().unwrap()).await.unwrap();
+        let store = Arc::new(daemon.compatibility_store());
+        seed_codex_runtime(&store, &sid, &work, &home, server.socket(), false).await;
+        CodexRuntimeStateRepo::new(&store).upsert_launch(CodexRuntimeLaunch {
+            runtime_id: sid.clone(),
+            codex_thread_id: Some(THREAD_ID.into()),
+            codex_home: home,
+            app_server_sock: server.socket().to_owned(),
+            app_server_pid: Some(pid),
+            mcp_sidecar_pids_json: None,
+            app_server_adopted: false,
+        }).await.unwrap();
+        let sessions = Sessions::new(&store);
+        let key = format!("ck_{}", sid.0);
+        let state = AppState::wire_pty(store.clone(), &fast_config(false));
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        state.ensure_signed_session_mint(&sid.0, AGENT_ID, "codex", &key,
+            Some(nexus_store::repos::MintReason::Launch)).await.unwrap();
+        nexus_store::client_key::forget(&nexus_store::client_key::hash(&key));
+        let result = state.ensure_codex_appserver_live(AGENT_NAME, PROJECT).await;
+        let registered = sessions.find_by_client_key_any_project(&key).await.unwrap();
+        assert!(registered.is_some_and(|r| r.session_id == sid), "lost server registration: {result:?}");
+        assert_eq!(result.unwrap(), sid);
+        let sup = state.pty_supervisor().unwrap();
+        assert_eq!(sup.codex_transport().process_ledger(&sid).unwrap().os_pid, pid);
+        assert!(nexus_store::repos::SessionMints::new(&store)
+            .list_ticket_rotations(&sid.0).await.unwrap().is_empty());
+        sup.kill_all();
+        state.teardown_owned_transports_for_shutdown().await;
     });
 }
