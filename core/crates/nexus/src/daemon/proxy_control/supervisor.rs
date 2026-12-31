@@ -634,6 +634,7 @@ pub struct ProvisionedProxy {
 
 /// Live handle to the supervised side-by-side proxy child tasks (`Legacy` and `Generic`).
 pub struct ProxySupervisorHandle {
+    boot_slots: Vec<ProxySlot>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     ready_rx: Option<oneshot::Receiver<Result<(), String>>>,
@@ -658,16 +659,18 @@ impl ProxySupervisorHandle {
         lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub fn primary_slot(&self) -> ProxySlot {
+        self.boot_slots[0]
+    }
+
     /// Wait up to `timeout` for the initial proxy child (or children) to report ready and pass
     /// Control v1 health.
     pub async fn wait_initial_ready(&mut self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
-        let legacy_res = self.wait_slot_ready(ProxySlot::Legacy, timeout).await;
-        if self.generic_ready_rx.is_some() {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            let _ = self.wait_slot_ready(ProxySlot::Generic, rem).await;
+        for slot in self.boot_slots.clone() {
+            self.wait_slot_ready(slot, deadline.saturating_duration_since(Instant::now())).await?;
         }
-        legacy_res
+        Ok(())
     }
 
     /// Wait up to `timeout` for a specific side-by-side slot to report initial readiness.
@@ -2097,15 +2100,65 @@ fn proxy_child_command(bin_entry: &Path) -> Command {
     }
 }
 
+// After managed provisioning returns no child, a separately registered operator
+// grant can still own this slot. Publish it on deferred activation just as at boot.
+async fn restore_external_listener(state: &AppState, slot: ProxySlot) -> bool {
+    let Ok(grants) = ProxyState::new(&state.store).list_grants().await else {
+        return false;
+    };
+    let Some(grant) = grants.into_iter().find(|g| {
+        g.plugin_id == slot.plugin_id()
+            && matches!(g.status, ProxyGrantStatus::Active { .. })
+            && crate::daemon::home_isolation::grant_belongs_to_nexus_home(g, state.nexus_home_path())
+    }) else {
+        return false;
+    };
+    let lifecycle = state.proxy_lifecycle_for(slot);
+    if !lifecycle.is_global_enabled() {
+        return false;
+    }
+    state.plugin_runtime.set_proxy_routing_endpoint_for(slot, Some(grant.model_listener));
+    lifecycle.mark_healthy();
+    true
+}
+
+// An external proxy has no child loop to observe later toggles. Keep its
+// subscription alive and re-read the grant instead of caching an old endpoint.
+async fn watch_external_listener(
+    state: AppState,
+    slot: ProxySlot,
+    mut enabled: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            changed = enabled.changed() => if changed.is_err() { return; },
+        }
+        let on = *enabled.borrow_and_update();
+        if on && restore_external_listener(&state, slot).await {
+            continue;
+        }
+        state.plugin_runtime.set_proxy_routing_endpoint_for(slot, None);
+        let lifecycle = state.proxy_lifecycle_for(slot);
+        if on && lifecycle.is_global_enabled() {
+            lifecycle.set_global_enabled(false, Some("managed_proxy_unavailable".into()));
+        } else if !on {
+            super::lifecycle::stop_active_proxy_routed_turns_for_reason(
+                &state, slot, super::lifecycle::ProxyTurnStopReason::SwitchedOff,
+            ).await;
+        }
+    }
+}
+
 /// Spawn the daemon-owned side-by-side `ProxySupervisor` (`Legacy` and `Generic` slots).
 ///
 /// When booted with the proxy turned off (`NEXUS_PROXY_ENABLED=0`), spawns parked slot loops
 /// that resolve initial readiness immediately with `"proxy is off"` and provision/start each
 /// available managed proxy on demand if `proxy.mode.set { enabled: true }` is called later.
 ///
-/// When enabled at boot, starts both `Legacy` and `Generic` side by side whenever their packages
-/// are present on disk. Returns `Ok(None)` only when neither package is available (or managed
-/// externally by an operator).
+/// Native is the default for an empty store. An unused Legacy package stays parked until
+/// an agent explicitly selects it. A mixed installation waits for both selected slots.
 pub async fn spawn_proxy_supervisor(
     state: AppState,
 ) -> Result<Option<ProxySupervisorHandle>, String> {
@@ -2116,6 +2169,31 @@ pub async fn spawn_proxy_supervisor(
     let mut legacy_ready_rx: Option<oneshot::Receiver<Result<(), String>>> = None;
     let mut generic_ready_rx: Option<oneshot::Receiver<Result<(), String>>> = None;
 
+    let agents = nexus_store::repos::Agents::new(&state.store)
+        .list(None, false)
+        .await
+        .map_err(|err| format!("cannot determine startup proxy choices: {err}"))?;
+    let mut boot_slots = Vec::new();
+    for agent in agents {
+        let choice = nexus_store::repos::resolve_agent_proxy_choice(agent.metadata_json.as_deref());
+        let slot = ProxySlot::parse(choice).unwrap_or(ProxySlot::Generic);
+        if !boot_slots.contains(&slot) {
+            boot_slots.push(slot);
+        }
+    }
+    // An active route keeps its original slot even if the stored preference has changed.
+    for &slot in state.session_proxy_slots_handle()
+        .lock().unwrap_or_else(|e| e.into_inner()).values()
+    {
+        if !boot_slots.contains(&slot) {
+            boot_slots.push(slot);
+        }
+    }
+    if boot_slots.is_empty() {
+        boot_slots.push(ProxySlot::Generic);
+    }
+    boot_slots.sort_by_key(|slot| *slot == ProxySlot::Legacy);
+
     for slot in ProxySlot::ALL {
         let lifecycle = state.proxy_lifecycle_for(slot);
         lifecycle.mark_supervised();
@@ -2123,6 +2201,31 @@ pub async fn spawn_proxy_supervisor(
             ProxySlot::Legacy => std::sync::Arc::clone(&legacy_provisioned_slot),
             ProxySlot::Generic => std::sync::Arc::clone(&generic_provisioned_slot),
         };
+        let enabled = lifecycle.subscribe_global_enabled();
+        if slot == ProxySlot::Legacy && !boot_slots.contains(&slot) {
+            if discover_proxy_package_dir(state.nexus_home_path()).is_none()
+                && restore_external_listener(&state, slot).await
+            {
+                tasks.push(tokio::spawn(watch_external_listener(
+                    state.clone(), slot, enabled, shutdown_rx.clone(),
+                )));
+                continue;
+            }
+            let mut demand = lifecycle.park_until_requested();
+            let st = state.clone();
+            let mut rx = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                tokio::select! {
+                    _ = rx.changed() => return,
+                    result = demand.wait_for(|v| *v == super::lifecycle::SlotDemand::Requested) => {
+                        if result.is_err() { return; }
+                    }
+                }
+                run_deferred_supervisor_loop(st, slot, slot_box, rx).await;
+            }));
+            continue;
+        }
+        lifecycle.request_start();
         let (ready_tx, ready_rx) = oneshot::channel();
         if !lifecycle.is_global_enabled() {
             // SAFE-IGNORE: receiver is held inside the returned handle right below.
@@ -2152,31 +2255,11 @@ pub async fn spawn_proxy_supervisor(
                 }
             }
             Ok(None) => {
-                // `Ok(None)` happens both when no managed package exists AND when an external
-                // operator-registered grant already owns `slot.plugin_id()`. Never switch off
-                // an active external operator proxy grant at boot, and publish its model listener
-                // endpoint so slot-aware routing readiness stays true.
-                let external_model_listener = ProxyState::new(&state.store)
-                    .list_grants()
-                    .await
-                    .ok()
-                    .and_then(|grants| {
-                        grants
-                            .into_iter()
-                            .find(|g| {
-                                g.plugin_id == slot.plugin_id()
-                                    && matches!(g.status, ProxyGrantStatus::Active { .. })
-                            })
-                            .map(|g| g.model_listener)
-                    });
                 let lifecycle = state.proxy_lifecycle_for(slot);
-                if let Some(model_listener) = external_model_listener {
-                    if lifecycle.is_global_enabled() {
-                        state
-                            .plugin_runtime
-                            .set_proxy_routing_endpoint_for(slot, Some(model_listener));
-                        lifecycle.mark_healthy();
-                    }
+                if restore_external_listener(&state, slot).await {
+                    tasks.push(tokio::spawn(watch_external_listener(
+                        state.clone(), slot, enabled, shutdown_rx.clone(),
+                    )));
                 } else if lifecycle.is_global_enabled() {
                     let reason = if slot == ProxySlot::Generic {
                         let (_, searched) =
@@ -2188,6 +2271,13 @@ pub async fn spawn_proxy_supervisor(
                     } else {
                         "managed_proxy_unavailable".into()
                     };
+                    if boot_slots.contains(&slot) {
+                        let _ = ready_tx.send(Err(reason.clone()));
+                        match slot {
+                            ProxySlot::Legacy => legacy_ready_rx = Some(ready_rx),
+                            ProxySlot::Generic => generic_ready_rx = Some(ready_rx),
+                        }
+                    }
                     lifecycle.set_global_enabled(false, Some(reason));
                 }
             }
@@ -2257,6 +2347,7 @@ pub async fn spawn_proxy_supervisor(
     }
 
     Ok(Some(ProxySupervisorHandle {
+        boot_slots,
         shutdown_tx,
         tasks,
         ready_rx: legacy_ready_rx,
@@ -2302,6 +2393,10 @@ async fn run_deferred_supervisor_loop(
                 return;
             }
             Ok(None) => {
+                if restore_external_listener(&state, slot).await {
+                    watch_external_listener(state, slot, global_enabled_rx, shutdown_rx).await;
+                    return;
+                }
                 tracing::warn!(
                     target: "nexus::proxy",
                     event = "proxy.supervisor.deferred_unavailable",
@@ -3568,6 +3663,127 @@ fn _session_id_type_check(_: &SessionId) {}
 mod proxy_supervisor_tests {
     use super::*;
 
+    mod fixture {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/legacy_proxy_choice.rs"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires NEXUS_TEST_NATIVE_PROXY pointing to the staged executable"]
+    async fn native_boot_without_node_skips_unused_legacy() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncReadExt;
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let root = home.path();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let package = root.join("plugins/egregore.proxy/package");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            json!({
+                "name": PACKAGE_NAME, "version":"0.1.0", "bin":{"nexus-proxy":"bin/nexus-proxy"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(package.join("bin/nexus-proxy.mjs"), "throw Error('unused')").unwrap();
+        std::fs::copy(
+            std::env::var_os("NEXUS_TEST_NATIVE_PROXY").unwrap(),
+            package.join("bin/nexus-proxy"),
+        )
+        .unwrap();
+        assert!(discover_proxy_package_dir(root).is_some());
+        let socket = root.join("fixture.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::write(
+            root.join("daemon-ipc-endpoint.json"),
+            json!({"version":1, "path":socket, "token":"fixture"}).to_string(),
+        )
+        .unwrap();
+        let daemon = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let len = stream.read_u32().await.unwrap();
+            assert!(len < 4096);
+            let mut frame = vec![0; len as usize];
+            stream.read_exact(&mut frame).await.unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(req["call"]["method"], "whoami");
+            let response = json!({"version":1,"requestId":req["requestId"],"result":{
+                "sessionId":"plugin:proxy","tier":"system","name":"plugin proxy","role":"system"
+            }})
+            .to_string();
+            stream.write_u32(response.len() as u32).await.unwrap();
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let store = std::sync::Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store, &nexus_common::Config::default())
+            .with_nexus_home(root.to_string_lossy().into_owned());
+        let mut handle = spawn_proxy_supervisor(state.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(handle.primary_slot(), ProxySlot::Generic);
+        handle
+            .wait_initial_ready(Duration::from_secs(10))
+            .await
+            .unwrap();
+        daemon.await.unwrap();
+        assert!(handle.provisioned_for(ProxySlot::Generic).is_some());
+        assert!(handle.provisioned_for(ProxySlot::Legacy).is_none());
+        assert!(!root.join("runtime/proxy-supervisor/managed.json").exists());
+        assert_eq!(state.proxy_lifecycle.recovery_attempt(), 0);
+        assert!(state.proxy_lifecycle.last_reason().is_none());
+        assert_eq!(
+            state.proxy_lifecycle.mode(),
+            crate::daemon::proxy_control::lifecycle::ProxyMode::Off
+        );
+        handle.shutdown_with_budget(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn later_legacy_selection_wakes_the_parked_slot_only_after_enable() {
+        use crate::daemon::proxy_control::lifecycle::{handle_mode_set_rpc, ProxyModeSetRequest};
+        use nexus_contracts::{Caller, Locality, Tier};
+        let home = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let package = home.path().join("plugins/egregore.proxy/package");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join("package.json"), json!({
+            "name": PACKAGE_NAME, "version":"0.1.0", "bin":{"nexus-proxy":"bin/nexus-proxy.mjs"}
+        }).to_string()).unwrap();
+        std::fs::write(package.join("bin/nexus-proxy.mjs"), "// fixture").unwrap();
+        let store = std::sync::Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store, &nexus_common::Config::default())
+            .with_nexus_home(home.path().to_string_lossy().into_owned());
+        state.proxy_lifecycle.set_global_enabled(false, None);
+        let handle = spawn_proxy_supervisor(state.clone()).await.unwrap().unwrap();
+        assert!(handle.provisioned().is_none());
+        fixture::select_legacy(&state.store).await;
+        let caller = Caller {
+            agent_id: None, session: SessionId(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
+            name: "Operator".into(), project: "default".into(), tier: Tier::Admin,
+            locality: Locality::Local, access: Some("local-operator".into()), principal_id: None,
+        };
+        handle_mode_set_rpc(&state, &caller, ProxyModeSetRequest {
+            agent_id: Some("legacy_proxy_fixture".into()), proxy_choice: Some("legacy".into()),
+            enabled: None, reason: None,
+        }).await.unwrap();
+        assert!(handle.provisioned().is_none());
+        state.proxy_lifecycle.set_global_enabled(true, None);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while handle.provisioned().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        handle.shutdown_with_budget(Duration::from_secs(2)).await;
+    }
+
     fn command_line(cmd: &Command) -> Vec<PathBuf> {
         let std = cmd.as_std();
         std::iter::once(std.get_program())
@@ -3846,6 +4062,7 @@ mod proxy_supervisor_tests {
             .proxy_lifecycle
             .set_global_enabled(false, Some("boot_off".into()));
 
+        fixture::select_legacy(&state.store).await;
         let mut handle = spawn_proxy_supervisor(state.clone())
             .await
             .expect("spawn_proxy_supervisor")
@@ -3902,6 +4119,7 @@ mod proxy_supervisor_tests {
             .proxy_lifecycle
             .set_global_enabled(false, Some("boot_off".into()));
 
+        fixture::select_legacy(&state.store).await;
         let mut handle = spawn_proxy_supervisor(state.clone())
             .await
             .expect("spawn_proxy_supervisor")
@@ -4534,6 +4752,7 @@ mod proxy_supervisor_tests {
             .with_nexus_home(temp_home.path().to_string_lossy().to_string());
         state.plugin_manager.arm_boot_migration_barrier();
 
+        fixture::select_legacy(&state.store).await;
         let handle = spawn_proxy_supervisor(state.clone())
             .await
             .expect("spawn_proxy_supervisor")
@@ -4705,6 +4924,7 @@ mod proxy_supervisor_tests {
         );
 
         // And the real supervisor spawns its very first child with `tok_final_atomic` and does not recycle.
+        fixture::select_legacy(&state.store).await;
         let handle = spawn_proxy_supervisor(state.clone())
             .await
             .expect("spawn_proxy_supervisor")

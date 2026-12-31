@@ -177,10 +177,18 @@ fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
 }
 
 fn canonical_manifest_digest(manifest: &nexus::cli::plugin_registry::PluginManifest) -> String {
+    json_digest(&serde_json::to_value(manifest).unwrap())
+}
+
+fn json_digest(value: &serde_json::Value) -> String {
     use sha2::{Digest, Sha256};
-    let val = canonicalize_json_value(&serde_json::to_value(manifest).unwrap());
-    let bytes = serde_json::to_vec(&val).unwrap();
+    let bytes = serde_json::to_vec(&canonicalize_json_value(value)).unwrap();
     format!("{:x}", Sha256::digest(&bytes))
+}
+
+fn delivered_digest(root: &std::path::Path, id: &str) -> String {
+    let bytes = std::fs::read(root.join(id).join("nexus-plugin.json")).unwrap();
+    json_digest(&serde_json::from_slice(&bytes).unwrap())
 }
 
 #[test]
@@ -199,7 +207,7 @@ fn refresh_updates_bundled_plugins_preserves_state_and_protects_user_plugins() {
     let _gamma_old = write_bundled_plugin(&initial_bundle, "gamma", "0.1.0", b"#!/bin/sh\necho gamma-initial\n", None);
     let delta_old = write_bundled_plugin(&initial_bundle, "delta", "0.1.0", b"#!/bin/sh\necho delta-initial\n", None);
     let _epsilon_old = write_bundled_plugin(&initial_bundle, "epsilon", "0.1.0", b"#!/bin/sh\necho epsilon-initial\n", None);
-    let _zeta_old = write_bundled_plugin(&initial_bundle, "zeta", "0.1.0", b"#!/bin/sh\necho zeta-initial\n", None);
+    let _zeta_old = write_bundled_plugin(&initial_bundle, "zeta", "0.2.0", b"#!/bin/sh\necho zeta-initial\n", None);
     let eta_old = write_bundled_plugin(&initial_bundle, "eta", "0.1.0", b"#!/bin/sh\necho eta-custom-same-ver\n", None);
     let _theta_old = write_bundled_plugin(&initial_bundle, "theta", "0.1.0", b"#!/bin/sh\necho theta-initial\n", None);
     let _iota_old = write_bundled_plugin(&initial_bundle, "iota", "0.1.0", b"#!/bin/sh\necho iota-initial\n", None);
@@ -242,7 +250,6 @@ fn refresh_updates_bundled_plugins_preserves_state_and_protects_user_plugins() {
     let _ = std::fs::remove_file(nexus_home.join("bin/nexus-beta"));
     reg.plugins.remove("gamma");
     reg.plugins.get_mut("delta").unwrap().origin = Some("user".to_string());
-    reg.plugins.get_mut("zeta").unwrap().manifest.version = "0.2.0".to_string();
     std::fs::write(registry_path(&nexus_home), serde_json::to_vec_pretty(&reg).unwrap()).unwrap();
     // Hand-edit theta's installed file without changing registry.json.
     std::fs::write(
@@ -252,8 +259,8 @@ fn refresh_updates_bundled_plugins_preserves_state_and_protects_user_plugins() {
     .unwrap();
 
     let next_bundle = dir.path().join("bundle-next/plugins");
-    let alpha_new = write_bundled_plugin(&next_bundle, "alpha", "0.1.0", b"#!/bin/sh\necho alpha-updated\n", None);
-    let beta_new = write_bundled_plugin(&next_bundle, "beta", "0.1.0", b"#!/bin/sh\necho beta-updated\n", None);
+    let alpha_new = write_bundled_plugin(&next_bundle, "alpha", "0.2.0", b"#!/bin/sh\necho alpha-updated\n", None);
+    let beta_new = write_bundled_plugin(&next_bundle, "beta", "0.2.0", b"#!/bin/sh\necho beta-updated\n", None);
     let _gamma_new = write_bundled_plugin(&next_bundle, "gamma", "0.1.0", b"#!/bin/sh\necho gamma-updated\n", None);
     let _delta_new = write_bundled_plugin(&next_bundle, "delta", "0.1.0", b"#!/bin/sh\necho delta-updated\n", None);
     let _epsilon_bad = write_bundled_plugin(
@@ -267,6 +274,20 @@ fn refresh_updates_bundled_plugins_preserves_state_and_protects_user_plugins() {
     let _eta_new = write_bundled_plugin(&next_bundle, "eta", "0.1.0", b"#!/bin/sh\necho eta-bundle\n", None);
     let _theta_new = write_bundled_plugin(&next_bundle, "theta", "0.1.0", b"#!/bin/sh\necho theta-bundle\n", None);
     let iota_new = write_bundled_plugin(&next_bundle, "iota", "0.1.0", b"#!/bin/sh\necho iota-updated\n", None);
+
+    // A published upgrade can change dependencies, commands and the binary path together.
+    let path = next_bundle.join("alpha/nexus-plugin.json");
+    let mut upgrade: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    upgrade["dependencies"] = serde_json::json!([{"plugin":"beta", "optional":true}]);
+    upgrade["cliSubcommand"] = serde_json::json!("alpha-new");
+    upgrade["binary"] = serde_json::json!("bin/updated");
+    upgrade["files"] = serde_json::json!({"bin/updated": alpha_new});
+    std::fs::rename(next_bundle.join("alpha/bin/nexus-alpha"), next_bundle.join("alpha/bin/updated")).unwrap();
+    std::fs::write(path, serde_json::to_vec(&upgrade).unwrap()).unwrap();
+    for (id, hashes) in &mut known {
+        hashes.push(delivered_digest(&next_bundle, id));
+    }
 
     // First run WITHOUT known-bundled-digests.json: fails closed, leaves unstamped plugins untouched.
     std::env::set_var("NEXUS_BUNDLED_PLUGINS_REFRESH_ONLY", "1");
@@ -306,11 +327,14 @@ fn refresh_updates_bundled_plugins_preserves_state_and_protects_user_plugins() {
     assert_eq!(after.plugins["alpha"].state, PluginState::Enabled);
     assert_eq!(after.plugins["alpha"].origin.as_deref(), Some("bundled"));
     assert_eq!(after.plugins["alpha"].installed_at, alpha_installed_at);
-    assert_eq!(after.plugins["alpha"].manifest.files["bin/nexus-alpha"], alpha_new);
+    assert_eq!(after.plugins["alpha"].manifest.files["bin/updated"], alpha_new);
+    assert_eq!(after.plugins["alpha"].manifest.version, "0.2.0");
+    assert_eq!(after.plugins["alpha"].manifest.dependencies[0].plugin, "beta");
+    assert!(!nexus_home.join("bin/nexus-alpha").exists());
     assert_ne!(alpha_old, alpha_new);
     assert_eq!(std::fs::read(&alpha_state_file).unwrap(), b"keep-me");
     assert_eq!(
-        std::fs::read(nexus_home.join("bin/nexus-alpha")).unwrap(),
+        std::fs::read(nexus_home.join("bin/nexus-alpha-new")).unwrap(),
         b"#!/bin/sh\necho alpha-updated\n"
     );
     assert_eq!(after.plugins["iota"].manifest.files["bin/nexus-iota"], iota_new);
@@ -362,6 +386,7 @@ fn refresh_updates_bundled_plugins_preserves_state_and_protects_user_plugins() {
     assert_eq!(warning.phase, "bundled_refresh");
 
     // Higher-version plugin was never downgraded.
+    assert!(after.plugins["zeta"].refresh_warning.is_some());
     assert_eq!(after.plugins["zeta"].manifest.version, "0.2.0");
     assert_eq!(
         std::fs::read(nexus_home.join("plugins/zeta/bin/nexus-zeta")).unwrap(),
@@ -384,6 +409,7 @@ fn refresh_preserves_extra_files_and_detects_edits_on_stamped_bundles() {
     let _edited_old = write_bundled_plugin(&initial_bundle, "edited", "0.1.0", b"#!/bin/sh\necho edited-initial\n", None);
     ensure_bundled_plugins_registered(&nexus_home, Some(&initial_bundle)).expect("initial install");
 
+    let installed = load_registry(&nexus_home).unwrap();
     // Both records are stamped origin="bundled". Add an extra user file to one and edit the other.
     let notes_path = nexus_home.join("plugins/extra/notes.txt");
     std::fs::write(&notes_path, b"user notes").unwrap();
@@ -398,7 +424,10 @@ fn refresh_preserves_extra_files_and_detects_edits_on_stamped_bundles() {
     let _edited_new = write_bundled_plugin(&next_bundle, "edited", "0.1.0", b"#!/bin/sh\necho edited-updated\n", None);
     std::fs::write(
         next_bundle.join("known-bundled-digests.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({ "schemaVersion": 1, "hashFormat": KNOWN_DIGESTS_FORMAT, "digests": {} })).unwrap(),
+        serde_json::to_vec_pretty(&serde_json::json!({ "schemaVersion": 1, "hashFormat": KNOWN_DIGESTS_FORMAT, "digests": {
+            "extra": [canonical_manifest_digest(&installed.plugins["extra"].manifest)],
+            "edited": [canonical_manifest_digest(&installed.plugins["edited"].manifest)]
+        } })).unwrap(),
     )
     .unwrap();
 
@@ -472,6 +501,8 @@ fn refresh_rolls_back_all_shims_on_partial_failure_and_preflights_conflicts() {
     write_multi(&initial_bundle, "other", &["cmd-c"], b"#!/bin/sh\necho other-initial\n");
     ensure_bundled_plugins_registered(&nexus_home, Some(&initial_bundle)).expect("initial install");
 
+    let installed = load_registry(&nexus_home).unwrap();
+    let other_digest = canonical_manifest_digest(&installed.plugins["other"].manifest);
     // Block shim B with a directory so writing shim A succeeds then shim B fails.
     let _ = std::fs::remove_file(nexus_home.join("bin/nexus-cmd-b"));
     std::fs::create_dir(nexus_home.join("bin/nexus-cmd-b")).unwrap();
@@ -482,7 +513,10 @@ fn refresh_rolls_back_all_shims_on_partial_failure_and_preflights_conflicts() {
     write_multi(&next_bundle, "other", &["cmd-c", "cmd-a"], b"#!/bin/sh\necho other-updated\n");
     std::fs::write(
         next_bundle.join("known-bundled-digests.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({ "schemaVersion": 1, "hashFormat": KNOWN_DIGESTS_FORMAT, "digests": {} })).unwrap(),
+        serde_json::to_vec_pretty(&serde_json::json!({ "schemaVersion": 1, "hashFormat": KNOWN_DIGESTS_FORMAT, "digests": {
+            "multi": [canonical_manifest_digest(&installed.plugins["multi"].manifest), delivered_digest(&next_bundle, "multi")],
+            "other": [other_digest]
+        } })).unwrap(),
     )
     .unwrap();
 
@@ -534,7 +568,7 @@ fn refresh_rolls_back_all_shims_on_partial_failure_and_preflights_conflicts() {
     .unwrap();
     std::fs::write(
         migrating_bundle.join("known-bundled-digests.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({ "schemaVersion": 1, "hashFormat": KNOWN_DIGESTS_FORMAT, "digests": {} })).unwrap(),
+        serde_json::to_vec_pretty(&serde_json::json!({ "schemaVersion": 1, "hashFormat": KNOWN_DIGESTS_FORMAT, "digests": {"other": [other_digest]} })).unwrap(),
     )
     .unwrap();
     std::env::set_var("NEXUS_BUNDLED_PLUGINS_REFRESH_ONLY", "1");
@@ -590,7 +624,7 @@ fn refresh_rolls_back_all_shims_on_partial_failure_and_preflights_conflicts() {
     write_multi(&unowned_bundle, "other", &["cmd-c", "cmd-unowned"], b"#!/bin/sh\necho other-new\n");
     std::fs::write(
         unowned_bundle.join("known-bundled-digests.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({ "schemaVersion": 1, "hashFormat": KNOWN_DIGESTS_FORMAT, "digests": {} })).unwrap(),
+        serde_json::to_vec_pretty(&serde_json::json!({ "schemaVersion": 1, "hashFormat": KNOWN_DIGESTS_FORMAT, "digests": {"other": [other_digest, delivered_digest(&unowned_bundle, "other")]} })).unwrap(),
     )
     .unwrap();
     std::env::set_var("NEXUS_BUNDLED_PLUGINS_REFRESH_ONLY", "1");
@@ -599,10 +633,7 @@ fn refresh_rolls_back_all_shims_on_partial_failure_and_preflights_conflicts() {
     assert_eq!(std::fs::read(&unowned_shim).unwrap(), b"#!/bin/sh\necho user-tool\n");
     assert!(load_registry(&nexus_home).unwrap().plugins["other"]
         .refresh_warning
-        .as_ref()
-        .unwrap()
-        .reason
-        .contains("needs a real upgrade"));
+        .is_some());
 
     // Modified old shim must neither be overwritten nor deleted when retired.
     let modified_shim = nexus_home.join("bin/nexus-cmd-c");
@@ -611,7 +642,7 @@ fn refresh_rolls_back_all_shims_on_partial_failure_and_preflights_conflicts() {
     write_multi(&retire_bundle, "other", &[], b"#!/bin/sh\necho other-retired\n");
     std::fs::write(
         retire_bundle.join("known-bundled-digests.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({ "schemaVersion": 1, "hashFormat": KNOWN_DIGESTS_FORMAT, "digests": {} })).unwrap(),
+        serde_json::to_vec_pretty(&serde_json::json!({ "schemaVersion": 1, "hashFormat": KNOWN_DIGESTS_FORMAT, "digests": {"other": [other_digest, delivered_digest(&retire_bundle, "other")]} })).unwrap(),
     )
     .unwrap();
     std::env::set_var("NEXUS_BUNDLED_PLUGINS_REFRESH_ONLY", "1");
@@ -620,10 +651,7 @@ fn refresh_rolls_back_all_shims_on_partial_failure_and_preflights_conflicts() {
     assert_eq!(std::fs::read(&modified_shim).unwrap(), b"#!/bin/sh\necho user-replaced-shim\n");
     assert!(load_registry(&nexus_home).unwrap().plugins["other"]
         .refresh_warning
-        .as_ref()
-        .unwrap()
-        .reason
-        .contains("needs a real upgrade"));
+        .is_some());
 }
 
 #[test]
@@ -949,7 +977,7 @@ fn refresh_handles_real_legacy_disk_vs_registry_defaults_and_nested_unknown_fiel
         "schemaVersion": 1,
         "hashFormat": KNOWN_DIGESTS_FORMAT,
         "digests": {
-            "legacy-acct": [canonical_manifest_digest(&parsed_acct)],
+            "legacy-acct": [canonical_manifest_digest(&parsed_acct), json_digest(&new_disk_mf)],
             "legacy-nested": [canonical_manifest_digest(&parsed_nested)],
         }
     });

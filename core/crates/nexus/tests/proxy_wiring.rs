@@ -334,6 +334,7 @@ async fn supervisor_auto_provisions_starts_rebinds_after_crash_and_stops_cleanly
     cfg.db_path = home.join("nexus.db").to_string_lossy().into_owned();
     let state = AppState::wire_pty(store.clone(), &cfg);
 
+    legacy_proxy_choice::select_legacy(&state.store).await;
     let mut handle = spawn_proxy_supervisor(state.clone())
         .await
         .expect("spawn_proxy_supervisor should succeed")
@@ -777,6 +778,7 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
     .expect("spawn daemon IPC");
 
     // 1. Zero-config ProxySupervisor
+    legacy_proxy_choice::select_legacy(&state.store).await;
     let mut proxy_sup = spawn_proxy_supervisor(state.clone())
         .await
         .expect("spawn_proxy_supervisor")
@@ -1093,3 +1095,6 @@ fn walk_count_files(dir: &std::path::Path) -> usize {
     }
     n
 }
+
+#[path = "support/legacy_proxy_choice.rs"]
+mod legacy_proxy_choice;

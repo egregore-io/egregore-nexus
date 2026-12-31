@@ -3047,7 +3047,9 @@ fn resolve_bundled_plugins_root(explicit: Option<&Path>) -> Option<PathBuf> {
     Some(runtime_root.join("plugins"))
 }
 
-fn load_or_synthesize_bundled_manifest(entry_dir: &Path) -> Result<Option<PluginManifest>, ContractError> {
+fn load_or_synthesize_bundled_manifest(
+    entry_dir: &Path,
+) -> Result<Option<(PluginManifest, serde_json::Value)>, ContractError> {
     let manifest_path = entry_dir.join(PLUGIN_MANIFEST_FILENAME);
     if let Ok(meta) = fs::symlink_metadata(&manifest_path) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -3064,7 +3066,9 @@ fn load_or_synthesize_bundled_manifest(entry_dir: &Path) -> Result<Option<Plugin
             ))
         })?;
         validate_manifest(&manifest)?;
-        return Ok(Some(manifest));
+        let raw = serde_json::from_slice(&bytes)
+            .map_err(|e| err_invalid(format!("read bundled manifest JSON: {e}")))?;
+        return Ok(Some((manifest, raw)));
     }
 
     // Release runtime bundles place `runtime/plugins/accounts/bin/nexus-accounts` directly
@@ -3123,7 +3127,9 @@ fn load_or_synthesize_bundled_manifest(entry_dir: &Path) -> Result<Option<Plugin
             })),
         };
         validate_manifest(&manifest)?;
-        return Ok(Some(manifest));
+        let raw = serde_json::to_value(&manifest)
+            .map_err(|e| err_internal(format!("serialize bundled manifest: {e}")))?;
+        return Ok(Some((manifest, raw)));
     }
 
     Ok(None)
@@ -3132,7 +3138,7 @@ fn load_or_synthesize_bundled_manifest(entry_dir: &Path) -> Result<Option<Plugin
 /// Auto-register bundled plugins shipped alongside the Nexus runtime into `$NEXUS_HOME/plugins`
 /// and `$NEXUS_HOME/plugins/registry.json` on fresh homes (`T-1705`).
 ///
-/// Idempotent and non-destructive: never overwrites an existing plugin entry, never re-enables
+/// Idempotent and non-destructive: refreshes only verified published installs, never re-enables
 /// a plugin an operator explicitly disabled, and skips if a conflicting capability provider
 /// (e.g. an operator-installed `accounts.provider`) is already enabled. Set
 /// `NEXUS_BUNDLED_PLUGINS_AUTO_REGISTER=0` to opt out.
@@ -3209,10 +3215,9 @@ pub fn ensure_bundled_plugins_registered(
     let known_bundled_digests = load_known_bundled_digests(&root);
 
     for entry_dir in subdirs {
-        let Some(manifest) = load_or_synthesize_bundled_manifest(&entry_dir)? else {
+        let Some((manifest, new_raw_manifest)) = load_or_synthesize_bundled_manifest(&entry_dir)? else {
             continue;
         };
-        let new_raw_manifest = load_raw_or_serialized_manifest(&entry_dir, &manifest)?;
         let plugins_dir = plugins_root(nexus_home);
         let install_dir = plugins_dir.join(&manifest.id);
 
@@ -3242,35 +3247,21 @@ pub fn ensure_bundled_plugins_registered(
                     continue;
                 }
             };
-            let disk_norm = read_raw_json_bounded(&install_dir.join(PLUGIN_MANIFEST_FILENAME))
-                .and_then(|raw| {
-                    let parsed: PluginManifest = serde_json::from_value(raw.clone()).ok()?;
-                    normalize_manifest_value(&raw, &parsed).ok()
+            // Verify the exact delivered JSON, including fields unknown to this daemon.
+            let published = known_bundled_digests.as_ref()
+                .and_then(|table| table.get(&manifest.id))
+                .is_some_and(|list| list.contains(&canonical_json_digest(&new_raw_manifest)));
+            if !published {
+                let mut warned = existing;
+                warned.refresh_warning = Some(PluginFailureRecord {
+                    reason: "unpublished bundled manifest; needs a real upgrade".to_string(),
+                    phase: "bundled_refresh".to_string(),
+                    failed_at: now(),
+                    version: manifest.version,
                 });
-            if let Some(ref disk_val) = disk_norm {
-                if manifest_value_without_files(disk_val)
-                    != manifest_value_without_files(&new_raw_manifest)
-                {
-                    let reason = "delivered manifest changed outside file hashes; needs a real upgrade"
-                        .to_string();
-                    tracing::warn!(
-                        target: "nexus::plugins",
-                        plugin = %manifest.id,
-                        version = %manifest.version,
-                        reason = %reason,
-                        "skipping file-only bundled plugin refresh"
-                    );
-                    let mut warned = existing;
-                    warned.refresh_warning = Some(PluginFailureRecord {
-                        reason,
-                        phase: "bundled_refresh".to_string(),
-                        failed_at: now(),
-                        version: manifest.version,
-                    });
-                    registry.plugins.insert(manifest.id.clone(), warned);
-                    let _ = save_registry(nexus_home, &registry);
-                    continue;
-                }
+                registry.plugins.insert(manifest.id.clone(), warned);
+                save_registry(nexus_home, &registry)?;
+                continue;
             }
             if existing.manifest == manifest {
                 if existing.origin.is_none() || existing.bundled_manifest_digest.is_none() {
@@ -3291,8 +3282,6 @@ pub fn ensure_bundled_plugins_registered(
                 &plugins_dir,
                 &install_dir,
                 manifest.clone(),
-                disk_norm.as_ref(),
-                &new_raw_manifest,
             ) {
                 Ok(()) => registered.push(manifest.id.clone()),
                 Err(err) => {
@@ -3474,13 +3463,6 @@ fn canonical_json_digest(value: &serde_json::Value) -> String {
     hex::encode(Sha256::digest(&bytes))
 }
 
-fn manifest_value_without_files(value: &serde_json::Value) -> Option<serde_json::Value> {
-    let obj = value.as_object()?;
-    let mut cloned = obj.clone();
-    cloned.remove("files");
-    Some(canonicalize_json_value(&serde_json::Value::Object(cloned)))
-}
-
 fn read_raw_json_bounded(path: &Path) -> Option<serde_json::Value> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -3576,19 +3558,6 @@ fn normalize_manifest_value(
         .map_err(|e| err_internal(format!("serialize bundled manifest value: {e}")))?;
     merge_unknown_json_fields(raw, &mut normalized);
     Ok(canonicalize_json_value(&normalized))
-}
-
-fn load_raw_or_serialized_manifest(
-    entry_dir: &Path,
-    manifest: &PluginManifest,
-) -> Result<serde_json::Value, ContractError> {
-    let manifest_path = entry_dir.join(PLUGIN_MANIFEST_FILENAME);
-    if let Some(raw) = read_raw_json_bounded(&manifest_path) {
-        return normalize_manifest_value(&raw, manifest);
-    }
-    serde_json::to_value(manifest)
-        .map(|v| canonicalize_json_value(&v))
-        .map_err(|e| err_internal(format!("serialize bundled manifest value: {e}")))
 }
 
 fn collect_dir_files_no_symlinks(
@@ -3747,39 +3716,33 @@ fn check_bundled_refresh_eligibility(
             "installed manifest on disk differs from registry; kept as user-managed".to_string(),
         );
     }
-    if existing.origin.is_none() {
-        if !paths_refer_to_same_dir(&existing.install_dir, expected_install_dir) {
-            return RefreshDecision::MarkUserAndSkip(
-                "install directory differs from bundled location; kept as user-managed".to_string(),
-            );
-        }
-        let Some(table) = known_digests else {
-            tracing::warn!(
-                target: "nexus::plugins",
-                plugin = %existing.id,
-                "skipping refresh of unstamped plugin because known-bundled-digests.json is unavailable"
-            );
-            return RefreshDecision::Skip;
-        };
-        let matches_release = table.get(&existing.id).is_some_and(|list| {
-            list.iter().any(|known| {
-                known.eq_ignore_ascii_case(&disk_digest)
-                    || known.eq_ignore_ascii_case(&disk_raw_digest)
-            })
-        });
-        if !matches_release {
-            return RefreshDecision::MarkUserAndSkip(
-                "installed manifest does not match any published bundled release; kept as user-managed"
-                    .to_string(),
-            );
-        }
-    } else if existing
-        .bundled_manifest_digest
-        .as_deref()
+    if !paths_refer_to_same_dir(&existing.install_dir, expected_install_dir) {
+        return RefreshDecision::MarkUserAndSkip(
+            "install directory differs from bundled location; kept as user-managed".to_string(),
+        );
+    }
+    if existing.origin.is_some() && existing.bundled_manifest_digest.as_deref()
         .is_none_or(|recorded| !recorded.eq_ignore_ascii_case(&disk_digest))
     {
         return RefreshDecision::MarkUserAndSkip(
             "installed manifest differs from the recorded bundled digest; kept as user-managed"
+                .to_string(),
+        );
+    }
+    let Some(table) = known_digests else {
+        tracing::warn!(
+            target: "nexus::plugins",
+            plugin = %existing.id,
+            "skipping refresh because known-bundled-digests.json is unavailable"
+        );
+        return RefreshDecision::Skip;
+    };
+    // A local stamp alone does not establish that we published this copy.
+    if !table.get(&existing.id).is_some_and(|list| {
+        list.contains(&disk_digest) || list.contains(&disk_raw_digest)
+    }) {
+        return RefreshDecision::MarkUserAndSkip(
+            "installed manifest does not match any published bundled release; kept as user-managed"
                 .to_string(),
         );
     }
@@ -3860,8 +3823,6 @@ fn refresh_existing_bundled_plugin(
     plugins_dir: &Path,
     install_dir: &Path,
     manifest: PluginManifest,
-    old_raw_manifest: Option<&serde_json::Value>,
-    new_raw_manifest: &serde_json::Value,
 ) -> Result<(), ContractError> {
     refresh_existing_bundled_plugin_inner(
         nexus_home,
@@ -3871,8 +3832,6 @@ fn refresh_existing_bundled_plugin(
         plugins_dir,
         install_dir,
         manifest,
-        old_raw_manifest,
-        new_raw_manifest,
         None,
     )
 }
@@ -3886,17 +3845,16 @@ fn refresh_existing_bundled_plugin_inner(
     plugins_dir: &Path,
     install_dir: &Path,
     manifest: PluginManifest,
-    old_raw_manifest: Option<&serde_json::Value>,
-    new_raw_manifest: &serde_json::Value,
     fail_after_shim_idx: Option<usize>,
 ) -> Result<(), ContractError> {
-    if let Some(old_raw) = old_raw_manifest {
-        if manifest_value_without_files(old_raw) != manifest_value_without_files(new_raw_manifest) {
-            return Err(err_conflict(format!(
-                "bundled plugin '{}' manifest changed outside file hashes; needs a real upgrade",
-                existing.id
-            )));
-        }
+    let installed = semver::Version::parse(&existing.manifest.version)
+        .map_err(|_| err_invalid("invalid installed plugin version"))?;
+    let delivered = semver::Version::parse(&manifest.version)
+        .map_err(|_| err_invalid("invalid delivered plugin version"))?;
+    if delivered.cmp_precedence(&installed).is_lt() {
+        return Err(err_conflict(format!(
+            "refusing to downgrade '{}' from {installed} to {delivered}", existing.id
+        )));
     }
     // Preflight command, provider, storage, and lifecycle conflicts before touching disk.
     check_command_collisions(registry, &manifest)?;
@@ -4076,6 +4034,22 @@ fn refresh_existing_bundled_plugin_inner(
         None
     };
 
+    if existing.state == PluginState::Enabled {
+        let new_set: std::collections::BTreeSet<&str> =
+            new_cmds.iter().map(String::as_str).collect();
+        let bin_dir = nexus_home.join("bin");
+        for old_cmd in &old_cmds {
+            if !new_set.contains(old_cmd.as_str()) {
+                if let Err(err) = fs::remove_file(bin_dir.join(format!("nexus-{old_cmd}"))) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        rollback(had_existing, &shim_snapshots);
+                        return Err(err_internal(format!("retire command {old_cmd}: {err}")));
+                    }
+                }
+            }
+        }
+    }
+
     let updated = PluginRecord {
         id: existing.id.clone(),
         state: existing.state,
@@ -4100,17 +4074,6 @@ fn refresh_existing_bundled_plugin_inner(
             .insert(existing.id.clone(), existing.clone());
         rollback(had_existing, &shim_snapshots);
         return Err(err);
-    }
-
-    if existing.state == PluginState::Enabled {
-        let new_set: std::collections::BTreeSet<&str> =
-            new_cmds.iter().map(String::as_str).collect();
-        let bin_dir = nexus_home.join("bin");
-        for old_cmd in &old_cmds {
-            if !new_set.contains(old_cmd.as_str()) {
-                let _ = fs::remove_file(bin_dir.join(format!("nexus-{old_cmd}")));
-            }
-        }
     }
 
     if had_existing {
@@ -5099,8 +5062,6 @@ mod tests {
         let plugins_dir = plugins_root(&nexus_home);
         let install_dir = plugins_dir.join("pair");
 
-        let old_raw = serde_json::to_value(&existing.manifest).unwrap();
-        let new_raw = serde_json::to_value(&m_new).unwrap();
         let err = refresh_existing_bundled_plugin_inner(
             &nexus_home,
             &mut reg,
@@ -5109,8 +5070,6 @@ mod tests {
             &plugins_dir,
             &install_dir,
             m_new,
-            Some(&old_raw),
-            &new_raw,
             Some(0), // fail immediately after writing shim 0 (pair-first)
         )
         .expect_err("simulated post-first-shim failure must return error");

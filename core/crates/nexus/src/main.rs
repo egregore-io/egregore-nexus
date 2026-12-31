@@ -645,7 +645,7 @@ async fn run_daemon(
             Ok(Some(mut handle)) => {
                 let ready = handle.wait_initial_ready(Duration::from_secs(10)).await;
                 let (control_port, model_port) = handle
-                    .provisioned()
+                    .provisioned_for(handle.primary_slot())
                     .map(|p| (p.control_port, p.model_port))
                     .unwrap_or((0, 0));
                 tracing::info!(
