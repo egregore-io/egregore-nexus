@@ -897,6 +897,10 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
         let prior_turn = staged_state.active_turn_id.clone();
         let prior_active_cid = staged_state.active_turn_client_message_id.clone();
         let normalized = adapter.translate_exchange(&raw, &mut staged_state);
+        // A recognized command check deliberately emits no chat pieces, even
+        // if interrupted. A malformed request still takes the loss path; the
+        // adapter owns which checks are deliberate. Capture before moving fields.
+        let verdict_check = adapter.deliberate_silent_check(&normalized);
         let mut pieces: Vec<FeedPieceEmission> = normalized
             .recorder_pieces
             .into_iter()
@@ -922,10 +926,6 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
 
         let mut loss_notice = None;
         let mut synthesized_turn_id = None;
-        // A recognized command check deliberately emits no chat pieces, even
-        // if interrupted. A malformed request still takes the loss path; the
-        // adapter owns which checks are deliberate.
-        let verdict_check = adapter.deliberate_silent_check(&normalized);
         if !verdict_check && pieces.is_empty()
             && (truncated || !exchange.ok || exchange.end_reason.is_some())
         {
