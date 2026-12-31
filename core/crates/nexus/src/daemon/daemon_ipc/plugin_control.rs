@@ -2552,7 +2552,11 @@ mod proxy_access_control_tests {
         let digest = compute_file_sha256(&path).unwrap();
         let launch = |binary: &Path| {
             tokio::process::Command::new(binary)
-                .arg("300").kill_on_drop(true).spawn().unwrap()
+                .arg("300")
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
         };
         let mut child = launch(&path);
         let peer = |pid| PeerProvenance::UnixSocket {
@@ -2564,13 +2568,15 @@ mod proxy_access_control_tests {
         {
             use crate::operator_provenance::ProcessProvenanceProbe as _;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while OsProcessProvenanceProbe.process_exe(pid).as_deref() != Some(path.as_path()) {
+            while OsProcessProvenanceProbe.process_exe(pid).as_deref() != Some(path.as_path())
+                || OsProcessProvenanceProbe.process_start_ticks(pid).is_none()
+            {
+                let status = child.try_wait().unwrap();
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "worker executable never became visible (status={:?})",
-                    child.try_wait()
+                    "worker identity never became visible (status={status:?})"
                 );
-                assert_eq!(child.try_wait().unwrap(), None, "worker exited before identity checks");
+                assert_eq!(status, None, "worker exited before identity checks");
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
@@ -2628,6 +2634,19 @@ mod proxy_access_control_tests {
         let bad = pool.track_pinned(pid, "accounts", &path, "wrong".into());
         assert!(check(pid, "account_binding.get").await.is_err());
         drop(bad);
+        {
+            use crate::operator_provenance::ProcessProvenanceProbe as _;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while OsProcessProvenanceProbe.process_start_ticks(pid).is_none() {
+                let status = child.try_wait().unwrap();
+                assert_eq!(status, None, "worker exited before lens bridge");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker start ticks remained unavailable while alive"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         let bridge = pool.track_worker(&child, "lens");
         assert_eq!(check(pid, "live.subscribe").await.unwrap().kind, Kind::System);
         assert!(check(pid, "account_binding.get").await.is_err());
