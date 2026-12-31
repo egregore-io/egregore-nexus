@@ -329,11 +329,11 @@ fn install_codex_fork_trap(bin: &Path, fork_log: &Path) {
 
 fn spawn_child_case(test_name: &str, case: &str) {
     const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
-    const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
+    const ENV_CASE: &str = "NEXUS_CODEX_OWNER_TEST_CASE";
     if std::env::var_os(ENV_ROOT).is_some() {
         return;
     }
-    let root = tempfile::Builder::new().prefix("nx-t657-").tempdir().unwrap();
+    let root = tempfile::Builder::new().prefix("nx-owner-").tempdir_in("/tmp").unwrap();
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -491,7 +491,7 @@ fn codex_legacy_live_viewer_with_live_upstream_adopts_both_without_spawning_seco
 #[test]
 fn codex_legacy_live_viewer_with_missing_upstream_holds_explicit_and_startup_revive_without_fork_or_ready() {
     const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
-    const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
+    const ENV_CASE: &str = "NEXUS_CODEX_OWNER_TEST_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         for case in ["explicit", "startup_revive"] {
             spawn_child_case(
@@ -664,7 +664,7 @@ fn codex_legacy_live_viewer_with_missing_upstream_holds_explicit_and_startup_rev
 #[test]
 fn codex_unverified_live_mux_owner_holds_explicit_and_startup_revive_and_preserves_manifest() {
     const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
-    const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
+    const ENV_CASE: &str = "NEXUS_CODEX_OWNER_TEST_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         for case in [
             "explicit_corrupt_manifest",
@@ -1004,7 +1004,7 @@ fn codex_adopt_only_refuses_to_fork_when_upstream_disappears_after_probe() {
 #[test]
 fn boot_codex_adoption_fences_stop_competing_binding_and_shutdown_races() {
     const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
-    const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
+    const ENV_CASE: &str = "NEXUS_CODEX_OWNER_TEST_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         for case in [
             "operator_stop",
@@ -1319,7 +1319,9 @@ fn boot_codex_adoption_fences_stop_competing_binding_and_shutdown_races() {
 #[test]
 fn surviving_server_keeps_its_ticket_when_the_viewer_is_replaced() {
     let Some(root) = std::env::var_os("NEXUS_CODEX_OWNER_TEST_ROOT").map(PathBuf::from) else {
-        spawn_child_case("surviving_server_keeps_its_ticket_when_the_viewer_is_replaced", "server");
+        for case in ["server", "revoked", "stale"] {
+            spawn_child_case("surviving_server_keeps_its_ticket_when_the_viewer_is_replaced", case);
+        }
         return;
     };
     let sid = SessionId("s_survivor".into());
@@ -1365,7 +1367,28 @@ fn surviving_server_keeps_its_ticket_when_the_viewer_is_replaced() {
         state.ensure_signed_session_mint(&sid.0, AGENT_ID, "codex", &key,
             Some(nexus_store::repos::MintReason::Launch)).await.unwrap();
         nexus_store::client_key::forget(&nexus_store::client_key::hash(&key));
+        let case = std::env::var("NEXUS_CODEX_OWNER_TEST_CASE").unwrap();
+        if case == "revoked" {
+            sessions.clear_client_key(&sid).await.unwrap();
+        } else if case == "stale" {
+            let path = server.socket().with_file_name("app-server.pid");
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            record["start_time_ticks"] = serde_json::json!(1);
+            std::fs::write(path, record.to_string()).unwrap();
+        }
         let result = state.ensure_codex_appserver_live(AGENT_NAME, PROJECT).await;
+        if case != "server" {
+            assert!(result.is_err(), "unexpected adoption for {case}");
+            assert!(!state.pty_supervisor().unwrap().codex_transport().is_bound(&sid));
+            let row = sessions.find_by_session_id(&sid).await.unwrap().unwrap();
+            assert_eq!(row.client_key.is_none(), case == "revoked");
+            assert!(nexus_store::repos::SessionMints::new(&store)
+                .list_ticket_rotations(&sid.0).await.unwrap().is_empty());
+            state.teardown_owned_transports_for_shutdown().await;
+            server.shutdown().await;
+            return;
+        }
         let registered = sessions.find_by_client_key_any_project(&key).await.unwrap();
         assert!(registered.is_some_and(|r| r.session_id == sid), "lost server registration: {result:?}");
         assert_eq!(result.unwrap(), sid);
