@@ -302,6 +302,10 @@ impl AppState {
         client_key: &str,
         explicit_reason: Option<nexus_store::repos::MintReason>,
     ) -> Result<(), NexusError> {
+        // launch_client_key uses the session ID as a noncredential after revocation.
+        if client_key == session_id {
+            return Err(NexusError::Invalid("session launch key revoked".into()));
+        }
         let policy = *self
             .process_identity_policy
             .read()

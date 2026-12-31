@@ -2241,6 +2241,9 @@ impl AppState {
                 .launch_client_key(&m.row.session_id)
                 .await
                 .map_err(|error| error.to_contract_error())?;
+            if key == m.row.session_id.0 || key.is_empty() {
+                return Err(pty_err("session launch key revoked or missing"));
+            }
             m.row.client_key = Some(key);
         }
         let meta = match plan {
@@ -3425,7 +3428,7 @@ impl AppState {
                 }
             }
         }
-        match Sessions::new(&self.store).find_by_session_id(&sid).await {
+        let current_key = match Sessions::new(&self.store).find_by_session_id(&sid).await {
             Ok(Some(cur)) => {
                 if expected_aid.is_some() && cur.agent_id != expected_aid {
                     return Err(BindFailure::Loser(
@@ -3433,6 +3436,7 @@ impl AppState {
                         BindLoss::LostRace("session identity binding changed during revive"),
                     ));
                 }
+                cur.client_key
             }
             Ok(None) => {
                 return Err(BindFailure::Loser(
@@ -3446,7 +3450,7 @@ impl AppState {
                     err.to_contract_error(),
                 ));
             }
-        }
+        };
         if !aid.is_empty() {
             match self.is_agent_revive_eligible(aid).await {
                 Ok(true) => {}
@@ -3502,10 +3506,17 @@ impl AppState {
         if let Some(pid) = respawn {
             let meta = unpublished.meta();
             let Some(key) = meta.row.client_key.as_deref()
-                .filter(|key| !key.is_empty() && !nexus_store::client_key::is_stored(key))
+                .filter(|key| {
+                    !key.is_empty()
+                        && *key != sid.0.as_str()
+                        && !nexus_store::client_key::is_stored(key)
+                        && current_key.as_deref().is_some_and(|stored| {
+                            nexus_store::client_key::matches(stored, key)
+                        })
+                })
             else {
                 return Err(BindFailure::Error(
-                    Some(unpublished), pty_err("missing launch key for respawn"),
+                    Some(unpublished), pty_err("session launch key revoked, missing or changed during respawn"),
                 ));
             };
             let root = pid.and_then(|pid| {
