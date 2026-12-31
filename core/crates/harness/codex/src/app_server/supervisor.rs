@@ -1922,6 +1922,41 @@ impl CodexAppServer {
         }
     }
 
+    /// A surviving dedicated server may keep its session only when its launch
+    /// record, current socket and kernel peer identify the same process generation.
+    #[cfg(target_os = "linux")]
+    pub async fn surviving_generation(
+        socket: &Path,
+        expected_pid: Option<u32>,
+    ) -> Result<Option<(u32, u64)>, String> {
+        let (state, peer) = Self::probe_socket_state_with_peer_pid(socket).await;
+        match state {
+            SocketProbeState::AbsentOrRefused => {
+                if Self::is_recorded_process_alive(socket) {
+                    return Err("recorded Codex server is still live without a usable socket".into());
+                }
+                return Ok(None);
+            }
+            SocketProbeState::Uncertain(reason) => return Err(reason),
+            SocketProbeState::Live => {}
+        }
+        let dir = socket.parent().ok_or("missing Codex server directory")?;
+        let (record, _, _) = read_pid_file_verified(&dir.join("app-server.pid"))?;
+        let start = record.start_time_ticks.filter(|t| *t != 0)
+            .ok_or("missing Codex server launch generation")?;
+        let process = process_identity_for_pid(record.pid)
+            .ok_or("Codex server process disappeared")?;
+        if !process.is_live || process.start_time_ticks != Some(start)
+            || process.ids.os_pgid != record.pgid || peer != Some(record.pid)
+            || expected_pid != Some(record.pid)
+            || record.socket_dev.zip(record.socket_ino)
+                != Some(file_inode_identity(socket).ok_or("missing Codex socket identity")?)
+        {
+            return Err("Codex server does not match its recorded launch".into());
+        }
+        Ok(Some((record.pid, start)))
+    }
+
     /// Three-state status of the process recorded in `<session_dir>/app-server.pid`.
     ///
     /// Missing, unreadable, symlinked, malformed, or zombie/mid-exit records yield

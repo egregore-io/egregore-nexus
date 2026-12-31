@@ -245,6 +245,8 @@ pub(crate) struct PlanMeta {
     pub(crate) cwd: String,
     pub(crate) fallback: Option<&'static str>,
     acp_identity: Option<AcpPublicationIdentity>,
+    #[cfg(target_os = "linux")]
+    pub(super) codex_generation: Option<(u32, u64)>,
     pub(super) mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
     mcp_hub_guard: Option<crate::daemon::mcp_hub_client::IssuedHubTokenGuard>,
 }
@@ -262,6 +264,8 @@ impl PlanMeta {
             cwd,
             fallback,
             acp_identity: None,
+            #[cfg(target_os = "linux")]
+            codex_generation: None,
             mcp_hub: None,
             mcp_hub_guard: None,
         }
@@ -1363,6 +1367,8 @@ impl AppState {
             cwd,
             fallback,
             acp_identity: None,
+            #[cfg(target_os = "linux")]
+            codex_generation: None,
             mcp_hub: None,
             mcp_hub_guard: None,
         };
@@ -2226,10 +2232,48 @@ impl AppState {
         }
     }
 
+    // The viewer and the dedicated server can outlive the daemon independently.
+    // Decide which server owns the credential before preparing any launch token.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn codex_survivor(
+        &self,
+        sid: &SessionId,
+        socket: &std::path::Path,
+    ) -> Result<Option<(u32, u64)>, ContractError> {
+        let (recorded, pid) = self.codex_upstream_socket_and_pid(sid).await?;
+        let expected = (socket == recorded).then_some(pid).flatten();
+        nexus_harness_codex::CodexAppServer::surviving_generation(socket, expected)
+            .await
+            .map_err(pty_err)
+    }
+
     pub(super) async fn prepare_revive_mcp_hub(
         &self,
         plan: &mut RevivePlan,
     ) -> Result<Option<String>, ContractError> {
+        #[cfg(target_os = "linux")]
+        if let RevivePlan::CodexAppServer(m, _, state_dir, _, _, _, mux, dir, _) = plan {
+            let sid = &m.row.session_id;
+            let dedicated = std::path::Path::new(state_dir).join("codex-sessions").join(&sid.0);
+            let server_dir = dir.as_ref().unwrap_or(&dedicated);
+            if !nexus_harness_codex::is_shared_app_server_dir(server_dir) {
+                let socket = server_dir.join("codex.sock");
+                let generation = self.codex_survivor(sid, &socket).await?;
+                if (*mux || dir.is_some()) && generation.is_none()
+                    || m.codex_generation.is_some() && m.codex_generation != generation
+                {
+                    return Err(pty_err("Codex server changed during adoption"));
+                }
+                if let Some(generation) = generation {
+                    if !m.row.client_key.as_deref().is_some_and(nexus_store::client_key::is_stored) {
+                        return Err(pty_err("Codex session launch key revoked or missing"));
+                    }
+                    m.codex_generation = Some(generation);
+                    *dir = Some(server_dir.clone());
+                    return Ok(None);
+                }
+            }
+        }
         // A respawn hands the new process a handle this daemon can still produce in plaintext
         // (the store keeps only its hash); adopted live processes keep theirs.
         if let RevivePlan::Acp(m, ..)
@@ -2427,7 +2471,8 @@ impl AppState {
                 }
                 let base_timeout =
                     std::time::Duration::from_millis(self.startup_revive.attempt_timeout_ms);
-                let mcp_hub = if adopt_existing_mux {
+                let adopt_server = adopt_existing_mux || adopt_server_dir.is_some();
+                let mcp_hub = if adopt_server {
                     // The existing process already has its launch configuration.
                     m.revoke_mcp_hub_now().await;
                     None
@@ -2435,7 +2480,7 @@ impl AppState {
                     m.mcp_hub.clone()
                 };
                 let mut codex_proxy_attached = false;
-                if !adopt_existing_mux {
+                if !adopt_server {
                     let codex_proxy_enabled = match self
                         .resolve_and_validate_agent_proxy_enabled(m.agent_id(), "codex")
                         .await
@@ -2621,7 +2666,7 @@ impl AppState {
                             if let Some(route) =
                                 supervisor.detach_codex_proxy_route(&m.row.session_id)
                             {
-                                if !adopt_existing_mux {
+                                if !adopt_server {
                                     let _ = route.retire().await;
                                 }
                             }
@@ -3494,16 +3539,59 @@ impl AppState {
         // All respawn paths meet here after ownership checks. The launch key
         // belongs to the winning plan, not the row read before the restart.
         // A surviving mux or app-server keeps its original ticket.
+        #[cfg(target_os = "linux")]
+        let survivor = if let UnpublishedRuntime::CodexAppServer(m, u, _) = &unpublished {
+            match (m.codex_generation, u.adopted_exclusive()) {
+                (Some(pin), Some((socket, pid))) if pid == pin.0
+                    && self.codex_survivor(&sid, socket).await.ok().flatten() == Some(pin) => Some(pin),
+                (None, None) => None,
+                _ => return Err(BindFailure::Error(
+                    Some(unpublished), pty_err("unverified Codex server at publication"),
+                )),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let survivor: Option<(u32, u64)> = None;
         let respawn = match &unpublished {
             UnpublishedRuntime::Acp(_, u, _) => Some(u.process_ids().map(|ids| ids.os_pid)),
-            UnpublishedRuntime::CodexAppServer(_, u, _) if !u.both_adopted() => {
+            UnpublishedRuntime::CodexAppServer(_, u, _) if survivor.is_none() && !u.both_adopted() => {
                 Some(u.root_os_pid())
             }
             UnpublishedRuntime::OpenCodePlugin(_, u, _) => Some(u.root_os_pid()),
             _ => None,
         };
         let mut respawn_guard = RootProcessGuard::enter(&self.session_key_proofs, &sid.0);
-        if let Some(pid) = respawn {
+        if let Some((pid, ticks)) = survivor {
+            let meta = unpublished.meta();
+            let Some(key) = current_key.as_deref().filter(|key| {
+                nexus_store::client_key::is_stored(key) && Some(*key) == meta.row.client_key.as_deref()
+            }) else {
+                return Err(BindFailure::Error(
+                    Some(unpublished), pty_err("Codex session launch key revoked or replaced"),
+                ));
+            };
+            self.session_key_proofs.restore_root_process(&sid.0, Some((pid, Some(ticks))));
+            let home = std::path::Path::new(self.nexus_home());
+            if self.session_key_proofs.adopt_session_key_if_present(home, &sid.0, key).is_none()
+                && !matches!(self.session_key_proofs.mint_session_key_from_stored_handle(
+                    home, &sid.0, key,
+                ), Ok(Some(_)))
+            {
+                return Err(BindFailure::Error(
+                    Some(unpublished), pty_err("unable to restore Codex session proof"),
+                ));
+            }
+            if let Err(err) = self.ensure_signed_session_mint(
+                &sid.0, meta.agent_id(), "codex", "", Some(initial_mint_reason),
+            ).await {
+                return Err(BindFailure::Error(Some(unpublished), err.to_contract_error()));
+            }
+            if let Some(handled) = signing_handled {
+                handled.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        } else if let Some(pid) = respawn {
             let meta = unpublished.meta();
             let Some(key) = meta.row.client_key.as_deref()
                 .filter(|key| {
@@ -3607,7 +3695,7 @@ impl AppState {
             }
             UnpublishedRuntime::CodexAppServer(mut m, u, mut obs) => {
                 let sup = self.pty.as_ref().expect("checked");
-                let adopted = u.both_adopted();
+                let adopted = survivor.is_some() || u.both_adopted();
                 if let Err(err) = sup.publish_codex_appserver(u).await {
                     m.revoke_mcp_hub_now().await;
                     return Err(fail(pty_err(err)));

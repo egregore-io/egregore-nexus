@@ -811,6 +811,17 @@ impl AppState {
                 .unwrap_or_else(|| default_agent_cwd_for(row.agent_id.as_deref(), &name));
             let kind = harness_from_token(row.agent.as_deref());
             let meta = revive_headed::PlanMeta::new(row.clone(), kind, cwd, fb);
+            #[cfg(target_os = "linux")]
+            let meta = {
+                let mut meta = meta;
+                if !nexus_harness_codex::is_shared_app_server_socket(&codex_sock) {
+                    let Ok(Some(pin)) = self.codex_survivor(&session, &codex_sock).await else {
+                        continue;
+                    };
+                    meta.codex_generation = Some(pin);
+                }
+                meta
+            };
             let size = portable_pty::PtySize {
                 rows: nexus_pty::DEFAULT_UNATTACHED_PTY_ROWS,
                 cols: nexus_pty::DEFAULT_UNATTACHED_PTY_COLS,
