@@ -5352,6 +5352,25 @@ else:
         // - incomplete exchange on sid1 (seq 7..10)
         // - healthy exchange on sid2 (seq 11..15)
         feeder.spool().set_simulated_enospc(true);
+        // Trip `disk_full_degraded` via one failing spool write so `accepts_new_turns()` flips
+        // false and new turns route directly to SQLite plain fallback.
+        let _ = feeder
+            .observe_seen_durable(
+                &store,
+                &sid1,
+                AgentUpdateKind::Text,
+                &json!({ "turnId": "enospc-trip", "pieceSeq": 1, "text": "trip" }),
+                "ex-enospc-trip",
+                0,
+                0,
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            !feeder.accepts_new_turns(),
+            "simulated ENOSPC write must degrade spool before fallback exchanges arrive"
+        );
         let native_replay_req = serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-6",
             "max_tokens": 1024,
