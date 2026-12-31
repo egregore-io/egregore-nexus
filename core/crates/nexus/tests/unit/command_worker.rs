@@ -3080,7 +3080,8 @@ async fn idle_native_queue_session_claims_operator_prompt_despite_older_pending_
         native_session: native_session.clone(),
         prompted: Mutex::new(Vec::new()),
     });
-    let state = AppState::wire_with_turn_exec(store.clone(), &Config::default(), exec.clone());
+    let mut state = AppState::wire_with_turn_exec(store.clone(), &Config::default(), exec.clone());
+    state.session_mints = Arc::new(crate::daemon::session_mint::SessionMintService::in_memory());
 
     let operator = state
         .identity
@@ -5176,7 +5177,12 @@ async fn mid_admission_stop_and_revive_fences_old_native_queued_and_allows_succe
         store: store.clone(),
         rebind_once: AtomicBool::new(true),
     });
-    let state = AppState::wire_with_turn_exec(store, &Config::default(), exec);
+    // This fixture drives prompt admission directly, not daemon startup revive. With startup
+    // revive enabled the background boot capture marks the live runtime pending, and the claim
+    // guard rightly holds new prompts for that runtime until recovery settles.
+    let mut config = Config::default();
+    config.revive_on_startup = false;
+    let state = AppState::wire_with_turn_exec(store, &config, exec);
     state.presence.registry().attach(
         &SessionId("s_mid".into()),
         crate::daemon::services::presence::TransportHandle::EventLoop,

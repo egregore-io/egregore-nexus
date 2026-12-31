@@ -56,9 +56,9 @@ fixture="$(new_fixture clean)"
 echo 'pub fn transport() {}' >"$fixture/core/crates/nexus-common/src/lib.rs"
 expect_allowed clean "$fixture"
 
-# New harness name in a core production source is rejected.
+# New harness name in a core production source is rejected. Comments are exempt.
 fixture="$(new_fixture name-bleed)"
-echo '// talk to claude here' >"$fixture/core/crates/nexus-common/src/lib.rs"
+echo 'pub const NAME: &str = "claude";' >"$fixture/core/crates/nexus-common/src/lib.rs"
 expect_rejected name-bleed "$fixture" 'core/crates/nexus-common/src/lib.rs'
 
 # New concrete harness dependency in a manifest is rejected.
@@ -72,7 +72,7 @@ expect_rejected dep-bleed "$fixture" 'core/crates/nexus-store/Cargo.toml'
 # knowledge. Their dependencies and case variants must not escape measurement.
 for token in agy antigravity; do
   fixture="$(new_fixture "$token-name-bleed")"
-  printf '// %s\n' "$token" >"$fixture/core/crates/nexus-common/src/lib.rs"
+  printf 'pub const NAME: &str = "%s";\n' "$token" >"$fixture/core/crates/nexus-common/src/lib.rs"
   expect_rejected "$token-name-bleed" "$fixture" 'core/crates/nexus-common/src/lib.rs'
 
   fixture="$(new_fixture "$token-dep-bleed")"
@@ -88,18 +88,18 @@ for token in agy antigravity; do
   expect_rejected "$token-dep-above-ceiling" "$fixture" 'may only decrease'
 
   fixture="$(new_fixture "$token-at-ceiling")"
-  printf '// %s\n// %s\n' "$token" "${token^^}" \
+  printf 'pub const A: &str = "%s";\npub const B: &str = "%s";\n' "$token" "${token^^}" \
     >"$fixture/core/crates/nexus-common/src/lib.rs"
   echo 'name core/crates/nexus-common/src/lib.rs|2' \
     >"$fixture/scripts/nexus-boundary-gate.allow"
   expect_allowed "$token-at-ceiling" "$fixture"
-  printf '// %s\n' "$token" >>"$fixture/core/crates/nexus-common/src/lib.rs"
+  printf 'pub const C: &str = "%s";\n' "$token" >>"$fixture/core/crates/nexus-common/src/lib.rs"
   expect_rejected "$token-above-ceiling" "$fixture" 'may only decrease'
 done
 
 # Whole-word matching must not turn arbitrary user identifiers into harness bleed.
 fixture="$(new_fixture agy-word-boundaries)"
-printf '// agyish antigravityish my_agy my_antigravity\n' \
+printf 'pub const WORD: &str = "agyish antigravityish my_agy my_antigravity";\n' \
   >"$fixture/core/crates/nexus-common/src/lib.rs"
 expect_allowed agy-word-boundaries "$fixture"
 
@@ -112,14 +112,14 @@ expect_rejected path-reach "$fixture" 'core/crates/nexus-store/Cargo.toml'
 
 # A grandfathered file at its ceiling passes.
 fixture="$(new_fixture at-ceiling)"
-printf '// claude\n// codex\n' >"$fixture/core/crates/nexus-common/src/lib.rs"
+printf 'pub const A: &str = "claude";\npub const B: &str = "codex";\n' >"$fixture/core/crates/nexus-common/src/lib.rs"
 echo 'name core/crates/nexus-common/src/lib.rs|2' \
   >"$fixture/scripts/nexus-boundary-gate.allow"
 expect_allowed at-ceiling "$fixture"
 
 # A grandfathered file above its ceiling is rejected (ceilings only shrink).
 fixture="$(new_fixture above-ceiling)"
-printf '// claude\n// codex\n// opencode\n' \
+printf 'pub const A: &str = "claude";\npub const B: &str = "codex";\npub const C: &str = "opencode";\n' \
   >"$fixture/core/crates/nexus-common/src/lib.rs"
 echo 'name core/crates/nexus-common/src/lib.rs|2' \
   >"$fixture/scripts/nexus-boundary-gate.allow"
@@ -127,7 +127,7 @@ expect_rejected above-ceiling "$fixture" 'may only decrease'
 
 # Dropping below the ceiling passes and prompts a ratchet note.
 fixture="$(new_fixture below-ceiling)"
-printf '// claude\n' >"$fixture/core/crates/nexus-common/src/lib.rs"
+printf 'pub const A: &str = "claude";\n' >"$fixture/core/crates/nexus-common/src/lib.rs"
 echo 'name core/crates/nexus-common/src/lib.rs|3' \
   >"$fixture/scripts/nexus-boundary-gate.allow"
 expect_allowed below-ceiling "$fixture"

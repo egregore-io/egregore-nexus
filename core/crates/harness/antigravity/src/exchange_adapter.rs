@@ -87,6 +87,11 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
         format == WireFormat::Google
     }
 
+    fn deliberate_silent_check(&self, normalized: &NormalizedExchange) -> bool {
+        normalized.request_kind == RequestKind::Check
+            && normalized.classification_reason == "agy_command_verdict"
+    }
+
     fn translate_exchange(
         &self,
         exchange: &RawProxyExchange,

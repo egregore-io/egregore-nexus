@@ -1603,11 +1603,12 @@ async fn explicit_operator_resume_refuses_silent_fresh_acp_fallback_and_preserve
     let captured = native.clone();
     registry.register(&harness, Arc::new(move |_| captured.clone()));
 
-    let state = crate::daemon::AppState::wire_with_registry(
+    let mut state = crate::daemon::AppState::wire_with_registry(
         Arc::new(daemon.compatibility_store()),
         &nexus_common::Config::default(),
         registry,
     );
+    state.session_mints = Arc::new(crate::daemon::session_mint::SessionMintService::in_memory());
     state.wait_for_runtime_identity_ready().await.unwrap();
 
     let registered = state

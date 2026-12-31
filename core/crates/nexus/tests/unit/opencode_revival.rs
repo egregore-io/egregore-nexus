@@ -95,7 +95,8 @@ impl<E> Fixture<E> {
         }
         let mut config = nexus_common::Config::default();
         config.revive_on_startup = false;
-        let state = AppState::wire_pty(store, &config);
+        let mut state = AppState::wire_pty(store, &config);
+        state.session_mints = Arc::new(crate::daemon::session_mint::SessionMintService::in_memory());
         state.wait_for_runtime_identity_ready().await.unwrap();
         state
     }

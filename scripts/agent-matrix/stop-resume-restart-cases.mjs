@@ -18,7 +18,16 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { rpc, sleep, waitForSessionReply } from './rpc.mjs';
+import {
+  rpc,
+  rpcInOperatorPty,
+  rpcInOperatorPtyAsync,
+  runCmdInOperatorPtyAsync,
+  runInOperatorPty,
+  shellQuote,
+  sleep,
+  waitForSessionReply,
+} from './rpc.mjs';
 
 const ALL_HARNESSES = ['claude', 'codex', 'agy', 'opencode'];
 const HARNESSES = (process.env.NEXUS_MATRIX_HARNESSES || '')
@@ -141,7 +150,7 @@ function checkDurableStoppedState(ctx, name) {
 }
 
 function sendPromptFire(member, text, label) {
-  return rpc(
+  return rpcInOperatorPtyAsync(
     {
       mode: 'command',
       commandId: `cmd_${label}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
@@ -160,7 +169,7 @@ function sendPromptFire(member, text, label) {
 
 async function stopAgent(member, tag) {
   const t0 = Date.now();
-  const res = await rpc(
+  const res = await rpcInOperatorPtyAsync(
     {
       mode: 'command',
       commandId: `cmd_stop_${tag}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
@@ -174,7 +183,7 @@ async function stopAgent(member, tag) {
 
 async function restartAgent(member, tag, extraParams = {}) {
   const t0 = Date.now();
-  const res = await rpc(
+  const res = await rpcInOperatorPtyAsync(
     {
       mode: 'command',
       commandId: `cmd_rst_${tag}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
@@ -1605,47 +1614,7 @@ export function parseRestartCliJson(stdout) {
 }
 
 function runCmdAsync(cmd, args, opts = {}) {
-  const started = Date.now();
-  const timeoutMs = opts.timeoutMs ?? 30_000;
-  return new Promise((resolve) => {
-    const child = spawn(cmd, args, {
-      env: { ...process.env, ...(opts.env || {}) },
-      cwd: opts.cwd || '/work',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-    const finish = (status, signal = null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        status: status ?? (signal ? 128 : 1),
-        signal,
-        stdout,
-        stderr,
-        elapsedMs: Date.now() - started,
-      });
-    };
-    child.stdout?.on('data', (chunk) => {
-      stdout += String(chunk);
-    });
-    child.stderr?.on('data', (chunk) => {
-      stderr += String(chunk);
-    });
-    child.on('error', (err) => {
-      stderr += String(err?.message || err);
-      finish(1, null);
-    });
-    child.on('close', (code, signal) => finish(code, signal));
-    const timer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL');
-      } catch {}
-      finish(124, 'SIGKILL');
-    }, timeoutMs);
-  });
+  return runCmdInOperatorPtyAsync(cmd, args, opts);
 }
 
 export function evaluateTerminalAttachOutput({
@@ -1860,9 +1829,12 @@ export async function runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReco
     if (includeOpenReconnect) {
       openClient = spawn(
         'script',
-        ['-q', '-e', '-c', `${nexusBin()} attach ${member.sessionId}`, '/dev/null'],
+        ['-q', '-e', '-c', 'bash -i', '/dev/null'],
         { env: { ...process.env, NEXUS_HOME: nexusHome }, stdio: ['pipe', 'pipe', 'pipe'] },
       );
+      try {
+        openClient.stdin.write(`${shellQuote(nexusBin())} attach ${shellQuote(member.sessionId)}; exit $?\n`);
+      } catch {}
       openClient.stdout.on('data', (chunk) => { openClientOut += chunk.toString('utf8'); });
       openClient.stderr.on('data', (chunk) => { openClientOut += chunk.toString('utf8'); });
       openClient.on('exit', (code, sig) => { openClientExit = { code, sig }; });
@@ -1939,9 +1911,12 @@ export async function runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReco
       let freshOut = '';
       const freshClient = spawn(
         'script',
-        ['-q', '-e', '-c', `${nexusBin()} attach ${member.sessionId}`, '/dev/null'],
+        ['-q', '-e', '-c', 'bash -i', '/dev/null'],
         { env: { ...process.env, NEXUS_HOME: nexusHome }, stdio: ['pipe', 'pipe', 'pipe'] },
       );
+      try {
+        freshClient.stdin.write(`${shellQuote(nexusBin())} attach ${shellQuote(member.sessionId)}; exit $?\n`);
+      } catch {}
       freshClient.stdout.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
       freshClient.stderr.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
       const freshPrompt = after?.presence === 'online'
@@ -1990,39 +1965,14 @@ export async function runLifecycleCase8OpenTerminalReconnect(ctx) {
 // ---------------------------------------------------------------------------
 // Case 9: Lifecycle with Gateway OFF and ALL security enforcement switches ON
 // ---------------------------------------------------------------------------
-function shellQuote(arg) {
-  return `'${String(arg).replace(/'/g, `'\\''`)}'`;
-}
-
-function runInOperatorPty(cmdLine, env, timeoutMs = 35_000) {
-  const started = Date.now();
-  const res = spawnSync('script', ['-q', '-e', '-c', 'bash -i', '/dev/null'], {
-    input: `${cmdLine}\nprintf '__PTY_RC=%s__\\n' "$?"\nexit\n`,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    env: { ...process.env, ...env },
-    cwd: '/work',
-  });
-  const out = `${res.stdout || ''}\n${res.stderr || ''}`;
-  const m = out.match(/__PTY_RC=(\d+)__/);
-  return {
-    status: m ? Number(m[1]) : (res.status ?? 1),
-    stdout: out,
-    elapsedMs: Date.now() - started,
-  };
-}
-
 function runIpcInOperatorPty(callObj, env, timeoutMs = 30_000) {
-  const rpcPath = path.join(path.dirname(new URL(import.meta.url).pathname), 'rpc.mjs');
-  const script = `import { rpc } from ${JSON.stringify(rpcPath)}; const r = await rpc(${JSON.stringify(callObj)}, { timeoutMs: ${timeoutMs - 3000} }); process.stdout.write('__RPC_JSON=' + JSON.stringify(r) + '__\\n');`;
-  const r = runInOperatorPty(`node --input-type=module -e ${shellQuote(script)}`, env, timeoutMs);
-  const m = r.stdout.match(/__RPC_JSON=(\{[^\r\n]*\})__/);
-  if (m) {
-    try {
-      return { res: JSON.parse(m[1]), elapsedMs: r.elapsedMs };
-    } catch {}
-  }
-  return { res: { error: { code: -1, message: `pty rpc failed (rc=${r.status}): ${r.stdout.slice(-260)}` } }, elapsedMs: r.elapsedMs };
+  const started = Date.now();
+  const res = rpcInOperatorPty(callObj, {
+    nexusHome: env?.NEXUS_HOME,
+    env,
+    timeoutMs,
+  });
+  return { res, elapsedMs: Date.now() - started };
 }
 
 export async function runLifecycleCase9GatewayOffEnforced(ctx) {
