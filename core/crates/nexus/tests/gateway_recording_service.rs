@@ -6936,7 +6936,7 @@ else:
         use async_trait::async_trait;
         use nexus::daemon::delivery_confirmation::DeliveryConfirmationTracker;
         use nexus::daemon::proxy_control::recorder_feed::{
-            AdapterRegistryExchangeHandler, CapturedProxyExchange, ProxyRecorderExchangeHandler,
+            AdapterRegistryExchangeHandler, CapturedProxyExchange, ProxyExchangeHandler,
         };
         use nexus::daemon::pty_transport::PtyTransport;
         use nexus::daemon::routing_turn_exec::RoutingTurnExec;
@@ -6947,8 +6947,7 @@ else:
             SpawnResponse, WsEvent,
         };
         use nexus_harness_codex::app_server::{CodexAppServerClient, CodexAppServerTransport};
-        use nexus_pty::render_identified_input_for;
-        use nexus_pty::render_injected_turn_for;
+        use nexus_common::provenance::{render_identified_input_for, render_injected_turn_for};
 
         #[derive(Clone, Default)]
         struct TestAcp {
@@ -7100,9 +7099,9 @@ else:
             let count = msgs.len();
             NexusBatch {
                 counts: BatchCounts {
-                    dms: count,
+                    dms: count as u32,
                     thread: 0,
-                    total: count,
+                    total: count as u32,
                 },
                 dms: msgs,
                 threads: vec![],
@@ -7202,7 +7201,7 @@ else:
                             &piece.data,
                             ex_id,
                             1,
-                            idx as u64,
+                            idx,
                             None,
                             Some(ts_ms + idx as i64),
                         )
