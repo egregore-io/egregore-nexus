@@ -454,6 +454,9 @@ pub(crate) async fn is_verified_gateway_candidate(
 }
 
 #[cfg(target_os = "linux")]
+mod gateway_node;
+
+#[cfg(target_os = "linux")]
 fn gateway_user_service(cgroup: &str, uid: u32) -> bool {
     let user = format!("/user.slice/user-{uid}.slice/user@{uid}.service/");
     cgroup.lines().any(|line| {
@@ -518,9 +521,7 @@ pub(crate) async fn is_verified_gateway_candidate(
         let Ok(daemon) = std::env::current_exe().and_then(std::fs::canonicalize) else { return false };
         let Some(runtime) = daemon.parent().and_then(Path::parent) else { return false };
         let Some(node) = probe.process_exe(pid) else { return false };
-        let bundled = [runtime.join("node-runtime/node"), runtime.join("node/node")];
-        if !bundled.contains(&node) && node != Path::new("/usr/bin/node")
-            && node != Path::new("/usr/local/bin/node") {
+        if !gateway_node::accepted(runtime, &node, uid, pid) {
             return false;
         }
         let cwd = probe.process_cwd(pid);
