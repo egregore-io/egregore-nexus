@@ -926,7 +926,7 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
 
         let mut loss_notice = None;
         let mut synthesized_turn_id = None;
-        if !verdict_check && pieces.is_empty()
+        if pieces.is_empty()
             && (truncated || !exchange.ok || exchange.end_reason.is_some())
         {
             // Evicted header-only / malformed / empty-body exchanges MUST NOT silently advance ACK
@@ -2573,6 +2573,9 @@ for line in sys.stdin:
         }), flush=True)
         continue
     if req.get("protocol") == "nexus.processing.batch/v1":
+        if any(e["document"]["data"].get("turnOrigin") in ("harness:command_check", "harness:summary", "unknown") for e in req["events"]):
+            with open(os.path.join(os.path.dirname(__file__), "auxiliary-batches"), "a") as sample:
+                print(line, file=sample, end="")
         with open(os.path.join(os.path.dirname(__file__), "input-order"), "a") as observed:
             for event in req.get("events", []):
                 data = event.get("document", {}).get("data", {})
@@ -2677,11 +2680,204 @@ for line in sys.stdin:
             "tools":[{"functionDeclarations":[{"name":"submit_verdict"}]}]
         }}).to_string().into_bytes();
         let plan = handler.plan_exchange(&ex);
-        assert!(plan.pieces.is_empty() && plan.turn_id.is_none() && plan.loss_notice.is_none());
+        assert!(plan.turn_id.is_none() && plan.loss_notice.is_none());
+        assert_eq!(plan.pieces.len(), 1);
+        assert_eq!(plan.pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(plan.pieces[0].data["turnOrigin"], "harness:command_check");
+        assert_eq!(plan.pieces[0].data["text"], "Check command");
         ex.request_body.clear();
         let malformed = handler.plan_exchange(&ex);
         assert_eq!(malformed.pieces.len(), 1);
         assert!(malformed.loss_notice.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recorded_agy_verdict_preserves_both_documents_without_chat_ownership() {
+        use nexus_harness_antigravity::exchange_adapter::AntigravityExchangeAdapter;
+        let (dir, nexus_home, store, feeder) = feed_fixture().await;
+        let cfg = ProxyRecorderFeedClientConfig {
+            native_sink: crate::daemon::services::ws_sink::WsSink::new(64, None),
+            nexus_home,
+            store: store.clone(),
+            feeder,
+            handler: Arc::new(AdapterRegistryExchangeHandler::new(vec![
+                Arc::new(AntigravityExchangeAdapter::new()),
+            ])),
+            core_events: None,
+            feed_ready: Arc::new(AtomicBool::new(false)),
+            shutdown: CancellationToken::new(),
+        };
+        let text = "<USER_REQUEST>\nClassify the following command <command>pwd</command>\n</USER_REQUEST>";
+        let mut ex = PendingExchange::new(
+            1, "check".into(), "binding".into(),
+            json!({"sessionId":"s_proxy_feed_test","program":"agy"}), 100,
+        ).into_captured(true, Some(200), None, false, 2);
+        ex.method = "POST".into();
+        ex.path = "/v1internal:streamGenerateContent".into();
+        ex.request_body = json!({"request":{
+            "systemInstruction":{"parts":[{"text":"Synthetic policy"}]},
+            "contents":[{"role":"user","parts":[{"text":text}]}],
+            "tools":[{"functionDeclarations":[{"name":"submit_verdict"}]}]
+        }}).to_string().into_bytes();
+        let response = json!({"response":{
+            "candidates":[{"index":0,"finishReason":"STOP","content":{"parts":[
+                {"functionCall":{"id":"verdict","name":"submit_verdict","args":{"verdict":"allow"}}}
+            ]}}]
+        }});
+        ex.response_chunks = vec![format!("data: {response}\n\n").into_bytes()];
+        persist_completed_exchange(&cfg, &ex).await.unwrap();
+        ex.exchange_id = "check-again".into();
+        ex.first_seq = 3;
+        ex.last_seq = 4;
+        persist_completed_exchange(&cfg, &ex).await.unwrap();
+        ex.binding["labels"] = json!({"clientMessageId":"unlinked"});
+        for (seq, id) in [(5, "unknown-a"), (7, "unknown-b")] {
+            ex.exchange_id = id.into();
+            ex.first_seq = seq;
+            ex.last_seq = seq + 1;
+            persist_completed_exchange(&cfg, &ex).await.unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while cfg.feeder.spool().tracked_bytes() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        cfg.feeder.shutdown().await;
+        use crate::daemon::pact_recorder::deterministic_piece_invocation_id;
+        use crate::daemon::pact_spool::RecorderPieceSource;
+        let mut verdicts = std::collections::HashSet::new();
+        let mut docs = Vec::new();
+        for line in std::fs::read_to_string(dir.path().join("auxiliary-batches")).unwrap().lines() {
+            eprintln!("AUX_BATCH {line}");
+            let batch: Value = serde_json::from_str(line).unwrap();
+            for event in batch["events"].as_array().unwrap() {
+                let doc = &event["document"];
+                if doc["kind"] == "tool_call" {
+                    let data = &doc["data"];
+                    let replay = deterministic_piece_invocation_id(
+                        RecorderPieceSource::Seen, data["exchangeId"].as_str(), 1, 1,
+                        AgentUpdateKind::ToolCall, data,
+                    );
+                    assert_eq!(event["invocationId"], replay);
+                    assert!(verdicts.insert(replay));
+                }
+                docs.push(doc.clone());
+            }
+        }
+        assert_eq!(docs.len(), 8);
+        for (docs, exchange_id) in docs.chunks_exact(2).zip(["check", "check-again", "unknown-a", "unknown-b"]) {
+            let origin = if exchange_id.starts_with("unknown") { "unknown" } else { "harness:command_check" };
+            for doc in docs {
+                assert_eq!(doc["data"]["exchangeId"], exchange_id);
+                let data = &doc["data"];
+                assert_eq!(data["turnOrigin"], origin);
+                assert!(data.get("turnId").is_none() && data.get("clientMessageId").is_none());
+            }
+            assert_eq!(docs[0]["kind"], "user_input");
+            assert_eq!(docs[0]["data"]["text"], text);
+            assert_eq!(docs[1]["kind"], "tool_call");
+            assert_eq!(docs[1]["data"]["name"], "submit_verdict");
+            assert_eq!(docs[1]["data"]["input"], json!({"verdict":"allow"}));
+        }
+        let mut owners = store.identity_conn().query("SELECT 1 FROM chat_turn_owners", ()).await.unwrap();
+        assert!(owners.next().await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recorded_claude_summary_preserves_prefill_and_tool_result_during_main_tool() {
+        use nexus_harness_core::wire::prompt_text_sha256;
+        let (dir, nexus_home, store, feeder) = feed_fixture().await;
+        let cfg = ProxyRecorderFeedClientConfig {
+            native_sink: crate::daemon::services::ws_sink::WsSink::new(64, None),
+            nexus_home,
+            store: store.clone(),
+            feeder,
+            handler: Arc::new(AdapterRegistryExchangeHandler::new(vec![
+                Arc::new(nexus_harness_claude::ClaudeExchangeAdapter::new()),
+            ])),
+            core_events: None,
+            feed_ready: Arc::new(AtomicBool::new(false)),
+            shutdown: CancellationToken::new(),
+        };
+        let sid = SessionId("s_proxy_feed_test".into());
+        let mut first = PendingExchange::new(
+            1, "mixed".into(), "binding".into(),
+            json!({"sessionId":sid.0,"program":"claude"}), 100,
+        ).into_captured(true, Some(200), None, false, 2);
+        first.method = "POST".into();
+        first.path = "/v1/messages".into();
+        first.request_body = include_bytes!("../../../../harness/claude/tests/fixtures/mixed/first.json").to_vec();
+        first.response_chunks = vec![include_bytes!("../../../../harness/claude/tests/fixtures/mixed/tool.sse").to_vec()];
+        first.prompt_refs = json!([{"clientMessageId":"one","textSha256":prompt_text_sha256("LOOP_FIRST")}]);
+        persist_completed_exchange(&cfg, &first).await.unwrap();
+        for (seq, id, tail) in [
+            (3, "prefill", json!([
+                {"role":"user","content":"  summarize  "},
+                {"role":"assistant","content":"Here is "}
+            ])),
+            (5, "result", json!([
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"other","content":"  output  "}]}
+            ])),
+        ] {
+            let mut aux = first.clone();
+            aux.first_seq = seq;
+            aux.last_seq = seq + 1;
+            aux.exchange_id = id.into();
+            aux.request_headers.push(("x-nexus-purpose".into(), "summary".into()));
+            let mut rows = vec![json!({"role":"user","content":"carried"}),
+                                json!({"role":"assistant","content":"previous answer"})];
+            rows.extend(tail.as_array().unwrap().iter().cloned());
+            aux.request_body = json!({"model":"sample","messages":rows,"max_tokens":256}).to_string().into_bytes();
+            aux.response_chunks = vec![json!({"type":"message","role":"assistant",
+                "content":[{"type":"text","text":format!("answer-{id}")}],
+                "stop_reason":"end_turn"}).to_string().into_bytes()];
+            persist_completed_exchange(&cfg, &aux).await.unwrap();
+        }
+        let mut next = first.clone();
+        next.first_seq = 7;
+        next.last_seq = 8;
+        next.exchange_id = "continuation".into();
+        next.request_body = include_bytes!("../../../../harness/claude/tests/fixtures/mixed/second.json").to_vec();
+        next.response_chunks.clear();
+        next.truncated = true;
+        next.prompt_refs.as_array_mut().unwrap().push(
+            json!({"clientMessageId":"two","textSha256":prompt_text_sha256("LOOP_SECOND")}),
+        );
+        let plan = cfg.handler.plan_exchange(&next);
+        assert_eq!(plan.turn_client_message_id.as_deref(), Some("one"));
+        assert_eq!(plan.pieces[0].data["id"], "call_test");
+        assert_eq!(plan.pieces[1].data["clientMessageId"], "two");
+        persist_completed_exchange(&cfg, &next).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while cfg.feeder.spool().tracked_bytes() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        cfg.feeder.shutdown().await;
+        let mut docs = Vec::new();
+        for line in std::fs::read_to_string(dir.path().join("auxiliary-batches")).unwrap().lines() {
+            let batch: Value = serde_json::from_str(line).unwrap();
+            for event in batch["events"].as_array().unwrap() {
+                let doc = &event["document"];
+                if doc["data"]["turnOrigin"] == "harness:summary" {
+                    assert!(doc["data"].get("turnId").is_none());
+                    assert!(doc["data"].get("clientMessageId").is_none());
+                    docs.push(doc.clone());
+                }
+            }
+        }
+        assert_eq!(docs.len(), 5);
+        assert_eq!(docs[0]["kind"], "user_input");
+        assert_eq!(docs[0]["data"]["text"], "  summarize  ");
+        assert_eq!(docs[1]["data"]["prefill"], true);
+        assert_eq!(docs[1]["data"]["text"], "Here is ");
+        assert_eq!(docs[2]["data"]["text"], "answer-prefill");
+        assert_eq!(docs[3]["kind"], "tool_call");
+        assert_eq!(docs[3]["data"]["id"], "other");
+        assert_eq!(docs[3]["data"]["result"], "  output  ");
+        assert_eq!(docs[4]["data"]["text"], "answer-result");
     }
 
     #[cfg(unix)]

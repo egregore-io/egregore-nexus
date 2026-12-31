@@ -1734,8 +1734,16 @@ pub fn deterministic_piece_invocation_id(
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| format!("{kind:?}"));
+    // Internal tools can reuse the same local ID on every check. They
+    // have no shared chat hook, so use the exchange key below for replay.
+    let auxiliary = source == RecorderPieceSource::Seen
+        && exchange_id.is_some_and(|id| !id.trim().is_empty())
+        && data.get("turnId").is_none()
+        && data.get("turn_id").is_none()
+        && data["source"] == "seen"
+        && data["exchangeId"].as_str() == exchange_id;
     match kind {
-        AgentUpdateKind::ToolCall => {
+        AgentUpdateKind::ToolCall if !auxiliary => {
             if let Some(tid) = extract_trimmed_str(data, &["toolCallId", "tool_call_id", "id"]) {
                 let phase = extract_trimmed_str(data, &["status"]).unwrap_or_else(|| "call".into());
                 return format!(
