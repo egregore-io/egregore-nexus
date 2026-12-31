@@ -709,7 +709,7 @@ fn doctor_findings_flags_gateway_storage_and_retention_issues() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn systemd_unit_enables_warn_logging_for_deferred_loop_and_codex_bridge() {
+fn systemd_unit_leaves_log_level_to_live_log_setting() {
     let paths = DaemonPaths {
         home: PathBuf::from("/home/test/.nexus"),
         pid_file: PathBuf::from("/home/test/.nexus/daemon.pid"),
@@ -720,12 +720,11 @@ fn systemd_unit_enables_warn_logging_for_deferred_loop_and_codex_bridge() {
     };
     let unit = systemd_unit_with_path(Path::new("/usr/local/bin/nexus"), &paths, "/usr/local/bin:/usr/bin");
     assert!(
-        unit.contains(&format!(
-            "Environment=\"RUST_LOG={}\"",
-            nexus_common::DEFAULT_NEXUS_RUST_LOG
-        )),
-        "nexus-daemon.service must set RUST_LOG to DEFAULT_NEXUS_RUST_LOG:\n{unit}"
+        !unit.contains("RUST_LOG"),
+        "nexus-daemon.service must not pin RUST_LOG; live log mode controls verbosity:\n{unit}"
     );
+    assert!(unit.contains("Environment=NEXUS_HOME=/home/test/.nexus"));
+    assert!(unit.contains("Environment=\"PATH=/usr/local/bin:/usr/bin\""));
 }
 
 #[test]
