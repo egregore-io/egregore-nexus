@@ -4281,7 +4281,7 @@ else:
             gateway_retention: None,
             unlinked_agents: vec![],
             failed_plugins: vec![],
-            owner_locked: false,
+            owner_notice: Default::default(),
             pact_recorder: Some(before_reg.clone()),
             store_error: None,
         });

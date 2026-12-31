@@ -151,6 +151,7 @@ pub(super) async fn handle_query(
     caller: Option<DaemonIpcCaller>,
     method: &str,
     params: Value,
+    provider_update: bool,
 ) -> DaemonIpcResponse {
     match method {
         "account_binding.sync" | "local.accountBinding.sync" => {
@@ -227,7 +228,7 @@ pub(super) async fn handle_query(
             DaemonIpcResponse::success(request_id, json!({ "bindings": bindings }))
         }
         "account_binding.set_account_status" | "local.accountBinding.setAccountStatus" => {
-            if !is_strict_local_operator(caller.as_ref()) {
+            if !provider_update && !is_strict_local_operator(caller.as_ref()) {
                 return failure(
                     request_id,
                     codes::FORBIDDEN,
@@ -268,7 +269,7 @@ pub(super) async fn handle_query(
             )
         }
         "account_binding.set_account_proxy" | "local.accountBinding.setAccountProxy" => {
-            if !is_strict_local_operator(caller.as_ref()) {
+            if !provider_update && !is_strict_local_operator(caller.as_ref()) {
                 return failure(
                     request_id,
                     codes::FORBIDDEN,
@@ -539,7 +540,7 @@ pub(super) async fn handle_query(
             )
         }
         "account_binding.report_auth_probe" | "local.accountBinding.reportAuthProbe" => {
-            if !is_strict_local_operator(caller.as_ref()) {
+            if !provider_update && !is_strict_local_operator(caller.as_ref()) {
                 return failure(
                     request_id,
                     codes::FORBIDDEN,

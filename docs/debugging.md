@@ -221,12 +221,21 @@ validator described in [Release regression](release-regression.md).
 
 ### Owner signing and the login keyring
 
-Automatic login or an SSH session can leave the desktop keyring locked. The daemon
-can still start, but Nexus cannot sign new sessions until the keyring opens.
-Run `nexus daemon status` or `nexus doctor` to check. Unlock the login keyring
-in the desktop key manager or sign in to the desktop with your password.
-Retry the launch once the warning clears. Keep the existing keyring and Nexus
-home directory. Your saved agents and messages are still there.
+Run `nexus daemon status` or `nexus doctor` to check the current owner key.
+
+- **Locked at startup.** Automatic login or SSH can leave the login keyring locked.
+  Nexus can run and your saved agents and messages are safe. Unlock the login keyring
+  in your desktop key manager to start agents.
+- **Unlocked.** When Nexus reports that the login keyring is unlocked, retry the
+  launch. You do not need to restart Nexus.
+- **Locked again.** An agent can lose access to actions that need owner approval.
+  Unlock the login keyring and retry the refused action.
+- **File storage.** On first start without a graphical session or an available keyring,
+  Nexus can save its owner key in a file. Any program running as you can read that file.
+  For a new Nexus home, sign in to the desktop, unlock the login keyring and leave
+  `NEXUS_OWNER_KEY_STORAGE` unset before first start. Existing homes keep their
+  recorded storage. Unlocking the keyring does not move an existing file key.
+  Keep your original Nexus home and key intact.
 
 ### Linux AGY waits for the login keyring
 

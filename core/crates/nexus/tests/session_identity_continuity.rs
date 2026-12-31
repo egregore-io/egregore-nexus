@@ -11,7 +11,7 @@ use nexus::daemon::process_identity::{ProcessIdentityAuditor, VerifiedSenderKind
 use nexus::daemon::session_mint::{
     decide_owner_storage_mode, verify_agent_chain, verify_caller_ticket,
     verify_caller_ticket_with_pending, verify_identity_key_attestation,
-    verify_identity_key_handover, IdentityKeyHandover, MintTicketStatus, OwnerKeyState,
+    verify_identity_key_handover, IdentityKeyHandover, MintTicketStatus, OwnerKeyNotice, OwnerKeyState,
     OwnerStorageDecision, SessionMintService, SigningKeyStorage,
 };
 use nexus::daemon::session_key_proof::sign_from_key_file;
@@ -365,6 +365,14 @@ async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states()
         OwnerStorageDecision::File
     );
 
+    let file_store = Store::open(":memory:").await.unwrap();
+    file_store.migrate().await.unwrap();
+    let mut file_notice = headless_svc.subscribe_owner_notice();
+    headless_svc.refresh_owner_key_state(&file_store, false).await.unwrap();
+    assert_eq!(*file_notice.borrow_and_update(), OwnerKeyNotice::File);
+    headless_svc.refresh_owner_key_state(&file_store, true).await.unwrap();
+    assert!(!file_notice.has_changed().unwrap(), "same file should not announce twice");
+
     // 6. Owner key lifecycle: Locked never prompts; Unlocked auto-creates; wiped keyring reports Lost.
     let locked_svc = SessionMintService::with_key_dir_and_backend(
         key_dir.clone(),
@@ -374,11 +382,13 @@ async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states()
             data: shared_store.clone(),
         }),
     );
+    let notice = locked_svc.subscribe_owner_notice();
     assert!(matches!(
         locked_svc.refresh_owner_key_state(&store, true).await.unwrap(),
         OwnerKeyState::Locked { .. }
     ));
 
+    assert_eq!(*notice.borrow(), OwnerKeyNotice::Locked);
     let owner_store = Arc::new(Mutex::new(HashMap::new()));
     let desktop_svc = SessionMintService::with_key_dir_and_backend(
         key_dir.clone(),
@@ -393,6 +403,7 @@ async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states()
         OwnerKeyState::Unlocked { ref storage } if storage == "login_keyring"
     ));
 
+    assert_eq!(desktop_svc.owner_notice(), OwnerKeyNotice::Ready);
     // Wiped keyring must report Lost, never silently regenerate.
     owner_store.lock().unwrap().clear();
     assert!(matches!(
@@ -1670,6 +1681,8 @@ async fn delayed_monitor_attach_waits_for_ack_and_rechecks_missed_unlock() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 
+    assert_eq!(svc.owner_notice(), OwnerKeyNotice::Unlocked);
+
     // Exercise reconnect path after first monitor exits: queue a second pending session while
     // locked, unlock before second monitor attaches, and confirm reconnect ack flushes it.
     unlocked.store(false, Ordering::SeqCst);
@@ -1677,6 +1690,7 @@ async fn delayed_monitor_attach_waits_for_ack_and_rechecks_missed_unlock() {
         svc.refresh_owner_key_state(&store, true).await.unwrap(),
         OwnerKeyState::Locked { .. }
     ));
+    assert_eq!(svc.owner_notice(), OwnerKeyNotice::Relocked);
     let _ = prior;
     state
         .session_key_proofs

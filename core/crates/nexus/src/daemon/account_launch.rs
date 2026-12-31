@@ -1737,6 +1737,9 @@ async fn call_accounts_provider_rpc(
         let token = manager.db_token_for(&record.id)
             .ok_or_else(|| "accounts provider is not active".to_string())?;
         let method = req["method"].as_str().ok_or("missing accounts method")?;
+        if !matches!(method,"accounts.list" | "accounts.get" | "accounts.resolveForLaunch" | "accounts.removalPlan") {
+            return Err("launch requires a read-only accounts method".into());
+        }
         return super::accounts_bridge::call_accounts_rpc_raw(
             nexus_home, Some(&token), method, req["params"].clone(), Duration::from_secs(5),
         ).await.map(Some).map_err(|err| err.message);

@@ -7733,6 +7733,14 @@ impl UnpublishedCodexAppServer {
         self.bridge.adopted_existing()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn adopted_exclusive(&self) -> Option<(&Path, u32)> {
+        if !self.bridge.adopted_existing() {
+            return None;
+        }
+        Some((self.bridge.socket(), self.bridge.exclusive_root_pid()?))
+    }
+
     pub(crate) fn both_adopted(&self) -> bool {
         self.viewer_adopted && self.bridge.adopted_existing()
     }
@@ -8385,6 +8393,19 @@ impl PtySupervisor {
                 ));
                 return;
             }
+        }
+        if adopt_existing && nexus_store::client_key::is_stored(client_key) {
+            // The old server still knows its launch key. Rebuild only its proof
+            // file from the persisted digest, never hash the digest as plaintext.
+            if let Ok(Some(path)) = registry.mint_session_key_from_stored_handle(
+                nexus_home, &session.0, client_key,
+            ) {
+                env.push((
+                    crate::daemon::session_key_proof::NEXUS_SESSION_KEY_FILE_ENV.to_string(),
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+            return;
         }
         match registry.mint_session_key(nexus_home, &session.0, client_key) {
             Ok(key_path) => {
@@ -12442,6 +12463,7 @@ impl PtySupervisor {
         adopt_server_dir: Option<&Path>,
         mcp_hub: Option<McpHubLaunchConfig>,
     ) -> Result<UnpublishedCodexAppServer, PtyError> {
+        let adopt_server = adopt_existing_mux || adopt_server_dir.is_some();
         let default_codex =
             native_harness_program("codex", NativeProcessPlatform::current()).unwrap_or("codex");
         let prepared = self
@@ -12452,19 +12474,24 @@ impl PtySupervisor {
                 None,
                 state_dir,
                 mcp_hub,
-                adopt_existing_mux,
+                adopt_server,
                 None,
             )
             .await?;
         let codex_exe = prepared.codex_exe;
         let mut opts = prepared.opts;
-        let env = prepared.viewer_env;
+        let mut env = prepared.viewer_env;
         let viewer_unset_env = prepared.viewer_unset_env;
+        if adopt_server && !adopt_existing_mux {
+            // A replacement viewer is only a terminal. Never export a stored
+            // handle or a signing file as a launch credential.
+            env.retain(|(name, _)| !INHERITED_NEXUS_IDENTITY_ENV_KEYS.contains(&name.as_str()));
+        }
         let shared_memory = prepared.shared_memory;
         let viewer_memory = prepared.viewer_memory;
         let launch_config = prepared.launch_config;
         let codex_proxy_url = prepared.effective_proxy_url;
-        if adopt_existing_mux {
+        if adopt_server {
             if let Some(dir) = adopt_server_dir {
                 opts.session_dir = dir.to_path_buf();
             }
@@ -12495,7 +12522,7 @@ impl PtySupervisor {
         bo.model_reporting = model_reporting;
         bo.memory_limits = shared_memory.scope_limits();
         bo.launch_config = launch_config;
-        let bridge = if adopt_existing_mux {
+        let bridge = if adopt_server {
             match self
                 .codex_bridge
                 .adopt_unpublished_revive_with_timeout_base(opts, events, bo, base_timeout)

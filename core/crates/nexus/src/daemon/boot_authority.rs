@@ -34,16 +34,20 @@ pub(crate) fn cap(
         OwnerKeyState::Locked { .. } => {}
         OwnerKeyState::NoKey | OwnerKeyState::Lost { .. } => return Err(denied()),
     }
-    let session = session_id.filter(|id| !id.is_empty()).ok_or_else(denied)?;
+    let locked = || RpcError {
+        message: state.session_mints.owner_notice().locked_message().into(),
+        ..denied()
+    };
+    let session = session_id.filter(|id| !id.is_empty()).ok_or_else(locked)?;
     if agent_id.is_empty() || !matches!(current, Some(Tier::Agent | Tier::Admin)) {
-        return Err(denied());
+        return Err(locked());
     }
     let Some((pid, Some(ticks))) = state.session_key_proofs.root_process(session) else {
-        return Err(denied());
+        return Err(locked());
     };
     let binding = state.session_key_proofs.locked_binding(session);
     if !matches!(binding, Some((id, p, t)) if id == agent_id && p == pid && t == ticks) {
-        return Err(denied());
+        return Err(locked());
     }
     if pid == 0
         || ticks == 0
@@ -52,7 +56,7 @@ pub(crate) fn cap(
             .and_then(|identity| identity.start_time_ticks)
             != Some(ticks)
     {
-        return Err(denied());
+        return Err(locked());
     }
     // Keep this narrower than the ordinary tier until each additional route
     // consumes the live decision and cannot forward a cached delegation.
@@ -61,7 +65,7 @@ pub(crate) fn cap(
         | "dm.history" | "thread.history" | "search" | "messages.search" | "send" | "dm" => {
             Ok(Some(Tier::Agent))
         }
-        _ => Err(denied()),
+        _ => Err(locked()),
     }
 }
 

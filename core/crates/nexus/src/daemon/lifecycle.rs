@@ -22,6 +22,7 @@ use nexus_store::repos::CommandIntents;
 use nexus_store::{DaemonStore, Store};
 use sha2::{Digest, Sha256};
 
+use crate::daemon::session_mint::OwnerKeyNotice;
 use crate::lifecycle_process;
 
 mod readiness;
@@ -377,8 +378,8 @@ async fn start_with_announcement(args: StartArgs, announce: bool) -> Result<(), 
         .map(|p| p.to_string())
         .unwrap_or_else(|| "unknown".into());
     if announce {
-        if status.owner_locked {
-            eprintln!("{OWNER_LOCKED_NOTICE}");
+        if let Some(message) = status.owner_notice.message() {
+            eprintln!("{message}");
         }
         println!(
             "nexus daemon started pid={} supervisor={} log={}",
@@ -573,6 +574,9 @@ async fn restart_with_announcement(
     supervisor.restart(args.force)?;
     wait_for_daemon_ready(DAEMON_READY_TIMEOUT).await?;
     if announce {
+        if let Some(message) = collect_store_status().await.owner_notice.message() {
+            eprintln!("{message}");
+        }
         println!(
             "nexus daemon restarted supervisor={} log={}",
             supervisor.kind_label(),
@@ -797,6 +801,12 @@ async fn logs(args: LogsArgs) -> Result<(), LifecycleError> {
 
 async fn doctor(args: DoctorArgs) -> Result<ExitCode, LifecycleError> {
     let mut status = collect_status().await;
+    // File storage and a successful unlock are informational, not failing checks.
+    if matches!(status.owner_notice, OwnerKeyNotice::File | OwnerKeyNotice::Unlocked) {
+        if let Some(message) = status.owner_notice.message() {
+            println!("{message}");
+        }
+    }
     let mut findings = doctor_findings(&status);
     if findings.is_empty() {
         println!("daemon doctor: no issues found");
@@ -1821,7 +1831,7 @@ pub struct FailedPluginDiagnostic {
 /// Collected `nexus daemon status` state.
 #[derive(Debug, Clone)]
 pub struct DaemonStatus {
-    pub owner_locked: bool,
+    pub owner_notice: OwnerKeyNotice,
     pub paths: DaemonPaths,
     pub node_id: Option<String>,
     pub supervisor: String,
@@ -1916,7 +1926,7 @@ enum StoreStatusOutcome {
 }
 
 struct StoreStatusProbe {
-    owner_locked: bool,
+    owner_notice: OwnerKeyNotice,
     outcome: StoreStatusOutcome,
     node_id: Option<String>,
     lane_depths: Vec<nexus_store::repos::CommandIntentDepth>,
@@ -1942,7 +1952,7 @@ impl StoreStatusProbe {
             startup_revive: None,
             memory: None,
             unlinked_agents: Vec::new(),
-            owner_locked: false,
+            owner_notice: OwnerKeyNotice::Quiet,
             pact_recorder: None,
             store_error: Some(message),
         }
@@ -2009,7 +2019,7 @@ async fn collect_status() -> DaemonStatus {
         gateway_retention,
         unlinked_agents,
         failed_plugins,
-        owner_locked: probe.owner_locked,
+        owner_notice: probe.owner_notice,
         pact_recorder,
         store_error,
     }
@@ -2182,18 +2192,18 @@ async fn collect_store_status() -> StoreStatusProbe {
         startup_revive: snapshot.startup_revive,
         memory: snapshot.memory,
         unlinked_agents: snapshot.unlinked_agents,
-        owner_locked: snapshot.owner_locked,
+        owner_notice: match snapshot.owner_notice {
+            OwnerKeyNotice::Quiet if snapshot.owner_locked => OwnerKeyNotice::Locked,
+            notice => notice,
+        },
         pact_recorder: snapshot.pact_recorder,
         store_error: None,
     }
 }
 
-pub(crate) const OWNER_LOCKED_NOTICE: &str =
-    "The login keyring is locked. Your saved agents and messages are still there. Unlock the keyring or sign in to the desktop with your password, then retry.";
-
 fn print_status(status: &DaemonStatus) {
-    if status.owner_locked {
-        println!("{OWNER_LOCKED_NOTICE}");
+    if let Some(message) = status.owner_notice.message() {
+        println!("{message}");
     }
     println!(
         "daemon: {}",
@@ -2334,8 +2344,10 @@ fn print_status(status: &DaemonStatus) {
 
 pub fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
     let mut findings = Vec::new();
-    if status.owner_locked {
-        findings.push(OWNER_LOCKED_NOTICE.into());
+    if matches!(status.owner_notice, OwnerKeyNotice::Locked | OwnerKeyNotice::Relocked) {
+        if let Some(message) = status.owner_notice.message() {
+            findings.push(message.into());
+        }
     }
     if !status.running {
         findings.push("daemon is down; run `nexus daemon start`".into());

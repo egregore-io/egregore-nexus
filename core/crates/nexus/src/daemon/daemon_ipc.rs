@@ -70,7 +70,9 @@ pub(crate) const DAEMON_PROVENANCE_PARAM_KEY: &str = "_daemonProvenance";
 
 #[derive(Debug, Default)]
 struct VerifiedIpcIdentityContext {
+    verified_desktop: bool,
     lease: Option<super::routing::IdentityLease>,
+    recorder_tool_bus: bool,
     recorder_receipt: Option<Box<super::proxy_control::events::ProxyDeliveryEvent>>,
     /// True only when the daemon itself rewrote `request.caller` to a verified system identity
     /// (never settable from wire input).
@@ -309,7 +311,9 @@ pub struct DaemonIpcEndpoint {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonStoreStatusSnapshot {
-    /// Only report lock state. Detailed identity evidence stays in the operator audit.
+    /// Presentation only. Detailed identity evidence stays in the operator audit.
+    #[serde(default)]
+    pub owner_notice: crate::daemon::session_mint::OwnerKeyNotice,
     #[serde(default)]
     pub owner_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1698,7 +1702,9 @@ async fn verify_request_process_identity(
     };
     if let Some(pid) = pid {
         if let DaemonIpcCall::Query { method, params } = &request.call {
-            if method == "proxy.event" {
+            if matches!(method.as_str(),
+                "proxy.event" | "bus.register" | "bus.create" | "bus.subscribe" | "bus.send"
+            ) {
                 if let Some(feeder) = state.ws.gateway_stream_publisher()
                     .and_then(|gateway| gateway.daemon_pact_feeder())
                 {
@@ -1711,6 +1717,13 @@ async fn verify_request_process_identity(
                     if owns_peer {
                         verify_operator_provenance_with_probe(provenance, probe)
                             .map_err(|reason| (codes::UNAUTHORIZED, reason.message()))?;
+                        if method.starts_with("bus.") {
+                            request.caller = None;
+                            return Ok(VerifiedIpcIdentityContext {
+                                recorder_tool_bus: true,
+                                ..Default::default()
+                            });
+                        }
                         let receipt = recorder_receipt(params)
                             .ok_or_else(|| (codes::FORBIDDEN, "invalid recorder receipt".into()))?;
                         request.caller = None;
@@ -3237,7 +3250,10 @@ async fn verify_frame_identity(
             request.caller = Some(operator_evidence(&live_command::operator_caller(
                 state, request.caller.as_ref(),
             )));
-            return Ok(VerifiedIpcIdentityContext::default());
+            return Ok(VerifiedIpcIdentityContext {
+                verified_desktop: true,
+                ..Default::default()
+            });
         }
         if matches!(method, "live.command" | "live.command.status")
             || (!program_exchange && method != "local.operator.proof.register"
@@ -3282,6 +3298,23 @@ async fn handle_request_inner(
             "stale or invalid daemon IPC token",
         );
     }
+    if let DaemonIpcCall::Query { method, params } = &request.call {
+        let claim = method == "local.accounts.consumeWrite";
+        if claim || matches!(method.as_str(), "account_binding.set_account_status" | "account_binding.set_account_proxy" | "account_binding.report_auth_probe") {
+            let permitted = matches!(provenance, PeerProvenance::UnixSocket {pid:Some(pid),uid:Some(uid)}
+                if Some(*uid)==probe.current_euid() && super::accounts_bridge::provider_write::authorize(*pid,method,params));
+            if claim {
+                return if permitted {
+                    DaemonIpcResponse::success(request_id, json!({"consumed":true}))
+                } else {
+                    failure(request_id,codes::FORBIDDEN,"account write does not match a live provider launch")
+                };
+            }
+            if permitted {
+                return Box::pin(account_bindings::handle_query(state,request_id,None,method,params.clone(),true)).await;
+            }
+        }
+    }
     let daemon_boot_id = boot_secrets
         .map(|s| s.daemon_boot_id.as_str())
         .unwrap_or("");
@@ -3300,6 +3333,43 @@ async fn handle_request_inner(
         Ok(ctx) => ctx,
         Err((code, reason)) => return failure(request_id, code, reason),
     };
+    'owner: {
+        let DaemonIpcCall::Query { method, params } = &request.call else { break 'owner };
+        let result = match method.as_str() {
+            "local.gateway.ownerRequest" if verified_ctx.verified_desktop => {
+                Box::pin(super::owner_request::forward(
+                    state.nexus_home_path(), daemon_boot_id, params,
+                )).await
+            }
+            "local.gateway.ownerRequest" => None,
+            "local.gateway.takeOwnerRequest" | "local.gateway.finishOwnerRequest" => {
+                let peer = extract_peer_credentials(provenance, probe);
+                if request.caller.as_ref().is_some_and(is_gateway_service)
+                    && verified_gateway_forwarder(state.nexus_home_path(), &peer, probe).await
+                {
+                    peer.pid.and_then(|pid| super::owner_request::exchange(
+                        daemon_boot_id, pid, params, method == "local.gateway.finishOwnerRequest",
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => break 'owner,
+        };
+        return match result {
+            Some(value) => DaemonIpcResponse::success(request_id, value),
+            None => failure(request_id, codes::FORBIDDEN, "owner request unavailable"),
+        };
+    }
+    if verified_ctx.recorder_tool_bus {
+        let DaemonIpcCall::Query { method, params } = request.call else {
+            return failure(request_id, codes::FORBIDDEN, "expected recorder query");
+        };
+        return match Box::pin(super::consumer_bus::recorder_query(state, &method, params)).await {
+            Ok(reply) => DaemonIpcResponse::success(request_id, reply),
+            Err(err) => failure(request_id, err.code, err.message),
+        };
+    }
     if let Some(receipt) = verified_ctx.recorder_receipt.take() {
         let sid = nexus_contracts::SessionId(receipt.session_id.clone().unwrap_or_default());
         let session = nexus_store::repos::Sessions::new(&state.store)
@@ -3823,7 +3893,7 @@ async fn handle_query(
         return boxed_dispatch(|| session_bindings::handle_query(state, request_id, caller, &method, params)).await;
     }
     if account_bindings::is_account_binding_method(&method) {
-        return account_bindings::handle_query(state, request_id, caller, &method, params).await;
+        return account_bindings::handle_query(state, request_id, caller, &method, params, false).await;
     }
     if crate::daemon::accounts_bridge::is_accounts_query_method(&method) {
         if let Err((code, msg)) = Box::pin(check_strict_local_operator_provenance(
@@ -5159,6 +5229,15 @@ async fn handle_local_session_queue_read(
         .is_some_and(super::device_authority::is_verified_gateway_owner_ipc_caller)
     {
         resolve_queue_requester(state, request.project.as_deref(), caller.as_ref()).await
+    } else if let Some(local) = caller.as_ref().filter(|c| {
+        c.locality == Locality::Local && is_local_operator(c)
+    }) {
+        // A signed desktop has no separate requester. Use the same verified
+        // identity and workspace as chat.prompt, never a project from params.
+        let operator = live_command::operator_caller(state, Some(local));
+        request.project.as_deref()
+            .is_none_or(|project| project == operator.project)
+            .then(|| operator_evidence(&operator))
     } else {
         None
     };
@@ -6014,6 +6093,7 @@ async fn handle_local_daemon_status_query(
     let pact_recorder = Some(state.daemon_pact_recorder_status());
     let node_id = nexus_common::derive_node_id().ok();
     let snapshot = DaemonStoreStatusSnapshot {
+        owner_notice: state.session_mints.owner_notice(),
         owner_locked: state.session_mints.is_owner_key_locked(),
         node_id,
         lane_depths,
@@ -8676,6 +8756,51 @@ mod ipc_log_summary_tests {
         let action_id = generated["actionId"].as_str().unwrap();
         assert!(action_id.starts_with("tr_"));
         assert_eq!(generated["traceId"], action_id);
+    }
+
+    #[tokio::test]
+    async fn gateway_collects_one_exact_owner_request_and_returns_the_http_error() {
+        use crate::daemon::owner_request::{exchange, forward};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let pid = std::process::id();
+        std::fs::write(
+            home.path().join("gateway.json"),
+            json!({"url":origin,"pid":pid}).to_string(),
+        ).unwrap();
+        let params = json!({"method":"POST","origin":origin,
+            "pathAndQuery":"/api/v1/links/accept?preview=false","bodyBase64":"e30="});
+        let mut invalid = params.clone();
+        for path in ["/api/v1/agents", "/api/v1/links/../agents", "/api/v1/links/%2e%2e"] {
+            invalid["pathAndQuery"] = json!(path);
+            assert!(forward(home.path(), "boot", &invalid).await.is_none());
+        }
+        let gateway = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(socket.read_u8().await.unwrap());
+            }
+            let wake = String::from_utf8(bytes).unwrap();
+            assert!(!wake.contains("e30=") && !wake.contains("accept?"));
+            let id = wake.lines().find_map(|l| l.strip_prefix("x-nexus-owner-request: ")).unwrap();
+            let claim = json!({"id":id,"origin":origin});
+            assert!(exchange("boot", pid + 1, &claim, false).is_none());
+            assert!(exchange("other", pid, &claim, false).is_none());
+            assert_eq!(exchange("boot", pid, &claim, false).as_ref(), Some(&params));
+            assert!(exchange("boot", pid, &claim, false).is_none());
+            let finish = json!({"id":id,"origin":origin,"status":409,"bodyBase64":"e30="});
+            assert!(exchange("boot", pid, &finish, true).is_some());
+            assert!(exchange("boot", pid, &finish, true).is_none());
+            socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(forward(home.path(), "boot", &params), gateway)
+        }).await.unwrap();
+        assert_eq!(result, Some(json!({"status":409,"bodyBase64":"e30="})));
     }
 
     #[test]

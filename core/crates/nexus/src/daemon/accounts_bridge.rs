@@ -17,6 +17,8 @@
 //!   from `$NEXUS_HOME/plugins/registry.json` and strictly SHA-256 verified inside their install
 //!   directory with symlink and permission checks before execution.
 
+mod attachment;
+pub(super) mod provider_write;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -577,17 +579,6 @@ fn require_accounts_provider(
     Ok((record, binary, rpc_cmd))
 }
 
-fn require_identities_binary(nexus_home: &Path) -> Result<PathBuf, AccountsBridgeError> {
-    let record = find_enabled_plugin_record(nexus_home, IDENTITIES_CARRIER_CAPABILITY).ok_or_else(
-        || {
-            AccountsBridgeError::unavailable(format!(
-                "No enabled plugin providing '{IDENTITIES_CARRIER_CAPABILITY}' is installed"
-            ))
-        },
-    )?;
-    verify_plugin_binary(nexus_home, &record)
-}
-
 pub(crate) fn accounts_provider_cli_subcommand(nexus_home: &Path) -> Option<String> {
     static SAFE_SUB_RE: OnceLock<Regex> = OnceLock::new();
     let re = SAFE_SUB_RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,63}$").unwrap());
@@ -827,6 +818,7 @@ pub(crate) fn accounts_provider_db_token(
 }
 
 async fn exec_bounded_json_rpc(
+    write: Option<&PluginRecord>,
     binary: &Path,
     args: &[String],
     stdin_payload: Option<&[u8]>,
@@ -852,10 +844,19 @@ async fn exec_bounded_json_rpc(
         cmd.env(k, v);
     }
 
+    if args == ["account-binding"] {
+        // The identity vault may live in the user session's Secret Service.
+        for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+            if let Some(value) = std::env::var_os(key) { cmd.env(key,value); }
+        }
+    }
     let mut child = cmd.spawn().map_err(|err| {
         AccountsBridgeError::unavailable(format!("failed to spawn plugin binary: {err}"))
     })?;
     let child_pid = child.id();
+    let lease = write
+        .map(|record| provider_write::register(child_pid, record, stdin_payload.unwrap_or_default()))
+        .transpose()?;
 
     let stdin_pipe = child.stdin.take();
     let stdout_pipe = child
@@ -955,6 +956,9 @@ async fn exec_bounded_json_rpc(
         )));
     }
 
+    if lease.as_ref().is_some_and(|grant| !grant.consumed()) {
+        return Err(AccountsBridgeError::unavailable("provider failed to confirm the requested write"));
+    }
     if stdout_text.is_empty() {
         return Err(AccountsBridgeError::unavailable(
             "plugin returned empty JSON output",
@@ -971,13 +975,22 @@ pub(super) async fn call_accounts_rpc_raw(
     params: Value,
     timeout: Duration,
 ) -> Result<Value, AccountsBridgeError> {
-    let (_, binary, rpc_cmd) = require_accounts_provider(nexus_home)?;
+    let (record, binary, rpc_cmd) = require_accounts_provider(nexus_home)?;
+    let write = match method {
+        "accounts.list" | "accounts.get" | "accounts.removalPlan" | "accounts.resolveForLaunch" => None,
+        "accounts.rename" | "accounts.pause" | "accounts.resume" | "accounts.refreshUsage"
+        | "accounts.setProxy" | "accounts.remove" | "accounts.inspectOwnLogin" | "accounts.setOwnLogin"
+        | "accounts.prepareLogin" | "accounts.completeLogin" | "accounts.abortPendingLogin"
+        if plugin_token.is_some() => Some(&record),
+        _ => return Err(AccountsBridgeError::unavailable("unsupported or inactive accounts provider")),
+    };
     let payload = serde_json::to_vec(&json!({
         "method": method,
         "params": params,
     }))
     .map_err(|_| AccountsBridgeError::unavailable("failed encoding accounts RPC request"))?;
     let raw = exec_bounded_json_rpc(
+        write,
         &binary,
         &rpc_cmd,
         Some(&payload),
@@ -1000,32 +1013,6 @@ async fn call_accounts_rpc_sanitized(
     let mut val = call_accounts_rpc_raw(nexus_home, plugin_token, method, params, timeout).await?;
     scrub_sensitive_fields(&mut val);
     Ok(val)
-}
-
-async fn call_identities_cli(
-    nexus_home: &Path,
-    args: &[String],
-) -> Result<Value, AccountsBridgeError> {
-    let binary = require_identities_binary(nexus_home)?;
-    let mut raw =
-        exec_bounded_json_rpc(&binary, args, None, nexus_home, None, DEFAULT_RPC_TIMEOUT).await?;
-    scrub_sensitive_fields(&mut raw);
-    let valid = raw.get("agentId").and_then(Value::as_str).is_some()
-        && raw.get("byHarness").and_then(Value::as_object).is_some();
-    if !valid {
-        return Err(AccountsBridgeError::unavailable(
-            "identities plugin returned invalid attachment result",
-        ));
-    }
-    Ok(raw)
-}
-
-fn is_unsupported_own_login_error(err: &AccountsBridgeError) -> bool {
-    err.code == codes::INVALID_PARAMS
-        && err
-            .message
-            .to_ascii_lowercase()
-            .contains("unsupported accountsv1 method")
 }
 
 fn recompute_usage_staleness(account: &mut Value) {
@@ -1902,8 +1889,6 @@ async fn cmd_accounts_attach(state: &AppState, params: Value) -> Result<Value, A
         AccountsBridgeError::invalid_params(format!("invalid accounts.attach params: {e}"))
     })?;
     let agent_id = validate_safe_id(&req.agent_id, "agentId")?;
-    let nexus_home = Path::new(state.nexus_home());
-
     if req.own == Some(true) {
         if req.account_id.is_some() {
             return Err(AccountsBridgeError::invalid_params(
@@ -1918,45 +1903,7 @@ async fn cmd_accounts_attach(state: &AppState, params: Value) -> Result<Value, A
                 )
             })?,
         };
-        let detach_args = vec![
-            "detach-account".to_string(),
-            "--harness".to_string(),
-            harness.clone(),
-            "--json".to_string(),
-            "--".to_string(),
-            agent_id.clone(),
-        ];
-        let attachments = match call_identities_cli(nexus_home, &detach_args).await {
-            Ok(att) => Some(att),
-            Err(err)
-                if err.code == codes::NOT_FOUND
-                    || err.message.to_ascii_lowercase().contains("not attached")
-                    || err.message.to_ascii_lowercase().contains("no attachment") =>
-            {
-                None
-            }
-            Err(err) => return Err(err),
-        };
-        let plugin_token = state
-            .plugin_manager
-            .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
-        match call_accounts_rpc_sanitized(
-            nexus_home,
-            plugin_token.as_deref(),
-            "accounts.setOwnLogin",
-            json!({ "agentId": agent_id, "harness": harness, "own": true }),
-            DEFAULT_RPC_TIMEOUT,
-        )
-        .await
-        {
-            Ok(_) => {}
-            Err(err) if is_unsupported_own_login_error(&err) => {
-                return Err(AccountsBridgeError::unavailable(
-                    "installed accounts provider does not support selecting this computer's own login",
-                ));
-            }
-            Err(err) => return Err(err),
-        }
+        let attachments = attachment::change(state,&agent_id,Some(&harness),None,false,true).await?;
         publish_accounts_event(
             state,
             json!({
@@ -1970,9 +1917,7 @@ async fn cmd_accounts_attach(state: &AppState, params: Value) -> Result<Value, A
         response.insert("agentId".to_string(), Value::String(agent_id));
         response.insert("own".to_string(), Value::Bool(true));
         response.insert("harness".to_string(), Value::String(harness));
-        if let Some(att) = attachments {
-            response.insert("attachments".to_string(), att);
-        }
+        response.insert("attachments".to_string(), attachments);
         return Ok(Value::Object(response));
     }
 
@@ -1983,43 +1928,7 @@ async fn cmd_accounts_attach(state: &AppState, params: Value) -> Result<Value, A
     })?;
     let account_id = validate_safe_id(raw_account_id, "accountId")?;
 
-    let mut args = vec!["attach-account".to_string(), "--json".to_string()];
-    if req.replace {
-        args.push("--replace".to_string());
-    }
-    args.push("--".to_string());
-    args.push(agent_id.clone());
-    args.push(account_id.clone());
-    let attachments = call_identities_cli(nexus_home, &args).await?;
-
-    // Clear explicit host-login flag for the matched harness if supported by the provider.
-    let matched_harness = attachments
-        .get("byHarness")
-        .and_then(Value::as_object)
-        .and_then(|map| {
-            map.iter()
-                .find(|(_, v)| v.as_str() == Some(account_id.as_str()))
-                .and_then(|(h, _)| normalize_account_harness(h).ok())
-        });
-    if let Some(h) = matched_harness {
-        let plugin_token = state
-            .plugin_manager
-            .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
-        if let Err(err) = call_accounts_rpc_sanitized(
-            nexus_home,
-            plugin_token.as_deref(),
-            "accounts.setOwnLogin",
-            json!({ "agentId": agent_id, "harness": h, "own": false }),
-            DEFAULT_RPC_TIMEOUT,
-        )
-        .await
-        {
-            if !is_unsupported_own_login_error(&err) {
-                return Err(err);
-            }
-        }
-    }
-
+    let attachments = attachment::change(state,&agent_id,None,Some(&account_id),req.replace,false).await?;
     publish_accounts_event(
         state,
         json!({
@@ -2043,35 +1952,7 @@ async fn cmd_accounts_detach(state: &AppState, params: Value) -> Result<Value, A
     })?;
     let agent_id = validate_safe_id(&req.agent_id, "agentId")?;
     let canonical_harness = normalize_account_harness(&req.harness)?;
-    let nexus_home = Path::new(state.nexus_home());
-
-    let args = vec![
-        "detach-account".to_string(),
-        "--harness".to_string(),
-        canonical_harness.clone(),
-        "--json".to_string(),
-        "--".to_string(),
-        agent_id.clone(),
-    ];
-    let attachments = call_identities_cli(nexus_home, &args).await?;
-
-    let plugin_token = state
-        .plugin_manager
-        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
-    if let Err(err) = call_accounts_rpc_sanitized(
-        nexus_home,
-        plugin_token.as_deref(),
-        "accounts.setOwnLogin",
-        json!({ "agentId": agent_id, "harness": canonical_harness, "own": true }),
-        DEFAULT_RPC_TIMEOUT,
-    )
-    .await
-    {
-        if !is_unsupported_own_login_error(&err) {
-            return Err(err);
-        }
-    }
-
+    let attachments = attachment::change(state,&agent_id,Some(&canonical_harness),None,false,false).await?;
     publish_accounts_event(
         state,
         json!({
@@ -2174,6 +2055,47 @@ async fn cmd_accounts_login_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn account_write_only_once_in_the_launched_process() {
+        use provider_write::{authorize, register};
+        let bin = Path::new("/bin/cat");
+        let digest = sha256_file_hex(bin).unwrap();
+        let record: PluginRecord = serde_json::from_value(json!({
+            "id":"accounts","state":"enabled","stateDir":"accounts","installDir":"accounts",
+            "installedAt":1,"updatedAt":1,"manifest":{"schemaVersion":2,"id":"accounts",
+            "package":"accounts","version":"1.0.0","binary":"cat","files":{"cat":digest}}
+        }))
+        .unwrap();
+        let mut child = Command::new(bin)
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let request = json!({"method":"accounts.setOwnLogin",
+            "params":{"agentId":"a_target","harness":"claude","own":true}});
+        let lease = register(Some(pid), &record, &serde_json::to_vec(&request).unwrap()).unwrap();
+        let method = "local.accounts.consumeWrite";
+        let mut changed = request.clone();
+        changed["params"]["agentId"] = json!("a_other");
+        assert!(!authorize(pid, method, &changed));
+        assert!(!authorize(std::process::id(), method, &request));
+        assert!(authorize(pid, method, &request));
+        assert!(!authorize(pid, method, &request));
+        assert!(!authorize(
+            pid,
+            "account_binding.set_account_status",
+            &json!({"accountId":"other"})
+        ));
+        drop(lease);
+        let _lease = register(Some(pid), &record, &serde_json::to_vec(&request).unwrap()).unwrap();
+        drop(child.stdin.take());
+        child.wait().await.unwrap();
+        assert!(!authorize(pid, method, &request));
+    }
 
     #[test]
     fn accounts_bridge_env_hands_windows_claude_cmd_to_accounts_plugin() {

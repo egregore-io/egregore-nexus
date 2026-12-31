@@ -367,6 +367,53 @@ pub enum OwnerKeyState {
     Lost { stored_pubkey: String, reason: String },
 }
 
+/// Presentation only. Never used to choose storage or decide authority.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerKeyNotice {
+    #[default]
+    Quiet,
+    Ready,
+    Locked,
+    Unlocked,
+    Relocked,
+    File,
+}
+
+impl OwnerKeyNotice {
+    fn updated(self, state: &OwnerKeyState) -> Self {
+        match state {
+            OwnerKeyState::Locked { .. } => match self {
+                Self::Ready | Self::Unlocked | Self::Relocked => Self::Relocked,
+                _ => Self::Locked,
+            },
+            OwnerKeyState::Unlocked { storage } if storage == "file_fallback" => Self::File,
+            OwnerKeyState::Unlocked { storage } if storage == "login_keyring" => match self {
+                Self::Locked | Self::Relocked | Self::Unlocked => Self::Unlocked,
+                _ => Self::Ready,
+            },
+            _ => Self::Quiet,
+        }
+    }
+
+    pub(crate) fn locked_message(self) -> &'static str {
+        if self == Self::Relocked {
+            "The login keyring locked again. Unlock it to retry this action."
+        } else {
+            "Unlock the login keyring to start agents — your saved agents and messages are safe."
+        }
+    }
+
+    pub fn message(self) -> Option<&'static str> {
+        match self {
+            Self::Locked | Self::Relocked => Some(self.locked_message()),
+            Self::Unlocked => Some("The login keyring is unlocked. You can try starting agents again without restarting Nexus."),
+            Self::File => Some("Nexus stores your owner key in a file. Any program running as you can read it. To use the login keyring, unlock it before setting up a new Nexus home. This key stays in the file."),
+            Self::Quiet | Self::Ready => None,
+        }
+    }
+}
+
 /// Decide owner-key storage mode without ever mistaking a pre-login desktop (`Linger=yes`) for a
 /// headless server.
 pub fn decide_owner_storage_mode(
@@ -435,6 +482,7 @@ pub struct SessionMintService {
     secret_backend: Option<Arc<dyn SecretBackend>>,
     storage_status: RwLock<SigningKeyStorage>,
     owner_key_state: RwLock<OwnerKeyState>,
+    owner_notice: tokio::sync::watch::Sender<OwnerKeyNotice>,
     owner_seed: RwLock<OwnerSeedCache>,
     unlock_notify: Arc<tokio::sync::Notify>,
     owner_refresh_lock: Arc<tokio::sync::Mutex<()>>,
@@ -451,6 +499,7 @@ impl SessionMintService {
             home_hash: None,
             secret_backend: None,
             storage_status: RwLock::new(SigningKeyStorage::InMemory),
+            owner_notice: tokio::sync::watch::channel(OwnerKeyNotice::Quiet).0,
             owner_key_state: RwLock::new(OwnerKeyState::Unlocked {
                 storage: "in_memory".into(),
             }),
@@ -493,6 +542,7 @@ impl SessionMintService {
             home_hash: Some(home_hash),
             secret_backend: Some(Arc::from(backend)),
             storage_status: RwLock::new(SigningKeyStorage::OsKeyring),
+            owner_notice: tokio::sync::watch::channel(OwnerKeyNotice::Quiet).0,
             owner_key_state: RwLock::new(OwnerKeyState::NoKey),
             owner_seed: RwLock::new(OwnerSeedCache {
                 seed: None,
@@ -519,6 +569,15 @@ impl SessionMintService {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Advisory only. Subscribers never receive owner records or failure details.
+    pub fn subscribe_owner_notice(&self) -> tokio::sync::watch::Receiver<OwnerKeyNotice> {
+        self.owner_notice.subscribe()
+    }
+
+    pub fn owner_notice(&self) -> OwnerKeyNotice {
+        *self.owner_notice.borrow()
     }
 
     pub fn is_owner_key_locked(&self) -> bool {
@@ -662,6 +721,23 @@ impl SessionMintService {
     /// - Stored `owner_pubkey` present + keyring entry missing or mismatched: stays `Lost` and
     ///   never silently regenerates.
     pub async fn refresh_owner_key_state(
+        &self,
+        store: &Store,
+        has_graphical_session: bool,
+    ) -> Result<OwnerKeyState, NexusError> {
+        let result = self.refresh_owner_key(store, has_graphical_session).await;
+        if let Ok(state) = &result {
+            self.owner_notice.send_if_modified(|previous| {
+                let next = previous.updated(state);
+                let changed = next != *previous;
+                *previous = next;
+                changed
+            });
+        }
+        result
+    }
+
+    async fn refresh_owner_key(
         &self,
         store: &Store,
         has_graphical_session: bool,

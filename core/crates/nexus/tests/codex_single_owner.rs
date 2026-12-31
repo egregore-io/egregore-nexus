@@ -286,7 +286,10 @@ async fn seed_codex_runtime(
         codex_thread_id: Some(THREAD_ID.into()),
         codex_home: codex_home.to_path_buf(),
         app_server_sock: codex_sock.to_path_buf(),
-        app_server_pid: None,
+        app_server_pid: match CodexAppServer::recorded_process_status(codex_sock) {
+            nexus_harness_codex::RecordedProcessStatus::Alive(ids) => Some(ids.os_pid),
+            _ => None,
+        },
         mcp_sidecar_pids_json: None,
         app_server_adopted: false,
     })
@@ -328,23 +331,40 @@ fn install_codex_fork_trap(bin: &Path, fork_log: &Path) {
 }
 
 fn spawn_child_case(test_name: &str, case: &str) {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
-    const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
+    const ENV_CASE: &str = "NEXUS_CODEX_OWNER_TEST_CASE";
     if std::env::var_os(ENV_ROOT).is_some() {
         return;
     }
-    let root = tempfile::Builder::new().prefix("nx-t657-").tempdir().unwrap();
+    let root = tempfile::Builder::new().prefix("nx-owner-").tempdir_in("/tmp").unwrap();
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let exe = std::env::current_exe().unwrap();
+    let mut command = if cfg!(target_os = "linux") {
+        // Exercise the same owner signing policy as production, even for
+        // competing callers that reach the publication fence after boot.
+        let mut cmd = std::process::Command::new("dbus-run-session");
+        cmd.args(["--", "/bin/sh", "-euc", r#"
+            mkdir -p -m 700 "$HOME" "$TMPDIR" "$XDG_RUNTIME_DIR"
+            openssl rand -hex 32 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            test "$(busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/aliases/default org.freedesktop.Secret.Collection Locked)" = "b false"
+            exec "$@"
+        "#, "sh"]).arg(exe);
+        cmd
+    } else {
+        std::process::Command::new(exe)
+    };
+    let output = command
         .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
         .env_clear()
+        .env("XDG_RUNTIME_DIR", root.path().join("run"))
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", root.path().join("home"))
         .env("CODEX_HOME", root.path().join("home/.codex"))
         .env("NEXUS_HOME", root.path().join("nexus-home"))
         .env("TMPDIR", root.path().join("tmp"))
         .env("NEXUS_NO_AUTOSTART", "1")
+        .env("NEXUS_E2E_BIN", env!("CARGO_BIN_EXE_nexus"))
         .env(NO_SYSTEMD_SCOPE_ENV, "1")
         .env(ENV_ROOT, root.path())
         .env(ENV_CASE, case)
@@ -360,10 +380,10 @@ fn spawn_child_case(test_name: &str, case: &str) {
 
 #[test]
 fn codex_legacy_live_viewer_with_live_upstream_adopts_both_without_spawning_second_host() {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         spawn_child_case(
-            "codex_v1_live_viewer_with_live_upstream_adopts_both_without_spawning_second_host",
+            "codex_legacy_live_viewer_with_live_upstream_adopts_both_without_spawning_second_host",
             "adopt_both",
         );
         return;
@@ -489,12 +509,12 @@ fn codex_legacy_live_viewer_with_live_upstream_adopts_both_without_spawning_seco
 
 #[test]
 fn codex_legacy_live_viewer_with_missing_upstream_holds_explicit_and_startup_revive_without_fork_or_ready() {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
-    const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
+    const ENV_CASE: &str = "NEXUS_CODEX_OWNER_TEST_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         for case in ["explicit", "startup_revive"] {
             spawn_child_case(
-                "codex_v1_live_viewer_with_missing_upstream_holds_explicit_and_startup_revive_without_fork_or_ready",
+                "codex_legacy_live_viewer_with_missing_upstream_holds_explicit_and_startup_revive_without_fork_or_ready",
                 case,
             );
         }
@@ -662,8 +682,8 @@ fn codex_legacy_live_viewer_with_missing_upstream_holds_explicit_and_startup_rev
 
 #[test]
 fn codex_unverified_live_mux_owner_holds_explicit_and_startup_revive_and_preserves_manifest() {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
-    const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
+    const ENV_CASE: &str = "NEXUS_CODEX_OWNER_TEST_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         for case in [
             "explicit_corrupt_manifest",
@@ -841,7 +861,7 @@ fn admin_caller(project: &str) -> Caller {
 
 #[test]
 fn codex_adopt_only_refuses_to_fork_when_upstream_disappears_after_probe() {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         spawn_child_case(
             "codex_adopt_only_refuses_to_fork_when_upstream_disappears_after_probe",
@@ -1002,8 +1022,8 @@ fn codex_adopt_only_refuses_to_fork_when_upstream_disappears_after_probe() {
 
 #[test]
 fn boot_codex_adoption_fences_stop_competing_binding_and_shutdown_races() {
-    const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
-    const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
+    const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
+    const ENV_CASE: &str = "NEXUS_CODEX_OWNER_TEST_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         for case in [
             "operator_stop",
@@ -1077,6 +1097,11 @@ fn boot_codex_adoption_fences_stop_competing_binding_and_shutdown_races() {
 
         let state = AppState::wire_pty(store.clone(), &fast_config(false));
         state.hold_automatic_supervision_for_test().await.unwrap();
+
+        state.ensure_signed_session_mint(
+            &sid.0, AGENT_ID, "codex", &format!("ck_{}", sid.0),
+            Some(nexus_store::repos::MintReason::Launch),
+        ).await.unwrap();
 
         // Mark runtime active as it would be at boot after an unclean restart.
         store
@@ -1311,5 +1336,125 @@ fn boot_codex_adoption_fences_stop_competing_binding_and_shutdown_races() {
         state.teardown_owned_transports_for_shutdown().await;
         viewer.shutdown().await;
         upstream.shutdown().await;
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn surviving_server_keeps_its_ticket_when_the_viewer_is_replaced() {
+    let Some(root) = std::env::var_os("NEXUS_CODEX_OWNER_TEST_ROOT").map(PathBuf::from) else {
+        for case in ["server", "wrapper", "revoked", "stale", "dead_route"] {
+            spawn_child_case("surviving_server_keeps_its_ticket_when_the_viewer_is_replaced", case);
+        }
+        return;
+    };
+    let sid = SessionId("s_survivor".into());
+    let work = root.join("work");
+    let home = root.join("home/.codex");
+    let dir = root.join("nexus-home/codex-sessions").join(&sid.0);
+    for path in [&work, &home.join("sessions"), &dir, &root.join("tmp")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(home.join("sessions/rollout-resume.jsonl"),
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"fake-thread\"}}\n").unwrap();
+    let viewer = root.join("bin/codex");
+    std::fs::write(&viewer, "#!/bin/sh\n[ \"$1\" != app-server ] || exit 1\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(viewer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let case = std::env::var("NEXUS_CODEX_OWNER_TEST_CASE").unwrap();
+    let executable = if case == "wrapper" {
+        let wrapper = root.join("bin/spawn-server");
+        std::fs::write(&wrapper, format!(r#"#!/bin/sh
+"{FAKE_BIN}" "$@" &
+echo "$!" > server.pid
+while [ ! -f release-wrapper ]; do sleep 0.02; done
+"#)).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        wrapper.to_str().unwrap().to_owned()
+    } else {
+        FAKE_BIN.into()
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let server = CodexAppServer::start(SupervisorOpts {
+            codex_exe: executable,
+            session_dir: dir,
+            codex_home: Some(home.clone()),
+            model: None,
+            bus_mcp: None,
+            mcp_hub: None,
+            cwd: Some(work.clone()),
+            env: Vec::new(),
+        }).await.unwrap();
+        let pid = server.process_ledger().unwrap().os_pid;
+        let daemon = DaemonStore::open(root.join("nexus.db").to_str().unwrap()).await.unwrap();
+        let store = Arc::new(daemon.compatibility_store());
+        seed_codex_runtime(&store, &sid, &work, &home, server.socket(), false).await;
+        let sessions = Sessions::new(&store);
+        let key = format!("ck_{}", sid.0);
+        let state = AppState::wire_pty(store.clone(), &fast_config(false));
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        state.ensure_signed_session_mint(&sid.0, AGENT_ID, "codex", &key,
+            Some(nexus_store::repos::MintReason::Launch)).await.unwrap();
+        nexus_store::client_key::forget(&nexus_store::client_key::hash(&key));
+        if case == "wrapper" {
+            let native: u32 = std::fs::read_to_string(work.join("server.pid"))
+                .unwrap().trim().parse().unwrap();
+            assert_eq!(pid, native, "the runtime must pin the listening child");
+            let pin = CodexAppServer::surviving_generation(server.socket(), Some(pid))
+                .await.unwrap().unwrap();
+            assert_eq!(pin.0, native);
+            std::fs::write(work.join("release-wrapper"), "").unwrap();
+            wait_for(Duration::from_secs(5), || async {
+                nexus_common::process_ids::process_identity_for_pid(server.process_ledger().unwrap().os_pgid)
+                    .is_some_and(|wrapper| !wrapper.is_live)
+            }).await;
+            assert!(server.try_is_alive());
+            assert_eq!(CodexAppServer::surviving_generation(server.socket(), Some(pid))
+                .await.unwrap(), Some(pin));
+        }
+        if case == "revoked" {
+            sessions.clear_client_key(&sid).await.unwrap();
+        } else if case == "stale" {
+            let path = server.socket().with_file_name("app-server.pid");
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            record["start_time_ticks"] = serde_json::json!(1);
+            std::fs::write(path, record.to_string()).unwrap();
+        }
+        let route = root.join("nexus-home/runtime/codex-proxy-routes")
+            .join(format!("{}.json", nexus_common::sha256_hex(sid.0.as_bytes())));
+        if case == "dead_route" {
+            std::fs::create_dir_all(route.parent().unwrap()).unwrap();
+            std::fs::write(&route, "{}").unwrap();
+        }
+        let result = state.ensure_codex_appserver_live(AGENT_NAME, PROJECT).await;
+        if case != "server" && case != "wrapper" {
+            assert!(result.is_err(), "unexpected adoption for {case}");
+            if case == "dead_route" {
+                assert!(route.is_file() && server.try_is_alive());
+                assert!(state.ensure_codex_appserver_live(AGENT_NAME, PROJECT).await.is_err());
+                assert!(sessions.find_by_client_key_any_project(&key).await.unwrap().is_some());
+            }
+            assert!(!state.pty_supervisor().unwrap().codex_transport().is_bound(&sid));
+            let row = sessions.find_by_session_id(&sid).await.unwrap().unwrap();
+            assert_eq!(row.client_key.is_none(), case == "revoked");
+            assert!(nexus_store::repos::SessionMints::new(&store)
+                .list_ticket_rotations(&sid.0).await.unwrap().is_empty());
+            state.teardown_owned_transports_for_shutdown().await;
+            server.shutdown().await;
+            return;
+        }
+        let registered = sessions.find_by_client_key_any_project(&key).await.unwrap();
+        assert!(registered.is_some_and(|r| r.session_id == sid), "lost server registration: {result:?}");
+        assert_eq!(result.unwrap(), sid);
+        let sup = state.pty_supervisor().unwrap();
+        assert_eq!(sup.codex_bridge_for_test().process_ledger(&sid).unwrap().os_pid, pid);
+        assert!(matches!(
+            nexus::daemon::session_mint::verify_caller_ticket(&store, &sid.0, &key).await.unwrap(),
+            nexus::daemon::session_mint::MintTicketStatus::Valid { .. }
+        ));
+        assert!(nexus_store::repos::SessionMints::new(&store)
+            .list_ticket_rotations(&sid.0).await.unwrap().is_empty());
+        sup.kill_all();
+        state.teardown_owned_transports_for_shutdown().await;
     });
 }

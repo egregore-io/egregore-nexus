@@ -120,7 +120,7 @@ fn status_exit_codes_are_scriptable() {
         gateway_retention: None,
         unlinked_agents: Vec::new(),
         failed_plugins: Vec::new(),
-        owner_locked: false,
+        owner_notice: Default::default(),
         pact_recorder: None,
         store_error: None,
     };
@@ -653,7 +653,7 @@ fn doctor_findings_flags_gateway_storage_and_retention_issues() {
         }),
         unlinked_agents: Vec::new(),
         failed_plugins: Vec::new(),
-        owner_locked: false,
+        owner_notice: Default::default(),
         pact_recorder: None,
         store_error: None,
     };
@@ -664,10 +664,16 @@ fn doctor_findings_flags_gateway_storage_and_retention_issues() {
         "healthy gateway storage should emit no gateway findings: {healthy_findings:?}"
     );
 
+    for notice in [OwnerKeyNotice::File, OwnerKeyNotice::Unlocked] {
+        let mut advisory = healthy.clone();
+        advisory.owner_notice = notice;
+        assert_eq!(doctor_findings(&advisory), healthy_findings);
+        assert!(advisory.owner_notice.message().is_some());
+    }
     let mut locked = healthy.clone();
-    locked.owner_locked = true;
+    locked.owner_notice = OwnerKeyNotice::Locked;
     let mut expected = healthy_findings;
-    expected.insert(0, OWNER_LOCKED_NOTICE.into());
+    expected.insert(0, OwnerKeyNotice::Locked.locked_message().into());
     assert_eq!(doctor_findings(&locked), expected);
     assert_eq!(locked.exit_code(), healthy.exit_code());
 

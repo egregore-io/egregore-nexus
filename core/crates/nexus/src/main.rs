@@ -504,6 +504,35 @@ async fn run_daemon(
         boot_epoch.clone(),
         &lifecycle_paths.home,
     )?;
+    // The local desktop can show signing availability even without a Gateway.
+    // This projection is never read by the daemon or used as proof of authority.
+    let mut notices = state.session_mints.subscribe_owner_notice();
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        if let Some(message) = notices.borrow().message() {
+            eprintln!("{message}");
+        }
+    }
+    let status_path = lifecycle_paths.home.join("daemon-keyring-status.json");
+    let status_boot = boot_epoch.clone();
+    tokio::spawn(async move {
+        loop {
+            let notice = *notices.borrow_and_update();
+            let status = serde_json::json!({
+                "daemonBootId": status_boot,
+                "ownerNotice": notice,
+            });
+            let path = status_path.clone();
+            let write = tokio::task::spawn_blocking(move || {
+                nexus_common::mcp_hub::write_private_file_atomic(&path, &status.to_string())
+            });
+            if !matches!(write.await, Ok(Ok(()))) {
+                tracing::warn!("could not publish local keyring status");
+            }
+            if notices.changed().await.is_err() {
+                break;
+            }
+        }
+    });
     let proc_worker_watcher = nexus::daemon::subagents::spawn_proc_worker_watcher(
         store.clone(),
         state.subagents.clone(),

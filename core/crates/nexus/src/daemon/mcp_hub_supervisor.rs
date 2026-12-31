@@ -109,12 +109,15 @@ impl McpHubSupervisorHandle {
         }
     }
 
-    pub async fn shutdown_with_budget(self, budget: Duration) {
+    pub async fn shutdown_with_budget(mut self, budget: Duration) {
         self.cancel.cancel();
-        if tokio::time::timeout(budget, self.task).await.is_err() {
+        // Dropping a JoinHandle detaches its task. Abort on timeout so the
+        // supervised Child is dropped even if a readiness probe is still pending.
+        if tokio::time::timeout(budget, &mut self.task).await.is_err() {
+            self.task.abort();
             tracing::warn!(
                 target: "nexus::mcp_hub",
-                "MCP Hub supervisor shutdown exceeded remaining budget"
+                "MCP Hub supervisor shutdown exceeded remaining budget; aborting"
             );
         }
     }
@@ -351,6 +354,26 @@ fn spawn_hub_child(binary: &Path, nexus_home: &Path, state_dir: &Path) -> std::i
     .kill_on_drop(true);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    // Stop can arrive before the daemon has armed its shutdown handler. In
+    // that case no Rust destructor runs. Only bind our own child, never a
+    // service or an existing Hub discovered through the lock.
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: only direct kernel calls and errno handling between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The parent may have exited between fork and prctl.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
     cmd.spawn()
 }
 
@@ -374,6 +397,65 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::io::AsRawFd;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn supervised_hub_exits_if_parent_stops_before_shutdown_is_armed() {
+        const FIXTURE: &str = "NEXUS_TEST_HUB_PARENT_DIR";
+        if let Some(dir) = std::env::var_os(FIXTURE) {
+            let home = PathBuf::from(dir);
+            let child = spawn_hub_child(&home.join("hub"), &home, &home).unwrap();
+            fs::write(home.join("pid"), child.id().unwrap().to_string()).unwrap();
+            // Simulate early daemon termination without dropping the Child.
+            std::process::exit(0);
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = dir.path().join("hub");
+        fs::write(&hub, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&hub, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("supervised_hub_exits_if_parent_stops_before_shutdown_is_armed")
+            .env(FIXTURE, dir.path())
+            .status().await.unwrap();
+        assert!(status.success());
+        let pid = fs::read_to_string(dir.path().join("pid")).unwrap();
+        let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while exe.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("Hub outlived its parent");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exhausted_shutdown_budget_does_not_detach_a_stalled_hub_child() {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        // Hold the child across a stalled readiness probe, outside the cancellation select.
+        let task = tokio::spawn(async move {
+            let _child = child;
+            std::future::pending::<()>().await;
+        });
+        let handle = McpHubSupervisorHandle {
+            nexus_home: PathBuf::new(),
+            status: Arc::new(RwLock::new(McpHubSupervisorSnapshot::default())),
+            cancel: CancellationToken::new(),
+            task,
+        };
+        handle.shutdown_with_budget(Duration::ZERO).await;
+        let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while exe.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("supervisor left the Hub child running");
+    }
 
     #[tokio::test]
     async fn supervisor_steps_aside_when_hub_lock_already_held() {

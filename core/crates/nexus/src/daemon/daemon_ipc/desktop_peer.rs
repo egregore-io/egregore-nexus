@@ -317,6 +317,198 @@ mod tests {
         assert!(verify(&state, &peer(21), &probe).await.is_err());
     }
 
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires the built nexus-accounts sibling"]
+    async fn signed_desktop_account_write() {
+        use super::super::{handle_request_inner, spawn_daemon_ipc, DaemonIpcWireRequest};
+        use crate::daemon::operator_proof::{canonical_target_digest, SignedOperatorProof};
+        use crate::daemon::{accounts_bridge, plugin_manager::ActivePluginRuntime};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use ed25519_dalek::{Signer, SigningKey};
+        use nexus_store::{PluginDbPolicy, PluginStorageTier};
+        use serde_json::{json, Value};
+        use sha2::{Digest, Sha256};
+        use std::{fs, os::unix::fs::PermissionsExt, process::Stdio};
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("electron")).unwrap();
+        fs::write(root.join("electron/main.cjs"), b"").unwrap();
+        let db = root.join("nexus.db");
+        let mut cfg = nexus_common::Config::default();
+        cfg.db_path = db.to_string_lossy().into_owned();
+        let store = Arc::new(nexus_store::Store::open(&cfg.db_path).await.unwrap());
+        store.migrate().await.unwrap();
+        let engine = nexus_store::PluginDbEngine::open(&db).unwrap();
+        let state = AppState::wire(store, &cfg)
+            .with_nexus_home(root.to_string_lossy().into_owned())
+            .with_plugin_db(engine);
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        let token = state
+            .plugin_db
+            .as_ref()
+            .unwrap()
+            .issue_credential(PluginDbPolicy {
+                plugin_id: "accounts".into(),
+                prefix: "accounts_".into(),
+                tier: PluginStorageTier::Standard,
+                derived_read_tables: Default::default(),
+                derived_read_view_prefixes: Default::default(),
+                in_migration_hook: false,
+                budget_override: None,
+                read_deadline_ms: None,
+            })
+            .unwrap();
+        let install = root.join("plugins/accounts");
+        let bin = install.join("nexus-accounts");
+        fs::create_dir_all(&install).unwrap();
+        for path in [root.join("plugins"), install.clone()] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let source = std::env::var_os("NEXUS_ACCOUNTS_BIN")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("CARGO_TARGET_DIR")
+                .map(|dir| PathBuf::from(dir).join("debug/nexus-accounts")))
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("nexus-accounts")
+            });
+        fs::copy(source, &bin).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let digest = hex::encode(Sha256::digest(fs::read(&bin).unwrap()));
+        let manifest = json!({"schemaVersion":2,"id":"accounts","package":"accounts","version":"1.0.0",
+            "binary":"nexus-accounts","capabilities":["accounts.provider"],"files":{"nexus-accounts":digest}});
+        let registry = json!({"schemaVersion":1,"plugins":{"accounts":{"id":"accounts","state":"enabled",
+            "stateDir":"accounts","installDir":install,"installedAt":1,"updatedAt":1,"manifest":manifest}}});
+        let registry_path = root.join("plugins/registry.json");
+        fs::write(&registry_path, registry.to_string()).unwrap();
+        fs::set_permissions(registry_path, fs::Permissions::from_mode(0o600)).unwrap();
+        state.plugin_manager.install_test_active_plugins(
+            [(
+                "accounts".to_string(),
+                ActivePluginRuntime {
+                    id: "accounts".into(),
+                    install_dir: install,
+                    binary_path: bin.clone(),
+                    activated_binary: None,
+                    state_dir: "accounts".into(),
+                    manifest: serde_json::from_value(manifest).unwrap(),
+                    db_token: Some(token.clone()),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let _ipc = spawn_daemon_ipc(state.clone(), "desktop".into(), root).unwrap();
+        let prepared = accounts_bridge::prepare_login_via_provider(
+            root,
+            Some(&token),
+            "claude",
+            Some("Pending"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let id = prepared.account_id;
+        let peer = PeerProvenance::UnixSocket {
+            pid: Some(20),
+            uid: Some(1000),
+        };
+
+        let key = SigningKey::from_bytes(&[13; 32]);
+        let attestation = state
+            .operator_proofs
+            .register_desktop(
+                &STANDARD.encode(key.verifying_key().as_bytes()),
+                (20, 20, None),
+                nexus_common::now(),
+            )
+            .unwrap();
+        let sign = |action: &str, target: &Value| {
+            let mut proof = SignedOperatorProof {
+                daemon_boot_id: attestation.daemon_boot_id.clone(),
+                action: action.into(),
+                target_digest: canonical_target_digest(target),
+                nonce: uuid::Uuid::new_v4().to_string(),
+                issued_at_ms: nexus_common::now(),
+                attestation: attestation.clone(),
+                sig: String::new(),
+            };
+            proof.sig = STANDARD.encode(key.sign(&proof.signing_bytes()).to_bytes());
+            json!(proof)
+        };
+
+        let mut target = json!({"callId":"rename","method":"accounts.rename","params":{"id":id,"label":"Updated"}});
+        target["operatorProof"] = sign("live.command", &target);
+        let call = json!({"mode":"query","method":"live.command","params":target});
+        for case in ["agent", "script", "service"] {
+            let probe = Desktop {
+                root,
+                case,
+                generation: AtomicU64::new(20),
+            };
+            let wire:DaemonIpcWireRequest=serde_json::from_value(json!({
+                "version":1,"token":"endpoint","requestId":"desktop","call":call,"operatorProof":sign("daemon.ipc",&call)
+            })).unwrap();
+            let reply = handle_request_inner(
+                &state,
+                "endpoint",
+                wire.request,
+                &peer,
+                &probe,
+                None,
+                None,
+                wire.operator_proof.as_ref(),
+                None,
+            )
+            .await;
+            if case != "service" {
+                assert!(reply.error.is_some());
+                continue;
+            }
+            assert!(reply.error.is_none(), "{:?}", reply.error);
+            assert_eq!(
+                reply.result.unwrap()["result"]["account"]["label"],
+                "Updated"
+            );
+        }
+        // A separately started copy with the correct DB credential still has no write.
+        let mut child = tokio::process::Command::new(bin)
+            .arg("provider-rpc")
+            .env_clear()
+            .env("NEXUS_HOME", root)
+            .env("NEXUS_PLUGIN_DB_TOKEN", &token)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({"method":"accounts.rename","params":{"id":id,"label":"Other"}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let result = child.wait_with_output().await.unwrap();
+        assert!(!result.status.success());
+        let account = accounts_bridge::get_account_via_provider(root, Some(&token), &id)
+            .await
+            .unwrap();
+        assert_eq!(account["label"], "Updated");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn signed_desktop_shares_the_operator_project() {
         use super::super::{handle_request_inner, live_command, DaemonIpcWireRequest};

@@ -230,7 +230,7 @@ sys.exit(0)
         gateway_retention: None,
         unlinked_agents: vec![],
         failed_plugins: failed_diag,
-        owner_locked: false,
+        owner_notice: Default::default(),
         pact_recorder: None,
         store_error: None,
     };

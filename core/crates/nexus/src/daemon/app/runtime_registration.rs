@@ -438,7 +438,7 @@ impl AppState {
                 }
             } else {
                 Err(NexusError::Invalid(
-                    crate::daemon::lifecycle::OWNER_LOCKED_NOTICE.into(),
+                    self.session_mints.owner_notice().locked_message().into(),
                 ))
             }
         } else {

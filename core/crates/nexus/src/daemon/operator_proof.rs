@@ -668,6 +668,29 @@ mod tests {
         assert!(check((42, 124, None)).is_err());
         assert_eq!(check(child), Ok(()));
         assert_eq!(check(child), Err(OperatorProofError::ProofReplayed));
+        let owner = json!({"mode":"query","method":"local.gateway.ownerRequest","params":{
+            "method":"POST","origin":"http://127.0.0.1:8080",
+            "pathAndQuery":"/api/v1/links/accept?preview=false","bodyBase64":"e30="
+        }});
+        let signed = sign_call(&key, &att, "daemon.ipc", "owner", &owner, 5);
+        for (field, value) in [
+            ("method", "GET"),
+            ("origin", "http://127.0.0.1:8081"),
+            ("pathAndQuery", "/api/v1/links/accept?preview=true"),
+            ("bodyBase64", "eyB9"),
+        ] {
+            let mut changed = owner.clone();
+            changed["params"][field] = json!(value);
+            assert_eq!(
+                svc.verify_desktop(child, &signed, "daemon.ipc", &changed, 6),
+                Err(OperatorProofError::TargetDigestMismatch)
+            );
+        }
+        assert_eq!(svc.verify_desktop(child, &signed, "daemon.ipc", &owner, 6), Ok(()));
+        assert_eq!(
+            svc.verify_desktop(child, &signed, "daemon.ipc", &owner, 6),
+            Err(OperatorProofError::ProofReplayed)
+        );
         svc.register_desktop(&root, (41, 999, None), 7).unwrap();
         assert_eq!(check(child), Err(OperatorProofError::UntrustedAttestation));
     }

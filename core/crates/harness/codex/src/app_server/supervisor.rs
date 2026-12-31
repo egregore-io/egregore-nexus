@@ -1355,6 +1355,56 @@ async fn terminate_adopted_process_group_async(
     true
 }
 
+#[cfg(target_os = "linux")]
+fn launch_link(pid: u32) -> Option<(ProcessIdentity, u32)> {
+    use nexus_common::process_ids::parse_linux_proc_stat_identity;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let identity = parse_linux_proc_stat_identity(&stat, pid)?;
+    let parent = stat.rsplit_once(") ")?.1.split_whitespace().nth(1)?.parse().ok()?;
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let uids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let mut fields = uids.split_whitespace();
+    for _ in 0..4 {
+        if fields.next()?.parse::<u32>().ok()? != uid {
+            return None;
+        }
+    }
+    (identity.is_live && identity.start_time_ticks? > 0).then_some((identity, parent))
+}
+
+/// A launcher may spawn the listening process instead of exec'ing it. Prove the
+/// chain while the launcher is still present, then pin the listener itself.
+#[cfg(target_os = "linux")]
+fn launched_listener(root: ProcessIdentity, mut pid: u32) -> Option<ProcessIdentity> {
+    let mut chain = Vec::new();
+    let mut latest = u64::MAX;
+    for _ in 0..32 {
+        let (identity, parent) = launch_link(pid)?;
+        let start = identity.start_time_ticks?;
+        if start > latest || identity.ids.os_pgid != root.ids.os_pgid {
+            return None;
+        }
+        chain.push((identity, parent));
+        if pid == root.ids.os_pid {
+            if identity != root {
+                return None;
+            }
+            // Recheck every generation and edge after reaching the pinned root.
+            for &(node, ppid) in chain.iter().rev() {
+                if launch_link(node.ids.os_pid)? != (node, ppid) {
+                    return None;
+                }
+            }
+            return Some(chain[0].0);
+        }
+        latest = start;
+        pid = parent;
+    }
+    None
+}
+
 /// A live Codex app-server subprocess supervised by this crate.
 ///
 /// The server process is running and its local endpoint is ready for connections.
@@ -1638,6 +1688,8 @@ impl CodexAppServer {
         // 4. Poll until ready (≤30 s), failing fast if the spawned child exits unexpectedly.
         let poll_interval = Duration::from_millis(100);
 
+        #[cfg(target_os = "linux")]
+        let mut ready_socket;
         let rpc = loop {
             if server.owned_child_alive() == Some(false) {
                 return Err(CodexRpcError::Connect(format!(
@@ -1648,6 +1700,14 @@ impl CodexAppServer {
                 return Err(CodexRpcError::Timeout);
             }
 
+            #[cfg(target_os = "linux")]
+            {
+                ready_socket = file_inode_identity(&endpoint);
+                if ready_socket.is_none() {
+                    tokio::time::sleep(poll_interval).await;
+                    continue;
+                }
+            }
             // Try to connect and send initialize.
             match JsonRpc::connect(&endpoint).await {
                 Ok(rpc) => {
@@ -1678,11 +1738,28 @@ impl CodexAppServer {
             tokio::time::sleep(poll_interval).await;
         };
 
+        #[cfg(target_os = "linux")]
+        if !shared_mode {
+            let listener = process_identity
+                .and_then(|root| launched_listener(root, rpc.peer_pid()?))
+                .ok_or_else(|| CodexRpcError::Connect(
+                    "Codex socket peer does not belong to the launched process tree".into(),
+                ))?;
+            if file_inode_identity(&endpoint) != ready_socket {
+                return Err(CodexRpcError::Connect("Codex socket changed during launch".into()));
+            }
+            server.socket_identity = ready_socket;
+            server.process_ledger = Some(listener.ids);
+            server.process_start_time = listener.start_time_ticks;
+        }
+
         // Drop the RPC handle (the readiness probe is done; callers construct
         // their own handle via `CodexAppServer::socket()`).
         drop(rpc);
 
-        server.socket_identity = file_inode_identity(&server.sock);
+        if server.socket_identity.is_none() {
+            server.socket_identity = file_inode_identity(&server.sock);
+        }
         #[cfg(target_os = "linux")]
         if let (Some(req_unit), Some(pid)) = (
             requested_scope_unit,
@@ -1922,6 +1999,43 @@ impl CodexAppServer {
         }
     }
 
+    /// A surviving dedicated server may keep its session only when its launch
+    /// record, current socket and kernel peer identify the same process generation.
+    #[cfg(target_os = "linux")]
+    pub async fn surviving_generation(
+        socket: &Path,
+        expected_pid: Option<u32>,
+    ) -> Result<Option<(u32, u64)>, String> {
+        let before = file_inode_identity(socket);
+        let (state, peer) = Self::probe_socket_state_with_peer_pid(socket).await;
+        match state {
+            SocketProbeState::AbsentOrRefused => {
+                if Self::is_recorded_process_alive(socket) {
+                    return Err("recorded Codex server is still live without a usable socket".into());
+                }
+                return Ok(None);
+            }
+            SocketProbeState::Uncertain(reason) => return Err(reason),
+            SocketProbeState::Live => {}
+        }
+        let dir = socket.parent().ok_or("missing Codex server directory")?;
+        let (record, _, _) = read_pid_file_verified(&dir.join("app-server.pid"))?;
+        let start = record.start_time_ticks.filter(|t| *t != 0)
+            .ok_or("missing Codex server launch generation")?;
+        let (process, _) = launch_link(record.pid)
+            .ok_or("Codex server process disappeared or changed user")?;
+        if !process.is_live || process.start_time_ticks != Some(start)
+            || process.ids.os_pgid != record.pgid || peer != Some(record.pid)
+            || expected_pid != Some(record.pid)
+            || before != record.socket_dev.zip(record.socket_ino)
+            || record.socket_dev.zip(record.socket_ino)
+                != Some(file_inode_identity(socket).ok_or("missing Codex socket identity")?)
+        {
+            return Err("Codex server does not match its recorded launch".into());
+        }
+        Ok(Some((record.pid, start)))
+    }
+
     /// Three-state status of the process recorded in `<session_dir>/app-server.pid`.
     ///
     /// Missing, unreadable, symlinked, malformed, or zombie/mid-exit records yield
@@ -2083,8 +2197,23 @@ impl CodexAppServer {
         self.process_ledger
     }
 
+    // Keep the waitable child for group cleanup, but a wrapper exiting does
+    // not mean the verified listener has exited (or vice versa).
+    #[cfg(target_os = "linux")]
+    fn wrapped_listener(&self) -> Option<AdoptedProcessWitness> {
+        let ids = self.process_ledger?;
+        (self.child.as_ref()?.id()? != ids.os_pid).then_some(AdoptedProcessWitness {
+            ids,
+            start_time_ticks: self.process_start_time,
+        })
+    }
+
     /// Non-blocking liveness check for either an owned child process or verified adopted process.
     pub fn try_is_alive(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(listener) = self.wrapped_listener() {
+            return adopted_witness_is_live(listener) == Some(true);
+        }
         if let Some(child) = self.child.as_ref() {
             #[cfg(unix)]
             {
@@ -2157,6 +2286,10 @@ impl CodexAppServer {
     /// Observe only this supervisor's child (or verified adopted sole-owner). Unix cleanup still
     /// needs its waitable PID to identify the process group after the root exits.
     pub(super) fn owned_child_alive(&mut self) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        if let Some(listener) = self.wrapped_listener() {
+            return adopted_witness_is_live(listener);
+        }
         if let Some(child) = self.child.as_mut() {
             #[cfg(unix)]
             {

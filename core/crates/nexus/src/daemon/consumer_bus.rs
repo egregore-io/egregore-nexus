@@ -86,6 +86,59 @@ fn sql(e: libsql::Error) -> RpcError {
     db(NexusError::Store(e.to_string()))
 }
 
+/// Only the live recorder supervisor's verified hook-runner reaches this path.
+/// Use the existing board mailbox owner without granting operator authority.
+pub(super) async fn recorder_query(
+    state: &AppState,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let denied = || unauthorized("expected a board attribution event from the recorder");
+    let channel = PACT_TOOL_EVENTS_CHANNEL;
+    let name = BOARD_TOOL_BUS_CONSUMER;
+    let op = match method {
+        "bus.register" if params == json!({"name": name}) => "register",
+        "bus.create" if params == json!({"channel": channel, "channelType": "normal"}) => "create",
+        "bus.subscribe" if params == json!({"channel": channel, "name": name}) => "subscribe",
+        "bus.send" => {
+            let key = params["idempotencyKey"].as_str().ok_or_else(denied)?;
+            let bytes = params["payload"].as_str().ok_or_else(denied)?;
+            if params.as_object().map(|o| o.len()) != Some(4)
+                || params["channel"] != channel || params["ttlMs"] != 86_400_000
+                || !key.starts_with("pact-bus:") || bytes.len() > 1024 * 1024
+            {
+                return Err(denied());
+            }
+            let raw = STANDARD.decode(bytes).map_err(|_| denied())?;
+            let event: Value = serde_json::from_slice(&raw).map_err(|_| denied())?;
+            let agent = event["agentId"].as_str().filter(|s| !s.is_empty()).ok_or_else(denied)?;
+            let sid = event["sessionId"].as_str().filter(|s| !s.is_empty()).ok_or_else(denied)?;
+            if event["schemaVersion"] != 1 || event["source"] != "pact.bus"
+                || event["kind"] != "cmd.exec" || event["idempotencyKey"] != key
+                || !event["payload"]["command"].is_string()
+            {
+                return Err(denied());
+            }
+            let session = Sessions::new(&state.store)
+                .find_by_session_id(&nexus_contracts::SessionId(sid.into()))
+                .await.map_err(db)?.ok_or_else(denied)?;
+            if session.agent_id.as_deref() != Some(agent) {
+                return Err(denied());
+            }
+            "send"
+        }
+        _ => return Err(denied()),
+    };
+    let sender = if op == "send" { "pact-recorder" } else { name };
+    let who = Principal::consumer("local-operator", sender);
+    let reply = ConsumerBus::new(&state.store).request(who, op, params, now()).await.map_err(db)?;
+    if op == "send" && reply["fanout"].as_u64().unwrap_or(0) > 0 {
+        wake_pact_tool_bus_listener(Path::new(state.nexus_home()));
+    }
+    Ok(reply)
+}
+
 pub(super) async fn route(
     state: &AppState,
     caller: &Caller,
@@ -374,6 +427,59 @@ mod tests {
             access: Some("gateway".to_string()),
             tier: Tier::Admin,
         }
+    }
+
+    #[tokio::test]
+    async fn recorder_tool_events_only_reach_the_board_for_the_matching_session() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let dir = tempfile::tempdir().unwrap();
+        let db = nexus_store::daemon_store::DaemonStore::open(
+            dir.path().join("nexus.db").to_str().unwrap(),
+        ).await.unwrap();
+        let state = AppState::wire(Arc::new(db.compatibility_store()), &nexus_common::Config::default())
+            .with_nexus_home(dir.path().to_string_lossy().into_owned());
+        Sessions::new(&state.store).create_bound_agent_session(nexus_store::repos::NewSession {
+            session_id: SessionId("s_worker".into()), name: Some("worker".into()),
+            agent: None, kind: "agent".into(), role: None, tier: "agent".into(),
+            harness_session_id: None, client_key: None, cwd: None, project: "default".into(),
+            transport: None,
+        }, "a_worker").await.unwrap();
+        let name = BOARD_TOOL_BUS_CONSUMER;
+        let channel = PACT_TOOL_EVENTS_CHANNEL;
+        for (method, params) in [
+            ("bus.register", json!({"name":name})),
+            ("bus.create", json!({"channel":channel,"channelType":"normal"})),
+            ("bus.subscribe", json!({"channel":channel,"name":name})),
+        ] {
+            recorder_query(&state, method, params).await.unwrap();
+        }
+        let send = |agent: &str| {
+            let key = "pact-bus:a_worker:call";
+            let event = json!({"schemaVersion":1, "kind":"cmd.exec", "source":"pact.bus",
+                "sessionId":"s_worker", "agentId":agent, "idempotencyKey":key,
+                "timestampMs":100, "payload":{"command":"git status"}});
+            json!({"channel":channel, "payload":STANDARD.encode(event.to_string()),
+                   "ttlMs":86400000, "idempotencyKey":key})
+        };
+        let mut redirected = send("a_worker");
+        redirected["to"] = json!("other");
+        for (method, params) in [
+            ("bus.send", redirected),
+            ("bus.send", send("a_other")),
+            ("bus.register", json!({"name":"other"})),
+            ("bus.subscribe", json!({"channel":"other","name":name})),
+            ("bus.receive", json!({"channel":channel,"name":name})),
+        ] {
+            assert!(recorder_query(&state, method, params).await.is_err());
+        }
+        for _ in 0..2 {
+            let reply = recorder_query(&state, "bus.send", send("a_worker")).await.unwrap();
+            assert_eq!(reply["fanout"], 1);
+        }
+        let board = local_operator_caller(name);
+        let reply = route(&state, &board, "receive", json!({"name":name,"channel":channel}), None)
+            .await.unwrap();
+        assert_eq!(reply["deliveries"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
