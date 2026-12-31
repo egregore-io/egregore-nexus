@@ -137,13 +137,8 @@ async fn agy_non_token_witness(store: &Store) -> String {
 
 #[tokio::test]
 async fn antigravity_85b0b18_records_reopen_as_agy_without_rewriting_native_state() {
-    let dir = std::env::temp_dir().join(format!(
-        "agy-migrate-{}-{}",
-        std::process::id(),
-        nexus_common::now()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("legacy.db");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
     let store = Store::open(path.to_str().unwrap()).await.unwrap();
     store.migrate().await.unwrap();
     store
@@ -223,18 +218,12 @@ async fn antigravity_85b0b18_records_reopen_as_agy_without_rewriting_native_stat
         "antigravity"
     );
     drop(reopened);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 async fn antigravity_split_identity_capsule_migrates_and_manual_reverse_restores_tokens() {
-    let dir = std::env::temp_dir().join(format!(
-        "agy-split-{}-{}",
-        std::process::id(),
-        nexus_common::now()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("identity.db");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.db");
     let daemon = nexus_store::daemon_store::DaemonStore::open(path.to_str().unwrap())
         .await
         .unwrap();
@@ -283,7 +272,6 @@ async fn antigravity_split_identity_capsule_migrates_and_manual_reverse_restores
     );
     assert_eq!(agy_non_token_witness(store).await, witness);
     drop(reopened);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -990,13 +978,8 @@ async fn single_text(store: &Store, sql: &str) -> String {
 #[tokio::test]
 async fn reopening_transport_repairs_orphan_notices_and_keeps_pending_delivery() {
     use nexus_store::repos::HookNotices;
-    let dir = std::env::temp_dir().join(format!(
-        "notice-recovery-{}-{}",
-        std::process::id(),
-        nexus_common::now()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("identity.db");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.db");
     let path = path.to_str().unwrap();
     {
         let daemon = nexus_store::DaemonStore::open(path).await.unwrap();
@@ -1028,7 +1011,6 @@ async fn reopening_transport_repairs_orphan_notices_and_keeps_pending_delivery()
             .unwrap();
         assert_eq!(due.iter().map(|n| n.seq).collect::<Vec<_>>(), [1, 3]);
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
