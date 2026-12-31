@@ -1369,3 +1369,115 @@ fn error_turn_status_change_and_cold_reload_notifications_clear_active_turn_id()
         "late terminal for an older turnId must not clear a newer active turn"
     );
 }
+
+#[test]
+fn rollout_millisecond_append_requires_exact_native_binding_and_new_bytes() {
+    use nexus_common::input_receipt::parse_rfc3339_timestamp;
+    let raw = "2026-12-31T09:34:02.593Z";
+    let ts = parse_rfc3339_timestamp(raw).unwrap();
+    for (before_response, wrong_first) in [(false, false), (true, false), (true, true)] {
+        let tracker = CodexTurnTracker::default();
+        let queued = tracker.queue_accepted_user_input_echo("thread", "followup".into());
+        {
+            let mut inner = tracker.lock("thread");
+            let pending = inner
+                .accepted_user_input_echo_queue
+                .get_mut("thread")
+                .unwrap()
+                .front_mut()
+                .unwrap();
+            pending.registered_at_ns = ts.unix_ns + 875_000;
+            pending.rollout_file_id = Some("file".into());
+            pending.rollout_after_offset = 100;
+        }
+        let row = RolloutUserMessageRow {
+            id: None,
+            text: "followup".into(),
+            raw_timestamp: Some(raw.into()),
+            timestamp: Some(ts),
+            end_offset: 200,
+            file_id: Some("file".into()),
+            turn_id: Some("turn".into()),
+            thread_id: Some("thread".into()),
+        };
+        if !before_response {
+            assert!(tracker.record_accepted_user_input_echo_for_queued(&queued, "turn"));
+        }
+        for case in [
+            "old",
+            "precise",
+            "rotation",
+            "offset",
+            "thread",
+            "turn",
+            "text",
+            "anonymous",
+        ] {
+            let mut bad = row.clone();
+            match case {
+                "old" | "precise" => {
+                    let stamp = if case == "old" {
+                        "2026-12-31T09:34:02.592Z"
+                    } else {
+                        "2026-12-31T09:34:02.593000Z"
+                    };
+                    bad.raw_timestamp = Some(stamp.into());
+                    bad.timestamp = parse_rfc3339_timestamp(stamp);
+                }
+                "rotation" => bad.file_id = Some("other".into()),
+                "offset" => bad.end_offset = 100,
+                "thread" => bad.thread_id = Some("other".into()),
+                "turn" => bad.turn_id = None,
+                "text" => bad.text = "another".into(),
+                "anonymous" => bad.thread_id = None,
+                _ => unreachable!(),
+            }
+            assert!(
+                tracker
+                    .take_rollout_user_message_row("thread", &bad)
+                    .is_empty(),
+                "{case}"
+            );
+        }
+        if before_response {
+            let inner = tracker.lock("thread");
+            assert!(inner.accepted_user_input_echo_queue["thread"][0]
+                .preconfirmed_turn_rows
+                .is_empty());
+        }
+        // A pre-response row for another turn can wait for binding but
+        // must never credit the turn that the server actually returns.
+        if before_response && !wrong_first {
+            assert!(tracker
+                .take_rollout_user_message_row("thread", &row)
+                .is_empty());
+            assert!(tracker
+                .bind_queued_user_input_echo_inner(&queued, "turn")
+                .unwrap()
+                .is_some());
+            assert!(tracker
+                .take_rollout_user_message_row("thread", &row)
+                .is_empty());
+            continue;
+        }
+        let mut other = row.clone();
+        other.turn_id = Some("other".into());
+        other.id = Some("different-turn".into());
+        assert!(tracker
+            .take_rollout_user_message_row("thread", &other)
+            .is_empty());
+        if before_response {
+            assert!(tracker
+                .bind_queued_user_input_echo_inner(&queued, "turn")
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(
+            tracker.take_rollout_user_message_row("thread", &row).len(),
+            1
+        );
+        assert!(tracker
+            .take_rollout_user_message_row("thread", &row)
+            .is_empty());
+    }
+}

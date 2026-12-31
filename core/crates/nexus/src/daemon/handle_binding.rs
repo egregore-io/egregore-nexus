@@ -240,7 +240,7 @@ pub fn gateway_pid(nexus_home: &std::path::Path) -> Option<u32> {
     u32::try_from(value.get("pid")?.as_u64()?).ok()
 }
 
-/// Returns `true` when `<nexus_home>/mcp-hub/hub.lock` is actively held by a live exclusive flock.
+/// Returns `true` when `<nexus_home>/mcp-hub/hub.lock` is held by a live exclusive lock.
 pub(crate) fn is_mcp_hub_lock_held(hub_dir: &std::path::Path) -> bool {
     let lock_path = hub_dir.join("hub.lock");
     let Ok(file) = std::fs::File::open(&lock_path) else {
@@ -263,17 +263,8 @@ pub(crate) fn is_mcp_hub_lock_held(hub_dir: &std::path::Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = file;
-        let hub_json = hub_dir.join("hub.json");
-        let Some(pid) = std::fs::read(&hub_json)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
-            .and_then(|p| u32::try_from(p).ok())
-        else {
-            return false;
-        };
-        nexus_common::process_ids::is_pid_alive(pid)
+        // A stale discovery PID can be reused. Only lock contention proves ownership.
+        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -454,7 +445,7 @@ pub(crate) async fn is_verified_gateway_candidate(
 }
 
 #[cfg(target_os = "linux")]
-mod gateway_node;
+pub(super) mod gateway_node;
 
 #[cfg(target_os = "linux")]
 fn gateway_user_service(cgroup: &str, uid: u32) -> bool {

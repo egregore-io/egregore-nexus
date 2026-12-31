@@ -86,6 +86,7 @@ pub struct OpenAiRequestSummary {
     pub user_message_digests: Vec<String>,
     pub last_user_text: Option<String>,
     pub last_user_sha256: Option<String>,
+    pub trailing_prompt_blocks: Vec<String>,
     pub trailing_tool_results: Vec<OpenAiToolResult>,
     pub last_message_is_tool_result: bool,
 }
@@ -112,6 +113,33 @@ fn content_to_text(val: &Value) -> String {
         }
         other => other.to_string(),
     }
+}
+
+// A model item ID alone is not a client tool call. In particular, hosted
+// searches and reasoning items can have IDs but never produce client output.
+fn response_call_id(item: &Map<String, Value>) -> Option<&str> {
+    let kind = item.get("type")?.as_str()?;
+    let id = match item.get("call_id") {
+        Some(value) => value.as_str()?,
+        None if matches!(
+            kind,
+            "function_call" | "custom_tool_call" | "local_shell_call" | "local_shell_call_output"
+        ) =>
+        {
+            item.get("id")?.as_str()?
+        }
+        None => return None,
+    };
+    (!id.trim().is_empty()).then_some(id)
+}
+
+fn is_response_result(item: &Map<String, Value>) -> bool {
+    let Some(kind) = item.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    !item.contains_key("role")
+        && (kind.ends_with("_call_output")
+            || (item.contains_key("call_id") && item.contains_key("output")))
 }
 
 /// Summarize an OpenAI Responses (`/responses`) or Chat Completions (`/chat/completions`) request.
@@ -162,7 +190,7 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
                     .map_or(0, |i| i + 1);
                 let active_items = &items[..trimmed_len];
                 if let Some(last) = active_items.last().and_then(Value::as_object) {
-                    if last.get("type").and_then(Value::as_str) == Some("function_call_output") {
+                    if is_response_result(last) {
                         summary.last_message_is_tool_result = true;
                     }
                 }
@@ -170,19 +198,29 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
                     let Some(m) = item.as_object() else {
                         break;
                     };
-                    if m.get("type").and_then(Value::as_str) != Some("function_call_output") {
+                    if m.get("role").and_then(Value::as_str) == Some("user") {
+                        let text = m.get("content").map(content_to_text).unwrap_or_default();
+                        if !text.trim().is_empty() {
+                            summary.trailing_prompt_blocks.push(text);
+                        }
+                        continue;
+                    }
+                    if !is_response_result(m) {
                         break;
                     }
-                    let call_id = m
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let content = m.get("output").map(content_to_text).unwrap_or_default();
+                    let call_id = response_call_id(m).unwrap_or_default().to_owned();
+                    // Shell outputs may be structured arrays with stdout,
+                    // stderr and exit status, rather than text blocks.
+                    let content = match m.get("output") {
+                        Some(Value::String(text)) => text.clone(),
+                        Some(value) => value.to_string(),
+                        None => String::new(),
+                    };
                     summary
                         .trailing_tool_results
                         .push(OpenAiToolResult { call_id, content });
                 }
+                summary.trailing_prompt_blocks.reverse();
                 summary.trailing_tool_results.reverse();
 
                 for item in items {
@@ -229,6 +267,16 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
             let Some(m) = item.as_object() else {
                 break;
             };
+            if m.get("role").and_then(Value::as_str) == Some("user") {
+                if !summary.trailing_tool_results.is_empty() {
+                    break;
+                }
+                let text = m.get("content").map(content_to_text).unwrap_or_default();
+                if !text.trim().is_empty() {
+                    summary.trailing_prompt_blocks.push(text);
+                }
+                continue;
+            }
             if m.get("role").and_then(Value::as_str) != Some("tool") {
                 break;
             }
@@ -242,6 +290,7 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
                 .trailing_tool_results
                 .push(OpenAiToolResult { call_id, content });
         }
+        summary.trailing_prompt_blocks.reverse();
         summary.trailing_tool_results.reverse();
 
         for item in messages {
@@ -306,6 +355,7 @@ impl OpenAiResponseParse {
 pub struct OpenAiStreamReader {
     framer: StreamFramer,
     chat_tools: BTreeMap<(usize, usize), PendingChatTool>,
+    response_call_ids: BTreeSet<String>,
     model: Option<String>,
     response_id: Option<String>,
     finish_reason: Option<String>,
@@ -432,6 +482,43 @@ impl OpenAiStreamReader {
         })
     }
 
+    // Streaming item.done, the final response snapshot and unstreamed JSON
+    // can all contain the same call. Only the first complete copy counts.
+    fn response_tool(&mut self, item: &Map<String, Value>) -> Option<NormalizedEvent> {
+        let kind = item.get("type")?.as_str()?;
+        if matches!(kind, "" | "message" | "reasoning")
+            || item.contains_key("role")
+            || kind.ends_with("_output")
+        {
+            return None;
+        }
+        let id = response_call_id(item)?;
+        if !self.response_call_ids.insert(id.to_owned()) {
+            return None;
+        }
+        self.saw_function_call = true;
+        let tool = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(kind);
+        let input = match item.get("arguments") {
+            Some(Value::String(args)) => safe_json(args),
+            Some(args) => args.clone(),
+            None => item
+                .get("input")
+                .or_else(|| item.get("action"))
+                .cloned()
+                .unwrap_or_else(|| Value::Object(item.clone())),
+        };
+        Some(NormalizedEvent::ToolCall {
+            id: id.to_owned(),
+            tool: tool.to_owned(),
+            role: None,
+            input,
+        })
+    }
+
     fn handle_payload(&mut self, raw: &Value) -> Vec<NormalizedEvent> {
         let Some(obj) = raw.as_object() else {
             self.had_malformed_data = true;
@@ -496,41 +583,22 @@ impl OpenAiStreamReader {
                     let Some(item) = obj.get("item").and_then(Value::as_object) else {
                         return Vec::new();
                     };
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        self.saw_function_call = true;
-                        let id = item
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .or_else(|| item.get("id").and_then(Value::as_str))
-                            .unwrap_or("")
-                            .to_string();
-                        let tool = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let args = item
-                            .get("arguments")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        vec![NormalizedEvent::ToolCall {
-                            id,
-                            tool,
-                            role: None,
-                            input: safe_json(args),
-                        }]
-                    } else {
-                        Vec::new()
-                    }
+                    self.response_tool(item).into_iter().collect()
                 }
                 "response.completed" => {
                     self.finish_reason = Some("completed".to_string());
-                    obj.get("response")
-                        .and_then(|r| r.get("usage"))
-                        .and_then(Value::as_object)
-                        .and_then(|u| self.usage_from_obj(u))
-                        .into_iter()
-                        .collect()
+                    let mut events = Vec::new();
+                    if let Some(response) = obj.get("response") {
+                        if let Some(items) = response.get("output").and_then(Value::as_array) {
+                            for item in items.iter().filter_map(Value::as_object) {
+                                events.extend(self.response_tool(item));
+                            }
+                        }
+                        if let Some(usage) = response.get("usage").and_then(Value::as_object) {
+                            events.extend(self.usage_from_obj(usage));
+                        }
+                    }
+                    events
                 }
                 "response.incomplete" => {
                     self.finish_reason = Some("incomplete".to_string());
@@ -725,31 +793,7 @@ impl OpenAiStreamReader {
                                 }
                             }
                         }
-                        Some("function_call") => {
-                            self.saw_function_call = true;
-                            let cid = iobj
-                                .get("call_id")
-                                .and_then(Value::as_str)
-                                .or_else(|| iobj.get("id").and_then(Value::as_str))
-                                .unwrap_or("")
-                                .to_string();
-                            let tool = iobj
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let args = iobj
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            out.push(NormalizedEvent::ToolCall {
-                                id: cid,
-                                tool,
-                                role: None,
-                                input: safe_json(args),
-                            });
-                        }
-                        _ => {}
+                        _ => out.extend(self.response_tool(iobj)),
                     }
                 }
             }
@@ -995,6 +1039,71 @@ pub fn openai_status_error_event(status: u16, headers: &[(String, String)]) -> N
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_only_track_client_calls_and_deduplicate_the_final_snapshot() {
+        let calls = json!([
+            {"type":"custom_tool_call","name":"apply_patch","call_id":"a","input":"raw patch"},
+            {"type":"local_shell_call","id":"b","action":{"command":["pwd"]}},
+            {"type":"future_action","call_id":"c","input":{"key":"value"}},
+            {"type":"web_search_call","id":"hosted"},
+            {"type":"reasoning","id":"reasoning"},
+            {"type":"message","role":"assistant","call_id":"not-a-call","content":[]},
+            {"type":"future_action","id":"unlinked"},
+            {"type":"custom_tool_call","id":"item","call_id":" "}
+        ]);
+        let response = json!({"object":"response","status":"completed","output":calls});
+        let done = json!({"type":"response.output_item.done","item":calls[0]});
+        let final_frame = json!({"type":"response.completed","response":response});
+        for body in [
+            response.to_string(),
+            format!("data: {done}\n\ndata: {final_frame}\n\n"),
+        ] {
+            let parsed = parse_openai_response_chunks(&[body.into_bytes()]);
+            let tools = parsed
+                .events
+                .into_iter()
+                .filter_map(|(event, _)| match event {
+                    NormalizedEvent::ToolCall {
+                        id, tool, input, ..
+                    } => Some((id, tool, input)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                tools,
+                vec![
+                    ("a".to_owned(), "apply_patch".to_owned(), json!("raw patch")),
+                    (
+                        "b".to_owned(),
+                        "local_shell_call".to_owned(),
+                        json!({"command":["pwd"]})
+                    ),
+                    (
+                        "c".to_owned(),
+                        "future_action".to_owned(),
+                        json!({"key":"value"})
+                    ),
+                ]
+            );
+        }
+        let request = json!({"input":[
+            {"role":"user","content":"first"},
+            {"type":"custom_tool_call_output","call_id":"a","output":"saved"},
+            {"type":"local_shell_call_output","id":"b","output":"here"},
+            {"type":"future_result","call_id":"c","output":"ok"}
+        ]});
+        let summary = summarize_openai_request(&request).unwrap();
+        assert!(summary.last_message_is_tool_result);
+        assert_eq!(
+            summary
+                .trailing_tool_results
+                .iter()
+                .map(|r| (r.call_id.as_str(), r.content.as_str()))
+                .collect::<Vec<_>>(),
+            [("a", "saved"), ("b", "here"), ("c", "ok")]
+        );
+    }
 
     #[test]
     fn matches_sdk_openai_responses_and_chat_fixtures() {

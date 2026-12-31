@@ -217,6 +217,14 @@ pub struct PeerCredentialsSummary {
 pub trait ProcessProvenanceProbe: Send + Sync {
     fn current_euid(&self) -> Option<u32>;
     fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String>;
+    /// First argument of a directly supervised script launcher.
+    fn launcher_script(&self, pid: u32) -> Option<PathBuf> {
+        self.inspect_process(pid)
+            .ok()?
+            .cmdline
+            .get(1)
+            .map(PathBuf::from)
+    }
     /// Resolve the executable path of `pid` (e.g. `/proc/<pid>/exe` on Linux).
     fn process_exe(&self, _pid: u32) -> Option<std::path::PathBuf> {
         None
@@ -231,7 +239,7 @@ pub trait ProcessProvenanceProbe: Send + Sync {
         compute_file_sha256(path)
     }
     /// Kernel process start timestamp used to defeat OS PID reuse (`start_time_ticks` on Linux,
-    /// `FILETIME` creation ticks from `GetProcessTimes` on Windows).
+    /// `FILETIME` creation ticks on Windows, Unix microseconds on macOS).
     fn process_start_ticks(&self, _pid: u32) -> Option<u64> {
         None
     }
@@ -393,6 +401,11 @@ impl ProcessProvenanceProbe for OsProcessProvenanceProbe {
 
     fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
         inspect_os_process(pid)
+    }
+
+    #[cfg(windows)]
+    fn launcher_script(&self, pid: u32) -> Option<PathBuf> {
+        windows_launcher_script(pid)
     }
 
     fn process_exe(&self, pid: u32) -> Option<std::path::PathBuf> {
@@ -591,6 +604,121 @@ fn inspect_os_process(pid: u32) -> Result<ProcessSnapshot, String> {
     })
 }
 
+/// Query only tracked launcher children. Keep arguments out of ancestry snapshots and logs.
+#[cfg(windows)]
+fn windows_launcher_script(pid: u32) -> Option<PathBuf> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+
+    // SAFETY: only query and wait rights, with ownership transferred once on success.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: OpenProcess returned a new valid handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let script = windows_script_argument(&windows_command_line(&handle)?)?;
+    // SAFETY: the owned handle is live for the duration of this wait.
+    (unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } == WAIT_TIMEOUT).then_some(script)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_command_line(handle: &std::os::windows::io::OwnedHandle) -> Option<Vec<u16>> {
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
+    use windows_sys::Win32::Foundation::UNICODE_STRING;
+    // A UNICODE_STRING length is in bytes and fits in a u16. Align the header to a pointer.
+    let header = size_of::<UNICODE_STRING>();
+    let capacity = header + 65536;
+    let mut storage = vec![0usize; capacity / size_of::<usize>()];
+    let mut written = 0;
+    // SAFETY: storage is aligned for UNICODE_STRING and writable for capacity bytes.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle.as_raw_handle(),
+            ProcessCommandLineInformation,
+            storage.as_mut_ptr().cast(),
+            capacity as u32,
+            &mut written,
+        )
+    };
+    if status < 0 || !(header..=capacity).contains(&(written as usize)) {
+        return None;
+    }
+    // SAFETY: the successful query wrote at least one aligned header.
+    let line = unsafe { &*storage.as_ptr().cast::<UNICODE_STRING>() };
+    let offset = (line.Buffer as usize).checked_sub(storage.as_ptr() as usize)?;
+    let bytes = usize::from(line.Length);
+    if offset < header
+        || offset % 2 != 0
+        || bytes % 2 != 0
+        || bytes == 0
+        || offset.checked_add(bytes)? > written as usize
+    {
+        return None;
+    }
+    // SAFETY: offset and length describe an aligned range inside initialized storage.
+    let words = unsafe {
+        std::slice::from_raw_parts(storage.as_ptr().cast::<u16>().add(offset / 2), bytes / 2)
+    };
+    Some(words.to_vec())
+}
+
+#[cfg(windows)]
+fn windows_script_argument(words: &[u16]) -> Option<PathBuf> {
+    windows_arguments(words)?
+        .into_iter()
+        .nth(1)
+        .map(PathBuf::from)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_arguments(words: &[u16]) -> Option<Vec<std::ffi::OsString>> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+    if words.is_empty() || words.contains(&0) {
+        return None;
+    }
+    let mut line = words.to_vec();
+    line.push(0);
+    let mut count = 0;
+    // SAFETY: line is NUL terminated and count is writable.
+    let argv = unsafe { CommandLineToArgvW(line.as_ptr(), &mut count) };
+    if argv.is_null() {
+        return None;
+    }
+    let args = (0..count)
+        .map(|index| {
+            // SAFETY: each argument exists and is NUL terminated until LocalFree.
+            unsafe {
+                let arg = *argv.add(index as usize);
+                let mut len = 0;
+                while *arg.add(len) != 0 {
+                    len += 1;
+                }
+                std::ffi::OsString::from_wide(std::slice::from_raw_parts(arg, len))
+            }
+        })
+        .collect();
+    // SAFETY: the entire argument array is one LocalFree allocation.
+    unsafe { LocalFree(argv.cast()) };
+    Some(args)
+}
+
 /// Read one live process without listing every process on the computer. Each IPC call walks the
 /// caller's ancestors several times, so the lookup has to stay cheap. Returns `None` only when
 /// Windows denies this user access to the process; every other failure is a refusal.
@@ -761,57 +889,10 @@ fn inspect_os_process(pid: u32) -> Result<ProcessSnapshot, String> {
     ))
 }
 
-#[cfg(target_os = "linux")]
 fn os_process_start_ticks(pid: u32) -> Option<u64> {
-    nexus_common::process_ids::process_identity_for_pid(pid).and_then(|id| id.start_time_ticks)
-}
-
-#[cfg(windows)]
-fn os_process_start_ticks(pid: u32) -> Option<u64> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    if pid == 0 {
-        return None;
-    }
-    // SAFETY: OpenProcess with query-only access; handle is checked and closed exactly once.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return None;
-    }
-    let mut creation = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let mut exit = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let mut kernel = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let mut user = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    // SAFETY: `handle` is valid and all four FILETIME pointers reference stack storage.
-    let ok =
-        unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } != 0;
-    // SAFETY: `handle` is closed exactly once.
-    unsafe {
-        CloseHandle(handle);
-    }
-    if !ok {
-        return None;
-    }
-    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn os_process_start_ticks(_pid: u32) -> Option<u64> {
-    None
+    nexus_common::process_ids::process_identity_for_pid(pid)
+        .filter(|id| id.is_live)
+        .and_then(|id| id.start_time_ticks)
 }
 
 #[cfg(target_os = "linux")]
@@ -1285,6 +1366,17 @@ pub fn extract_script_path_from_process(
         let arg = extract_shell_script_arg(&snapshot.cmdline)?;
         return resolve_script_candidate(arg, cwd);
     }
+    // The packaged Node shim execs Lens with the Gateway script as argv[1].
+    // Attribute only this script shape. Package, service and digest checks
+    // still decide whether this peer can act as the Gateway.
+    #[cfg(target_os = "linux")]
+    if exe.and_then(Path::file_name).is_some_and(|n| n == "egregore-lens") {
+        if let Some(arg) = snapshot.cmdline.get(1).filter(|s| {
+            Path::new(s).is_absolute() && Path::new(s).ends_with("scripts/nexus-gateway.mjs")
+        }) {
+            return resolve_script_candidate(arg, cwd);
+        }
+    }
     let first_argv_base = snapshot.cmdline.first().map(|s| normalized_exec_basename(s));
     let comm_base = snapshot.comm.as_deref().map(normalized_exec_basename);
     if first_argv_base.as_deref().is_some_and(is_script_interpreter)
@@ -1757,6 +1849,27 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| format!("missing mock pid {pid}"))
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_launcher_reads_only_the_first_argument() {
+        let line = r#""C:\Program Files\node.exe" "C:\Program Files\Δ\worker.mjs" --worker"#;
+        let words: Vec<u16> = line.encode_utf16().collect();
+        assert_eq!(
+            windows_script_argument(&words),
+            Some(PathBuf::from(r"C:\Program Files\Δ\worker.mjs"))
+        );
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("cmd.exe")
+            .args(["/D", "/Q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let first = windows_launcher_script(child.id());
+        child.wait().unwrap(); // Closing stdin lets the command interpreter exit.
+        assert_eq!(first, Some(PathBuf::from("/D")));
     }
 
     #[cfg(windows)]

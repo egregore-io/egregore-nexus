@@ -91,3 +91,33 @@ fn manager_failure_prevents_even_explicit_force_and_manager_exit_is_observed() {
         "an exited daemon does not prove its manager stopped"
     );
 }
+
+#[test]
+fn windows_desktop_peer_tracks_the_same_child_until_exit() {
+    use crate::daemon::windows_desktop_peer::WindowsDesktopPeer;
+    fn thread_safe<T: Send + Sync>() {}
+    thread_safe::<WindowsDesktopPeer>();
+    let parent = WindowsDesktopPeer::capture(std::process::id()).unwrap();
+    let mut child = Command::new("cmd.exe")
+        .args(["/D", "/Q"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let peer = WindowsDesktopPeer::capture(child.id()).unwrap();
+    assert_eq!(peer.pid(), child.id());
+    assert_eq!(peer.parent_pid(), parent.pid());
+    assert_eq!(peer.session_id(), parent.session_id());
+    assert!(peer.start_ticks() >= parent.start_ticks());
+    assert!(peer
+        .image()
+        .file_name()
+        .unwrap()
+        .eq_ignore_ascii_case("cmd.exe"));
+    assert_eq!(&peer.argv()[1..], ["/D", "/Q"]);
+    peer.recheck().unwrap();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert!(peer.recheck().is_err());
+}

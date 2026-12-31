@@ -1,0 +1,75 @@
+{
+  "input": [
+    {
+      "type": "message",
+      "id": "msg_0",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "sample"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_1",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "sample"
+        },
+        {
+          "type": "input_text",
+          "text": "sample"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_2",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "sample"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_3",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "LOOP_FIRST"
+        }
+      ]
+    },
+    {
+      "type": "function_call",
+      "id": "fc_test",
+      "name": "exec_command",
+      "call_id": "call_test"
+    },
+    {
+      "type": "function_call_output",
+      "id": "msg_5",
+      "call_id": "call_test",
+      "output": "sample"
+    },
+    {
+      "type": "message",
+      "id": "msg_6",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "LOOP_SECOND"
+        }
+      ]
+    }
+  ]
+}

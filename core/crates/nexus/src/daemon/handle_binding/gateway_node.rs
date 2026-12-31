@@ -7,10 +7,14 @@ use std::path::{Path, PathBuf};
 pub(super) fn accepted(runtime: &Path, node: &Path, uid: u32, pid: u32) -> bool {
     if node == Path::new("/usr/bin/node")
         || node == Path::new("/usr/local/bin/node")
-        || node == runtime.join("node-runtime/node")
+        || (!runtime.ends_with("resources/nexus") && node == runtime.join("node-runtime/node"))
         || node == runtime.join("node/node")
     {
         return true;
+    }
+    if node.file_name() == Some(OsStr::new("egregore-lens")) {
+        let shim = runtime.join("node-runtime/node");
+        return packaged_image(runtime, &shim, node, pid).is_some();
     }
     let Some(account) = Account::lookup(uid) else {
         return false;
@@ -19,6 +23,42 @@ pub(super) fn accepted(runtime: &Path, node: &Path, uid: u32, pid: u32) -> bool 
         return false;
     };
     account.accepts(node, &image, || account.private_group())
+}
+
+// This is the literal launcher emitted by bundle-electron-nexus.mjs. Never
+// evaluate a shell file or infer Electron's role from its environment.
+const LENS_SHIM: &[u8] = br#"#!/bin/sh
+export ELECTRON_RUN_AS_NODE=1
+exec "${0%/*}/../../../egregore-lens" "$@"
+"#;
+
+/// The runtime comes from the canonical running daemon, never from the launcher.
+/// The package root can move between AppImage mounts.
+pub(in crate::daemon) fn packaged_image(
+    runtime: &Path,
+    launcher: &Path,
+    exe: &Path,
+    pid: u32,
+) -> Option<PathBuf> {
+    let root = runtime.parent()?.parent()?;
+    if !runtime.ends_with("resources/nexus")
+        || launcher != runtime.join("node-runtime/node")
+        || exe != root.join("egregore-lens")
+        || !launcher.parent()?.symlink_metadata().ok()?.is_dir()
+        || !exe.symlink_metadata().ok()?.is_file()
+    {
+        return None;
+    }
+    let bytes =
+        crate::cli::plugin_registry::read_regular_file_bounded(launcher, LENS_SHIM.len() as u64)
+            .ok()?;
+    if bytes != LENS_SHIM {
+        return None;
+    }
+    crate::daemon::daemon_ipc::desktop_peer::packaged_entry(exe)?;
+    let running = fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+    let installed = fs::metadata(exe).ok()?;
+    ((running.dev(), running.ino()) == (installed.dev(), installed.ino())).then(|| exe.to_owned())
 }
 
 struct Account {
@@ -161,7 +201,7 @@ impl Account {
                 || (meta.mode() & 0o020 != 0
                     && (meta.gid() != self.gid || !*private || !no_access_acl(dir)))
             {
-                tracing::warn!(folder = %dir.display(), "Gateway refused unsafe nvm directory ownership or write access");
+                tracing::error!(folder = %dir.display(), "Gateway refused unsafe nvm directory ownership or write access");
                 return false;
             }
         }

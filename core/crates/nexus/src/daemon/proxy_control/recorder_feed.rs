@@ -497,6 +497,9 @@ fn save_adapter_handler_state(path: &Path, state: &AdapterHandlerState) -> io::R
 /// [`PactRecorderFeeder::observe_seen_durable`], ensuring a crash or spool-write failure never
 /// advances per-session adapter lane state ahead of what was durably committed.
 pub struct ExchangeDispatchPlan {
+    // Shared with the checkpoint closure. Spool item identities stay stable
+    // even when the durable peer won an individual continuation piece.
+    omitted: Arc<Mutex<Vec<usize>>>,
     pub pieces: Vec<FeedPieceEmission>,
     pub commit_state: Option<Box<dyn FnOnce() + Send>>,
     /// Session / helper / turn / clientMessageId / toolCallIds metadata for shared durable
@@ -516,6 +519,7 @@ impl ExchangeDispatchPlan {
     pub fn empty() -> Self {
         Self {
             pieces: Vec::new(),
+            omitted: Default::default(),
             commit_state: None,
             session_id: None,
             helper_id: String::new(),
@@ -529,6 +533,7 @@ impl ExchangeDispatchPlan {
     pub fn from_pieces(pieces: Vec<FeedPieceEmission>) -> Self {
         Self {
             pieces,
+            omitted: Default::default(),
             commit_state: None,
             session_id: None,
             helper_id: String::new(),
@@ -734,6 +739,7 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
                 // later staged exchange on the same lane).
                 return ExchangeDispatchPlan {
                     pieces: staged.pieces,
+                    omitted: Default::default(),
                     commit_state: None,
                     session_id: staged.session_id,
                     helper_id: staged.helper_id,
@@ -888,6 +894,7 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
                 .consumed_client_message_ids
                 .retain(|existing| existing != cid);
         }
+        let prior_turn = staged_state.active_turn_id.clone();
         let prior_active_cid = staged_state.active_turn_client_message_id.clone();
         let normalized = adapter.translate_exchange(&raw, &mut staged_state);
         let mut pieces: Vec<FeedPieceEmission> = normalized
@@ -915,7 +922,13 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
 
         let mut loss_notice = None;
         let mut synthesized_turn_id = None;
-        if pieces.is_empty() && (truncated || !exchange.ok || exchange.end_reason.is_some()) {
+        // A recognized command check deliberately emits no chat pieces, even
+        // if interrupted. A malformed request still takes the loss path.
+        let verdict_check = program.eq_ignore_ascii_case("agy")
+            && normalized.request_kind == nexus_harness_core::wire::RequestKind::Check;
+        if !verdict_check && pieces.is_empty()
+            && (truncated || !exchange.ok || exchange.end_reason.is_some())
+        {
             // Evicted header-only / malformed / empty-body exchanges MUST NOT silently advance ACK
             // with zero durable outcome, AND an unrelated zero-piece failed exchange MUST NOT end
             // or corrupt an active multi-exchange tool turn on this lane. Always synthesize an
@@ -992,13 +1005,14 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
             });
         let turn_client_message_id = if is_synthesized_loss {
             None
+        } else if turn_id.is_some() && turn_id == prior_turn {
+            prior_active_cid
         } else {
             normalized
                 .matched_prompt
                 .as_ref()
                 .map(|p| p.client_message_id.clone())
                 .or_else(|| staged_state.active_turn_client_message_id.clone())
-                .or(prior_active_cid)
                 .or_else(|| {
                     pieces.iter().find_map(|p| {
                         p.data["clientMessageId"]
@@ -1025,7 +1039,7 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
         }
 
         let helper_id_out = helper_id.unwrap_or_default();
-        let staged_record = (!exchange.exchange_id.trim().is_empty() && exchange.last_seq > 0)
+        let mut staged_record = (!exchange.exchange_id.trim().is_empty() && exchange.last_seq > 0)
             .then(|| StagedExchangeTranslation {
                 first_seq: exchange.first_seq,
                 last_seq: exchange.last_seq,
@@ -1042,9 +1056,26 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
         let ex_key_opt = staged_record.as_ref().map(|_| ex_key);
 
         let state = Arc::clone(&self.state);
+        let omitted = Arc::new(Mutex::new(Vec::new()));
         ExchangeDispatchPlan {
+            omitted: Arc::clone(&omitted),
             pieces,
             commit_state: Some(Box::new(move || {
+                let omitted = omitted.lock().unwrap_or_else(|e| e.into_inner());
+                if !omitted.is_empty() {
+                    staged_state.active_turn_piece_seq = staged_state.active_turn_piece_seq
+                        .saturating_sub(omitted.len() as u64);
+                    if let Some(record) = &mut staged_record {
+                        record.resulting_lane_state = staged_state.clone();
+                        record.pieces.retain_mut(|piece| {
+                            if omitted.contains(&piece.item_position) {
+                                return false;
+                            }
+                            close_piece_gaps(piece, &omitted);
+                            true
+                        });
+                    }
+                }
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.record_commit(ex_key_opt, staged_record, lane_key, staged_state);
             })),
@@ -2079,6 +2110,17 @@ where
     }
 }
 
+fn close_piece_gaps(piece: &mut FeedPieceEmission, omitted: &[usize]) {
+    let count = omitted.iter().filter(|&&pos| pos < piece.item_position).count() as u64;
+    if count != 0 {
+        for key in ["pieceSeq", "pieceCount"] {
+            if let Some(n) = piece.data[key].as_u64() {
+                piece.data[key] = json!(n.saturating_sub(count));
+            }
+        }
+    }
+}
+
 async fn persist_completed_exchange(
     cfg: &ProxyRecorderFeedClientConfig,
     completed: &CapturedProxyExchange,
@@ -2139,82 +2181,87 @@ async fn persist_completed_exchange(
                 }
                 return Ok(());
             }
-            if let Some(ref cid) = plan.turn_client_message_id {
-                match crate::daemon::chat_history::owner_turn_for_client_message(
-                    &cfg.store,
-                    &sid.0,
-                    &plan.helper_id,
-                    cid,
-                )
-                .await
-                {
-                    Ok(Some(existing_turn_id)) if existing_turn_id != *turn_id => {
-                        tracing::info!(
-                            target: "nexus::proxy_recorder_feed",
-                            session_id = %sid.0,
-                            client_message_id = %cid,
-                            existing_turn_id = %existing_turn_id,
-                            proxy_turn_id = %turn_id,
-                            exchange_id = %completed.exchange_id,
-                            "skipping duplicate proxy replay for prompt already durably owned by another turn"
-                        );
-                        if let Some(commit) = plan.commit_state {
-                            commit();
+            // Only a turn opener can be a complete replay of a native turn.
+            // An existing turn must finish even when a peer owns a later piece.
+            if plan.pieces.first().is_some_and(|p| p.data["pieceSeq"] == 1) {
+                if let Some(ref cid) = plan.turn_client_message_id {
+                    match crate::daemon::chat_history::owner_turn_for_client_message(
+                        &cfg.store,
+                        &sid.0,
+                        &plan.helper_id,
+                        cid,
+                    )
+                    .await
+                    {
+                        Ok(Some(existing_turn_id)) if existing_turn_id != *turn_id => {
+                            tracing::info!(
+                                target: "nexus::proxy_recorder_feed",
+                                session_id = %sid.0,
+                                client_message_id = %cid,
+                                existing_turn_id = %existing_turn_id,
+                                proxy_turn_id = %turn_id,
+                                exchange_id = %completed.exchange_id,
+                                "skipping duplicate proxy replay for prompt already durably owned by another turn"
+                            );
+                            if let Some(commit) = plan.commit_state {
+                                commit();
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "nexus::proxy_recorder_feed",
-                            exchange_id = %completed.exchange_id,
-                            %err,
-                            "withholding proxy recorder feed ack after durable ownership lookup failure"
-                        );
-                        return Err(());
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "nexus::proxy_recorder_feed",
+                                exchange_id = %completed.exchange_id,
+                                %err,
+                                "withholding proxy recorder feed ack after durable ownership lookup failure"
+                            );
+                            return Err(());
+                        }
                     }
                 }
-            }
-            for tid in &plan.tool_call_ids {
-                match crate::daemon::chat_history::owner_turn_for_tool_call(
-                    &cfg.store,
-                    &sid.0,
-                    &plan.helper_id,
-                    tid,
-                )
-                .await
-                {
-                    Ok(Some(existing_turn_id)) if existing_turn_id != *turn_id => {
-                        tracing::info!(
-                            target: "nexus::proxy_recorder_feed",
-                            session_id = %sid.0,
-                            tool_call_id = %tid,
-                            existing_turn_id = %existing_turn_id,
-                            proxy_turn_id = %turn_id,
-                            exchange_id = %completed.exchange_id,
-                            "skipping duplicate proxy replay for tool call already durably owned by another turn"
-                        );
-                        if let Some(commit) = plan.commit_state {
-                            commit();
+                for tid in &plan.tool_call_ids {
+                    match crate::daemon::chat_history::owner_turn_for_tool_call(
+                        &cfg.store,
+                        &sid.0,
+                        &plan.helper_id,
+                        tid,
+                    )
+                    .await
+                    {
+                        Ok(Some(existing_turn_id)) if existing_turn_id != *turn_id => {
+                            tracing::info!(
+                                target: "nexus::proxy_recorder_feed",
+                                session_id = %sid.0,
+                                tool_call_id = %tid,
+                                existing_turn_id = %existing_turn_id,
+                                proxy_turn_id = %turn_id,
+                                exchange_id = %completed.exchange_id,
+                                "skipping duplicate proxy replay for tool call already durably owned by another turn"
+                            );
+                            if let Some(commit) = plan.commit_state {
+                                commit();
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "nexus::proxy_recorder_feed",
-                            exchange_id = %completed.exchange_id,
-                            %err,
-                            "withholding proxy recorder feed ack after durable tool ownership lookup failure"
-                        );
-                        return Err(());
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "nexus::proxy_recorder_feed",
+                                exchange_id = %completed.exchange_id,
+                                %err,
+                                "withholding proxy recorder feed ack after durable tool ownership lookup failure"
+                            );
+                            return Err(());
+                        }
                     }
                 }
             }
         }
     }
 
-    for emission in plan.pieces {
+    for mut emission in plan.pieces {
+        close_piece_gaps(&mut emission, &plan.omitted.lock().unwrap_or_else(|e| e.into_inner()));
         let mut destination = crate::daemon::chat_history::Destination::Pact;
         if cfg.store.has_split_authority()
             && (emission.data.get("pieceSeq").is_some()
@@ -2321,15 +2368,11 @@ async fn persist_completed_exchange(
                 }
             }
             crate::daemon::chat_history::Destination::AlreadyOwnedByPeer => {
-                // Atomic cross-path ownership claim in `chat_history::record` saw a different
-                // durable turnId already owns this prompt or tool call; skip remaining pieces of
-                // this duplicate turn and advance cleanly without double-writing PACT.
-                tracing::info!(
-                    target: "nexus::proxy_recorder_feed",
-                    exchange_id = %completed.exchange_id,
-                    session_id = %emission.session_id.0,
-                    "skipping proxy turn atomically claimed by peer writer in chat_turn_owners"
-                );
+                if emission.data["pieceSeq"].as_u64().is_some_and(|seq| seq > 1) {
+                    plan.omitted.lock().unwrap_or_else(|e| e.into_inner()).push(emission.item_position);
+                    continue;
+                }
+                // A lost first-piece claim has no turn row for later pieces.
                 break;
             }
             crate::daemon::chat_history::Destination::Incomplete => {
@@ -2443,8 +2486,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn unix_feed_client_commits_before_ack_and_withholds_ack_on_spool_failure() {
+    async fn feed_fixture() -> (tempfile::TempDir, PathBuf, Arc<Store>, PactRecorderFeeder) {
         use crate::daemon::pact_recorder::{
             resolve_pact_writer_config_with_explicit_binary, PactRecorderFeeder,
         };
@@ -2553,6 +2595,130 @@ for line in sys.stdin:
             .await
             .expect("start feeder");
 
+        (dir, nexus_home, store, feeder)
+    }
+
+    #[test]
+    fn interrupted_agy_verdict_does_not_invent_a_lost_chat_turn() {
+        use nexus_harness_antigravity::exchange_adapter::AntigravityExchangeAdapter;
+        let handler = AdapterRegistryExchangeHandler::new(vec![
+            Arc::new(AntigravityExchangeAdapter::new()),
+        ]);
+        let mut ex = PendingExchange::new(
+            1, "check".into(), "binding".into(),
+            json!({"sessionId":"s_proxy_feed_test","program":"agy"}), 100,
+        ).into_captured(false, Some(200), Some("interrupted".into()), false, 2);
+        ex.method = "POST".into();
+        ex.path = "/v1internal:streamGenerateContent".into();
+        ex.request_body = json!({"request":{
+            "systemInstruction":{"parts":[{"text":"Synthetic policy"}]},
+            "contents":[{"role":"user","parts":[{"text":"Check command"}]}],
+            "tools":[{"functionDeclarations":[{"name":"submit_verdict"}]}]
+        }}).to_string().into_bytes();
+        let plan = handler.plan_exchange(&ex);
+        assert!(plan.pieces.is_empty() && plan.turn_id.is_none() && plan.loss_notice.is_none());
+        ex.request_body.clear();
+        let malformed = handler.plan_exchange(&ex);
+        assert_eq!(malformed.pieces.len(), 1);
+        assert!(malformed.loss_notice.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mixed_tool_feed_keeps_the_turn_when_a_hook_races_the_second_prompt() {
+        use crate::daemon::chat_history::{record, Destination};
+        use nexus_harness_core::wire::prompt_text_sha256;
+        for order in ["hook-first", "proxy-first", "concurrent"] {
+            let (_dir, nexus_home, store, feeder) = feed_fixture().await;
+            // Exercise durable ownership and inspect all saved pieces in SQLite.
+            std::fs::write(nexus_home.join("nexus.toml"), "[recording]\nenabled = false\n").unwrap();
+            let cfg = ProxyRecorderFeedClientConfig {
+                nexus_home,
+                store: store.clone(),
+                feeder,
+                handler: Arc::new(AdapterRegistryExchangeHandler::new(vec![
+                    Arc::new(nexus_harness_claude::ClaudeExchangeAdapter::new()),
+                ])),
+                core_events: None,
+                feed_ready: Arc::new(AtomicBool::new(false)),
+                shutdown: CancellationToken::new(),
+            };
+            let sid = SessionId("s_proxy_feed_test".into());
+            let mut first = PendingExchange::new(
+                1, "mixed".into(), "binding".into(),
+                json!({"sessionId":sid.0,"program":"claude"}), 100,
+            ).into_captured(true, Some(200), None, false, 2);
+            first.method = "POST".into();
+            first.path = "/v1/messages".into();
+            first.request_body = include_bytes!("../../../../harness/claude/tests/fixtures/mixed/first.json").to_vec();
+            first.response_chunks = vec![include_bytes!("../../../../harness/claude/tests/fixtures/mixed/tool.sse").to_vec()];
+            first.prompt_refs = json!([{"clientMessageId":"one","textSha256":prompt_text_sha256("LOOP_FIRST")}]);
+            persist_completed_exchange(&cfg, &first).await.unwrap();
+
+            let mut next = first.clone();
+            next.first_seq = 3;
+            next.last_seq = 4;
+            next.exchange_id = "mixed-next".into();
+            next.request_body = include_bytes!("../../../../harness/claude/tests/fixtures/mixed/second.json").to_vec();
+            next.response_chunks.clear();
+            next.truncated = true;
+            next.prompt_refs.as_array_mut().unwrap().push(
+                json!({"clientMessageId":"two","textSha256":prompt_text_sha256("LOOP_SECOND")}),
+            );
+            let plan = cfg.handler.plan_exchange(&next);
+            assert_eq!(plan.turn_client_message_id.as_deref(), Some("one"));
+            assert_eq!(plan.pieces.len(), 3);
+            let data = json!({"turnId":"turn_backup","pieceSeq":1,"clientMessageId":"two","text":"LOOP_SECOND"});
+            let hook = record(&store, &sid, AgentUpdateKind::UserInput, &data, 101, false, false);
+            let proxy = persist_completed_exchange(&cfg, &next);
+            let (saved, backup) = match order {
+                "hook-first" => {
+                    let backup = hook.await;
+                    (proxy.await, backup)
+                }
+                "proxy-first" => (proxy.await, hook.await),
+                _ => tokio::join!(proxy, hook),
+            };
+            saved.unwrap();
+            let hook_won = backup.unwrap() == Destination::Plain;
+            if order != "concurrent" {
+                assert_eq!(hook_won, order == "hook-first");
+            }
+            let replay = cfg.handler.plan_exchange(&next);
+            assert_eq!(replay.pieces.len(), if hook_won { 2 } else { 3 });
+            assert_eq!(replay.pieces[0].kind, AgentUpdateKind::ToolCall);
+            let end = replay.pieces.last().unwrap();
+            assert_eq!(end.kind, AgentUpdateKind::TurnEnd);
+            assert_eq!(end.data["clientMessageId"], "one");
+            assert_eq!(end.data["pieceCount"], end.data["pieceSeq"]);
+            let mut rows = store.identity_conn().query(
+                "SELECT t.turn_id, p.seq, p.data FROM chat_plain_pieces p JOIN chat_turn_owners t
+                 ON p.turn_position=t.position ORDER BY t.position,p.seq", (),
+            ).await.unwrap();
+            let mut inputs = 0;
+            let mut seen = 0;
+            while let Some(row) = rows.next().await.unwrap() {
+                let piece: Value = serde_json::from_str(&row.get::<String>(2).unwrap()).unwrap();
+                if piece["clientMessageId"] == "two" && piece["text"] == "LOOP_SECOND" {
+                    inputs += 1;
+                }
+                if row.get::<String>(0).unwrap() == "seen-turn-mixed" {
+                    seen += 1;
+                    assert_eq!(row.get::<i64>(1).unwrap(), seen);
+                }
+            }
+            assert_eq!(inputs, 1);
+            assert_eq!(end.data["pieceCount"], seen);
+            cfg.feeder.shutdown().await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_feed_client_commits_before_ack_and_withholds_ack_on_spool_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, nexus_home, store, feeder) = feed_fixture().await;
+        let runtime_dir = nexus_home.join("runtime");
         // Write endpoint JSON + token and spin up a real Unix-socket mock proxy feed.
         let sock_path = runtime_dir.join("proxy-recorder-feed.sock");
         let token_path = runtime_dir.join("recorder-feed.token");

@@ -100,8 +100,24 @@ impl StateDirLock {
                 return Err(std::io::Error::last_os_error());
             }
         }
+        // File::try_lock uses exclusive, nonblocking LockFileEx on Windows.
+        #[cfg(windows)]
+        file.try_lock()?;
         Ok(Self { _file: file })
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn hub_directory_has_only_one_live_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = StateDirLock::try_acquire(dir.path()).unwrap();
+    assert_eq!(
+        StateDirLock::try_acquire(dir.path()).err().unwrap().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(owner);
+    StateDirLock::try_acquire(dir.path()).unwrap();
 }
 
 /// Wire request frame over `<state_dir>/hub.sock` (newline-delimited JSON).
@@ -834,7 +850,7 @@ pub async fn serve_hub_ipc_listener(
                 let (stream, _) = match accepted {
                     Ok(pair) => pair,
                     Err(err) => {
-                        tracing::warn!(error = %err, "hub IPC accept failed");
+                        tracing::error!(error = %err, "hub IPC accept failed");
                         continue;
                     }
                 };
@@ -843,7 +859,7 @@ pub async fn serve_hub_ipc_listener(
                     .map(|cred| cred.uid() == expected_uid)
                     .unwrap_or(false);
                 if !peer_ok {
-                    tracing::warn!("rejected hub IPC connection from non-owner UID");
+                    tracing::error!("rejected hub IPC connection from non-owner UID");
                     continue;
                 }
                 let hub_clone = Arc::clone(&hub);
@@ -879,7 +895,7 @@ pub async fn serve_hub_ipc_listener(
             }
             connected = server.connect() => {
                 if let Err(err) = connected {
-                    tracing::warn!(error = %err, "hub IPC named pipe accept failed");
+                    tracing::error!(error = %err, "hub IPC named pipe accept failed");
                     continue;
                 }
                 let connected_pipe = server;
@@ -890,7 +906,7 @@ pub async fn serve_hub_ipc_listener(
                 {
                     Ok(next) => next,
                     Err(err) => {
-                        tracing::warn!(error = %err, "failed creating next hub IPC named pipe instance");
+                        tracing::error!(error = %err, "failed creating next hub IPC named pipe instance");
                         break;
                     }
                 };

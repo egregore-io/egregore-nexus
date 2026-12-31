@@ -1,0 +1,75 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "LOOP_FIRST"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_test",
+          "name": "Bash",
+          "input": {}
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "tool_use_id": "call_test",
+          "type": "tool_result",
+          "content": "(Bash completed with no output)\n\n<system-reminder>\nThe user sent a new message while you were working:\nLOOP_SECOND\n\nThis is how Claude Code surfaces messages the user sends mid-turn \u2014 within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n</system-reminder>\n\n<system-reminder>\n<total_tokens>14999980 tokens left</total_tokens>\n</system-reminder>"
+        }
+      ]
+    }
+  ],
+  "model": "sample",
+  "max_tokens": 4096,
+  "stream": true,
+  "tools": [
+    {
+      "name": "Bash",
+      "input_schema": {}
+    }
+  ]
+}

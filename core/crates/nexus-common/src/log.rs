@@ -3,16 +3,21 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, BufWriter, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
 use tracing::{Event, Id, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::reload;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Registry;
 
 use crate::event_catalog::{LogErrorDetail, LogLevel, LogOutcome, StructuredLogRecord};
 
@@ -42,7 +47,402 @@ pub const HARNESS_STDERR_TARGET: &str = "nexus_agent::harness";
 const LOG_CHANNEL_CAPACITY: usize = 4096;
 
 /// Global counter of log chunks dropped by the stderr non-blocking writer under saturation.
-static STDERR_DROPPED_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static STDERR_DROPPED_CHUNKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Persisted operator log-mode override file under `$NEXUS_HOME` (absent = follow channel default).
+pub const LOG_MODE_FILE: &str = "log-mode";
+
+/// Persisted operator nightly log-archive settings under `$NEXUS_HOME` (mode `0600`).
+pub const LOG_ARCHIVE_SETTINGS_FILE: &str = "log-archive.json";
+
+/// Persisted last nightly archive run summary under `$NEXUS_HOME/logs/` (mode `0600`).
+pub const LOG_ARCHIVE_STATUS_FILE: &str = "archive-status.json";
+
+/// Default maximum total size for compressed daily log archives (5 GiB).
+pub const DEFAULT_LOG_ARCHIVE_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Default retention window in days for compressed daily log archives (30 days).
+pub const DEFAULT_LOG_ARCHIVE_RETENTION_DAYS: u64 = 30;
+
+/// Settings for nightly automatic log archiving.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogArchiveSettings {
+    pub enabled: bool,
+    pub retention_days: u64,
+    pub max_size_bytes: u64,
+}
+
+impl Default for LogArchiveSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention_days: DEFAULT_LOG_ARCHIVE_RETENTION_DAYS,
+            max_size_bytes: DEFAULT_LOG_ARCHIVE_MAX_BYTES,
+        }
+    }
+}
+
+impl LogArchiveSettings {
+    pub fn normalized(mut self) -> Self {
+        self.retention_days = self.retention_days.clamp(1, 3650);
+        // Minimum 1 MiB, maximum 1 TiB.
+        self.max_size_bytes = self.max_size_bytes.clamp(1024 * 1024, 1024 * 1024 * 1024 * 1024);
+        self
+    }
+}
+
+/// Summary of the most recent automatic archive run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogArchiveLastRun {
+    pub at_ms: i64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub archived_rows: u64,
+    #[serde(default)]
+    pub freed_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_at_ms: Option<i64>,
+}
+
+pub fn read_log_archive_settings(nexus_home: &Path) -> LogArchiveSettings {
+    let path = nexus_home.join(LOG_ARCHIVE_SETTINGS_FILE);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<LogArchiveSettings>(&s).ok())
+        .map(LogArchiveSettings::normalized)
+        .unwrap_or_default()
+}
+
+pub fn persist_log_archive_settings(
+    nexus_home: &Path,
+    settings: &LogArchiveSettings,
+) -> io::Result<LogArchiveSettings> {
+    let normalized = settings.clone().normalized();
+    std::fs::create_dir_all(nexus_home)?;
+    let path = nexus_home.join(LOG_ARCHIVE_SETTINGS_FILE);
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let body = serde_json::to_vec_pretty(&normalized)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, path)?;
+    Ok(normalized)
+}
+
+pub fn read_log_archive_last_run(nexus_home: &Path) -> Option<LogArchiveLastRun> {
+    let path = nexus_home.join("logs").join(LOG_ARCHIVE_STATUS_FILE);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<LogArchiveLastRun>(&s).ok())
+}
+
+pub fn persist_log_archive_last_run(
+    nexus_home: &Path,
+    status: &LogArchiveLastRun,
+) -> io::Result<()> {
+    let logs_dir = nexus_home.join("logs");
+    std::fs::create_dir_all(&logs_dir)?;
+    let path = logs_dir.join(LOG_ARCHIVE_STATUS_FILE);
+    let mut next = status.clone();
+    if next.ok {
+        next.last_ok_at_ms = Some(next.at_ms);
+    } else if next.last_ok_at_ms.is_none() {
+        next.last_ok_at_ms = read_log_archive_last_run(nexus_home)
+            .and_then(|prev| prev.last_ok_at_ms.or_else(|| prev.ok.then_some(prev.at_ms)));
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let body = serde_json::to_vec_pretty(&next)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+/// Compute total regular-file bytes inside a directory (metadata only, never follows symlinks).
+pub fn regular_dir_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            total = total.saturating_add(regular_dir_bytes(&path));
+        }
+    }
+    total
+}
+
+const LOG_MODE_UNSET: u8 = 0;
+const LOG_MODE_ERRORS: u8 = 1;
+const LOG_MODE_EVERYTHING: u8 = 2;
+
+static RUNTIME_LOG_MODE: AtomicU8 = AtomicU8::new(LOG_MODE_UNSET);
+static FILTER_RELOAD_HANDLE: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
+
+/// Unified Nexus + Lens log verbosity mode (`"errors"` or `"everything"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogMode {
+    /// Emit only `error` records (crashes, lost data, failed deliveries, security refusals).
+    #[serde(rename = "errors")]
+    ErrorsOnly,
+    /// Emit full structured diagnostics (`info`+, delivery timelines, correlations).
+    Everything,
+}
+
+impl LogMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ErrorsOnly => "errors",
+            Self::Everything => "everything",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "errors" | "errors_only" | "errors-only" | "error" => Some(Self::ErrorsOnly),
+            "everything" | "all" | "info" => Some(Self::Everything),
+            _ => None,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::ErrorsOnly => LOG_MODE_ERRORS,
+            Self::Everything => LOG_MODE_EVERYTHING,
+        }
+    }
+
+    fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            LOG_MODE_ERRORS => Some(Self::ErrorsOnly),
+            LOG_MODE_EVERYTHING => Some(Self::Everything),
+            _ => None,
+        }
+    }
+}
+
+/// Derive the stamped release channel (`"released"`, `"canary"`, `"nightly"`, or `"dev"`).
+/// Anything not explicitly stamped as released/stable counts as non-released (`"dev"`), which
+/// defaults to [`LogMode::Everything`].
+pub fn release_channel_for_stamp(stamp: Option<&str>) -> &'static str {
+    match stamp.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("released" | "release" | "stable") => "released",
+        Some("canary") => "canary",
+        Some("nightly") => "nightly",
+        _ => "dev",
+    }
+}
+
+/// Default [`LogMode`] for an explicit packaging channel stamp.
+/// Only builds explicitly stamped `"released"` / `"release"` / `"stable"` default to `ErrorsOnly`.
+pub fn default_log_mode_for_channel(stamp: Option<&str>) -> LogMode {
+    match release_channel_for_stamp(stamp) {
+        "released" => LogMode::ErrorsOnly,
+        _ => LogMode::Everything,
+    }
+}
+
+/// Read the packaging-time channel stamp (`RELEASE-CHANNEL` beside the binary or compile-time
+/// `NEXUS_BUILD_CHANNEL`). Never reads a runtime environment variable.
+pub fn read_packaged_release_channel() -> &'static str {
+    if let Some(raw) = option_env!("NEXUS_BUILD_CHANNEL") {
+        let ch = release_channel_for_stamp(Some(raw));
+        if ch != "dev" {
+            return ch;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bin_dir) = exe.parent() {
+            for candidate in [
+                bin_dir.join("RELEASE-CHANNEL"),
+                bin_dir.join("..").join("RELEASE-CHANNEL"),
+            ] {
+                if let Ok(text) = std::fs::read_to_string(&candidate) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return release_channel_for_stamp(Some(trimmed));
+                    }
+                }
+            }
+        }
+    }
+    "dev"
+}
+
+/// Default [`LogMode`] for this build based on its explicit packaging channel stamp.
+/// Unstamped builds (including local `"0.3.10"` builds) default to [`LogMode::Everything`].
+pub fn default_log_mode() -> LogMode {
+    default_log_mode_for_channel(Some(read_packaged_release_channel()))
+}
+
+/// Per-minute repeat deduplicator for error/refusal logs (max 1 emission per 60s per key,
+/// carrying `suppressed_count` on the next emitted record after the window expires).
+const ERROR_DEDUP_WINDOW_MS: u64 = 60_000;
+const ERROR_DEDUP_MAX_KEYS: usize = 512;
+
+struct DedupEntry {
+    last_emit_ms: u64,
+    suppressed: u64,
+}
+
+static ERROR_DEDUP: OnceLock<RwLock<BTreeMap<String, DedupEntry>>> = OnceLock::new();
+
+fn check_error_dedup(key: &str, now_ms: u64) -> Option<u64> {
+    let lock = ERROR_DEDUP.get_or_init(|| RwLock::new(BTreeMap::new()));
+    let mut map = lock.write().ok()?;
+    if let Some(entry) = map.get_mut(key) {
+        if now_ms.saturating_sub(entry.last_emit_ms) < ERROR_DEDUP_WINDOW_MS {
+            entry.suppressed = entry.suppressed.saturating_add(1);
+            return None;
+        }
+        let suppressed = entry.suppressed;
+        entry.last_emit_ms = now_ms;
+        entry.suppressed = 0;
+        return Some(suppressed);
+    }
+    if map.len() >= ERROR_DEDUP_MAX_KEYS {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, v)| v.last_emit_ms)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(
+        key.to_string(),
+        DedupEntry {
+            last_emit_ms: now_ms,
+            suppressed: 0,
+        },
+    );
+    Some(0)
+}
+
+#[cfg(test)]
+fn reset_error_dedup_for_test() {
+    if let Some(lock) = ERROR_DEDUP.get() {
+        if let Ok(mut map) = lock.write() {
+            map.clear();
+        }
+    }
+}
+
+fn error_dedup_key(rec: &StructuredLogRecord) -> String {
+    let code = rec
+        .error
+        .as_ref()
+        .and_then(|e| e.code.as_deref())
+        .unwrap_or("");
+    format!("{}|{}|{}|{}", rec.component, rec.event, rec.summary, code)
+}
+
+/// Path to the persisted operator log-mode override file under `$NEXUS_HOME`.
+pub fn log_mode_path(nexus_home: &Path) -> PathBuf {
+    nexus_home.join(LOG_MODE_FILE)
+}
+
+/// Read the saved operator [`LogMode`] override when present (`Ok(None)` = follow channel default).
+pub fn read_log_mode(nexus_home: &Path) -> Result<Option<LogMode>, String> {
+    let path = log_mode_path(nexus_home);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("read {}: {err}", path.display())),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    LogMode::parse(trimmed)
+        .map(Some)
+        .ok_or_else(|| format!("invalid log mode '{trimmed}' in {}", path.display()))
+}
+
+/// Persist (`Some(mode)`) or clear (`None`, reverting to channel default) the operator log-mode
+/// override atomically under `$NEXUS_HOME/log-mode` (mode `0600`).
+pub fn persist_log_mode(nexus_home: &Path, mode: Option<LogMode>) -> io::Result<()> {
+    let path = log_mode_path(nexus_home);
+    match mode {
+        None => match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+        Some(m) => {
+            std::fs::create_dir_all(nexus_home)?;
+            let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+            std::fs::write(&tmp, format!("{}\n", m.as_str()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::rename(tmp, path)
+        }
+    }
+}
+
+/// Resolve the effective `(LogMode, source, channel)` for `$NEXUS_HOME`.
+pub fn resolve_effective_log_mode(nexus_home: &Path) -> (LogMode, &'static str, &'static str) {
+    let channel = read_packaged_release_channel();
+    match read_log_mode(nexus_home) {
+        Ok(Some(mode)) => (mode, "saved", channel),
+        _ => (default_log_mode_for_channel(Some(channel)), "channel", channel),
+    }
+}
+
+/// Current active [`LogMode`] in this process (fast atomic read).
+pub fn runtime_log_mode() -> LogMode {
+    LogMode::from_u8(RUNTIME_LOG_MODE.load(Ordering::Relaxed)).unwrap_or_else(default_log_mode)
+}
+
+/// Fast-path check: true when non-error log records must not be constructed or emitted.
+/// Returns `false` only while uninitialized (`LOG_MODE_UNSET`) so isolated tests that install
+/// a custom `EnvFilter` subscriber without calling `init_tracing()` remain unaffected.
+pub fn is_errors_only() -> bool {
+    RUNTIME_LOG_MODE.load(Ordering::Relaxed) == LOG_MODE_ERRORS
+}
+
+/// Build the `EnvFilter` directive string corresponding to a [`LogMode`].
+pub fn filter_spec_for_mode(mode: LogMode) -> String {
+    match mode {
+        LogMode::ErrorsOnly => "error".to_string(),
+        LogMode::Everything => default_tracing_filter_spec(None),
+    }
+}
+
+/// Update the process-wide [`LogMode`] and reload the active tracing `EnvFilter` immediately
+/// without restarting the daemon.
+pub fn set_runtime_log_mode(mode: LogMode) {
+    RUNTIME_LOG_MODE.store(mode.as_u8(), Ordering::Relaxed);
+    if let Some(handle) = FILTER_RELOAD_HANDLE.get() {
+        let next = EnvFilter::builder().parse_lossy(filter_spec_for_mode(mode));
+        let _ = handle.reload(next);
+    }
+}
 
 /// Return and reset the count of stderr log chunks dropped since last check.
 pub fn take_stderr_dropped_count() -> u64 {
@@ -91,8 +491,36 @@ pub fn clear_structured_log_sink() {
     }
 }
 
+fn apply_error_dedup(mut record: StructuredLogRecord) -> Option<StructuredLogRecord> {
+    if record.level == LogLevel::Error {
+        let key = error_dedup_key(&record);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let suppressed = check_error_dedup(&key, now_ms)?;
+        if suppressed > 0 {
+            let mut obj = match record.data.take() {
+                Some(Value::Object(m)) => m,
+                _ => serde_json::Map::new(),
+            };
+            obj.insert("suppressed_count".into(), json!(suppressed));
+            record.data = Some(Value::Object(obj));
+        }
+    }
+    Some(record)
+}
+
 /// Emit one canonical structured record directly into the registered `logs.db` sink (if active).
+/// Drops non-error records immediately when runtime log mode is [`LogMode::ErrorsOnly`], and
+/// rate-limits repeated identical error/refusal records to at most one emission per minute.
 pub fn emit_structured_log(record: StructuredLogRecord) {
+    if is_errors_only() && record.level != LogLevel::Error {
+        return;
+    }
+    let Some(record) = apply_error_dedup(record) else {
+        return;
+    };
     let sink = sink_state()
         .read()
         .ok()
@@ -294,6 +722,10 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let meta = event.metadata();
+        if is_errors_only() && *meta.level() != Level::ERROR {
+            return;
+        }
         let sink = match sink_state().read().ok().and_then(|g| g.sink.clone()) {
             Some(s) => s,
             None => return,
@@ -313,7 +745,6 @@ where
         event.record(&mut visitor);
         merged.extend(visitor.fields);
 
-        let meta = event.metadata();
         let level = match *meta.level() {
             Level::ERROR => LogLevel::Error,
             Level::WARN => LogLevel::Warn,
@@ -403,6 +834,7 @@ where
             Some(Value::Object(obj))
         };
 
+        let rec_error = error;
         let mut rec = StructuredLogRecord::new(level, component, event_name, summary, node);
         rec.outcome = outcome;
         rec.trace_id = trace_id;
@@ -410,9 +842,13 @@ where
         rec.session_id = session_id;
         rec.client_message_id = client_message_id;
         rec.duration_ms = duration_ms;
-        rec.error = error;
+        rec.error = rec_error;
         rec.data = data;
-        sink(rec.sanitized());
+        // Apply the same per-minute repeat deduplicator as `emit_structured_log` so repeated
+        // `tracing::error!` refusals never flood `logs.db` in Errors-only mode.
+        if let Some(rec) = apply_error_dedup(rec) {
+            sink(rec.sanitized());
+        }
     }
 }
 
@@ -476,7 +912,7 @@ pub fn build_non_blocking_subscriber<W: Write + Send + 'static>(
     sink: W,
 ) -> impl tracing::Subscriber + Send + Sync {
     use tracing_subscriber::layer::SubscriberExt;
-    use tracing_subscriber::{fmt, EnvFilter, Registry};
+    use tracing_subscriber::fmt;
     let spec = default_tracing_filter_spec(rust_log);
     let filter = EnvFilter::builder().parse_lossy(spec);
     let writer = make_non_blocking_writer(sink, LOG_CHANNEL_CAPACITY);
@@ -486,12 +922,34 @@ pub fn build_non_blocking_subscriber<W: Write + Send + 'static>(
         .with(StructuredTracingLayer)
 }
 
-/// Initialize tracing once (`RUST_LOG` env filter plus default-visible Nexus `info` events,
-/// delivery events, and structured sink) using a non-blocking buffered background writer.
-pub fn init_tracing() {
+/// Initialize tracing once with live-reloadable [`LogMode`]. When `RUST_LOG` is explicitly set
+/// (used by tests), that override seeds the initial filter while keeping the reload handle active.
+pub fn init_tracing_with_mode(mode: LogMode) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::fmt;
     use tracing_subscriber::util::SubscriberInitExt;
-    let raw = std::env::var("RUST_LOG").ok();
-    let _ = build_non_blocking_subscriber(raw.as_deref(), io::stderr()).try_init();
+    RUNTIME_LOG_MODE.store(mode.as_u8(), Ordering::Relaxed);
+    let spec = match std::env::var("RUST_LOG").ok().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => default_tracing_filter_spec(Some(&raw)),
+        None => filter_spec_for_mode(mode),
+    };
+    let filter = EnvFilter::builder().parse_lossy(spec);
+    let (filter_layer, reload_handle) = reload::Layer::new(filter);
+    let writer = make_non_blocking_writer(io::stderr(), LOG_CHANNEL_CAPACITY);
+    let subscriber = Registry::default()
+        .with(filter_layer)
+        .with(fmt::layer().with_writer(writer))
+        .with(StructuredTracingLayer);
+    if subscriber.try_init().is_ok() {
+        let _ = FILTER_RELOAD_HANDLE.set(reload_handle);
+    }
+}
+
+/// Initialize tracing once using the resolved `$NEXUS_HOME` log mode (saved override or release
+/// channel default). `RUST_LOG` remains honored when explicitly set (tests).
+pub fn init_tracing() {
+    let (mode, _, _) = resolve_effective_log_mode(&crate::config::resolve_nexus_home());
+    init_tracing_with_mode(mode);
 }
 
 #[cfg(test)]
@@ -666,5 +1124,183 @@ mod tests {
             "caller directive must follow required defaults so debug is not downgraded to info: {with_debug}"
         );
         assert!(tracing_subscriber::EnvFilter::try_new(&with_debug).is_ok());
+    }
+
+    #[test]
+    fn release_channel_defaults_only_explicit_released_to_errors_only() {
+        assert_eq!(release_channel_for_stamp(Some("released")), "released");
+        assert_eq!(release_channel_for_stamp(Some("stable")), "released");
+        assert_eq!(default_log_mode_for_channel(Some("released")), LogMode::ErrorsOnly);
+        assert_eq!(release_channel_for_stamp(Some("canary")), "canary");
+        assert_eq!(default_log_mode_for_channel(Some("canary")), LogMode::Everything);
+        assert_eq!(release_channel_for_stamp(Some("nightly")), "nightly");
+        assert_eq!(default_log_mode_for_channel(Some("nightly")), LogMode::Everything);
+        // Unstamped (including plain local "0.3.10" builds) MUST default to Everything.
+        assert_eq!(release_channel_for_stamp(None), "dev");
+        assert_eq!(default_log_mode_for_channel(None), LogMode::Everything);
+        assert_eq!(default_log_mode_for_channel(Some("")), LogMode::Everything);
+        assert_eq!(LogMode::parse("errors"), Some(LogMode::ErrorsOnly));
+        assert_eq!(LogMode::parse("errors-only"), Some(LogMode::ErrorsOnly));
+        assert_eq!(LogMode::parse("everything"), Some(LogMode::Everything));
+        assert_eq!(LogMode::parse("bogus"), None);
+    }
+
+    #[test]
+    fn error_dedup_emits_once_per_minute_and_reports_suppressed_count() {
+        reset_error_dedup_for_test();
+        let key = "daemon|security.refused|helper refused|-32015";
+        assert_eq!(check_error_dedup(key, 1_000), Some(0));
+        assert_eq!(check_error_dedup(key, 1_500), None);
+        assert_eq!(check_error_dedup(key, 30_000), None);
+        assert_eq!(check_error_dedup(key, 59_999), None);
+        assert_eq!(check_error_dedup(key, 61_000), Some(3));
+        assert_eq!(check_error_dedup(key, 62_000), None);
+        reset_error_dedup_for_test();
+    }
+
+    #[test]
+    fn persist_and_clear_log_mode_round_trips() {
+        let dir = std::env::temp_dir().join(format!("nexus-log-mode-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_log_mode(&dir).unwrap(), None);
+        persist_log_mode(&dir, Some(LogMode::Everything)).unwrap();
+        assert_eq!(read_log_mode(&dir).unwrap(), Some(LogMode::Everything));
+        let (mode, source, _) = resolve_effective_log_mode(&dir);
+        assert_eq!(mode, LogMode::Everything);
+        assert_eq!(source, "saved");
+        persist_log_mode(&dir, Some(LogMode::ErrorsOnly)).unwrap();
+        assert_eq!(read_log_mode(&dir).unwrap(), Some(LogMode::ErrorsOnly));
+        persist_log_mode(&dir, None).unwrap();
+        assert_eq!(read_log_mode(&dir).unwrap(), None);
+        let (_, source, _) = resolve_effective_log_mode(&dir);
+        assert_eq!(source, "channel");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_structured_log_gates_non_errors_immediately_on_mode_switch() {
+        let _guard = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_raw = RUNTIME_LOG_MODE.load(Ordering::Relaxed);
+        reset_error_dedup_for_test();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<StructuredLogRecord>::new()));
+        let sink_buf = Arc::clone(&captured);
+        register_structured_log_sink(
+            "daemon",
+            "test-node",
+            Arc::new(move |rec| sink_buf.lock().unwrap().push(rec)),
+        );
+        set_runtime_log_mode(LogMode::ErrorsOnly);
+        emit_structured_log(StructuredLogRecord::new(
+            LogLevel::Info,
+            "daemon",
+            "test.info",
+            "suppressed info",
+            "test-node",
+        ));
+        emit_structured_log(StructuredLogRecord::new(
+            LogLevel::Warn,
+            "daemon",
+            "test.warn",
+            "suppressed warn",
+            "test-node",
+        ));
+        emit_structured_log(StructuredLogRecord::new(
+            LogLevel::Error,
+            "daemon",
+            "test.error",
+            "kept error",
+            "test-node",
+        ));
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert_eq!(captured.lock().unwrap()[0].event, "test.error");
+
+        set_runtime_log_mode(LogMode::Everything);
+        emit_structured_log(StructuredLogRecord::new(
+            LogLevel::Info,
+            "daemon",
+            "test.info.after",
+            "allowed info",
+            "test-node",
+        ));
+        assert_eq!(captured.lock().unwrap().len(), 2);
+        assert_eq!(captured.lock().unwrap()[1].event, "test.info.after");
+
+        RUNTIME_LOG_MODE.store(prev_raw, Ordering::Relaxed);
+        reset_error_dedup_for_test();
+        clear_structured_log_sink();
+    }
+
+    #[test]
+    fn structured_tracing_layer_deduplicates_repeated_errors_within_window() {
+        let _guard = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_raw = RUNTIME_LOG_MODE.load(Ordering::Relaxed);
+        reset_error_dedup_for_test();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<StructuredLogRecord>::new()));
+        let sink_buf = Arc::clone(&captured);
+        register_structured_log_sink(
+            "daemon",
+            "test-node",
+            Arc::new(move |rec| sink_buf.lock().unwrap().push(rec)),
+        );
+        set_runtime_log_mode(LogMode::ErrorsOnly);
+
+        let subscriber = build_non_blocking_subscriber(Some("error"), io::sink());
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..5 {
+                tracing::error!(
+                    target: STRUCTURED_EVENT_TARGET,
+                    event = "security.refused",
+                    code = "-32015",
+                    "repeated helper refusal"
+                );
+            }
+        });
+
+        let records = captured.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].event, "security.refused");
+        drop(records);
+
+        RUNTIME_LOG_MODE.store(prev_raw, Ordering::Relaxed);
+        reset_error_dedup_for_test();
+        clear_structured_log_sink();
+    }
+
+    #[test]
+    fn persist_log_archive_last_run_preserves_last_ok_across_failure() {
+        let dir = std::env::temp_dir().join(format!("nexus-arch-status-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        persist_log_archive_last_run(
+            &dir,
+            &LogArchiveLastRun {
+                at_ms: 1_000,
+                ok: true,
+                error: None,
+                archived_rows: 12,
+                freed_bytes: 2048,
+                last_ok_at_ms: None,
+            },
+        )
+        .unwrap();
+        let after_ok = read_log_archive_last_run(&dir).unwrap();
+        assert_eq!(after_ok.last_ok_at_ms, Some(1_000));
+
+        persist_log_archive_last_run(
+            &dir,
+            &LogArchiveLastRun {
+                at_ms: 2_000,
+                ok: false,
+                error: Some("disk full".into()),
+                archived_rows: 0,
+                freed_bytes: 0,
+                last_ok_at_ms: None,
+            },
+        )
+        .unwrap();
+        let after_fail = read_log_archive_last_run(&dir).unwrap();
+        assert!(!after_fail.ok);
+        assert_eq!(after_fail.last_ok_at_ms, Some(1_000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -481,6 +481,16 @@ mod tests {
             let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             assert_eq!(rc, 0, "acquire exclusive hub.lock");
         }
+        #[cfg(windows)]
+        {
+            fs::write(
+                state_dir.join("hub.json"),
+                serde_json::json!({"pid": std::process::id()}).to_string(),
+            )
+            .unwrap();
+            assert!(!is_mcp_hub_lock_held(&state_dir));
+            lock_file.try_lock().unwrap();
+        }
         let info = McpHubPluginInfo {
             plugin_id: "mcp-hub".into(),
             state_dir: state_dir.clone(),
@@ -490,11 +500,13 @@ mod tests {
             systemd_unit: String::new(),
         };
         let handle = spawn_mcp_hub_supervisor_for_plugin(dir.path().to_path_buf(), info);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert!(
             handle.is_none(),
             "supervisor must not spawn a second Hub when hub.lock is already held"
         );
         drop(lock_file);
+        #[cfg(windows)]
+        assert!(!is_mcp_hub_lock_held(&state_dir));
     }
 }

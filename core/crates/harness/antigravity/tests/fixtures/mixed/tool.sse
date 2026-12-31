@@ -1,0 +1,1 @@
+data: {"response":{"candidates":[{"index":0,"content":{"role":"model","parts":[{"functionCall":{"id":"call_test","name":"run_command","args":{"cmd":"sleep 5"}}}]},"finishReason":"STOP"}]}}

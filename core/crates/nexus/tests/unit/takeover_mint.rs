@@ -215,7 +215,7 @@ async fn takeover_and_revive_session_mints_takeover_reason() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test]
 async fn locked_session_requires_its_live_root_and_cannot_inherit_admin() {
     use crate::daemon::boot_authority::{bind_root, cap, may_issue_hub_token};
@@ -340,6 +340,12 @@ async fn locked_session_requires_its_live_root_and_cannot_inherit_admin() {
         .set(agent, session, nexus_common::now())
         .await
         .unwrap();
+    for missing in [None, Some(0)] {
+        proofs.record_root_process(session, pid, missing);
+        assert!(bind_root(&state, &sid).await.is_err());
+        assert!(check(agent, "whoami", privileged).is_err());
+    }
+    proofs.record_root_process(session, pid, Some(ticks));
     bind_root(&state, &sid).await.unwrap();
     assert_eq!(
         check(agent, "whoami", privileged).unwrap(),
@@ -369,49 +375,52 @@ async fn locked_session_requires_its_live_root_and_cannot_inherit_admin() {
     proofs.revoke_session(session);
     assert!(check(agent, "whoami", privileged).is_err());
 
-    // An exited child retains its PID and start time until the parent reaps it.
-    let mut child = std::process::Command::new("/bin/cat")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let child_pid = child.id();
-    let live = nexus_common::process_ids::process_identity_for_pid(child_pid).unwrap();
-    proofs
-        .mint_session_key(dir.path(), session, "test-client")
-        .unwrap();
-    assert!(proofs.prepare_locked_binding(session, agent, "test-client"));
-    proofs.record_root_process(session, child_pid, live.start_time_ticks);
-    runtimes.set_process_ids(session, live.ids).await.unwrap();
-    bind_root(&state, &sid).await.unwrap();
-    assert_eq!(
-        check(agent, "whoami", privileged).unwrap(),
-        Some(Tier::Agent)
-    );
-    drop(child.stdin.take());
-    let exited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if let Some(identity) = nexus_common::process_ids::process_identity_for_pid(child_pid) {
-                if !identity.is_live {
-                    break identity;
+    #[cfg(target_os = "linux")]
+    {
+        // An exited child retains its PID and start time until the parent reaps it.
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let live = nexus_common::process_ids::process_identity_for_pid(child_pid).unwrap();
+        proofs
+            .mint_session_key(dir.path(), session, "test-client")
+            .unwrap();
+        assert!(proofs.prepare_locked_binding(session, agent, "test-client"));
+        proofs.record_root_process(session, child_pid, live.start_time_ticks);
+        runtimes.set_process_ids(session, live.ids).await.unwrap();
+        bind_root(&state, &sid).await.unwrap();
+        assert_eq!(
+            check(agent, "whoami", privileged).unwrap(),
+            Some(Tier::Agent)
+        );
+        drop(child.stdin.take());
+        let exited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(identity) = nexus_common::process_ids::process_identity_for_pid(child_pid) {
+                    if !identity.is_live {
+                        break identity;
+                    }
                 }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    let Ok(exited) = exited else {
+        })
+        .await;
+        let Ok(exited) = exited else {
+            child.wait().unwrap();
+            panic!("child did not reach exited state");
+        };
+        let after_exit = check(agent, "whoami", privileged);
+        proofs
+            .mint_session_key(dir.path(), session, "test-client")
+            .unwrap();
+        assert!(proofs.prepare_locked_binding(session, agent, "test-client"));
+        proofs.record_root_process(session, child_pid, exited.start_time_ticks);
+        let result = bind_root(&state, &sid).await;
         child.wait().unwrap();
-        panic!("child did not reach exited state");
-    };
-    let after_exit = check(agent, "whoami", privileged);
-    proofs
-        .mint_session_key(dir.path(), session, "test-client")
-        .unwrap();
-    assert!(proofs.prepare_locked_binding(session, agent, "test-client"));
-    proofs.record_root_process(session, child_pid, exited.start_time_ticks);
-    let result = bind_root(&state, &sid).await;
-    child.wait().unwrap();
-    assert!(after_exit.is_err());
-    assert!(result.is_err());
-    assert!(check(agent, "whoami", privileged).is_err());
+        assert!(after_exit.is_err());
+        assert!(result.is_err());
+        assert!(check(agent, "whoami", privileged).is_err());
+    }
 }

@@ -28,6 +28,7 @@ pub struct AnthropicRequestSummary {
     pub last_user_text: Option<String>,
     pub last_user_sha256: Option<String>,
     pub last_message_is_tool_result: bool,
+    pub trailing_prompt_blocks: Vec<String>,
     pub trailing_tool_results: Vec<AnthropicToolResult>,
     pub metadata: Option<Map<String, Value>>,
 }
@@ -154,6 +155,43 @@ pub fn extract_clean_user_text(content: &Value) -> String {
     }
 }
 
+// Claude Code can append a queued message to a tool result. Only the
+// specific queued-message envelope supplies candidates. The caller still
+// needs a pending tool ID and a fresh, matching prompt reference.
+pub fn queued_messages(result: &str) -> impl Iterator<Item = &str> {
+    result.split_inclusive(REMINDER_END).filter_map(|part| queued_envelope(part).map(|(_, text)| text))
+}
+
+const REMINDER_END: &str = "</system-reminder>";
+
+fn queued_envelope(part: &str) -> Option<(&str, &str)> {
+    const INTRO: &str = "The user sent a new message while you were working:\n";
+    const FOOTER: &str = "\n\nThis is how Claude Code surfaces messages the user sends mid-turn";
+    let (before, body) = part.strip_suffix(REMINDER_END)?.rsplit_once("<system-reminder>")?;
+    let message = body.trim().strip_prefix(INTRO)?;
+    let (text, _) = message.rsplit_once(FOOTER)?;
+    (!text.trim().is_empty()).then_some((before, text))
+}
+
+/// Remove only the envelopes promoted to user input, preserving every
+/// other byte of the tool output, including unrelated system reminders.
+pub fn separate_queued_messages(result: &str, mut promoted: impl FnMut(&str, usize, usize) -> bool) -> String {
+    let mut output = String::with_capacity(result.len());
+    let mut offset = 0;
+    for part in result.split_inclusive(REMINDER_END) {
+        offset += part.len();
+        if let Some((before, text)) = queued_envelope(part) {
+            let length = part.len() - before.len();
+            if promoted(text, offset - length, length) {
+                output.push_str(before);
+                continue;
+            }
+        }
+        output.push_str(part);
+    }
+    output
+}
+
 fn flatten_tool_result_content(content: Option<&Value>) -> String {
     let Some(val) = content else {
         return String::new();
@@ -243,6 +281,21 @@ pub fn summarize_anthropic_request(req_json: &Value) -> Option<AnthropicRequestS
             };
             if mobj.get("role").and_then(Value::as_str) == Some("user") {
                 if let Some(content) = mobj.get("content") {
+                    // Retain the occurrence in later history too, so two equal
+                    // prompts at consecutive tool boundaries remain distinct.
+                    for block in content.as_array().into_iter().flatten() {
+                        if block["type"] == "tool_result" {
+                            let result = &block["content"];
+                            let parts = result.as_array().into_iter().flatten().filter_map(|part| {
+                                part.as_str().or_else(|| part["text"].as_str())
+                            });
+                            for text in result.as_str().into_iter().chain(parts) {
+                                summary.user_message_digests.extend(
+                                    queued_messages(text).map(prompt_text_sha256),
+                                );
+                            }
+                        }
+                    }
                     let cleaned = extract_clean_user_text(content);
                     if !cleaned.is_empty() {
                         summary.user_message_digests.push(prompt_text_sha256(&cleaned));
@@ -303,6 +356,7 @@ pub fn summarize_anthropic_request(req_json: &Value) -> Option<AnthropicRequestS
                                     .unwrap_or_default();
                                 if !text.is_empty() {
                                     saw_non_tool_text = true;
+                                    summary.trailing_prompt_blocks.push(text);
                                 }
                             }
                             _ => {}

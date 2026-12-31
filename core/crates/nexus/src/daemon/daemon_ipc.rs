@@ -26,8 +26,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod account_bindings;
-#[cfg(target_os = "linux")]
-mod desktop_peer;
+#[cfg(any(target_os = "linux", windows))]
+#[cfg_attr(windows, path = "daemon_ipc/windows_desktop.rs")]
+pub(super) mod desktop_peer;
 mod events;
 mod lens_store;
 pub(crate) mod live_command;
@@ -373,7 +374,7 @@ impl DaemonIpcHandle {
         }
         if let Some(desc) = self.operator_secret_key_desc.take() {
             if let Err(error) = nexus_common::remove_session_operator_secret_by_desc(&desc) {
-                tracing::warn!(%error, "failed to remove operator secret key from @s session keyring");
+                tracing::error!(%error, "failed to remove operator secret key from @s session keyring");
             }
         }
     }
@@ -653,9 +654,19 @@ pub(crate) fn spawn_mock_operator_token_ipc(
     }
 }
 
+pub fn read_daemon_ipc_endpoint_checked(nexus_home: &Path) -> std::io::Result<DaemonIpcEndpoint> {
+    let path = daemon_ipc_endpoint_manifest_path(nexus_home);
+    let raw = std::fs::read_to_string(&path)?;
+    serde_json::from_str(&raw).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("malformed daemon IPC endpoint manifest {}: {err}", path.display()),
+        )
+    })
+}
+
 pub fn read_daemon_ipc_endpoint(nexus_home: &Path) -> Option<DaemonIpcEndpoint> {
-    let raw = std::fs::read_to_string(daemon_ipc_endpoint_manifest_path(nexus_home)).ok()?;
-    serde_json::from_str(&raw).ok()
+    read_daemon_ipc_endpoint_checked(nexus_home).ok()
 }
 
 /// Execute one producer call against the endpoint currently published by the daemon.
@@ -668,11 +679,15 @@ pub async fn call_daemon_ipc(
     mut request: DaemonIpcRequest,
     timeout: std::time::Duration,
 ) -> std::io::Result<DaemonIpcResponse> {
-    let endpoint = read_daemon_ipc_endpoint(nexus_home).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "Nexus daemon IPC endpoint is unavailable; start the daemon",
-        )
+    let endpoint = read_daemon_ipc_endpoint_checked(nexus_home).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Nexus daemon IPC endpoint is unavailable; start the daemon",
+            )
+        } else {
+            err
+        }
     })?;
     if endpoint.version != DAEMON_IPC_PROTOCOL_VERSION {
         return Err(std::io::Error::new(
@@ -885,6 +900,29 @@ fn spawn_socket_listener(
 }
 
 #[cfg(windows)]
+pub(super) fn pipe_peer(
+    connected: &tokio::net::windows::named_pipe::NamedPipeServer,
+) -> PeerProvenance {
+    use std::os::windows::io::AsRawHandle as _;
+    let mut client_pid: u32 = 0;
+    // SAFETY: `connected` is a connected Windows named pipe server handle and
+    // `client_pid` points to writable stack storage.
+    let ok = unsafe {
+        windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
+            connected.as_raw_handle() as _,
+            &mut client_pid,
+        )
+    };
+    if ok != 0 && client_pid != 0 {
+        PeerProvenance::WindowsNamedPipe {
+            pid: Some(client_pid),
+        }
+    } else {
+        PeerProvenance::Missing
+    }
+}
+
+#[cfg(windows)]
 fn spawn_socket_listener(
     endpoint: DaemonIpcEndpoint,
     state: AppState,
@@ -905,25 +943,7 @@ fn spawn_socket_listener(
                 break;
             }
             let connected = server;
-            let provenance = {
-                use std::os::windows::io::AsRawHandle as _;
-                let mut client_pid: u32 = 0;
-                // SAFETY: `connected` is a connected Windows named pipe server handle and
-                // `client_pid` points to writable stack storage.
-                let ok = unsafe {
-                    windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
-                        connected.as_raw_handle() as _,
-                        &mut client_pid,
-                    )
-                };
-                if ok != 0 && client_pid != 0 {
-                    PeerProvenance::WindowsNamedPipe {
-                        pid: Some(client_pid),
-                    }
-                } else {
-                    PeerProvenance::Missing
-                }
-            };
+            let provenance = pipe_peer(&connected);
             let next = match crate::daemon::win_pipe_security::create_owner_only_pipe(&name, false)
             {
                 Ok(next) => next,
@@ -1144,8 +1164,14 @@ where
                     carry = Some(frame);
                     break;
                 }
+                // A cached ancestry has no generation probe. Enrollment, like
+                // signed calls, needs the current OS process rather than that cache.
+                let needs_live_peer = frame.operator_proof.is_some() || matches!(
+                    &frame.request.call, DaemonIpcCall::Query { method, .. }
+                        if method == "local.operator.proof.register"
+                );
                 boxed_dispatch(|| serve_rpc(reader.get_mut(), &state, &expected_token, &provenance,
-                    if frame.operator_proof.is_some() { probe.as_ref() } else { view.as_ref() },
+                    if needs_live_peer { probe.as_ref() } else { view.as_ref() },
                     boot_secrets.as_deref(), frame, &mut admissions)).await?;
                 if !persistent || !object { break; }
                 // Never wait for another byte while reusing this group's OS view.
@@ -1197,7 +1223,7 @@ impl Admissions {
                 }
                 Err(reason) => (codes::INTERNAL_ERROR, reason.as_str()),
             };
-            tracing::warn!(target: "nexus::ipc", command_id = %row.command_id, code, "command admission failed");
+            tracing::error!(target: "nexus::ipc", command_id = %row.command_id, code, "command admission failed");
             *reply = failure(std::mem::take(&mut reply.request_id), code, message);
         }
     }
@@ -1309,21 +1335,43 @@ async fn serve_rpc<S: AsyncRead + AsyncWrite + Unpin>(
             }
             .write();
         } else if let Some(err) = response.error.as_ref() {
-            tracing::warn!(
-                target: "nexus::ipc",
-                event = "daemon.ipc.call",
-                outcome = "fail",
-                trace_id = %trace_id,
-                client_message_id = client_message_id.as_deref().unwrap_or(""),
-                agent = ipc_agent.as_deref().unwrap_or(""),
-                session_id = ipc_session.as_deref().unwrap_or(""),
-                mode = ipc_mode,
-                operation = %ipc_op,
-                duration_ms,
-                error_code = err.code,
-                error = %err.message,
-                "daemon IPC call failed"
+            let ordinary = matches!(
+                err.code,
+                codes::NOT_FOUND | codes::INVALID_PARAMS | -32004
             );
+            if ordinary {
+                tracing::warn!(
+                    target: "nexus::ipc",
+                    event = "daemon.ipc.call",
+                    outcome = "fail",
+                    trace_id = %trace_id,
+                    client_message_id = client_message_id.as_deref().unwrap_or(""),
+                    agent = ipc_agent.as_deref().unwrap_or(""),
+                    session_id = ipc_session.as_deref().unwrap_or(""),
+                    mode = ipc_mode,
+                    operation = %ipc_op,
+                    duration_ms,
+                    error_code = err.code,
+                    error = %err.message,
+                    "daemon IPC call failed"
+                );
+            } else {
+                tracing::error!(
+                    target: "nexus::ipc",
+                    event = "daemon.ipc.call",
+                    outcome = "fail",
+                    trace_id = %trace_id,
+                    client_message_id = client_message_id.as_deref().unwrap_or(""),
+                    agent = ipc_agent.as_deref().unwrap_or(""),
+                    session_id = ipc_session.as_deref().unwrap_or(""),
+                    mode = ipc_mode,
+                    operation = %ipc_op,
+                    duration_ms,
+                    error_code = err.code,
+                    error = %err.message,
+                    "daemon IPC call failed"
+                );
+            }
         } else if is_routine_ipc_success(ipc_mode, &ipc_op, duration_ms) {
             tracing::debug!(
                 target: "nexus::ipc",
@@ -3214,7 +3262,7 @@ async fn verify_frame_identity(
     probe: &dyn ProcessProvenanceProbe,
     allow_hub: bool,
 ) -> Result<VerifiedIpcIdentityContext, (i32, String)> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         use super::operator_proof::SignedOperatorProof;
         let denied = |message: String| (codes::FORBIDDEN, message);
@@ -3262,11 +3310,32 @@ async fn verify_frame_identity(
             return Err(denied("missing_operator_proof".into()));
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     if signed.is_some() {
         return Err((codes::FORBIDDEN, "desktop proof is unavailable on this platform".into()));
     }
     verify_request_process_identity(state, request, boot, key, peer, probe, allow_hub).await
+}
+
+pub(super) fn provider_request_permitted(
+    provenance: &PeerProvenance,
+    _probe: &dyn ProcessProvenanceProbe,
+    method: &str,
+    params: &serde_json::Value,
+) -> bool {
+    match provenance {
+        #[cfg(target_os = "linux")]
+        PeerProvenance::UnixSocket { pid: Some(pid), uid: Some(uid) }
+            if Some(*uid) == _probe.current_euid() =>
+        {
+            super::accounts_bridge::provider_write::authorize(*pid, method, params)
+        }
+        #[cfg(windows)]
+        PeerProvenance::WindowsNamedPipe { pid: Some(pid) } => {
+            super::accounts_bridge::provider_write::authorize(*pid, method, params)
+        }
+        _ => false,
+    }
 }
 
 async fn handle_request_inner(
@@ -3301,8 +3370,7 @@ async fn handle_request_inner(
     if let DaemonIpcCall::Query { method, params } = &request.call {
         let claim = method == "local.accounts.consumeWrite";
         if claim || matches!(method.as_str(), "account_binding.set_account_status" | "account_binding.set_account_proxy" | "account_binding.report_auth_probe") {
-            let permitted = matches!(provenance, PeerProvenance::UnixSocket {pid:Some(pid),uid:Some(uid)}
-                if Some(*uid)==probe.current_euid() && super::accounts_bridge::provider_write::authorize(*pid,method,params));
+            let permitted = provider_request_permitted(provenance, probe, method, params);
             if claim {
                 return if permitted {
                     DaemonIpcResponse::success(request_id, json!({"consumed":true}))
@@ -9016,5 +9084,24 @@ mod ipc_log_summary_tests {
                 "expected tray denied for {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn read_daemon_ipc_endpoint_checked_distinguishes_absent_from_malformed() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-ipc-endpoint-check-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = read_daemon_ipc_endpoint_checked(&dir).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
+        let manifest = daemon_ipc_endpoint_manifest_path(&dir);
+        std::fs::write(&manifest, "{not valid json").unwrap();
+        let malformed = read_daemon_ipc_endpoint_checked(&dir).unwrap_err();
+        assert_eq!(malformed.kind(), std::io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

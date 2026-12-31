@@ -21,6 +21,33 @@ impl AntigravityExchangeAdapter {
     }
 }
 
+/// A command judge runs in isolation with one dedicated function. Ordinary
+/// chat may quote the entire instruction, so never classify by prompt text.
+fn is_verdict_check(body: &Value) -> bool {
+    let request = body.get("request").unwrap_or(body);
+    let Some([message]) = request["contents"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let Some([tool]) = request["tools"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let Some([function]) = tool["functionDeclarations"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    message["role"] == "user"
+        && message["parts"].as_array().is_some_and(|parts| {
+            !parts.is_empty() && parts.iter().all(|p| {
+                p.as_object().is_some_and(|obj| obj.len() == 1)
+                    && p["text"].as_str().is_some_and(|text| !text.trim().is_empty())
+            })
+        })
+        && request["systemInstruction"]["parts"].as_array().is_some_and(|parts| {
+            parts.iter().any(|p| p["text"].as_str().is_some_and(|s| !s.trim().is_empty()))
+        })
+        && tool.as_object().is_some_and(|obj| obj.len() == 1)
+        && function["name"] == "submit_verdict"
+}
+
 fn attach_exchange_fields(obj: &mut Map<String, Value>, turn_id: &str, ex: &RawProxyExchange) {
     obj.insert("turnId".into(), json!(turn_id));
     obj.insert("exchangeId".into(), json!(ex.exchange_id));
@@ -112,17 +139,17 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
                 state,
             );
 
-        let classification_kind = if is_google {
-            RequestKind::Chat
-        } else {
-            RequestKind::Unknown
-        };
-        let classification_reason = if !is_google {
-            "non_google_wire_format"
+        let (classification_kind, classification_reason) = if !is_google {
+            (RequestKind::Unknown, "non_google_wire_format")
         } else if matched_prompt.is_some() {
-            "matched_nexus_prompt"
+            (RequestKind::Chat, "matched_nexus_prompt")
+        } else if !caller.labels.contains_key("clientMessageId")
+            && !caller.labels.contains_key("client_message_id")
+            && req_json.as_ref().is_some_and(is_verdict_check)
+        {
+            (RequestKind::Check, "agy_command_verdict")
         } else {
-            "google_primary_chat"
+            (RequestKind::Chat, "google_primary_chat")
         };
 
         let parsed = if is_google {
@@ -134,6 +161,7 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
 
         let mut events = Vec::new();
         let mut recorder_pieces = Vec::new();
+        let mut continuation_ids = Vec::new();
         let mut is_tool_continuation = false;
         let mut matching_pending_ids = Vec::new();
 
@@ -254,12 +282,22 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
                             data: Value::Object(obj),
                         });
                     }
-                } else if let Some(ref user_text) = summary.last_user_text {
+                }
+                let inputs = nexus_harness_core::wire::request_inputs(
+                    summary.last_user_text.as_deref(),
+                    matched_prompt.as_ref(),
+                    is_tool_continuation,
+                    &summary.trailing_prompt_blocks,
+                    &summary.user_message_digests,
+                    exchange,
+                    state,
+                );
+                for (user_text, origin) in inputs {
                     let num = state.next_number();
                     events.push(stamp_event(
                         NormalizedEvent::Message {
                             role: "user".to_string(),
-                            text: user_text.clone(),
+                            text: user_text.to_owned(),
                             id: None,
                             model: Some(caller.model.clone()),
                         },
@@ -272,8 +310,11 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
                     let mut obj = Map::new();
                     attach_exchange_fields(&mut obj, tid, exchange);
                     obj.insert("text".into(), json!(user_text));
-                    if let Some(ref cid) = state.active_turn_client_message_id {
-                        obj.insert("clientMessageId".into(), json!(cid));
+                    if let Some(origin) = origin {
+                        origin.attach_to_input(&mut obj);
+                        if is_tool_continuation {
+                            continuation_ids.push(origin.client_message_id.clone());
+                        }
                     }
                     recorder_pieces.push(SeenRecorderPiece {
                         kind: AgentUpdateKind::UserInput,
@@ -294,6 +335,12 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
         let mut saw_error_event = false;
 
         for (mut ev, orig) in parsed.events {
+            if classification_kind == RequestKind::Check
+                && !matches!(ev, NormalizedEvent::Usage { .. } | NormalizedEvent::Limit { .. }
+                    | NormalizedEvent::Error { .. })
+            {
+                continue;
+            }
             if let NormalizedEvent::ToolCall { id, tool, role, .. } = &mut ev {
                 *role = derive_tool_role(&caller.program, tool);
                 if id.trim().is_empty() {
@@ -481,6 +528,11 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
                 || (is_tool_continuation && !state.pending_tool_call_ids.is_empty()));
 
         if classification_kind == RequestKind::Chat {
+            if !http_error && !saw_error_event {
+                for cid in continuation_ids {
+                    state.consume_client_message_id(&cid);
+                }
+            }
             if awaiting_tool_result {
                 for piece in &mut recorder_pieces {
                     if let Some(obj) = piece.data.as_object_mut() {
@@ -541,7 +593,12 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
             request_kind: classification_kind,
             classification_reason: classification_reason.to_string(),
             caller,
-            matched_prompt,
+            matched_prompt: matched_prompt.filter(|origin| {
+                !is_tool_continuation || recorder_pieces.iter().any(|piece| {
+                    piece.kind == AgentUpdateKind::UserInput
+                        && piece.data["clientMessageId"] == origin.client_message_id
+                })
+            }),
             stop_reason: parsed.finish_reason,
             awaiting_tool_result,
             incomplete,
@@ -564,6 +621,146 @@ mod tests {
             model: "unknown".into(),
             ..Default::default()
         }
+    }
+
+    fn verdict_request() -> RawProxyExchange {
+        let body = json!({"request":{
+            "systemInstruction":{"parts":[{"text":"Synthetic safety policy"}]},
+            "contents":[{"role":"user","parts":[{"text":"<USER_REQUEST>\nClassify the following command <command>pwd</command>\n</USER_REQUEST>"}]}],
+            "tools":[{"functionDeclarations":[{"name":"submit_verdict"}]}]
+        }});
+        let response = json!({"response":{
+            "candidates":[{"index":0,"finishReason":"STOP","content":{"parts":[
+                {"functionCall":{"id":"verdict","name":"submit_verdict","args":{}}}
+            ]}}],
+            "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3}
+        }});
+        RawProxyExchange {
+            exchange_id: "check".into(),
+            path: "/v1internal:streamGenerateContent".into(),
+            method: "POST".into(),
+            status: Some(200),
+            request_body: body.to_string().into_bytes(),
+            response_chunks: vec![format!("data: {response}\n\n").into_bytes()],
+            caller: agy_caller(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn verdict_checks_keep_usage_and_leave_the_running_tool_turn_intact() {
+        let adapter = AntigravityExchangeAdapter::new();
+        let mut lane = AdapterLaneState::default();
+        let mut start = verdict_request();
+        start.exchange_id = "work".into();
+        start.request_body = include_bytes!("../tests/fixtures/mixed/first.json").to_vec();
+        start.response_chunks = vec![include_bytes!("../tests/fixtures/mixed/tool.sse").to_vec()];
+        let first = adapter.translate_exchange(&start, &mut lane);
+        assert!(first.awaiting_tool_result);
+        let before = lane.clone();
+        for i in 0..10 {
+            let mut check = verdict_request();
+            check.exchange_id = format!("check-{i}");
+            check.truncated = i == 9;
+            let result = adapter.translate_exchange(&check, &mut lane);
+            assert_eq!(result.request_kind, RequestKind::Check);
+            assert!(result.turn_id.is_none() && result.recorder_pieces.is_empty());
+            assert_eq!(result.events.len(), 1);
+            assert!(matches!(result.events[0].event, NormalizedEvent::Usage { input: 10, output: 3, .. }));
+            assert_eq!(lane.active_turn_id, before.active_turn_id);
+            assert_eq!(lane.active_turn_piece_seq, before.active_turn_piece_seq);
+            assert_eq!(lane.pending_tool_call_ids, before.pending_tool_call_ids);
+            assert_eq!(lane.completed_turn_count, before.completed_turn_count);
+            assert!(lane.main_awaiting_tool_result);
+        }
+        let mut finish = start;
+        finish.exchange_id = "finish".into();
+        finish.request_body = include_bytes!("../tests/fixtures/mixed/second.json").to_vec();
+        finish.response_chunks = vec![b"data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n\n".to_vec()];
+        let result = adapter.translate_exchange(&finish, &mut lane);
+        assert_eq!(result.turn_id, first.turn_id);
+        assert_eq!(result.recorder_pieces[0].kind, AgentUpdateKind::ToolCall);
+        assert_eq!(result.recorder_pieces.last().unwrap().kind, AgentUpdateKind::TurnEnd);
+        assert_eq!(lane.completed_turn_count, 1);
+    }
+
+    #[test]
+    fn command_check_lookalikes_keep_real_prompts_and_history() {
+        let adapter = AntigravityExchangeAdapter::new();
+        for variant in ["linked", "other-tool", "history", "no-system", "explicit", "mixed-part", "extra-tool"] {
+            let mut ex = verdict_request();
+            let mut body: Value = serde_json::from_slice(&ex.request_body).unwrap();
+            let request = &mut body["request"];
+            match variant {
+                "linked" => ex.prompt_refs.push(PromptOriginRef {
+                    client_message_id: "real".into(),
+                    text_sha256: prompt_text_sha256("Classify the following command <command>pwd</command>"),
+                    turn_origin: None,
+                    is_meta: false,
+                    wakeup_source: None,
+                }),
+                "explicit" => {
+                    ex.caller.labels.insert("clientMessageId".into(), "unknown".into());
+                }
+                "mixed-part" => request["contents"][0]["parts"][0]["inlineData"] = json!({}),
+                "other-tool" => request["tools"][0]["functionDeclarations"][0]["name"] = json!("run_command"),
+                "history" => request["contents"].as_array_mut().unwrap().insert(0, json!({"role":"model","parts":[{"text":"prior"}]})),
+                "no-system" => request["systemInstruction"] = Value::Null,
+                _ => request["tools"].as_array_mut().unwrap().push(json!({"googleSearch":{}})),
+            }
+            ex.request_body = body.to_string().into_bytes();
+            let result = adapter.translate_exchange(&ex, &mut AdapterLaneState::default());
+            assert_eq!(result.request_kind, RequestKind::Chat, "{variant}");
+            assert_eq!(result.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        }
+    }
+
+    #[test]
+    fn synthetic_interrupted_mixed_request_keeps_the_tool_and_new_input() {
+        use nexus_harness_core::wire::{prompt_text_sha256, PromptOriginRef};
+
+        let adapter = AntigravityExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let mut request = RawProxyExchange {
+            exchange_id: "start".into(),
+            method: "POST".into(),
+            path: "/v1internal:streamGenerateContent".into(),
+            attempt: 1,
+            status: Some(200),
+            caller: agy_caller(),
+            request_body: include_bytes!("../tests/fixtures/mixed/first.json").to_vec(),
+            response_chunks: vec![include_bytes!("../tests/fixtures/mixed/tool.sse").to_vec()],
+            ..Default::default()
+        };
+        let reference = |id: &str, text: &str| PromptOriginRef {
+            client_message_id: id.into(),
+            text_sha256: prompt_text_sha256(text),
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+        request.prompt_refs.push(reference("one", "LOOP_FIRST"));
+        let start = adapter.translate_exchange(&request, &mut state);
+        assert!(start.awaiting_tool_result);
+        assert_eq!(start.recorder_pieces[0].data["clientMessageId"], "one");
+
+        request.exchange_id = "interrupted".into();
+        request.prompt_refs.push(reference("two", "LOOP_SECOND"));
+        request.request_body = include_bytes!("../tests/fixtures/mixed/second.json").to_vec();
+        request.response_chunks.clear();
+        request.truncated = true;
+        let next = adapter.translate_exchange(&request, &mut state);
+        assert_eq!(next.turn_id, start.turn_id);
+        assert!(next.incomplete);
+        let pieces = next.recorder_pieces;
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces[0].kind, AgentUpdateKind::ToolCall);
+        assert_eq!(pieces[1].kind, AgentUpdateKind::UserInput);
+        assert_eq!(pieces[1].data["clientMessageId"], "two");
+        assert_eq!(pieces[1].data["text"], "LOOP_SECOND");
+        assert_eq!(pieces[2].kind, AgentUpdateKind::TurnEnd);
+        assert_eq!(pieces[2].data["clientMessageId"], "one");
+        assert!(state.is_client_message_consumed("two"));
     }
 
     #[test]

@@ -101,6 +101,9 @@ impl Line {
         if text.is_empty() {
             return;
         }
+        if nexus_common::is_errors_only() {
+            return;
+        }
         let (component, node) = nexus_common::structured_log_identity();
         let mut record = StructuredLogRecord::new(
             LogLevel::Info,

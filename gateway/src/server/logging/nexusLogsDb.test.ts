@@ -20,9 +20,12 @@ import {
   parseTimeSpec,
   queryNexusLogs,
   scrubSecrets,
+  seedRuntimeLogModeFromDisk,
+  setRuntimeLogMode,
   truncateStderrTail,
   withTraceContext,
 } from "./nexusLogsDb";
+import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import { makeDispatch } from "../../routes/api/v1/$";
 import { migrateGatewayStore } from "../store/migrations";
 import { bindProvenSocketCaller, runWithSocketLocality } from "../auth/requestIdentity";
@@ -538,6 +541,72 @@ describe("nexusLogsDb", () => {
       expect(persisted[0]!.component).toBe("lens.ui");
     } finally {
       db.close();
+    }
+  });
+
+  it("suppresses non-error logs in errors mode and switches live via push event", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-logmode-gw-"));
+    try {
+      setRuntimeLogMode("errors");
+      const infoSuppressed = emitGatewayLog(
+        { level: "info", event: "gateway.http.request", summary: "suppressed info" },
+        { nexusHome: home },
+      );
+      const warnSuppressed = emitGatewayLog(
+        { level: "warn", event: "daemon.timer.slow", summary: "suppressed warn" },
+        { nexusHome: home },
+      );
+      const errKept = emitGatewayLog(
+        { level: "error", event: "gateway.http.error", summary: "kept error" },
+        { nexusHome: home },
+      );
+      expect(infoSuppressed).toBeNull();
+      expect(warnSuppressed).toBeNull();
+      expect(errKept?.level).toBe("error");
+
+      gatewayPushEvents.notifyLogSettingsChanged({
+        mode: "everything",
+        source: "saved",
+        channel: "release",
+      });
+      const infoAllowed = emitGatewayLog(
+        { level: "info", event: "gateway.http.request", summary: "allowed info" },
+        { nexusHome: home },
+      );
+      expect(infoAllowed?.level).toBe("info");
+    } finally {
+      setRuntimeLogMode("unset");
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("seeds runtime log mode from saved log-mode or released channel stamp on startup and resyncs on reconnect frame", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-logmode-seed-"));
+    try {
+      const channelFile = path.join(home, "RELEASE-CHANNEL");
+      // Explicit released stamp defaults to errors when no saved override exists.
+      fs.writeFileSync(channelFile, "released\n");
+      expect(seedRuntimeLogModeFromDisk(home, channelFile)).toBe("errors");
+      expect(
+        emitGatewayLog({ level: "info", event: "gateway.http.request", summary: "suppressed" }, { nexusHome: home }),
+      ).toBeNull();
+
+      // Saved override takes precedence over channel stamp.
+      fs.writeFileSync(path.join(home, "log-mode"), "everything\n");
+      expect(seedRuntimeLogModeFromDisk(home, channelFile)).toBe("everything");
+
+      // Reconnect push frame resyncs missed change to errors immediately.
+      gatewayPushEvents.notifyLogSettingsChanged({
+        mode: "errors",
+        source: "saved",
+        channel: "released",
+      });
+      expect(
+        emitGatewayLog({ level: "info", event: "gateway.http.request", summary: "suppressed after resync" }, { nexusHome: home }),
+      ).toBeNull();
+    } finally {
+      setRuntimeLogMode("unset");
+      fs.rmSync(home, { recursive: true, force: true });
     }
   });
 });

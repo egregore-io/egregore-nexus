@@ -308,23 +308,15 @@ pub async fn record(
         None
     };
     let txn = store.begin_identity_write_txn("chat_piece").await?;
-    if let Some(owner) = proposed {
-        let initial_incomplete = if owner == "pact" && premark_pact_incomplete {
-            1i64
-        } else {
-            0i64
-        };
-        let client_id = data["clientMessageId"]
-            .as_str()
-            .or_else(|| data["client_message_id"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        // Atomic cross-path ownership check inside the serialized SQLite write transaction:
-        // if a peer writer on the opposite path (proxy `seen-turn-*` vs native `turn_*`) already
-        // claimed this `clientMessageId` or model `toolCallId`, refuse to mint a second turn row.
-        // Same-path native splits (e.g. a restarted plain lane settling an interrupted secondary
-        // prompt) share `is_proxy_seen == 0` and are never blocked by their own path.
-        let is_proxy_seen: i64 = i64::from(turn.starts_with("seen-turn-"));
+    // A proxy continuation can introduce a second input. Its link and the
+    // hook's first-piece claim must serialize on this same writer.
+    let client_id = data["clientMessageId"]
+        .as_str()
+        .or_else(|| data["client_message_id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_proxy_seen = i64::from(turn.starts_with("seen-turn-"));
+    if proposed.is_some() || (seq > 1 && kind == AgentUpdateKind::UserInput && is_proxy_seen == 1) {
         if let Some(cid) = client_id {
             let peer = txn
                 .query(
@@ -349,6 +341,13 @@ pub async fn record(
                 return Ok(AlreadyOwnedByPeer);
             }
         }
+    }
+    if let Some(owner) = proposed {
+        let initial_incomplete = if owner == "pact" && premark_pact_incomplete {
+            1i64
+        } else {
+            0i64
+        };
         if kind == AgentUpdateKind::ToolCall {
             if let Some(tid) = tool_id(data) {
                 let peer = txn

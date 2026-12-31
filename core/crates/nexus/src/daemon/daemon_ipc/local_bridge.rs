@@ -21,7 +21,11 @@ use super::*;
 pub(super) fn is_local_bridge_method(method: &str) -> bool {
     matches!(
         method,
-        "local.logs.emit" | "local.logs.query" | "local.messages.page"
+        "local.logs.emit"
+            | "local.logs.query"
+            | "local.logs.settings.get"
+            | "local.logs.settings.set"
+            | "local.messages.page"
     )
 }
 
@@ -115,6 +119,50 @@ struct LocalMessagesPageRequest {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalLogsSettingsSetRequest {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    archive_enabled: Option<bool>,
+    #[serde(default)]
+    archive_retention_days: Option<u64>,
+    #[serde(default)]
+    archive_max_size_bytes: Option<u64>,
+}
+
+fn build_log_settings_payload(nexus_home: &Path) -> Value {
+    let (mode, source, channel) = nexus_common::resolve_effective_log_mode(nexus_home);
+    let archive = nexus_common::read_log_archive_settings(nexus_home);
+    let logs_dir = nexus_logs_dir(nexus_home);
+    let archive_bytes = nexus_common::regular_dir_bytes(&logs_dir.join("archive"));
+    let logs_db_bytes = std::fs::symlink_metadata(nexus_logs_db_path(nexus_home))
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let last_run = nexus_common::read_log_archive_last_run(nexus_home);
+    let last_ok_at_ms = last_run
+        .as_ref()
+        .and_then(|lr| lr.last_ok_at_ms.or_else(|| lr.ok.then_some(lr.at_ms)));
+    json!({
+        "mode": mode.as_str(),
+        "source": source,
+        "channel": channel,
+        "version": env!("CARGO_PKG_VERSION"),
+        "archive": {
+            "enabled": archive.enabled,
+            "retentionDays": archive.retention_days,
+            "maxSizeBytes": archive.max_size_bytes,
+            "currentBytes": archive_bytes,
+            "logsDbBytes": logs_db_bytes,
+            "lastRun": last_run,
+            "lastOkAtMs": last_ok_at_ms,
+        },
+    })
+}
+
 pub(super) async fn handle_query(
     state: &AppState,
     request_id: String,
@@ -133,6 +181,17 @@ pub(super) async fn handle_query(
     match method {
         "local.logs.emit" => handle_logs_emit(state, request_id, params).await,
         "local.logs.query" => handle_logs_query(state, request_id, params).await,
+        "local.logs.settings.get" => handle_logs_settings_get(state, request_id).await,
+        "local.logs.settings.set" => {
+            if !caller.as_ref().is_some_and(is_local_operator) {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    "local.logs.settings.set requires local operator authority",
+                );
+            }
+            handle_logs_settings_set(state, request_id, params).await
+        }
         "local.messages.page" => handle_messages_page(state, request_id, params).await,
         _ => failure(
             request_id,
@@ -140,6 +199,97 @@ pub(super) async fn handle_query(
             format!("unknown local bridge method: {method}"),
         ),
     }
+}
+
+async fn handle_logs_settings_get(state: &AppState, request_id: String) -> DaemonIpcResponse {
+    DaemonIpcResponse::success(
+        request_id,
+        build_log_settings_payload(Path::new(state.nexus_home())),
+    )
+}
+
+async fn handle_logs_settings_set(
+    state: &AppState,
+    request_id: String,
+    params: Value,
+) -> DaemonIpcResponse {
+    let req: LocalLogsSettingsSetRequest = match serde_json::from_value(params) {
+        Ok(r) => r,
+        Err(err) => {
+            return failure(
+                request_id,
+                codes::INVALID_PARAMS,
+                format!("invalid local.logs.settings.set params: {err}"),
+            );
+        }
+    };
+    let home = Path::new(state.nexus_home());
+    // Validate requested mode BEFORE any disk writes so an invalid mode never mutates archive settings.
+    let parsed_mode_override: Option<Option<nexus_common::LogMode>> = match req.mode {
+        None => None,
+        Some(raw_mode) => {
+            let raw = raw_mode.trim().to_ascii_lowercase();
+            if matches!(raw.as_str(), "default" | "reset" | "channel") {
+                Some(None)
+            } else {
+                match nexus_common::LogMode::parse(&raw) {
+                    Some(m) => Some(Some(m)),
+                    None => {
+                        return failure(
+                            request_id,
+                            codes::INVALID_PARAMS,
+                            format!("invalid log mode '{raw}' (expected errors|everything|default)"),
+                        );
+                    }
+                }
+            }
+        }
+    };
+    // Persist archive settings BEFORE log mode so an archive write failure never leaves `get`
+    // reporting a different mode than the running process.
+    if req.archive_enabled.is_some()
+        || req.archive_retention_days.is_some()
+        || req.archive_max_size_bytes.is_some()
+    {
+        let mut arch = nexus_common::read_log_archive_settings(home);
+        if let Some(enabled) = req.archive_enabled {
+            arch.enabled = enabled;
+        }
+        if let Some(days) = req.archive_retention_days {
+            arch.retention_days = days;
+        }
+        if let Some(max_bytes) = req.archive_max_size_bytes {
+            arch.max_size_bytes = max_bytes;
+        }
+        if let Err(err) = nexus_common::persist_log_archive_settings(home, &arch) {
+            return failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                format!("persist log archive settings: {err}"),
+            );
+        }
+    }
+    if let Some(override_mode) = parsed_mode_override {
+        if let Err(err) = nexus_common::persist_log_mode(home, override_mode) {
+            return failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                format!("persist log mode: {err}"),
+            );
+        }
+        let (effective, source, channel) = nexus_common::resolve_effective_log_mode(home);
+        nexus_common::set_runtime_log_mode(effective);
+        if let Some(publisher) = state.ws.gateway_stream_publisher() {
+            publisher.publish_log_settings_changed(effective.as_str(), source, channel);
+        }
+        state.core_events.publish_log_settings_changed(
+            effective.as_str(),
+            source,
+            channel,
+            chrono::Utc::now().timestamp_millis(),
+        );
+    }
+    DaemonIpcResponse::success(request_id, build_log_settings_payload(home))
 }
 
 async fn handle_logs_emit(
@@ -170,6 +320,12 @@ async fn handle_logs_emit(
             codes::INVALID_PARAMS,
             "local.logs.emit batch exceeds maximum 1000 records",
         );
+    }
+    if nexus_common::is_errors_only() {
+        records.retain(|rec| rec.level == LogLevel::Error);
+        if records.is_empty() {
+            return DaemonIpcResponse::success(request_id, json!({ "inserted": 0 }));
+        }
     }
     let db_path = nexus_logs_db_path(Path::new(state.nexus_home()));
     let db = match LogsDb::open(&db_path).await {

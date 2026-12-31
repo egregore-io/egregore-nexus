@@ -117,6 +117,10 @@ pub enum GatewayStreamFrame {
         /// so Gateway `CommandQueueHub` wakes on push events instead of polling `eventsAfter`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queue_events: bool,
+        /// Optional negotiated log verbosity synced on connect/reconnect when `hello` includes
+        /// `"logSettings": true`. Omitted for legacy readers to preserve exact frame shape.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        log_mode: Option<String>,
     },
     #[serde(rename = "agent.update", rename_all = "camelCase")]
     AgentUpdate {
@@ -167,6 +171,13 @@ pub enum GatewayStreamFrame {
     /// or disabled) so Gateway updates its cached plugin-presence mode without per-request checks.
     #[serde(rename = "plugin.changed", rename_all = "camelCase")]
     PluginStateChanged { plugin: String, active: bool },
+    /// Best-effort live push when the unified log verbosity setting changes (`errors`/`everything`).
+    #[serde(rename = "logs.settings.changed", rename_all = "camelCase")]
+    LogSettingsChanged {
+        mode: String,
+        source: String,
+        channel: String,
+    },
     /// Strictly ephemeral read-only live text preview delta for headed Claude root threads.
     /// Never persisted, never replayed, and never advances any stream cursor.
     #[serde(rename = "text.preview", rename_all = "camelCase")]
@@ -1086,6 +1097,15 @@ impl GatewayStreamPublisher {
         });
     }
 
+    /// Best-effort live push when unified log verbosity changes (`errors`/`everything`).
+    pub fn publish_log_settings_changed(&self, mode: &str, source: &str, channel: &str) {
+        let _ = self.tx.send(GatewayStreamFrame::LogSettingsChanged {
+            mode: mode.to_string(),
+            source: source.to_string(),
+            channel: channel.to_string(),
+        });
+    }
+
     /// Best-effort ephemeral live text preview delta for headed Claude root threads.
     /// Never stored in `stream_events` and never advances `latest_agent_update_ids`.
     #[allow(clippy::too_many_arguments)]
@@ -1332,8 +1352,21 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (hello, hook_capabilities, hello_version) =
-        match read_gateway_client_frame(&mut reader).await {
+    let raw_hello: std::io::Result<Value> = read_json_frame(&mut reader).await;
+    let (wants_log_settings, parsed_hello) = match raw_hello {
+        Ok(val) => {
+            let wants = val
+                .get("logSettings")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let frame = serde_json::from_value::<GatewayStreamClientFrame>(val).map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+            });
+            (wants, frame)
+        }
+        Err(err) => (false, Err(err)),
+    };
+    let (hello, hook_capabilities, hello_version) = match parsed_hello {
             Ok(GatewayStreamClientFrame::Hello {
                 version,
                 token: received,
@@ -1438,6 +1471,12 @@ where
     let mut queue_epoch = store.events().command_queue_changed().epoch();
     let mut last_pushed_queue_seq = latest_command_queue_seq(&store).await?;
 
+    let log_mode = wants_log_settings.then(|| {
+        nexus_common::resolve_effective_log_mode(&crate::daemon::lifecycle::nexus_home())
+            .0
+            .as_str()
+            .to_string()
+    });
     write_gateway_stream_frame(
         &mut writer,
         &GatewayStreamFrame::Ready {
@@ -1447,6 +1486,7 @@ where
             catchup_boundary: true,
             turn_observation: true,
             queue_events: true,
+            log_mode,
         },
     )
     .await
@@ -1631,6 +1671,7 @@ where
                                     | GatewayStreamFrame::QueueChanged { .. }
                                     | GatewayStreamFrame::McpHubChanged { .. }
                                     | GatewayStreamFrame::PluginStateChanged { .. }
+                                    | GatewayStreamFrame::LogSettingsChanged { .. }
                             ) || subscriptions.matches(&frame)
                             {
                                 if let GatewayStreamFrame::QueueChanged { latest_seq } = frame {

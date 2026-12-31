@@ -673,6 +673,108 @@ pub fn match_prompt_origin_ref(
         .cloned()
 }
 
+impl PromptOriginRef {
+    /// Attribute a user piece independently of the turn that owns its tool calls.
+    pub fn attach_to_input(&self, obj: &mut serde_json::Map<String, Value>) {
+        obj.insert("clientMessageId".into(), json!(self.client_message_id));
+        if let Some(origin) = &self.turn_origin {
+            obj.insert("turnOrigin".into(), json!(origin));
+        }
+        if self.is_meta {
+            obj.insert("isMeta".into(), json!(true));
+        }
+        if let Some(source) = &self.wakeup_source {
+            obj.insert("wakeupSource".into(), json!(source));
+        }
+    }
+}
+
+/// On a continuation, the last user text can be historical. Require both a
+/// fresh occurrence and an unused reference, even under an explicit replay ID.
+pub fn request_inputs<'a>(
+    text: Option<&'a str>,
+    matched: Option<&'a PromptOriginRef>,
+    continuation: bool,
+    blocks: &'a [String],
+    digests: &[String],
+    exchange: &'a RawProxyExchange,
+    state: &AdapterLaneState,
+) -> Vec<(&'a str, Option<&'a PromptOriginRef>)> {
+    // Responses can interleave several parallel results and user messages.
+    // Compare each occurrence to the previous request, not just the last one.
+    // A missing reference leaves the fresh message unattributed.
+    if continuation && detect_wire_format(&exchange.path) == WireFormat::OpenAiResponses {
+        let mut inputs = Vec::new();
+        let mut ids = BTreeSet::new();
+        let explicit = ["clientMessageId", "client_message_id"]
+            .iter()
+            .any(|key| exchange.caller.labels.contains_key(*key));
+        let start = digests.len().saturating_sub(blocks.len());
+        for (index, block) in blocks.iter().enumerate() {
+            let Some(prefix) = digests.get(..=start + index) else {
+                continue;
+            };
+            if !state.has_new_user_prompt_occurrence(prefix) {
+                continue;
+            }
+            let hash = prompt_text_sha256(block);
+            let mut eligible = |r: &&'a PromptOriginRef| {
+                r.text_sha256 == hash
+                    && Some(&r.client_message_id) != state.active_turn_client_message_id.as_ref()
+                    && !state.is_client_message_consumed(&r.client_message_id)
+                    && ids.insert(&r.client_message_id)
+            };
+            let origin = if explicit {
+                matched.filter(&mut eligible)
+            } else {
+                exchange.prompt_refs.iter().find(eligible)
+            };
+            inputs.push((block.as_str(), origin));
+        }
+        return inputs;
+    }
+    let Some(text) = text else { return Vec::new() };
+    if !continuation {
+        return vec![(text, matched)];
+    }
+    if blocks.is_empty() || !state.has_new_user_prompt_occurrence(digests) {
+        return Vec::new();
+    }
+    let unused = |r: &PromptOriginRef| {
+        Some(&r.client_message_id) != state.active_turn_client_message_id.as_ref()
+            && !state.is_client_message_consumed(&r.client_message_id)
+    };
+    let explicit = ["clientMessageId", "client_message_id"]
+        .iter()
+        .any(|key| exchange.caller.labels.contains_key(*key));
+    if let Some(origin) = matched {
+        // Anthropic joins blocks into one message, while Responses reports
+        // only the last message. Prefer a whole match only for the former.
+        if unused(origin) && origin.text_sha256 == prompt_text_sha256(text)
+            && (explicit || blocks.len() == 1 || blocks.join("\n") == text)
+        {
+            return vec![(text, Some(origin))];
+        }
+    }
+    if explicit {
+        // Explicit attribution was rejected. Never spend an equal sibling's ID.
+        return Vec::new();
+    }
+    // A batch may contain several separate prompts. Keep wire boundaries
+    // and assign each equal occurrence the next unused ID in dispatch order.
+    let mut ids = BTreeSet::new();
+    let mut inputs = Vec::new();
+    for block in blocks {
+        let hash = prompt_text_sha256(block);
+        if let Some(origin) = exchange.prompt_refs.iter().find(|r| {
+            r.text_sha256 == hash && unused(r) && ids.insert(&r.client_message_id)
+        }) {
+            inputs.push((block.as_str(), Some(origin)));
+        }
+    }
+    inputs
+}
+
 /// Remove balanced `<system-reminder>...</system-reminder>` blocks injected inside user or system
 /// text. Unclosed tags are preserved verbatim so real text is never dropped.
 pub fn strip_system_reminders(text: &str) -> String {

@@ -1,0 +1,7 @@
+data: {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1, "model": "sample", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1, "model": "sample", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_test", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"touch ./started; sleep 5\", \"description\": \"Wait briefly\"}"}}]}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1, "model": "sample", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
+
+data: [DONE]

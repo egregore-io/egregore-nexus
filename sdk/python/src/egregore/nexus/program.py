@@ -19,9 +19,11 @@ import socket
 import struct
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 import uuid
+
+StatusReader = Callable[[dict[str, Any], int], dict[str, Any]]
 
 DAEMON_IPC_PROTOCOL_VERSION = 1
 MAX_IPC_FRAME_BYTES = 16 * 1024 * 1024
@@ -375,6 +377,7 @@ class ProgramIdentity:
         force_refresh: bool = False,
         ttl_ms: int | None = None,
         timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        status_reader: StatusReader | None = None,
     ) -> GatewayToken:
         """Obtain (or reuse cached) ``local.system.gatewayToken`` bearer for this mint."""
         normalized_origin = _normalize_origin(origin) if origin is not None else None
@@ -391,7 +394,7 @@ class ProgramIdentity:
             endpoint = _read_endpoint(self.nexus_home)
             if endpoint["daemonBootId"] != self.daemon_boot_id:
                 raise ProgramIdentityError("wrong_boot", "daemon restarted since program mint")
-            if not _cached_mint_matches_live_state(self, endpoint, self.daemon_boot_id, timeout_ms):
+            if not _cached_mint_matches_live_state(self, endpoint, self.daemon_boot_id, timeout_ms, status_reader):
                 with _cache_lock:
                     stale = [k for k in _token_cache if k[2] == self.session_id]
                     for k in stale:
@@ -458,6 +461,7 @@ class ProgramIdentity:
         force_refresh: bool = False,
         ttl_ms: int | None = None,
         timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        status_reader: StatusReader | None = None,
     ) -> GatewayToken:
         """Async wrapper around :meth:`gateway_token_sync`."""
         return await asyncio.to_thread(
@@ -466,14 +470,28 @@ class ProgramIdentity:
             force_refresh=force_refresh,
             ttl_ms=ttl_ms,
             timeout_ms=timeout_ms,
+            status_reader=status_reader,
         )
 
 
-def _read_live_login_epoch(endpoint: dict[str, Any], timeout_ms: int = DEFAULT_TIMEOUT_MS) -> dict[str, Any] | None:
-    try:
-        res = _daemon_ipc_query(endpoint, "local.operator.session.status", {}, timeout_ms=timeout_ms)
-    except ProgramIdentityError:
-        return None
+def _read_live_login_epoch(
+    endpoint: dict[str, Any], timeout_ms: int, status_reader: StatusReader | None,
+) -> dict[str, Any] | None:
+    if status_reader is None:
+        try:
+            res = _daemon_ipc_query(endpoint, "local.operator.session.status", {}, timeout_ms=timeout_ms)
+        except ProgramIdentityError:
+            return None
+    else:
+        # An enrolled desktop must never retry unsigned or treat a failed
+        # signed read as permission to reuse a cached mint or token.
+        res = status_reader(dict(endpoint), timeout_ms)
+        if (not isinstance(res, dict)
+                or not isinstance(res.get("unlocked"), bool)
+                or not isinstance(res.get("enforceOperatorLoginProof"), bool)
+                or "operatorLoginEpoch" not in res
+                or not isinstance(res["operatorLoginEpoch"], (str, type(None)))):
+            raise ProgramIdentityError("invalid_response", "invalid signed login status")
     if not isinstance(res.get("unlocked"), bool):
         return None
     return {
@@ -488,10 +506,11 @@ def _cached_mint_matches_live_state(
     endpoint: dict[str, Any],
     boot_id: str,
     timeout_ms: int,
+    status_reader: StatusReader | None,
 ) -> bool:
     if cached.daemon_boot_id != boot_id:
         return False
-    live = _read_live_login_epoch(endpoint, timeout_ms)
+    live = _read_live_login_epoch(endpoint, timeout_ms, status_reader)
     if live is None:
         return True
     return (
@@ -509,8 +528,14 @@ def connect_program_sync(
     project: str = "default",
     force_refresh: bool = False,
     timeout_ms: int = DEFAULT_TIMEOUT_MS,
+    status_reader: StatusReader | None = None,
 ) -> ProgramIdentity:
-    """Mint (or reuse cached) OS-verified system identity via ``local.system.mint``."""
+    """Mint (or reuse cached) OS-verified system identity via ``local.system.mint``.
+
+    Enrolled callers pass status_reader(endpoint, timeout_ms) here and to
+    gateway_token_sync. It returns the signed local.operator.session.status
+    query result or raises. Neither cache retains the callback.
+    """
     home = _resolve_nexus_home(nexus_home)
     cache_key = (home, name or "", child or "", project)
     lock = _key_lock(("mint", cache_key))
@@ -520,7 +545,7 @@ def connect_program_sync(
         if not force_refresh:
             with _cache_lock:
                 cached = _mint_cache.get(cache_key)
-            if cached is not None and _cached_mint_matches_live_state(cached, endpoint, boot_id, timeout_ms):
+            if cached is not None and _cached_mint_matches_live_state(cached, endpoint, boot_id, timeout_ms, status_reader):
                 return cached
 
         with _cache_lock:
@@ -591,6 +616,7 @@ async def connect_program(
     project: str = "default",
     force_refresh: bool = False,
     timeout_ms: int = DEFAULT_TIMEOUT_MS,
+    status_reader: StatusReader | None = None,
 ) -> ProgramIdentity:
     """Async wrapper around :func:`connect_program_sync`."""
     return await asyncio.to_thread(
@@ -601,6 +627,7 @@ async def connect_program(
         project=project,
         force_refresh=force_refresh,
         timeout_ms=timeout_ms,
+        status_reader=status_reader,
     )
 
 

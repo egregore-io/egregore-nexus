@@ -1,0 +1,54 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "<system-reminder>sample</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "LOOP_FIRST"
+        }
+      ]
+    }
+  ],
+  "model": "sample",
+  "max_tokens": 4096,
+  "stream": true,
+  "tools": [
+    {
+      "name": "Bash",
+      "input_schema": {}
+    }
+  ]
+}

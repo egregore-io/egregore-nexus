@@ -122,6 +122,14 @@ export interface GatewayPushEvents {
     handler: (payload: { plugin: string; active: boolean }) => void | Promise<void>,
   ): () => void;
   notifyPluginChanged(payload: { plugin: string; active: boolean }): void;
+  registerLogSettingsChangedHandler(
+    handler: (payload: { mode: "errors" | "everything"; source: string; channel: string }) => void | Promise<void>,
+  ): () => void;
+  notifyLogSettingsChanged(payload: {
+    mode: "errors" | "everything";
+    source: string;
+    channel: string;
+  }): void;
 }
 
 export function canonicalJsonFingerprint(value: unknown): string;

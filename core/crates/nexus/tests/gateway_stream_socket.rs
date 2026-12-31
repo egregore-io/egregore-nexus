@@ -504,6 +504,7 @@ async fn gateway_stream_drains_catchup_then_live_agent_update() {
             catchup_boundary: true,
             turn_observation: true,
             queue_events: true,
+            log_mode: None,
         }
     );
     assert_eq!(
@@ -602,6 +603,7 @@ async fn gateway_stream_raw_lane_is_reserved_with_store_gap() {
             catchup_boundary: true,
             turn_observation: true,
             queue_events: true,
+            log_mode: None,
         }
     );
     assert_eq!(
@@ -671,6 +673,7 @@ async fn gateway_stream_emits_catchup_end_on_empty_agent_lane_before_live() {
             catchup_boundary: true,
             turn_observation: true,
             queue_events: true,
+            log_mode: None,
         }
     );
     assert_eq!(
@@ -769,6 +772,7 @@ async fn gateway_stream_drains_catchup_then_live_developer_tool_call_event() {
             catchup_boundary: true,
             turn_observation: true,
             queue_events: true,
+            log_mode: None,
         }
     );
     assert_eq!(
@@ -947,6 +951,7 @@ async fn gateway_stream_reports_ephemeral_gap_for_dropped_developer_event_cursor
             catchup_boundary: true,
             turn_observation: true,
             queue_events: true,
+            log_mode: None,
         }
     );
     assert_eq!(
@@ -1546,6 +1551,7 @@ async fn pushes_queue_changed_frames_on_command_intent_transitions_without_polli
             catchup_boundary: true,
             turn_observation: true,
             queue_events: true,
+            log_mode: None,
         }
     );
 
@@ -1746,4 +1752,122 @@ async fn queue_epoch_captured_before_ready_does_not_absorb_commits_during_replay
         err.to_string().contains("command_intent_events"),
         "expected command_intent_events error, got: {err}"
     );
+}
+
+#[tokio::test]
+async fn ready_negotiates_log_mode_without_extra_frame_and_resyncs_on_reconnect() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-stream-logmode-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let prev_home = std::env::var_os("NEXUS_HOME");
+    std::env::set_var("NEXUS_HOME", &dir);
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    nexus_common::persist_log_mode(&dir, Some(nexus_common::LogMode::ErrorsOnly)).unwrap();
+
+    // First connection requests logSettings:true and receives logMode:"errors" inside Ready.
+    let (client1, server1) = duplex(4096);
+    let task1 = tokio::spawn(serve_gateway_stream_connection(
+        server1,
+        Arc::clone(&store),
+        GatewayStreamPublisher::new(16),
+        "log-secret".to_string(),
+        "boot_log_1".to_string(),
+    ));
+    let (mut r1, mut w1) = tokio::io::split(client1);
+    let hello_json = serde_json::json!({
+        "t": "hello",
+        "version": 1,
+        "token": "log-secret",
+        "subscriptions": [],
+        "logSettings": true,
+    });
+    let encoded = serde_json::to_vec(&hello_json).unwrap();
+    w1.write_all(&(encoded.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    w1.write_all(&encoded).await.unwrap();
+    w1.flush().await.unwrap();
+
+    let ready1 = read_gateway_stream_frame_named(&mut r1, "ready1").await;
+    assert!(matches!(
+        ready1,
+        GatewayStreamFrame::Ready {
+            log_mode: Some(ref m),
+            ..
+        } if m == "errors"
+    ));
+
+    // Assert NO extra LogSettingsChanged frame follows Ready by verifying Ping -> Pong is the very next frame.
+    write_gateway_client_frame(
+        &mut w1,
+        &GatewayStreamClientFrame::Ping {
+            id: Some("after_ready".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    let next1 = read_gateway_stream_frame_named(&mut r1, "next_after_ready1").await;
+    assert!(matches!(
+        next1,
+        GatewayStreamFrame::Pong {
+            id: Some(ref id),
+        } if id == "after_ready"
+    ));
+    drop((r1, w1));
+    task1.await.unwrap().unwrap();
+
+    // Mode changes while disconnected; reconnect receives updated mode inside Ready.
+    nexus_common::persist_log_mode(&dir, Some(nexus_common::LogMode::Everything)).unwrap();
+    let (client2, server2) = duplex(4096);
+    let task2 = tokio::spawn(serve_gateway_stream_connection(
+        server2,
+        Arc::clone(&store),
+        GatewayStreamPublisher::new(16),
+        "log-secret".to_string(),
+        "boot_log_1".to_string(),
+    ));
+    let (mut r2, mut w2) = tokio::io::split(client2);
+    w2.write_all(&(encoded.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    w2.write_all(&encoded).await.unwrap();
+    w2.flush().await.unwrap();
+
+    let ready2 = read_gateway_stream_frame_named(&mut r2, "ready2").await;
+    assert!(matches!(
+        ready2,
+        GatewayStreamFrame::Ready {
+            log_mode: Some(ref m),
+            ..
+        } if m == "everything"
+    ));
+    write_gateway_client_frame(
+        &mut w2,
+        &GatewayStreamClientFrame::Ping {
+            id: Some("after_ready2".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    let next2 = read_gateway_stream_frame_named(&mut r2, "next_after_ready2").await;
+    assert!(matches!(
+        next2,
+        GatewayStreamFrame::Pong {
+            id: Some(ref id),
+        } if id == "after_ready2"
+    ));
+    drop((r2, w2));
+    task2.await.unwrap().unwrap();
+
+    match prev_home {
+        Some(v) => std::env::set_var("NEXUS_HOME", v),
+        None => std::env::remove_var("NEXUS_HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

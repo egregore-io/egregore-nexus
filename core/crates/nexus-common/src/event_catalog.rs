@@ -601,7 +601,7 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
     EventCatalogEntry { event: "daemon.timer.slow", component: "daemon", default_level: "warn", description: "Background timer tick exceeded duration threshold" },
     EventCatalogEntry { event: "daemon.ipc.call", component: "daemon", default_level: "info", description: "Daemon IPC command, slow query, or failed call completed with duration_ms and trace_id" },
     EventCatalogEntry { event: "daemon.ipc.summary", component: "daemon", default_level: "info", description: "Event-driven rollup of routine fast successful daemon IPC query calls" },
-    EventCatalogEntry { event: "daemon.ipc.error", component: "daemon", default_level: "warn", description: "Daemon IPC or socket frame error" },
+    EventCatalogEntry { event: "daemon.ipc.error", component: "daemon", default_level: "error", description: "Daemon IPC or socket frame error" },
     // agent.*
     EventCatalogEntry { event: "agent.launch.start", component: "daemon", default_level: "info", description: "Agent launch requested" },
     EventCatalogEntry { event: "agent.launch.binary_snapshot", component: "daemon", default_level: "info", description: "Harness executable path, symlink, inode, version, and SHA-256" },
@@ -649,21 +649,21 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
     EventCatalogEntry { event: "delivery.proxy.input_seen", component: "proxy", default_level: "info", description: "Proxy confirmed upstream model request received input (T-1422)" },
     EventCatalogEntry { event: "delivery.transcript.confirmed", component: "daemon", default_level: "info", description: "Harness transcript confirmed message delivery" },
     EventCatalogEntry { event: "delivery.confirm.tier", component: "daemon", default_level: "info", description: "Tiered delivery confirmation latency (proxy, transcript, or pact)" },
-    EventCatalogEntry { event: "delivery.proxy.error", component: "proxy", default_level: "warn", description: "Proxy reported upstream error or rate limit (T-1422)" },
+    EventCatalogEntry { event: "delivery.proxy.error", component: "proxy", default_level: "error", description: "Proxy reported upstream error or rate limit" },
     EventCatalogEntry { event: "proxy.usage.observed", component: "proxy", default_level: "info", description: "Proxy passively observed model token usage and latency" },
     EventCatalogEntry { event: "proxy.quota.observed", component: "proxy", default_level: "info", description: "Proxy passively observed provider quota window status" },
     EventCatalogEntry { event: "delivery.pact.recorded", component: "recorder", default_level: "info", description: "PACT recorder committed user input to transcript" },
     EventCatalogEntry { event: "delivery.retry", component: "daemon", default_level: "warn", description: "Delivery scheduled for retry" },
     EventCatalogEntry { event: "delivery.dead_letter", component: "daemon", default_level: "error", description: "Message moved to dead-letter queue" },
     EventCatalogEntry { event: "delivery.fail", component: "daemon", default_level: "error", description: "Delivery failed" },
-    EventCatalogEntry { event: "delivery.timeout", component: "daemon", default_level: "warn", description: "Delivery confirmation timed out" },
+    EventCatalogEntry { event: "delivery.timeout", component: "daemon", default_level: "error", description: "Delivery confirmation timed out" },
     // recording.*
     EventCatalogEntry { event: "recording.worker.start", component: "gateway", default_level: "info", description: "Recording worker process started" },
-    EventCatalogEntry { event: "recording.worker.exit", component: "gateway", default_level: "warn", description: "Recording worker exited with code, signal, and stderr tail" },
+    EventCatalogEntry { event: "recording.worker.exit", component: "gateway", default_level: "error", description: "Recording worker exited with code, signal, and stderr tail" },
     EventCatalogEntry { event: "recording.child.start", component: "gateway", default_level: "info", description: "Persistent PACT hook child process started" },
     EventCatalogEntry { event: "recording.child.exit", component: "gateway", default_level: "error", description: "Persistent PACT hook child exited with exit code, signal, and stderr tail" },
     EventCatalogEntry { event: "recording.hook.verdict", component: "gateway", default_level: "info", description: "Hook recording verdict evaluated" },
-    EventCatalogEntry { event: "recording.hotcache.gap", component: "gateway", default_level: "warn", description: "Recording HotCache gap detected" },
+    EventCatalogEntry { event: "recording.hotcache.gap", component: "gateway", default_level: "error", description: "Recording HotCache gap detected" },
     EventCatalogEntry { event: "recording.hotcache.error", component: "gateway", default_level: "error", description: "Recording HotCache error" },
     EventCatalogEntry { event: "recording.write.ok", component: "gateway", default_level: "info", description: "Recording write committed with duration_ms and HotCache lag" },
     EventCatalogEntry { event: "recording.write.fail", component: "gateway", default_level: "error", description: "Recording write failed" },
@@ -683,7 +683,7 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
     EventCatalogEntry { event: "plugin.worker.rpc_timing", component: "daemon", default_level: "info", description: "Nexus called a plugin: which hook or function, for which messages, how long and how it ended" },
     EventCatalogEntry { event: "daemon.events.subscriber", component: "daemon", default_level: "info", description: "A local program subscribed to events of Nexus, was told of one, was refused or left" },
     EventCatalogEntry { event: "plugin.worker.stderr", component: "daemon", default_level: "info", description: "A line a plugin wrote to its error output, as it is" },
-    EventCatalogEntry { event: "plugin.hook.not_delivered", component: "daemon", default_level: "warn", description: "A plugin did not take what its hook told it" },
+    EventCatalogEntry { event: "plugin.hook.not_delivered", component: "daemon", default_level: "error", description: "A plugin did not take what its hook told it" },
     EventCatalogEntry { event: "plugin.http.request", component: "gateway", default_level: "info", description: "Plugin HTTP call completed with status and duration" },
     EventCatalogEntry { event: "account.attach", component: "gateway", default_level: "info", description: "Account attached or replaced on an agent identity" },
     EventCatalogEntry { event: "account.detach", component: "gateway", default_level: "info", description: "Account detached from an agent identity" },
@@ -702,7 +702,7 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
     // forwarder.* & store.*
     EventCatalogEntry { event: "forwarder.scan.summary", component: "daemon", default_level: "info", description: "Periodic rollup of forwarder child-stream scan stats (T-1043)" },
     // T-1864 registry truth & crash auto-resume
-    EventCatalogEntry { event: "agent.crash.detected", component: "daemon", default_level: "warn", description: "Dead harness process detected; runtime moved to stopped/offline" },
+    EventCatalogEntry { event: "agent.crash.detected", component: "daemon", default_level: "error", description: "Dead harness process detected; runtime moved to stopped/offline" },
     EventCatalogEntry { event: "agent.crash.auto_resume.ok", component: "daemon", default_level: "info", description: "Crashed agent session auto-resumed cleanly" },
     EventCatalogEntry { event: "agent.crash.auto_resume.retry", component: "daemon", default_level: "warn", description: "Crashed agent session auto-resume attempt failed; retrying with backoff" },
     EventCatalogEntry { event: "agent.crash.auto_resume.exhausted", component: "daemon", default_level: "error", description: "Crashed agent session auto-resume retries exhausted" },
@@ -725,7 +725,7 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
     EventCatalogEntry { event: "log.archived", component: "daemon", default_level: "info", description: "Logs older than 30 days archived out of logs.db" },
     EventCatalogEntry { event: "log.retention.run", component: "daemon", default_level: "info", description: "Automatic tiered log retention pass completed (3d debug/info, 30d warn/error) with incremental vacuum" },
     EventCatalogEntry { event: "log.spool_drained", component: "daemon", default_level: "info", description: "Emergency JSONL spool records drained into logs.db" },
-    EventCatalogEntry { event: "log.dropped", component: "daemon", default_level: "warn", description: "Log writer dropped low-priority records under backpressure" },
+    EventCatalogEntry { event: "log.dropped", component: "daemon", default_level: "error", description: "Log writer dropped low-priority records under backpressure" },
 ];
 
 /// Snapshot of a binary on disk for boot/launch drift detection (e.g. `agy` self-replace).

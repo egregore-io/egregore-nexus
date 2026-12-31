@@ -56,6 +56,7 @@ export function createGatewayPushEvents() {
   const daemonModelStateHandlers = new Set();
   const mcpHubChangedHandlers = new Set();
   const pluginChangedHandlers = new Set();
+  const logSettingsChangedHandlers = new Set();
 
   const lifecycleRevisionByAgent = new Map();
   const activeCommandByAgent = new Map();
@@ -374,6 +375,21 @@ export function createGatewayPushEvents() {
     }
   }
 
+  function registerLogSettingsChangedHandler(handler) {
+    logSettingsChangedHandlers.add(handler);
+    return () => logSettingsChangedHandlers.delete(handler);
+  }
+
+  function notifyLogSettingsChanged(payload) {
+    for (const handler of [...logSettingsChangedHandlers]) {
+      try {
+        void Promise.resolve(handler(payload)).catch(() => {});
+      } catch {
+        // Isolate handler errors.
+      }
+    }
+  }
+
   return {
     rememberLifecycleCommand,
     resolveAgentId,
@@ -395,6 +411,8 @@ export function createGatewayPushEvents() {
     notifyMcpHubChanged,
     registerPluginChangedHandler,
     notifyPluginChanged,
+    registerLogSettingsChangedHandler,
+    notifyLogSettingsChanged,
   };
 }
 

@@ -271,7 +271,7 @@ pub(super) async fn handle_register_operator_key(
             .operator_proofs
             .bind_daemon_boot_id(&secrets.daemon_boot_id);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let registered = {
         let binding = match super::desktop_peer::verify(state, provenance, probe).await {
             Ok(binding) => binding,
@@ -279,7 +279,7 @@ pub(super) async fn handle_register_operator_key(
         };
         state.operator_proofs.enroll_desktop(&req.pubkey, binding, probe, now())
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let registered = state.operator_proofs.register_operator_pubkey(&req.pubkey, peer_pid, now());
     match registered {
         Ok(attestation) => DaemonIpcResponse::success(
@@ -330,7 +330,7 @@ pub(super) async fn handle_verify_operator_proof(
             "action is required for local.operator.proof.verify",
         );
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let verified = {
         if _caller.and_then(|c| c.access.as_deref()) != Some("system:plugin:lens")
             || req.action != "bridge.connect"
@@ -348,7 +348,7 @@ pub(super) async fn handle_verify_operator_proof(
         state.operator_proofs.verify_desktop(binding, &proof, &req.action, &req.target, now())
             .map(|_| proof)
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let verified = verified_proof(state, _boot_secrets, req.operator_proof.as_ref(), req.action.trim(), &req.target)
         .map(|(proof, _)| proof);
     match verified {
