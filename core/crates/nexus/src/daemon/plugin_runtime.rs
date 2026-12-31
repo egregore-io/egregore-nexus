@@ -474,6 +474,17 @@ impl PluginWorkerPool {
             path.clone()
         };
         #[cfg(target_os = "linux")]
+        let expected = if js && program.id == "gateway" && (expected.ends_with("resources/nexus/node-runtime/node")
+            || exe.file_name().is_some_and(|n| n == "egregore-lens")) {
+            let daemon = std::env::current_exe().and_then(std::fs::canonicalize)
+                .map_err(|_| "missing daemon image")?;
+            let runtime = daemon.parent().and_then(Path::parent).ok_or("missing daemon runtime")?;
+            super::handle_binding::gateway_node::packaged_image(runtime, &expected, &exe, pid)
+                .ok_or("unverified packaged Gateway launcher")?
+        } else {
+            expected
+        };
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::MetadataExt;
             let running = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(|_| "missing plugin image")?;

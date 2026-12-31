@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 mod account_bindings;
 #[cfg(target_os = "linux")]
-mod desktop_peer;
+pub(super) mod desktop_peer;
 mod events;
 mod lens_store;
 pub(crate) mod live_command;

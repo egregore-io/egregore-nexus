@@ -11,7 +11,7 @@ type Binding = (u32, u64, Option<(u32, u64)>);
 
 const MANIFEST_LIMIT: u64 = 64 * 1024;
 
-fn packaged_entry(exe: &Path) -> Option<()> {
+pub(in crate::daemon) fn packaged_entry(exe: &Path) -> Option<()> {
     let resources = exe.parent()?.join("resources");
     if !exe.is_absolute() || !resources.symlink_metadata().ok()?.is_dir() {
         return None;

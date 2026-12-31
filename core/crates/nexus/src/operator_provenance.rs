@@ -1285,6 +1285,17 @@ pub fn extract_script_path_from_process(
         let arg = extract_shell_script_arg(&snapshot.cmdline)?;
         return resolve_script_candidate(arg, cwd);
     }
+    // The packaged Node shim execs Lens with the Gateway script as argv[1].
+    // Attribute only this script shape. Package, service and digest checks
+    // still decide whether this peer can act as the Gateway.
+    #[cfg(target_os = "linux")]
+    if exe.and_then(Path::file_name).is_some_and(|n| n == "egregore-lens") {
+        if let Some(arg) = snapshot.cmdline.get(1).filter(|s| {
+            Path::new(s).is_absolute() && Path::new(s).ends_with("scripts/nexus-gateway.mjs")
+        }) {
+            return resolve_script_candidate(arg, cwd);
+        }
+    }
     let first_argv_base = snapshot.cmdline.first().map(|s| normalized_exec_basename(s));
     let comm_base = snapshot.comm.as_deref().map(normalized_exec_basename);
     if first_argv_base.as_deref().is_some_and(is_script_interpreter)

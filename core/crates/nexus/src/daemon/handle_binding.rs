@@ -454,7 +454,7 @@ pub(crate) async fn is_verified_gateway_candidate(
 }
 
 #[cfg(target_os = "linux")]
-mod gateway_node;
+pub(super) mod gateway_node;
 
 #[cfg(target_os = "linux")]
 fn gateway_user_service(cgroup: &str, uid: u32) -> bool {
