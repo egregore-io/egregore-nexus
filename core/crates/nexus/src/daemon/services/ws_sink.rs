@@ -1006,6 +1006,16 @@ impl WsSink {
         }
     }
 
+    async fn native_input_recorded(&self, store: &Store, sid: &str, helper: &str, cid: &str) -> bool {
+        if crate::daemon::chat_history::native_input_recorded(store, sid, helper, cid).await.unwrap_or(false) {
+            return true;
+        }
+        let Some(feeder) = self.gateway_stream.as_ref().and_then(|g| g.daemon_pact_feeder()) else {
+            return false;
+        };
+        matches!(feeder.spool().pending_input(sid, helper, cid).await, Ok(Some(_)))
+    }
+
     async fn admit_chat(
         &self,
         store: &Store,
@@ -1014,6 +1024,22 @@ impl WsSink {
         kind: nexus_contracts::AgentUpdateKind,
         data: &mut serde_json::Value,
     ) -> TurnAdmission {
+        // A synthetic end re-enters emit() after the preflight lock is
+        // released. Recheck the triggering input under the end's lane lock
+        // before touching the active turn in case the proxy just linked it.
+        let trigger = if kind == nexus_contracts::AgentUpdateKind::UserInput {
+            first_non_empty_str(data, &["clientMessageId", "client_message_id"])
+        } else if kind == nexus_contracts::AgentUpdateKind::TurnEnd && data["_syntheticStop"] == true {
+            data.as_object_mut().and_then(|o| o.remove("_unlessRecorded"))
+                .and_then(|v| v.as_str().map(str::to_owned))
+        } else {
+            None
+        };
+        if let Some(cid) = trigger {
+            if store.has_split_authority() && self.native_input_recorded(store, sid, helper, &cid).await {
+                return TurnAdmission::Drop;
+            }
+        }
         if store.has_split_authority() && kind == nexus_contracts::AgentUpdateKind::ToolCall {
             match crate::daemon::chat_history::sealed_tool(store, sid, helper, data).await {
                 Ok(Some(id)) => {
@@ -1043,6 +1069,83 @@ impl WsSink {
             .lock()
             .expect("turn registry poisoned")
             .admit_and_stamp(sid, helper, kind, data)
+    }
+
+    /// Append a proxy-only steer to the native owner without opening a
+    /// second turn or emitting a second live event. Hold the same lane lock
+    /// as emit() so the next native piece sees the advanced sequence.
+    pub(crate) async fn record_proxy_input(
+        &self, store: &Store, feeder: &crate::daemon::pact_recorder::PactRecorderFeeder,
+        sid: &nexus_contracts::SessionId, helper: &str, owner: &str, input: &serde_json::Value,
+        created: i64,
+    ) -> Result<(), ()> {
+        use crate::daemon::chat_history;
+        let Some(cid) = first_non_empty_str(input, &["clientMessageId", "client_message_id"]) else {
+            return Ok(());
+        };
+        let lock = self.lane_mutex(&sid.0, helper);
+        let _guard = lock.lock().await;
+        let spool = feeder.spool();
+        let pending = spool.pending_input(&sid.0, helper, &cid).await.map_err(|_| ())?;
+        if pending.as_ref().is_some_and(|(turn, _)| turn != owner) {
+            return Err(());
+        }
+        if let Some(linked) = chat_history::owner_turn_for_client_message(store, &sid.0, helper, &cid)
+            .await.map_err(|_| ())? {
+            if pending.is_some() {
+                if linked != owner { return Err(()); }
+                spool.settle_input(&sid.0, helper, &cid, owner).await.map_err(|_| ())?;
+            }
+            return Ok(());
+        }
+        self.resume_chat(store, &sid.0, helper).await;
+        let key = (sid.0.clone(), helper.to_owned());
+        let seq = match &pending {
+            Some((_, original)) => *original,
+            None => self.turn_registry.lock().unwrap().lanes.get(&key)
+                .and_then(|lane| lane.active.as_ref()).filter(|a| a.turn_id == owner)
+                .map(|a| a.next_piece_seq),
+        };
+        let mut data = input.clone();
+        data["turnId"] = owner.into();
+        if let Some(obj) = data.as_object_mut() {
+            obj.remove("pieceCount");
+            obj.remove("pieceSeq");
+        }
+        if let Some(seq) = seq {
+            data["pieceSeq"] = seq.into();
+        } else {
+            data["scopedAfterEnd"] = true.into();
+        }
+        let pact = chat_history::seen_turn_completion_state(store, &sid.0, helper, owner)
+            .await.map_err(|_| ())? != chat_history::TurnCompletionState::Missing;
+        let advance = || {
+            if let Some(active) = self.turn_registry.lock().unwrap().lanes.get_mut(&key)
+                .and_then(|lane| lane.active.as_mut()).filter(|a| a.turn_id == owner) {
+                if let Some(seq) = seq {
+                    active.next_piece_seq = active.next_piece_seq.max(seq.saturating_add(1));
+                }
+                if active.accepted_client_message_ids.len() < 32 && !active.accepted_client_message_ids.contains(&cid) {
+                    active.accepted_client_message_ids.push(cid.clone());
+                }
+            }
+        };
+        if pact {
+            if pending.is_none() {
+                feeder.observe_native_input_durable(store, sid, &data, created).await?;
+            }
+            // Enqueue consumed this number even if the independent identity
+            // transaction below fails. A retry repairs only its missing link.
+            advance();
+        }
+        chat_history::record(store, sid, nexus_contracts::AgentUpdateKind::UserInput,
+            &data, created, true, true).await.map_err(|_| ())?;
+        if pact {
+            spool.settle_input(&sid.0, helper, &cid, owner).await.map_err(|_| ())?;
+        } else {
+            advance();
+        }
+        Ok(())
     }
 
     async fn record_chat(
@@ -1075,8 +1178,11 @@ impl WsSink {
             let delegated_to_proxy = match existing_decision {
                 Some(decided) => decided,
                 None => {
-                    let mut decided = gateway.is_session_proxy_seen_owned(store, sid).await;
-                    if !decided && store.has_split_authority() {
+                    // A configured route and a connected feed do not prove that a
+                    // request traversed the proxy. Until a matching exchange owns
+                    // this turn, stream native pieces through the normal PACT FIFO.
+                    let mut decided = false;
+                    if store.has_split_authority() {
                         let client_id = data
                             .get("clientMessageId")
                             .or_else(|| data.get("client_message_id"))
@@ -1096,7 +1202,7 @@ impl WsSink {
                                 )
                                 .await
                             {
-                                if native_turn_id != Some(existing_turn_id.as_str()) {
+                                if existing_turn_id.starts_with("seen-turn-") && native_turn_id != Some(existing_turn_id.as_str()) {
                                     decided = true;
                                 }
                             }
@@ -1116,7 +1222,7 @@ impl WsSink {
                                     )
                                     .await
                                 {
-                                    if native_turn_id != Some(existing_turn_id.as_str()) {
+                                    if existing_turn_id.starts_with("seen-turn-") && native_turn_id != Some(existing_turn_id.as_str()) {
                                         decided = true;
                                     }
                                 }
@@ -1196,6 +1302,9 @@ impl WsSink {
                 Ok(result) => result,
                 Err(error) => {
                     tracing::error!(%error,"could not establish chat ownership or persist piece");
+                    if let Some(feeder) = self.gateway_stream.as_ref().and_then(|g| g.daemon_pact_feeder()) {
+                        feeder.native_health.report(&sid.0, data["agentId"].as_str(), true);
+                    }
                     if let (Some(hub), Some(turn_id)) = (
                         self.core_events_hub(),
                         data.get("turnId")
@@ -1526,6 +1635,12 @@ impl WsSink {
         map.entry(key)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_foreground_sequence(&self, sid: &nexus_contracts::SessionId) -> Option<u64> {
+        let registry = self.turn_registry.lock().unwrap();
+        Some(registry.lanes.get(&(sid.0.clone(), String::new()))?.active.as_ref()?.next_piece_seq)
     }
 
     /// Return Core's currently active foreground `turnId` for `session_id`, if any.
@@ -2865,6 +2980,13 @@ impl EventSink for WsSink {
                 let lock = self.lane_mutex(&session_id.0, helper_key);
                 let _guard = lock.lock().await;
                 self.resume_chat(store, &session_id.0, helper_key).await;
+                if *kind == nexus_contracts::AgentUpdateKind::UserInput {
+                    if let Some(cid) = first_non_empty_str(data, &["clientMessageId", "client_message_id"]) {
+                        if self.native_input_recorded(store, &session_id.0, helper_key, &cid).await {
+                            return;
+                        }
+                    }
+                }
             }
             // 0. If a UserInput carries (or has a pre-bound clientMessageId mapping to) an
             //    explicit producerTurnId different from the open turn's producerTurnId, emit a
@@ -2910,6 +3032,7 @@ impl EventSink for WsSink {
                         "_syntheticStop": true,
                         "_noPendingStopMarker": true,
                         "_targetTurnId": stale_tid,
+                        "_unlessRecorded": incoming_cmsg_id,
                     });
                     if let Some(ref hid) = helper_id {
                         if let Some(obj) = end_data.as_object_mut() {

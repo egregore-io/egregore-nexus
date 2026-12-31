@@ -1751,12 +1751,16 @@ else:
     }
 
     async fn seed_agent_session(store: &Store, aid: &str, sid: &SessionId, name: &str) {
+        seed_harness_session(store, aid, sid, name, "claude").await;
+    }
+
+    async fn seed_harness_session(store: &Store, aid: &str, sid: &SessionId, name: &str, harness: &str) {
         let _ = Agents::new(store)
             .create(NewAgent {
                 agent_id: aid.into(),
                 project: "default".into(),
                 name: Some(name.into()),
-                default_harness: Some("claude".into()),
+                default_harness: Some(harness.into()),
                 role: None,
                 tier: Some("agent".into()),
                 owner: None,
@@ -1766,7 +1770,7 @@ else:
             .create(NewSession {
                 session_id: sid.clone(),
                 name: Some(name.into()),
-                agent: Some("claude".into()),
+                agent: Some(harness.into()),
                 kind: "agent".into(),
                 role: None,
                 tier: "agent".into(),
@@ -1786,7 +1790,7 @@ else:
             .create(NewAgentRuntime {
                 runtime_id: sid.0.clone(),
                 agent_id: aid.into(),
-                harness: "claude".into(),
+                harness: harness.into(),
                 cwd: None,
                 transport: None,
                 presence: Some("online".into()),
@@ -1805,6 +1809,158 @@ else:
             .filter(|line| !line.trim().is_empty())
             .map(|line| serde_json::from_str(line).expect("parse committed batch json"))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn native_open_turn_without_proxy_exchange_streams_before_restart() {
+        use nexus::daemon::services::ws_sink::WsSink;
+        use nexus_contracts::{EventSink, WsEvent};
+        use nexus_store::DaemonStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        make_private_dir(&home);
+        let fake = dir.path().join("nexus-pact-recorder");
+        write_fake_recorder_binary(&fake, &dir.path().join("events.log"));
+        let cfg = resolve_pact_writer_config_with_explicit_binary(&home, Some(fake), None)
+            .unwrap()
+            .unwrap();
+        let db = DaemonStore::open_with_transport(
+            &home.join("nexus.db").to_string_lossy(),
+            &home.join("transport.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let store = Arc::new(db.compatibility_store());
+        let programs = ["claude", "codex", "agy", "opencode"];
+        for program in programs {
+            let sid = SessionId(format!("s_direct_{program}"));
+            seed_harness_session(
+                &store,
+                &format!("a_direct_{program}"),
+                &sid,
+                program,
+                program,
+            )
+            .await;
+        }
+        let feeder = PactRecorderFeeder::start_with_sinks(cfg.clone(), Some(store.clone()), None)
+            .await
+            .unwrap();
+        let gw = GatewayStreamPublisher::new(64);
+        gw.attach_daemon_pact_recorder(feeder.clone());
+        let sink = WsSink::new(64, Some(store.clone())).with_gateway_stream(gw);
+        let records = cfg.hooks_root.join("pact_records.jsonl");
+        let mut expected = Vec::new();
+        for program in programs {
+            let sid = SessionId(format!("s_direct_{program}"));
+            let count = if program == "opencode" { 650 } else { 3 };
+            for index in 0..count {
+                let (kind, data) = if matches!(index, 0 | 321 | 548) {
+                    (
+                        AgentUpdateKind::UserInput,
+                        json!({
+                            "clientMessageId":format!("input-{program}-{index}"),
+                            "text":format!("prompt-{program}-{index}")
+                        }),
+                    )
+                } else {
+                    let pad = if count > 3 { 27000 } else { 1 };
+                    (
+                        AgentUpdateKind::Text,
+                        json!({"text":format!("{program}-{index}-{}", "x".repeat(pad))}),
+                    )
+                };
+                expected.push((sid.0.clone(), index + 1, data.clone()));
+                sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(),
+                    kind,
+                    data,
+                })
+                .await;
+            }
+        }
+        // No TurnEnd and no HTTP. The recorder must receive the open turn now.
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                if fs::metadata(&records).is_ok_and(|m| m.len() > 16 * 1024 * 1024)
+                    && feeder.spool().tracked_bytes() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("open native pieces did not reach the recorder");
+        assert_eq!(feeder.spool().open_turn_count(), 4);
+        assert!(!home
+            .join("runtime/proxy-backup-spool/s_direct_opencode.jsonl")
+            .exists());
+        // Lose the final receipt after the durable write. The restarted feeder
+        // must retry the same identity without requiring a native TurnEnd.
+        let lost_ack = cfg.hooks_root.join(".drop-ack-always");
+        fs::write(&lost_ack, "1").unwrap();
+        let sid = SessionId("s_direct_opencode".into());
+        let data = json!({"text":"last before restart"});
+        expected.push((sid.0.clone(), 651, data.clone()));
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid,
+            kind: AgentUpdateKind::Text,
+            data,
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !fs::read_to_string(dir.path().join("events.log"))
+                .unwrap_or_default()
+                .contains("dropped_ack:")
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(sink);
+        feeder.shutdown().await;
+        assert!(feeder.spool().tracked_bytes() > 0);
+        drop(feeder);
+        fs::remove_file(lost_ack).unwrap();
+        let restarted = PactRecorderFeeder::start_with_sinks(cfg.clone(), Some(store), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while restarted.spool().tracked_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        restarted.shutdown().await;
+        let saved = fs::read_to_string(records).unwrap();
+        assert_eq!(saved.lines().count(), expected.len());
+        let mut turns = std::collections::HashMap::new();
+        for line in saved.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let doc: serde_json::Value =
+                serde_json::from_str(row["canonicalDoc"].as_str().unwrap()).unwrap();
+            let got = &doc["data"];
+            let sid = row["recordId"].as_str().unwrap().split('|').nth(1).unwrap();
+            let (turn, seq) = turns
+                .entry(sid.to_string())
+                .or_insert_with(|| (got["turnId"].clone(), 0));
+            *seq += 1;
+            assert!(turn.is_string());
+            assert_eq!(*turn, got["turnId"]);
+            assert_eq!(got["pieceSeq"], *seq);
+            let (_, _, data) = expected
+                .iter()
+                .find(|(session, index, _)| session == sid && *index == *seq)
+                .unwrap();
+            if data["clientMessageId"].is_string() {
+                assert_eq!(got["clientMessageId"], data["clientMessageId"]);
+            }
+            assert!(got["text"] == data["text"], "text mismatch at {sid} {seq}");
+        }
     }
 
     #[tokio::test]
@@ -1872,14 +2028,6 @@ else:
             let gw = GatewayStreamPublisher::new(64);
             gw.attach_core_events(hub.clone());
             gw.attach_daemon_pact_recorder(feeder.clone());
-            gw.attach_proxy_seen_ownership(
-                Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
-                    sid.clone(),
-                    nexus::daemon::proxy_control::lifecycle::ProxySlot::Generic,
-                )]))),
-                vec!["claude".to_owned()],
-                Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            );
             let sink = WsSink::new(64, Some(store.clone())).with_gateway_stream(gw);
             sink.attach_core_events(hub.clone());
             for prompt in prompts {
@@ -1927,19 +2075,19 @@ else:
                 events: [EVENT_LIVE_UNREAD.to_string()].into_iter().collect(),
                 ..Default::default()
             });
-            for (kind, data) in [
-                (AgentUpdateKind::Compaction, json!({"phase":"started"})),
-                (
-                    AgentUpdateKind::Text,
-                    json!({"helperId":"helper","text":"interrupted"}),
-                ),
-            ] {
-                sink.emit(WsEvent::AgentUpdate {
-                    session_id: sid.clone(),
-                    kind,
-                    data,
-                })
-                .await;
+            // Simulate unresolved rows from a previous daemon, independently
+            // of the current session's routing and native recording decisions.
+            let backup_dir = home.join("runtime/proxy-backup-spool");
+            fs::create_dir_all(&backup_dir).unwrap();
+            let backup = backup_dir.join("s_route_unused.jsonl");
+            let body = format!("{}\n{}\n{}\n", json!({"version":1}),
+                json!({"sessionId":sid.0,"helperId":"","kind":"Compaction","data":{"phase":"started"}}),
+                json!({"sessionId":sid.0,"helperId":"helper","turnId":"open","kind":"Text","data":{"text":"interrupted"}}));
+            fs::write(&backup, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
             }
             sink.emit(WsEvent::AgentStatus {
                 session_id: sid.clone(),
@@ -2000,7 +2148,7 @@ else:
             assert_eq!(events.len(), 3);
             assert_eq!(events[0]["data"]["text"], prompt);
             assert_eq!(events[1]["data"]["text"], format!("standin-ack:{prompt}"));
-            assert_eq!(events[1]["data"]["source"], "reported");
+            assert_eq!(events[1]["data"]["recordingSource"], "reported");
             assert_eq!(events[2]["kind"], "turn_end");
         }
         let backup =
@@ -2675,6 +2823,12 @@ else:
             .expect("logical cap must emit one operator-visible EVENT_LIVE_UNREAD notice");
             assert_eq!(cap_notice["reason"], "spool_cap_exceeded");
             assert_eq!(cap_notice["fallbackOwner"], "sqlite");
+            let SubscriberDelivery::Frame { frame, .. } = tokio::time::timeout(
+                Duration::from_secs(2), notice_sub.next(),
+            ).await.unwrap() else { panic!("missing session recording notice") };
+            assert_eq!(frame.data["sessionId"], sid.0);
+            assert_eq!(frame.data["reason"], "native_recording_write_failed");
+            assert_eq!(frame.data["severity"], "error");
             assert!(
                 tokio::time::timeout(Duration::from_millis(120), notice_sub.next())
                     .await
@@ -2886,6 +3040,12 @@ else:
             .expect("ENOSPC must emit one operator-visible EVENT_LIVE_UNREAD notice");
             assert_eq!(enospc_notice["reason"], "spool_disk_full");
             assert_eq!(enospc_notice["fallbackOwner"], "sqlite");
+            let SubscriberDelivery::Frame { frame, .. } = tokio::time::timeout(
+                Duration::from_secs(2), notice_sub.next(),
+            ).await.unwrap() else { panic!("missing session recording notice") };
+            assert_eq!(frame.data["sessionId"], sid.0);
+            assert_eq!(frame.data["reason"], "native_recording_write_failed");
+            assert_eq!(frame.data["severity"], "error");
             assert!(
                 tokio::time::timeout(Duration::from_millis(120), notice_sub.next())
                     .await
@@ -4872,6 +5032,7 @@ else:
             nexus::harness_registry::builtin_model_exchange_adapters(),
         ));
         let client_task1 = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+            native_sink: nexus::daemon::services::ws_sink::WsSink::new(64, None),
             nexus_home: nexus_home.clone(),
             store: store.clone(),
             feeder: feeder.clone(),
@@ -4917,6 +5078,7 @@ else:
             nexus::harness_registry::builtin_model_exchange_adapters(),
         ));
         let client_task = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+            native_sink: nexus::daemon::services::ws_sink::WsSink::new(64, None),
             nexus_home: nexus_home.clone(),
             store: store.clone(),
             feeder: feeder.clone(),
@@ -4986,15 +5148,6 @@ else:
         let gw = nexus::daemon::gateway_stream_socket::GatewayStreamPublisher::new(64);
         gw.attach_core_events(hub.clone());
         gw.attach_daemon_pact_recorder(feeder.clone());
-        let proxy_slots = Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
-            sid.clone(),
-            nexus::daemon::proxy_control::lifecycle::ProxySlot::Generic,
-        )])));
-        gw.attach_proxy_seen_ownership(
-            proxy_slots,
-            vec!["claude".to_string()],
-            Arc::clone(&feed_ready),
-        );
         use nexus_contracts::EventSink as _;
         let sink = nexus::daemon::services::ws_sink::WsSink::new(64, Some(store.clone()))
             .with_gateway_stream(gw);
@@ -5002,7 +5155,7 @@ else:
         sink.emit(nexus_contracts::WsEvent::AgentUpdate {
             session_id: sid.clone(),
             kind: AgentUpdateKind::UserInput,
-            data: json!({ "text": "native hook echo of same turn" }),
+            data: json!({ "text": "native hook echo of same turn", "clientMessageId": "cm_proxy_join_1" }),
         })
         .await;
         sink.emit(nexus_contracts::WsEvent::AgentUpdate {
@@ -5017,6 +5170,13 @@ else:
             data: json!({}),
         })
         .await;
+
+        // Tool identity alone correlates this echo even without a prompt ID.
+        sink.emit(nexus_contracts::WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::ToolCall,
+            data: json!({"toolCallId":"toolu_join_1","status":"completed"}),
+        }).await;
 
         feeder
             .observe(
@@ -5053,6 +5213,35 @@ else:
             owner_count, 1,
             "native hooks on a ProxySlot::Generic adapted session must not create dangling owner rows"
         );
+
+        // An unrelated native prompt may follow a proxy turn on this session.
+        // The old tool's late update must not claim the new unlinked text.
+        for (kind, data) in [
+            (AgentUpdateKind::UserInput, json!({"text":"native hook echo of same turn"})),
+            (AgentUpdateKind::Text, json!({"text":"native hook reply echo"})),
+            (AgentUpdateKind::ToolCall, json!({"toolCallId":"toolu_join_1","status":"completed"})),
+            (AgentUpdateKind::TurnEnd, json!({})),
+        ] {
+            sink.emit(nexus_contracts::WsEvent::AgentUpdate {
+                session_id: sid.clone(), kind, data,
+            }).await;
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while feeder.spool().tracked_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        let saved = fs::read_to_string(cfg.hooks_root.join("pact_records.jsonl")).unwrap();
+        assert_eq!(saved.lines().count(), 9);
+        assert_eq!(saved.matches("native hook echo of same turn").count(), 1);
+        assert_eq!(saved.matches("native hook reply echo").count(), 1);
+        let mut tools = store.identity_conn().query(
+            "SELECT t.turn_id FROM chat_tool_owners o JOIN chat_turn_owners t ON t.position=o.turn_position
+             WHERE o.session_id=? AND o.helper_id='' AND o.tool_id='toolu_join_1'",
+            libsql::params![sid.0.as_str()],
+        ).await.unwrap();
+        assert_eq!(tools.next().await.unwrap().unwrap().get::<String>(0).unwrap(), recorded_turn_id);
+        assert!(tools.next().await.unwrap().is_none());
 
         shutdown.cancel();
         let _ = client_task.await;
@@ -5288,15 +5477,6 @@ else:
         let gw = nexus::daemon::gateway_stream_socket::GatewayStreamPublisher::new(64);
         gw.attach_core_events(hub.clone());
         gw.attach_daemon_pact_recorder(feeder.clone());
-        let proxy_slots = Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
-            sid2.clone(),
-            nexus::daemon::proxy_control::lifecycle::ProxySlot::Generic,
-        )])));
-        gw.attach_proxy_seen_ownership(
-            proxy_slots,
-            vec!["claude".to_string()],
-            Arc::clone(&feed_ready),
-        );
         let sink = nexus::daemon::services::ws_sink::WsSink::new(64, Some(store.clone()))
             .with_gateway_stream(gw);
         sink.attach_core_events(hub.clone());
@@ -5596,6 +5776,7 @@ else:
             nexus::harness_registry::builtin_model_exchange_adapters(),
         ));
         let client_task = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+            native_sink: nexus::daemon::services::ws_sink::WsSink::new(64, None),
             nexus_home: nexus_home.clone(),
             store: store.clone(),
             feeder: feeder.clone(),
@@ -5988,6 +6169,7 @@ else:
             let shutdown = CancellationToken::new();
             let feed_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let client = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+                native_sink: nexus::daemon::services::ws_sink::WsSink::new(64, None),
                 nexus_home: nexus_home.to_path_buf(),
                 store: store.clone(),
                 feeder: feeder.clone(),
@@ -6639,6 +6821,7 @@ else:
             nexus::harness_registry::builtin_model_exchange_adapters(),
         ));
         let c1 = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+            native_sink: nexus::daemon::services::ws_sink::WsSink::new(64, None),
             nexus_home: nexus_home.clone(),
             store: store.clone(),
             feeder: feeder.clone(),
@@ -6676,6 +6859,7 @@ else:
             nexus::harness_registry::builtin_model_exchange_adapters(),
         ));
         let c2 = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+            native_sink: nexus::daemon::services::ws_sink::WsSink::new(64, None),
             nexus_home: nexus_home.clone(),
             store: store.clone(),
             feeder: feeder.clone(),
@@ -6767,6 +6951,7 @@ else:
         });
         let shutdown_fc = CancellationToken::new();
         let fc_client = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+            native_sink: nexus::daemon::services::ws_sink::WsSink::new(64, None),
             nexus_home: nexus_home.clone(),
             store: store.clone(),
             feeder: feeder.clone(),

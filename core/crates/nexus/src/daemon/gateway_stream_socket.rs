@@ -314,16 +314,6 @@ fn evict_unpinned_watermarks(
 }
 
 #[derive(Clone)]
-struct ProxySeenOwnership {
-    session_proxy_slots: Arc<
-        std::sync::Mutex<HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>>,
-    >,
-    adapted_programs: Arc<std::collections::HashSet<String>>,
-    feed_ready: Arc<std::sync::atomic::AtomicBool>,
-    session_program_cache: Arc<std::sync::Mutex<HashMap<SessionId, String>>>,
-}
-
-#[derive(Clone)]
 pub struct GatewayStreamPublisher {
     tx: broadcast::Sender<GatewayStreamFrame>,
     /// Highest `stream_event_id` published per session, updated atomically with `tx.send` so
@@ -341,7 +331,6 @@ pub struct GatewayStreamPublisher {
     agent_hook: GatewayAgentHook,
     daemon_pact_feeder:
         Arc<std::sync::Mutex<Option<crate::daemon::pact_recorder::PactRecorderFeeder>>>,
-    proxy_seen_ownership: Arc<std::sync::Mutex<Option<ProxySeenOwnership>>>,
     /// Bounded recent warnings for turns that closed at the agent hook while remaining open in PACT.
     open_proxy_turns:
         Arc<std::sync::Mutex<Vec<crate::daemon::pact_recorder::OpenProxyTurnWarning>>>,
@@ -423,7 +412,6 @@ impl GatewayStreamPublisher {
             hook_bridge: crate::daemon::gateway_hook_bridge::GatewayHookBridge::default(),
             agent_hook: GatewayAgentHook::default(),
             daemon_pact_feeder: Arc::new(std::sync::Mutex::new(None)),
-            proxy_seen_ownership: Arc::new(std::sync::Mutex::new(None)),
             open_proxy_turns: Arc::new(std::sync::Mutex::new(Vec::new())),
             backup_spool_writer: Arc::new(std::sync::Mutex::new(None)),
             core_events: Arc::new(std::sync::Mutex::new(None)),
@@ -497,133 +485,6 @@ impl GatewayStreamPublisher {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-
-    /// Register the live session proxy-slot table and set of programs that have a built-in
-    /// model-exchange adapter on the proxy recorder feed. Sessions routed through
-    /// `ProxySlot::Generic` for an adapted program use `"seen"` proxy traffic as their single
-    /// PACT owner so native hooks never double-write the same turn.
-    pub fn attach_proxy_seen_ownership(
-        &self,
-        session_proxy_slots: Arc<
-            std::sync::Mutex<
-                HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>,
-            >,
-        >,
-        adapted_programs: impl IntoIterator<Item = String>,
-        feed_ready: Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let programs: std::collections::HashSet<String> = adapted_programs
-            .into_iter()
-            .map(|p| p.trim().to_ascii_lowercase())
-            .filter(|p| !p.is_empty())
-            .collect();
-        *self
-            .proxy_seen_ownership
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(ProxySeenOwnership {
-            session_proxy_slots,
-            adapted_programs: Arc::new(programs),
-            feed_ready,
-            session_program_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        });
-    }
-
-    /// True when `session_id` is currently recorded directly from `ProxySlot::Generic` via a
-    /// live, authenticated recorder-feed connection and a registered model-exchange adapter
-    /// (single-owner `"seen"` path). Returns `false` whenever the proxy feed is unavailable,
-    /// disconnected, or incompatible so native `"reported"` hooks take over without loss.
-    pub(crate) async fn is_session_proxy_seen_owned(
-        &self,
-        store: &Store,
-        session_id: &SessionId,
-    ) -> bool {
-        if !self.has_daemon_pact_recorder() {
-            return false;
-        }
-        let Some(ownership) = self
-            .proxy_seen_ownership
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        else {
-            return false;
-        };
-        if !ownership
-            .feed_ready
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return false;
-        }
-        let is_generic_slot = ownership
-            .session_proxy_slots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .copied()
-            == Some(crate::daemon::proxy_control::lifecycle::ProxySlot::Generic);
-        if !is_generic_slot {
-            ownership
-                .session_program_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(session_id);
-            return false;
-        }
-        let cached = ownership
-            .session_program_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .cloned();
-        let program = if let Some(p) = cached {
-            p
-        } else {
-            let resolved = match nexus_store::repos::sessions::Sessions::new(store)
-                .find_by_session_id(session_id)
-                .await
-            {
-                Ok(Some(sess)) => {
-                    if let Some(p) = sess
-                        .agent
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        Some(p.to_ascii_lowercase())
-                    } else if let Some(aid) = sess.agent_id.as_deref() {
-                        match nexus_store::repos::agents::Agents::new(store)
-                            .find_by_id(aid)
-                            .await
-                        {
-                            Ok(Some(agent)) => agent
-                                .default_harness
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_ascii_lowercase),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            let Some(p) = resolved else {
-                return false;
-            };
-            let mut cache = ownership
-                .session_program_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= 512 && !cache.contains_key(session_id) {
-                cache.clear();
-            }
-            cache.insert(session_id.clone(), p.clone());
-            p
-        };
-        ownership.adapted_programs.contains(&program)
     }
 
     /// Forward native hook output exclusively to genuine read-only tool observers without feeding
@@ -776,7 +637,7 @@ impl GatewayStreamPublisher {
             }
         };
         self.ensure_backup_spool_writer()
-            .append(key, path.clone(), line);
+            .append_for_agent(key, path.clone(), line, agent_id.or_else(|| data["agentId"].as_str().map(str::to_owned)));
         Some(path)
     }
 
@@ -2216,6 +2077,7 @@ enum BackupSpoolCmd {
         key: BackupSpoolKey,
         path: PathBuf,
         line: String,
+        agent: Option<String>,
     },
     Prune {
         key: BackupSpoolKey,
@@ -2227,8 +2089,87 @@ enum BackupSpoolCmd {
     },
 }
 
+#[derive(Default)]
+pub(crate) struct RecordingWriteHealth {
+    native: bool,
+    last_notice: std::sync::atomic::AtomicI64,
+    hub: Arc<std::sync::Mutex<Option<Arc<crate::daemon::core_events::CoreEventHub>>>>,
+    failures: std::sync::Mutex<HashMap<String, i64>>,
+}
+
+impl RecordingWriteHealth {
+    pub(crate) fn native(hub: Arc<std::sync::Mutex<Option<Arc<crate::daemon::core_events::CoreEventHub>>>>) -> Self {
+        Self { native: true, hub, ..Default::default() }
+    }
+
+    pub(crate) fn report(&self, session: &str, agent: Option<&str>, failed: bool) {
+        self.report_at(session, agent, failed, now());
+    }
+
+    fn report_at(&self, session: &str, agent: Option<&str>, failed: bool, timestamp: i64) {
+        let Some(hub) = self.hub.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if failures.contains_key(session) == failed {
+            return;
+        }
+        // The failures lock serializes both incident IDs and snapshot publication.
+        use std::sync::atomic::Ordering::Relaxed;
+        let created = timestamp.max(self.last_notice.load(Relaxed).saturating_add(1));
+        self.last_notice.store(created, Relaxed);
+        let (started, severity, reason, message) = if failed {
+            if failures.len() >= 1024 {
+                if let Some(oldest) = failures
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(k, _)| k.clone())
+                {
+                    failures.remove(&oldest);
+                }
+            }
+            failures.insert(session.to_owned(), created);
+            (
+                created,
+                "error",
+                "proxy_backup_write_failed",
+                "Chat backup could not save a piece. History may be incomplete.",
+            )
+        } else {
+            let Some(started) = failures.remove(session) else {
+                return;
+            };
+            (
+                started,
+                "info",
+                "proxy_backup_write_resumed",
+                "Chat backup writes resumed. Earlier history may still be incomplete.",
+            )
+        };
+        let (source, reason, message) = match (self.native, failed) {
+            (false, _) => ("backup", reason, message),
+            (true, true) => ("native", "native_recording_write_failed",
+                "Chat recording could not save a piece. History may be incomplete."),
+            (true, false) => ("native", "native_recording_write_resumed",
+                "Chat recording writes resumed. Earlier history may still be incomplete."),
+        };
+        // Keep independent snapshot heads per chat and source.
+        hub.publish_unread_event(
+            "system",
+            &format!("recording:{source}:{session}"),
+            json!({
+                "action":"recording_fallback_notice", "sessionId":session, "agentId":agent,
+                "reason":reason, "message":message, "severity":severity,
+                "createdAt":created, "startedAt":started
+            }),
+            created,
+        );
+    }
+}
+
 #[derive(Clone)]
 struct BackupSpoolWriter {
+    health: Arc<RecordingWriteHealth>,
     tx: std::sync::mpsc::Sender<BackupSpoolCmd>,
     errors: Arc<std::sync::Mutex<HashMap<BackupSpoolKey, String>>>,
 }
@@ -2244,13 +2185,17 @@ impl BackupSpoolWriter {
         let errors: Arc<std::sync::Mutex<HashMap<BackupSpoolKey, String>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let worker_errors = Arc::clone(&errors);
+        let health = Arc::new(RecordingWriteHealth { hub, ..Default::default() });
+        let worker_health = health.clone();
         let _ = std::thread::Builder::new()
             .name("nexus-backup-spool".into())
             .spawn(move || {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
-                        BackupSpoolCmd::Append { key, path, line } => {
-                            if let Err(err) = append_backup_spool_line(&path, &line) {
+                        BackupSpoolCmd::Append { key, path, line, agent } => {
+                            let result = append_backup_spool_line(&path, &line);
+                            worker_health.report(&key.0, agent.as_deref(), result.is_err());
+                            if let Err(err) = result {
                                 tracing::warn!(
                                     target: "nexus::pact_recorder",
                                     event = "pact.backup_spool_write_failed",
@@ -2261,13 +2206,6 @@ impl BackupSpoolWriter {
                                     %err,
                                     "failed writing backup piece to proxy backup spool"
                                 );
-                                if let Some(hub) = hub.lock().unwrap_or_else(|e|e.into_inner()).as_ref() {
-                                    hub.publish_unread_event("system","recording",json!({
-                                        "action":"recording_fallback_notice","severity":"error",
-                                        "reason":"proxy_backup_write_failed","sessionId":key.0,
-                                        "message":format!("Chat backup write failed for {}: {err}",key.0)
-                                    }),now());
-                                }
                                 worker_errors
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
@@ -2307,14 +2245,20 @@ impl BackupSpoolWriter {
                     }
                 }
             });
-        Self { tx, errors }
+        Self { tx, errors, health }
     }
 
+    #[cfg(test)]
     fn append(&self, key: BackupSpoolKey, path: PathBuf, line: String) {
+        self.append_for_agent(key, path, line, None);
+    }
+
+    fn append_for_agent(&self, key: BackupSpoolKey, path: PathBuf, line: String, agent: Option<String>) {
         if let Err(err) = self.tx.send(BackupSpoolCmd::Append {
             key: key.clone(),
             path,
             line,
+            agent,
         }) {
             self.record_error(key, format!("backup spool writer closed: {err}"));
         }
@@ -2330,6 +2274,7 @@ impl BackupSpoolWriter {
     }
 
     fn record_error(&self, key: BackupSpoolKey, err: String) {
+        self.health.report(&key.0, None, true);
         tracing::error!(event="pact.backup_spool_write_failed",session_id=%key.0,%err,"Private backup writer failed");
         self.errors
             .lock()
@@ -2661,6 +2606,79 @@ mod backup_spool_tests {
     }
 
     #[test]
+    fn repeated_backup_failure_in_one_millisecond_replaces_resumed_snapshot() {
+        use crate::daemon::core_events::{CoreEventFilter, CoreEventHub, EVENT_LIVE_UNREAD};
+        let hub = std::sync::Arc::new(CoreEventHub::new());
+        let health = super::RecordingWriteHealth::default();
+        *health.hub.lock().unwrap() = Some(hub.clone());
+        for (failed, created, started) in [(true, 100, 100), (false, 101, 100), (true, 102, 102)] {
+            health.report_at("s", None, failed, 100);
+            let (_, snapshot) = hub.subscribe(CoreEventFilter {
+                events: [EVENT_LIVE_UNREAD.to_string()].into_iter().collect(),
+                ..Default::default()
+            });
+            assert_eq!(snapshot.channel_heads.len(), 1);
+            let head = &snapshot.channel_heads[0];
+            assert_eq!(head["createdAt"], created);
+            assert_eq!(head["startedAt"], started);
+            assert_eq!(head["severity"], if failed { "error" } else { "info" });
+        }
+    }
+
+    #[tokio::test]
+    async fn full_backup_warns_once_per_session_and_resumes_only_on_write() {
+        use crate::daemon::core_events::{
+            CoreEventFilter, CoreEventHub, SubscriberDelivery, EVENT_LIVE_UNREAD,
+        };
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Arc::new(CoreEventHub::new());
+        let filter = || CoreEventFilter {
+            events: [EVENT_LIVE_UNREAD.to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        let (sub, _) = hub.subscribe(filter());
+        let writer = super::BackupSpoolWriter::with_events(Arc::new(Mutex::new(Some(hub.clone()))));
+        let path = dir.path().join("full.jsonl");
+        append_backup_spool_line(&path, "{}").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        file.set_len(super::MAX_BACKUP_SPOOL_BYTES).unwrap();
+        for sid in ["a", "a", "b"] {
+            let key = (sid.to_string(), String::new(), "turn".to_string());
+            writer.append_for_agent(key.clone(), path.clone(), "{}".into(), Some("agent".into()));
+            assert!(writer.flush_turn_error(key).unwrap().contains("byte limit"));
+        }
+        let (_, snapshot) = hub.subscribe(filter());
+        assert_eq!(snapshot.channel_heads.len(), 2);
+        file.set_len(len).unwrap();
+        let key = ("a".to_string(), String::new(), "next".to_string());
+        writer.append_for_agent(key.clone(), path.clone(), "{}".into(), Some("agent".into()));
+        assert!(writer.flush_turn_error(key).is_none());
+        let mut start = None;
+        for (sid, reason) in [
+            ("a", "proxy_backup_write_failed"),
+            ("b", "proxy_backup_write_failed"),
+            ("a", "proxy_backup_write_resumed"),
+        ] {
+            let SubscriberDelivery::Frame { frame, .. } =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sub.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("missing notice")
+            };
+            assert_eq!(frame.data["sessionId"], sid);
+            assert_eq!(frame.data["agentId"], "agent");
+            assert_eq!(frame.data["reason"], reason);
+            if sid == "a" {
+                let ts = frame.data["startedAt"].as_i64().unwrap();
+                assert_eq!(*start.get_or_insert(ts), ts);
+            }
+        }
+    }
+
+    #[test]
     fn prune_turn_a_does_not_clear_turn_b_write_error_and_closed_writer_fails() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s_err.jsonl");
@@ -2686,6 +2704,7 @@ mod backup_spool_tests {
         let (closed_tx, closed_rx) = std::sync::mpsc::channel();
         drop(closed_rx);
         let closed = super::BackupSpoolWriter {
+            health: Default::default(),
             tx: closed_tx,
             errors: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         };

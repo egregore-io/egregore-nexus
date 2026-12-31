@@ -1756,6 +1756,7 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>>
 
 /// Configuration for running Core's persistent proxy recorder-feed consumer task.
 pub struct ProxyRecorderFeedClientConfig {
+    pub native_sink: crate::daemon::services::ws_sink::WsSink,
     pub nexus_home: PathBuf,
     pub store: Arc<Store>,
     pub feeder: PactRecorderFeeder,
@@ -2121,6 +2122,29 @@ fn close_piece_gaps(piece: &mut FeedPieceEmission, omitted: &[usize]) {
     }
 }
 
+// The owner of an opener need not have observed a later steer. Serialize
+// unseen inputs with the native lane before acknowledging the proxy exchange.
+async fn preserve_peer_inputs(
+    cfg: &ProxyRecorderFeedClientConfig,
+    pieces: &[FeedPieceEmission],
+    helper: &str,
+    owner: &str,
+    created: i64,
+) -> Result<(), ()> {
+    if owner.starts_with("seen-turn-") {
+        return Ok(());
+    }
+    for piece in pieces {
+        if piece.kind == AgentUpdateKind::UserInput {
+            cfg.native_sink.record_proxy_input(
+                &cfg.store, &cfg.feeder, &piece.session_id, helper, owner,
+                &piece.data, created,
+            ).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn persist_completed_exchange(
     cfg: &ProxyRecorderFeedClientConfig,
     completed: &CapturedProxyExchange,
@@ -2166,24 +2190,32 @@ async fn persist_completed_exchange(
         if let (Some(ref sid), Some(ref turn_id)) = (&plan.session_id, &plan.turn_id) {
             // The spool's sealed-source cache is bounded. Durable settlement still
             // suppresses a late replay of this same turn after cache eviction.
+            let turn_state = crate::daemon::chat_history::seen_turn_completion_state(
+                &cfg.store, &sid.0, &plan.helper_id, turn_id,
+            )
+            .await
+            .map_err(|_| ())?;
             if plan.pieces.iter().all(|p| {
                 p.data["turnId"].as_str() == Some(turn_id.as_str())
                     && p.data["lateAfterEnd"] != true
                     && p.data["scopedAfterEnd"] != true
-            }) && crate::daemon::chat_history::seen_turn_completion_state(
-                &cfg.store, &sid.0, &plan.helper_id, turn_id,
-            )
-            .await
-            .map_err(|_| ())? == crate::daemon::chat_history::TurnCompletionState::Completed
+            }) && turn_state == crate::daemon::chat_history::TurnCompletionState::Completed
             {
                 if let Some(commit) = plan.commit_state {
                     commit();
                 }
                 return Ok(());
             }
-            // Only a turn opener can be a complete replay of a native turn.
+            // When native won the opener, the adapter can still emit seq > 1
+            // on a later exchange. Check the original prompt before writing
+            // that continuation into a nonexistent proxy turn.
             // An existing turn must finish even when a peer owns a later piece.
-            if plan.pieces.first().is_some_and(|p| p.data["pieceSeq"] == 1) {
+            let opener = plan.pieces.first().is_some_and(|p| p.data["pieceSeq"] == 1);
+            if opener || (turn_state == crate::daemon::chat_history::TurnCompletionState::Missing
+                && !crate::daemon::chat_history::has_turn_owner(
+                    &cfg.store, &sid.0, &plan.helper_id, turn_id,
+                ).await.map_err(|_| ())?)
+            {
                 if let Some(ref cid) = plan.turn_client_message_id {
                     match crate::daemon::chat_history::owner_turn_for_client_message(
                         &cfg.store,
@@ -2203,6 +2235,7 @@ async fn persist_completed_exchange(
                                 exchange_id = %completed.exchange_id,
                                 "skipping duplicate proxy replay for prompt already durably owned by another turn"
                             );
+                            preserve_peer_inputs(cfg, &plan.pieces, &plan.helper_id, &existing_turn_id, created).await?;
                             if let Some(commit) = plan.commit_state {
                                 commit();
                             }
@@ -2239,6 +2272,7 @@ async fn persist_completed_exchange(
                                 exchange_id = %completed.exchange_id,
                                 "skipping duplicate proxy replay for tool call already durably owned by another turn"
                             );
+                            preserve_peer_inputs(cfg, &plan.pieces, &plan.helper_id, &existing_turn_id, created).await?;
                             if let Some(commit) = plan.commit_state {
                                 commit();
                             }
@@ -2260,7 +2294,8 @@ async fn persist_completed_exchange(
         }
     }
 
-    for mut emission in plan.pieces {
+    let mut emissions = plan.pieces.into_iter();
+    while let Some(mut emission) = emissions.next() {
         close_piece_gaps(&mut emission, &plan.omitted.lock().unwrap_or_else(|e| e.into_inner()));
         let mut destination = crate::daemon::chat_history::Destination::Pact;
         if cfg.store.has_split_authority()
@@ -2372,7 +2407,20 @@ async fn persist_completed_exchange(
                     plan.omitted.lock().unwrap_or_else(|e| e.into_inner()).push(emission.item_position);
                     continue;
                 }
-                // A lost first-piece claim has no turn row for later pieces.
+                // The native writer won between preflight and the first insert.
+                // Keep subsequent steers even when that race hid the opener.
+                let peer = if let Some(cid) = emission.data["clientMessageId"].as_str() {
+                    crate::daemon::chat_history::owner_turn_for_client_message(
+                        &cfg.store, &emission.session_id.0, &plan.helper_id, cid,
+                    ).await.map_err(|_| ())?
+                } else if let Some(tool) = crate::daemon::chat_history::tool_id(&emission.data) {
+                    crate::daemon::chat_history::owner_turn_for_tool_call(
+                        &cfg.store, &emission.session_id.0, &plan.helper_id, tool,
+                    ).await.map_err(|_| ())?
+                } else { None };
+                if let Some(owner) = peer {
+                    preserve_peer_inputs(cfg, emissions.as_slice(), &plan.helper_id, &owner, created).await?;
+                }
                 break;
             }
             crate::daemon::chat_history::Destination::Incomplete => {
@@ -2516,7 +2564,20 @@ if len(sys.argv) > 1 and sys.argv[1] == "root-fence":
     sys.exit(0)
 for line in sys.stdin:
     req = json.loads(line)
+    if req.get("protocol") == "nexus.recording.read_auth/v1":
+        print(json.dumps({
+            "protocol": req["protocol"],
+            "requestId": req["requestId"],
+            "generation": req["generation"],
+            "result": {"ok": True},
+        }), flush=True)
+        continue
     if req.get("protocol") == "nexus.processing.batch/v1":
+        with open(os.path.join(os.path.dirname(__file__), "input-order"), "a") as observed:
+            for event in req.get("events", []):
+                data = event.get("document", {}).get("data", {})
+                label = data.get("clientMessageId") or data.get("text") or "end"
+                observed.write(str(data.get("pieceSeq")) + ":" + label + "\n")
         reply = {
             "protocol": "nexus.processing.batch/v1",
             "requestId": req["requestId"],
@@ -2628,11 +2689,17 @@ for line in sys.stdin:
     async fn mixed_tool_feed_keeps_the_turn_when_a_hook_races_the_second_prompt() {
         use crate::daemon::chat_history::{record, Destination};
         use nexus_harness_core::wire::prompt_text_sha256;
-        for order in ["hook-first", "proxy-first", "concurrent"] {
+        use nexus_contracts::{EventSink, WsEvent};
+        for order in ["hook-first", "proxy-first", "concurrent", "native-opener", "proxy-only-steer", "pact-steer"] {
             let (_dir, nexus_home, store, feeder) = feed_fixture().await;
-            // Exercise durable ownership and inspect all saved pieces in SQLite.
-            std::fs::write(nexus_home.join("nexus.toml"), "[recording]\nenabled = false\n").unwrap();
+            if order != "pact-steer" {
+                std::fs::write(nexus_home.join("nexus.toml"), "[recording]\nenabled = false\n").unwrap();
+            }
+            let gw = crate::daemon::gateway_stream_socket::GatewayStreamPublisher::new(64);
+            gw.attach_daemon_pact_recorder(feeder.clone());
             let cfg = ProxyRecorderFeedClientConfig {
+                native_sink: crate::daemon::services::ws_sink::WsSink::new(64, Some(store.clone()))
+                    .with_gateway_stream(gw),
                 nexus_home,
                 store: store.clone(),
                 feeder,
@@ -2653,6 +2720,20 @@ for line in sys.stdin:
             first.request_body = include_bytes!("../../../../harness/claude/tests/fixtures/mixed/first.json").to_vec();
             first.response_chunks = vec![include_bytes!("../../../../harness/claude/tests/fixtures/mixed/tool.sse").to_vec()];
             first.prompt_refs = json!([{"clientMessageId":"one","textSha256":prompt_text_sha256("LOOP_FIRST")}]);
+            if matches!(order, "native-opener" | "proxy-only-steer") {
+                for (seq, cid, text) in [(1, "one", "LOOP_FIRST"), (2, "two", "LOOP_SECOND")] {
+                    if order == "proxy-only-steer" && seq == 2 { break; }
+                    let data = json!({"turnId":"turn_native","pieceSeq":seq,"clientMessageId":cid,"text":text});
+                    assert_eq!(record(&store, &sid, AgentUpdateKind::UserInput, &data, 99, false, false)
+                        .await.unwrap(), Destination::Plain);
+                }
+            }
+            if order == "pact-steer" {
+                cfg.native_sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(), kind: AgentUpdateKind::UserInput,
+                    data: json!({"clientMessageId":"one","text":"LOOP_FIRST","producerTurnId":"A"}),
+                }).await;
+            }
             persist_completed_exchange(&cfg, &first).await.unwrap();
 
             let mut next = first.clone();
@@ -2668,6 +2749,91 @@ for line in sys.stdin:
             let plan = cfg.handler.plan_exchange(&next);
             assert_eq!(plan.turn_client_message_id.as_deref(), Some("one"));
             assert_eq!(plan.pieces.len(), 3);
+            if order == "pact-steer" {
+                let owner = |cid| crate::daemon::chat_history::owner_turn_for_client_message(
+                    &store, &sid.0, "", cid,
+                );
+                let tid = owner("one").await.unwrap().unwrap();
+                store.identity_conn().execute(
+                    "CREATE TRIGGER refuse_link BEFORE INSERT ON chat_prompt_links
+                     WHEN NEW.identifier='two' BEGIN SELECT RAISE(ABORT,'injected link failure'); END", (),
+                ).await.unwrap();
+                assert!(persist_completed_exchange(&cfg, &next).await.is_err());
+                assert!(owner("two").await.unwrap().is_none());
+                assert_eq!(cfg.feeder.spool().pending_input(&sid.0,"","two").await.unwrap(),
+                    Some((tid.clone(), Some(2))));
+                assert_eq!(cfg.native_sink.next_foreground_sequence(&sid), Some(3));
+                cfg.native_sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(), kind: AgentUpdateKind::Text,
+                    data: json!({"text":"after steer","producerTurnId":"A"}),
+                }).await;
+                assert_eq!(cfg.native_sink.next_foreground_sequence(&sid), Some(4));
+                // A late native copy cannot consume an extra sequence number.
+                for (kind, data) in [
+                    (AgentUpdateKind::UserInput, json!({"clientMessageId":"two","text":"LOOP_SECOND"})),
+                    (AgentUpdateKind::TurnEnd, json!({"ok":true})),
+                ] {
+                    cfg.native_sink.emit(WsEvent::AgentUpdate {session_id:sid.clone(), kind, data}).await;
+                }
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    while crate::daemon::chat_history::seen_turn_completion_state(&store, &sid.0, "", &tid)
+                        .await.unwrap() != crate::daemon::chat_history::TurnCompletionState::Completed {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                }).await.unwrap();
+                // The ACK can precede identity repair. Retry must only fill
+                // the missing link, even though the native owner is now sealed.
+                store.identity_conn().execute("DROP TRIGGER refuse_link", ()).await.unwrap();
+                persist_completed_exchange(&cfg, &next).await.unwrap();
+                persist_completed_exchange(&cfg, &next).await.unwrap();
+                assert_eq!(owner("two").await.unwrap().as_deref(), Some(tid.as_str()));
+                assert!(cfg.feeder.spool().pending_input(&sid.0,"","two").await.unwrap().is_none());
+                let bytes = std::fs::read_to_string(_dir.path().join("input-order")).unwrap();
+                assert_eq!(bytes.lines().collect::<Vec<_>>(), ["1:one", "2:two", "3:after steer", "4:end"]);
+                cfg.native_sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(), kind: AgentUpdateKind::UserInput,
+                    data: json!({"clientMessageId":"three","text":"next","producerTurnId":"B"}),
+                }).await;
+                let next_tid = owner("three").await.unwrap().unwrap();
+                assert_eq!(cfg.native_sink.next_foreground_sequence(&sid), Some(2));
+                cfg.native_sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(), kind: AgentUpdateKind::UserInput,
+                    data: json!({"clientMessageId":"two","text":"LOOP_SECOND","producerTurnId":"A"}),
+                }).await;
+                assert_eq!(cfg.native_sink.active_foreground_turn_id(&sid).as_deref(), Some(next_tid.as_str()));
+                assert_eq!(cfg.native_sink.next_foreground_sequence(&sid), Some(2));
+                cfg.native_sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(), kind: AgentUpdateKind::TurnEnd,
+                    data: json!({"ok":true,"producerTurnId":"B"}),
+                }).await;
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    while crate::daemon::chat_history::seen_turn_completion_state(&store, &sid.0, "", &next_tid)
+                        .await.unwrap() != crate::daemon::chat_history::TurnCompletionState::Completed {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                }).await.unwrap();
+                cfg.feeder.shutdown().await;
+                continue;
+            }
+            if matches!(order, "native-opener" | "proxy-only-steer") {
+                persist_completed_exchange(&cfg, &next).await.unwrap();
+                persist_completed_exchange(&cfg, &next).await.unwrap();
+                let mut rows = store.identity_conn().query(
+                    "SELECT t.turn_id, p.seq, p.data FROM chat_plain_pieces p JOIN chat_turn_owners t
+                     ON p.turn_position=t.position ORDER BY t.position,p.seq", (),
+                ).await.unwrap();
+                for seq in 1..=2 {
+                    let row = rows.next().await.unwrap().unwrap();
+                    assert_eq!(row.get::<String>(0).unwrap(), "turn_native");
+                    assert_eq!(row.get::<i64>(1).unwrap(), seq);
+                    let piece: Value = serde_json::from_str(&row.get::<String>(2).unwrap()).unwrap();
+                    assert_eq!(piece["clientMessageId"], if seq == 1 { "one" } else { "two" });
+                    assert_eq!(piece["text"], if seq == 1 { "LOOP_FIRST" } else { "LOOP_SECOND" });
+                }
+                assert!(rows.next().await.unwrap().is_none());
+                cfg.feeder.shutdown().await;
+                continue;
+            }
             let data = json!({"turnId":"turn_backup","pieceSeq":1,"clientMessageId":"two","text":"LOOP_SECOND"});
             let hook = record(&store, &sid, AgentUpdateKind::UserInput, &data, 101, false, false);
             let proxy = persist_completed_exchange(&cfg, &next);
@@ -2877,6 +3043,7 @@ for line in sys.stdin:
         feeder.spool().set_simulated_enospc(true);
         let shutdown = CancellationToken::new();
         let client = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+            native_sink: crate::daemon::services::ws_sink::WsSink::new(64, None),
             nexus_home: nexus_home.clone(),
             store: store.clone(),
             feeder: feeder.clone(),

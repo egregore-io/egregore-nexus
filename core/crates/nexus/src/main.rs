@@ -396,16 +396,7 @@ async fn run_daemon(
     let proxy_recorder_feed_shutdown = tokio_util::sync::CancellationToken::new();
     let spawn_proxy_feed = |feeder: nexus::daemon::pact_recorder::PactRecorderFeeder| {
         let adapters = nexus::harness_registry::builtin_model_exchange_adapters();
-        let adapted_programs: Vec<String> = adapters
-            .iter()
-            .map(|a| a.program().to_string())
-            .collect();
         let feed_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        gateway_stream.attach_proxy_seen_ownership(
-            state.session_proxy_slots_handle(),
-            adapted_programs,
-            Arc::clone(&feed_ready),
-        );
         let handler = Arc::new(
             nexus::daemon::proxy_control::recorder_feed::AdapterRegistryExchangeHandler::open(
                 &lifecycle_paths.home,
@@ -414,6 +405,7 @@ async fn run_daemon(
         );
         nexus::daemon::proxy_control::recorder_feed::spawn_proxy_recorder_feed_client(
             nexus::daemon::proxy_control::recorder_feed::ProxyRecorderFeedClientConfig {
+                native_sink: state.ws.clone(),
                 nexus_home: lifecycle_paths.home.clone(),
                 store: store.clone(),
                 feeder,
