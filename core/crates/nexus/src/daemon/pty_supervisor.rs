@@ -7705,6 +7705,10 @@ pub(crate) struct UnpublishedOpenCodePlugin {
 }
 
 impl UnpublishedOpenCodePlugin {
+    pub(crate) fn root_os_pid(&self) -> Option<u32> {
+        self.viewer.child_pid().filter(|&pid| pid != 0)
+    }
+
     pub(crate) fn dispose_loser(self) {
         self.bridge.shutdown();
         let _ = self.viewer.kill();
@@ -7720,6 +7724,10 @@ pub(crate) struct UnpublishedCodexAppServer {
     viewer_adopted: bool,
 }
 impl UnpublishedCodexAppServer {
+    pub(crate) fn root_os_pid(&self) -> Option<u32> {
+        self.bridge.exclusive_root_pid().or_else(|| self.viewer.child_pid()).filter(|&pid| pid != 0)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn adopted_existing(&self) -> bool {
         self.bridge.adopted_existing()
