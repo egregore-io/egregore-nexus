@@ -1829,9 +1829,12 @@ export async function runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReco
     if (includeOpenReconnect) {
       openClient = spawn(
         'script',
-        ['-q', '-e', '-c', `${nexusBin()} attach ${member.sessionId}`, '/dev/null'],
+        ['-q', '-e', '-c', 'bash -i', '/dev/null'],
         { env: { ...process.env, NEXUS_HOME: nexusHome }, stdio: ['pipe', 'pipe', 'pipe'] },
       );
+      try {
+        openClient.stdin.write(`${shellQuote(nexusBin())} attach ${shellQuote(member.sessionId)}\n`);
+      } catch {}
       openClient.stdout.on('data', (chunk) => { openClientOut += chunk.toString('utf8'); });
       openClient.stderr.on('data', (chunk) => { openClientOut += chunk.toString('utf8'); });
       openClient.on('exit', (code, sig) => { openClientExit = { code, sig }; });
@@ -1908,9 +1911,12 @@ export async function runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReco
       let freshOut = '';
       const freshClient = spawn(
         'script',
-        ['-q', '-e', '-c', `${nexusBin()} attach ${member.sessionId}`, '/dev/null'],
+        ['-q', '-e', '-c', 'bash -i', '/dev/null'],
         { env: { ...process.env, NEXUS_HOME: nexusHome }, stdio: ['pipe', 'pipe', 'pipe'] },
       );
+      try {
+        freshClient.stdin.write(`${shellQuote(nexusBin())} attach ${shellQuote(member.sessionId)}\n`);
+      } catch {}
       freshClient.stdout.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
       freshClient.stderr.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
       const freshPrompt = after?.presence === 'online'
