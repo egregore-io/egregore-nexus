@@ -2548,11 +2548,11 @@ mod proxy_access_control_tests {
             enforce_workspace_cwd: true,
         };
         let path = dir.path().join("worker");
-        std::fs::copy("/bin/sleep", &path).unwrap();
+        std::fs::copy("/bin/cat", &path).unwrap();
         let digest = compute_file_sha256(&path).unwrap();
         let launch = |binary: &Path| {
             tokio::process::Command::new(binary)
-                .arg("300")
+                .stdin(std::process::Stdio::piped())
                 .process_group(0)
                 .kill_on_drop(true)
                 .spawn()
