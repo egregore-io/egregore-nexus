@@ -101,6 +101,13 @@ jobs:
         run: |
           python3 scripts/test-nexus-rust-baseline-gate
           python3 scripts/nexus-rust-baseline-gate
+      - name: Recording service verification
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --manifest-path core/Cargo.toml -p egregore-nexus --test gateway_recording_service -- \
+            pact_recorder_blocked_pipe_times_out_and_fence_loss_kills_without_stdin_deadlock \
+            proxy_feed_handles_sqlite_fallback_incomplete_replay_helper_isolation_and_unavailable_feed \
+            bus_turns_correlate_claude_codex_and_antigravity_seen_turns_without_backup_duplicates
       - name: Rust workspace compile gate
         run: scripts/check rust-workspace
       - name: Restart-survival regression
