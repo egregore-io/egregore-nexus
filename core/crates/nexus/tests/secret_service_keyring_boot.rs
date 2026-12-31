@@ -149,3 +149,95 @@ async fn keyring_probe_and_boot_work_with_no_keyring_locked_or_unlocked_secret_s
     let boot_owner_account = format!("{}/owner-mint-key", hex::encode(&boot_digest[..8]));
     let _ = backend.delete(SERVICE, &boot_owner_account);
 }
+
+/// The wrapper provides a fresh login collection and an isolated session bus.
+/// Keep both daemon boots inside that session and never change the test runner's environment.
+fn run_owner_trial(name: &str, foreign_file: bool) {
+    use std::process::Command;
+
+    if std::env::var_os("NEXUS_TRIAL_CHILD").is_none() {
+        let wrapper = std::env::var_os("NEXUS_TRIAL_KEYRING_WRAPPER")
+            .expect("provide a disposable login keyring wrapper");
+        let sandbox = tempfile::tempdir().unwrap();
+        let result = Command::new(wrapper)
+            .env("TRIAL_HOME", sandbox.path())
+            .args(["env", "NEXUS_TRIAL_CHILD=1"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", name, "--nocapture"])
+            .status().unwrap();
+        assert!(result.success());
+        return;
+    }
+    assert_eq!(OsBackend.probe_lock_state(), KeyringLockState::Unlocked);
+    if std::env::var_os("NEXUS_TRIAL_BOOT").is_some() {
+        let config = Config::load();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let dbs = nexus_store::DaemonStore::open(&config.daemon_store_path()).await.unwrap();
+            let state = AppState::wire_pty_for_daemon_boot(
+                Arc::new(dbs.compatibility_store()), &config, None, None, false,
+            );
+            tokio::time::timeout(Duration::from_secs(30), state.wait_initial_presence_ready())
+                .await.unwrap().unwrap();
+            assert!(state.is_model_reporting_admitting_observers());
+            assert!(state.session_mints.is_owner_key_lost());
+            assert!(state.session_mints.persistent_owner_pubkey().is_none());
+        });
+        return;
+    }
+    let root = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    let home = root.path();
+    let keys = home.join("identity-keys");
+    let file = keys.join("owner.key");
+    let db = home.join("nexus.db");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let original = runtime.block_on(async {
+        let dbs = nexus_store::DaemonStore::open(db.to_str().unwrap()).await.unwrap();
+        let store = dbs.compatibility_store();
+        let signer = SessionMintService::with_key_dir(keys.clone());
+        assert!(matches!(signer.refresh_owner_key_state(&store, true).await.unwrap(),
+            OwnerKeyState::Unlocked { storage } if storage == "login_keyring"));
+        signer.persistent_owner_pubkey().unwrap()
+    });
+    assert!(!file.exists());
+    if foreign_file {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::create_dir_all(&keys).unwrap();
+        let mut fixture = std::fs::OpenOptions::new().write(true).create_new(true)
+            .mode(0o600).open(&file).unwrap();
+        fixture.write_all("ab".repeat(32).as_bytes()).unwrap();
+    }
+
+    for boot in 1..=2 {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", name, "--nocapture"])
+            .env("NEXUS_HOME", home)
+            .env("NEXUS_TRIAL_BOOT", "1")
+            .env("NEXUS_OWNER_KEY_STORAGE", "file")
+            .current_dir(home)
+            .status().unwrap();
+        assert!(result.success(), "daemon boot {boot} failed");
+        assert_eq!(file.exists(), foreign_file);
+        runtime.block_on(async {
+            let dbs = nexus_store::DaemonStore::open(db.to_str().unwrap()).await.unwrap();
+            let store = dbs.compatibility_store();
+            let record = nexus_store::repos::SessionMints::new(&store)
+                .get_owner_state().await.unwrap().unwrap();
+            assert_eq!(record.storage_mode, "keyring");
+            assert!(record.owner_pubkey.as_ref() == Some(&original));
+        });
+        eprintln!("boot {boot}: signing refused, original keyring identity retained");
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable real login keyring"]
+fn recorded_keyring_missing_file() {
+    run_owner_trial("recorded_keyring_missing_file", false);
+}
+
+#[test]
+#[ignore = "requires a disposable real login keyring"]
+fn recorded_keyring_unrelated_file() {
+    run_owner_trial("recorded_keyring_unrelated_file", true);
+}

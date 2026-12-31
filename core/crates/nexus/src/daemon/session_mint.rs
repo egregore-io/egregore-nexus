@@ -375,12 +375,7 @@ pub fn decide_owner_storage_mode(
     keyring_state: &KeyringLockState,
     has_graphical_or_secret_service: bool,
 ) -> OwnerStorageDecision {
-    if matches!(
-        env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("file")
-    ) {
-        return OwnerStorageDecision::File;
-    }
+    // A preference can initialize a new home, never redirect an existing identity.
     match recorded_mode {
         Some("keyring") => match keyring_state {
             KeyringLockState::Unlocked => OwnerStorageDecision::Keyring,
@@ -389,7 +384,11 @@ pub fn decide_owner_storage_mode(
             }
         },
         Some("file") => OwnerStorageDecision::File,
-        _ => match keyring_state {
+        Some(_) => OwnerStorageDecision::WaitLocked,
+        None if env_override.is_some_and(|mode| mode.trim().eq_ignore_ascii_case("file")) => {
+            OwnerStorageDecision::File
+        }
+        None => match keyring_state {
             KeyringLockState::Unlocked => OwnerStorageDecision::Keyring,
             KeyringLockState::Locked { .. } => OwnerStorageDecision::WaitLocked,
             KeyringLockState::Unavailable { .. } => {

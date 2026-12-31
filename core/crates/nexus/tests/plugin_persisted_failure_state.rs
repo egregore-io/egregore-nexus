@@ -230,6 +230,8 @@ sys.exit(0)
         gateway_retention: None,
         unlinked_agents: vec![],
         failed_plugins: failed_diag,
+        owner_locked: false,
+        pact_recorder: None,
         store_error: None,
     };
     let findings = doctor_findings(&doc_status);

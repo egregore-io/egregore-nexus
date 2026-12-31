@@ -58,6 +58,8 @@ not a Nexus launch alias. See the [harness compatibility notes](docs/adding-a-ha
 Nexus-managed headless agy sessions get the bundled `nexus-bus` skill in their workspace
 alongside the existing ACP MCP bridge. This does not change tool approval rules.
 
+On Linux, use `nexus proxy status` for the live proxy report. The installed Nexus CLI can also check daemon readiness from SSH or a user service. See [local maintenance](docs/debugging.md#local-maintenance).
+
 On Linux, AGY revival waits for the desktop login keyring to be unlocked before starting
 the vendor process. See [revival diagnostics](docs/debugging.md#linux-agy-waits-for-the-login-keyring).
 Set [`NEXUS_AGY_EXPECTED_ACCOUNT`](docs/cli.md#agy-account-check) on the daemon to require a
@@ -213,6 +215,8 @@ nexus webconsole launch
 
 ## Operating it
 
+Archiving an agent stops its sessions and keeps pending messages with a reason. Use `nexus-identities unarchive <id>` to resume its saved runtime. A restricted agent can read messages but cannot send them.
+
 On Linux, boot cleanup signals only a recorded child whose home, daemon epoch, kernel boot ID, start time and cgroup still match. Legacy or unverifiable processes are left alone.
 
 ```bash
@@ -228,6 +232,10 @@ nexus webconsole stop     # Stop only the console
 nexus gateway logs --follow  # Follow the Gateway's logs
 nexus gateway restart        # Restart the Gateway; on Linux, its running console restarts too
 ```
+
+If Nexus reports a locked login keyring, your saved agents and messages are still there.
+Unlock the keyring or sign in to the desktop with your password, then retry the launch.
+See [owner signing](docs/debugging.md#owner-signing-and-the-login-keyring).
 
 Check for an update or update the installation:
 

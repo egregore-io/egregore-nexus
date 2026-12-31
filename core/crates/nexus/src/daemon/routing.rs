@@ -646,27 +646,14 @@ async fn authorize_conversation_steps_read(
     caller: &Caller,
     session_id: &str,
 ) -> Result<(), RpcError> {
-    if caller.tier == Tier::Admin || super::device_authority::is_verified_owner_peer_caller(caller)
-    {
-        return Ok(());
-    }
-    if caller.session.0 == session_id {
-        return Ok(());
-    }
-    if let Some(caller_agent) = caller.agent_id.as_ref().map(|a| a.0.as_str()) {
-        let owns_session = Sessions::new(&state.store)
-            .find_by_session_id(&nexus_contracts::SessionId(session_id.to_string()))
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|row| row.agent_id.as_deref() == Some(caller_agent));
-        if owns_session {
-            return Ok(());
-        }
-    }
-    Err(unauthorized(
-        "not authorized to read conversation steps for another session",
-    ))
+    let authoritative_agent_id =
+        super::session_views::resolve_agent_id_for_session(&state.store, session_id).await;
+    super::session_views::require_history_access(
+        caller,
+        session_id,
+        authoritative_agent_id.as_deref(),
+        "conversation.steps",
+    )
 }
 
 fn parse_dlq_since(raw: Option<&str>) -> Result<Option<i64>, ContractError> {
@@ -1466,9 +1453,157 @@ pub(crate) async fn route_request_with_sender_kind(
     .await
 }
 
+#[derive(Default)]
+pub(crate) struct IdentityDispatch(std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>);
+
+impl IdentityDispatch {
+    pub(crate) fn gate(&self, id: &str) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        let mut gates = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gate) = gates.get(id).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() != 0);
+        let gate = std::sync::Arc::default();
+        gates.insert(id.to_owned(), std::sync::Arc::downgrade(&gate));
+        gate
+    }
+}
+
+pub(crate) type IdentityLease = tokio::sync::OwnedRwLockReadGuard<()>;
+
+/// Nested dispatch must never queue behind a pending writer while already holding a lease.
+pub(crate) fn identity_lease(state: &AppState, id: &str) -> Result<IdentityLease, ContractError> {
+    state.identity_dispatch.gate(id).try_read_owned().map_err(|_| ContractError {
+        code: nexus_contracts::codes::UNAUTHORIZED,
+        message: "Identity is changing. Wait for the change to finish.".into(),
+    })
+}
+
+/// Exact read-only RPC methods permitted for an `IdentityTierLevel::Restricted` caller
+/// (`effective_scopes() == ["agent:read", "message:read", "search:read"]`). Everything else —
+/// including sending messages, mutating threads/metadata, consuming/acking inboxes, launching or
+/// stopping agents, and any unknown method — fails closed.
+fn restricted_method_allowed(method: &str) -> bool {
+    matches!(
+        method,
+        // agent:read
+        "whoami"
+            | "members"
+            | "identities.list"
+            | "identities.resolve"
+            | "agent.list"
+            | "agent.show"
+            | "agents.roster"
+            | "agent.runtime.list"
+            | "agent.doctor"
+            | "agent.acp.state"
+            | "agent.child_streams"
+            | "session.idle_status"
+            | "harness.availability"
+            | "harness.models"
+            | "jobs.list"
+            | "jobs.get"
+            | "jobs.runs"
+            | "jobs.for_agent"
+            | "jobs.recent_messages"
+            | "metadata.get"
+            | "thread.members"
+            | "threads"
+            | "channels.list"
+            | "topics"
+            | "source.list"
+            | "source.show"
+            | "session.history"
+            | "session.history.block"
+            | "plugin.status"
+            | "owner.profile.get"
+            | "owner.profile.sharedEmail"
+            // message:read
+            | "dm.history"
+            | "dm.recency"
+            | "thread.history"
+            | "thread.metadata.get"
+            | "messages.read"
+            | "history"
+            | "read"
+            // search:read
+            | "messages.search"
+            | "search"
+    )
+}
+
+/// Authoritative per-call identity check against the live `session_bindings` row (never the
+/// launch-time snapshot). Refuses archived identities and revoked keys for every method, applies
+/// the current operator-signed rank immediately, and restricts `IdentityTierLevel::Restricted`
+/// callers strictly to read-only `agent:read` / `message:read` / `search:read` methods.
+pub(crate) async fn enforce_live_caller_binding(
+    state: &AppState,
+    caller: &mut Caller,
+    method: &str,
+) -> Result<(), RpcError> {
+    let Some(agent_id) = caller.agent_id.as_ref() else {
+        return Ok(());
+    };
+    if let Some(tier) = live_authority(state, &agent_id.0, Some(&caller.session.0), caller.principal_id.as_deref(), method).await? {
+        caller.tier = tier;
+    }
+    Ok(())
+}
+
+pub(crate) async fn live_authority(
+    state: &AppState,
+    agent_id: &str,
+    session_id: Option<&str>,
+    key: Option<&str>,
+    method: &str,
+) -> Result<Option<Tier>, RpcError> {
+    let Some(binding) = nexus_store::repos::SessionBindings::new(&state.store)
+        .get(agent_id)
+        .await
+        .map_err(|e| contract_to_rpc(&e.to_contract_error()))?
+    else {
+        return super::boot_authority::cap(state, agent_id, session_id, method, None);
+    };
+    if binding.status == nexus_store::repos::SessionBindingStatus::Archived {
+        return Err(RpcError {
+            code: nexus_contracts::codes::UNAUTHORIZED,
+            message: format!("agent identity '{}' is archived", agent_id),
+            data: None,
+        });
+    }
+    if let Some(presented_key) = key {
+        if binding.is_key_revoked(presented_key) {
+            return Err(RpcError {
+                code: nexus_contracts::codes::UNAUTHORIZED,
+                message: format!(
+                    "agent credential key '{presented_key}' for '{}' has been revoked",
+                    agent_id
+                ),
+                data: None,
+            });
+        }
+    }
+    if binding.tier_version > 0 {
+        if binding.tier == nexus_store::repos::IdentityTierLevel::Restricted
+            && !restricted_method_allowed(method)
+        {
+            return Err(RpcError {
+                code: nexus_contracts::codes::FORBIDDEN,
+                message: format!(
+                    "restricted agent identity '{}' cannot invoke '{method}' (read-only: agent:read, message:read, search:read)",
+                    agent_id
+                ),
+                data: None,
+            });
+        }
+    }
+    let current = (binding.tier_version > 0).then(|| binding.effective_tier());
+    super::boot_authority::cap(state, agent_id, session_id, method, current)
+}
+
 pub(crate) async fn route_request_with_provenance(
     state: &AppState,
-    caller: Option<Caller>,
+    mut caller: Option<Caller>,
     mut req: Request,
     attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
     provenance: nexus_contracts::VerifiedMessageProvenance,
@@ -1476,10 +1611,27 @@ pub(crate) async fn route_request_with_provenance(
     let id = req.id.clone();
     // Strip envelope tracing IDs once at the router entry before any command parses its own fields.
     let explicit_action_id = req.params.as_mut().and_then(take_envelope_action_trace_ids);
+    let _lease = if let Some(agent) = caller.as_ref().and_then(|c| c.agent_id.as_ref()) {
+        match identity_lease(state, &agent.0) {
+            Ok(lease) => Some(lease),
+            Err(e) => return err(id, contract_to_rpc(&e)),
+        }
+    } else { None };
+    if let Some(ref mut c) = caller {
+        if let Err(e) = enforce_live_caller_binding(state, c, req.method.as_str()).await {
+            return err(id, e);
+        }
+    }
     // Launch can descend through cold revival into native process setup. Do not stack
     // that path beneath the large general registry's poll frame. Both handlers remain
     // one awaited operation with the same borrowed owner/attempt and cancellation lifetime.
     let result = match req.method.as_str() {
+        // A send can wake a cold recipient. Keep that path outside the large
+        // general router's poll frame just like launch and revive.
+        "send" => match require(&caller) {
+            Ok(c) => Box::pin(route_send_request(state, c, &req.params, provenance)).await,
+            Err(e) => Err(e),
+        },
         "launch" | "admin.spawn" => Box::pin(route_launch(state, &caller, &req)).await,
         "revive" => Box::pin(route_revive(state, &caller, &req)).await,
         "takeover" => Box::pin(route_takeover(state, &caller, &req)).await,
@@ -2230,6 +2382,11 @@ async fn route_prompt(
         && row.transport.as_deref() == Some("acp")
     {
         let accepting = state.delivery_confirmation.begin_acceptance(&session.0);
+        let prompt_ref_guard = state.delivery_confirmation.arm_delivered_prompt(
+            &session.0,
+            &prompt_client_message_id,
+            &watch_text,
+        );
         if let Err(error) = state
             .submit_prompt_for_acceptance(
                 attempt,
@@ -2245,6 +2402,7 @@ async fn route_prompt(
             }
             return Err(contract_to_rpc(&error));
         }
+        prompt_ref_guard.commit();
         state
             .delivery_confirmation
             .register_dispatch(
@@ -2440,6 +2598,11 @@ async fn route_prompt(
     }
     let _acceptance =
         headed_claude.then(|| state.delivery_confirmation.begin_acceptance(&session.0));
+    let prompt_ref_guard = state.delivery_confirmation.arm_delivered_prompt(
+        &session.0,
+        &prompt_client_message_id,
+        &watch_text,
+    );
     let admission = state
         .prompt_entry_before_shutdown(attempt, async {
             if restart_fence_deferred() {
@@ -2559,6 +2722,7 @@ async fn route_prompt(
             return Err(contract_to_rpc(&error));
         }
     };
+    prompt_ref_guard.commit();
     if receipt.is_some() {
         // Serialize registration with receipt and interrupt callbacks, including early ones.
         let _guard = if let Some(t) = &tracked {
@@ -2707,6 +2871,11 @@ async fn route_steer(
         steer_watch_harness_sid.as_deref(),
     );
     let steer_watch_text = r.text.clone();
+    let steer_ref_guard = state.delivery_confirmation.arm_delivered_prompt(
+        &session.0,
+        &steer_client_message_id,
+        &r.text,
+    );
     let mut response = match state
         .prompt_entry_before_shutdown(
             attempt,
@@ -2781,6 +2950,7 @@ async fn route_steer(
             return Err(rpc_error_with_action_outcome(rpc, outcome));
         }
     };
+    steer_ref_guard.commit();
     state
         .delivery_confirmation
         .spawn_transcript_watch_if_needed(
@@ -3116,7 +3286,19 @@ async fn route_request_inner(
     explicit_action_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let p = &req.params;
-    match req.method.as_str() {
+    // An async match reserves space for its largest arm even for a tiny read.
+    // Construct only the selected handler, outside the shared IPC worker frame.
+    macro_rules! dispatch {
+        ($($pattern:pat $(if $guard:expr)? => $body:block)*) => {
+            match req.method.as_str() {
+                $($pattern $(if $guard)? => {
+                    super::daemon_ipc::boxed_dispatch(|| async move { $body }).await
+                })*
+                other => Err(method_not_found(other)),
+            }
+        };
+    }
+    dispatch! {
         // ---- Unauthenticated ----
         "register" => {
             let r: RegisterRequest = parse(p)?;
@@ -3216,11 +3398,12 @@ async fn route_request_inner(
         }
         "whoami" => {
             let c = require(caller)?;
-            let out = state
+            let mut out = state
                 .identity
                 .whoami(c)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            out.tier = c.tier;
             Ok(serde_json::to_value(out).unwrap())
         }
         "identities.list" => {
@@ -3782,10 +3965,6 @@ async fn route_request_inner(
             crate::daemon::jobs_brief::rpc_jobs_recent_messages(state, c, &params)
                 .await
                 .map_err(map_job_rpc_error)
-        }
-        "send" => {
-            let c = require(caller)?;
-            Box::pin(route_send_request(state, c, p, provenance)).await
         }
         // NATIVE context compaction — same resolve+revive spine as `prompt`, but the
         // transport runs the REAL operation (structured app-server RPC `thread/compact/start`;
@@ -5285,7 +5464,6 @@ async fn route_request_inner(
             Ok(serde_json::to_value(out).unwrap())
         }
 
-        other => Err(method_not_found(other)),
     }
 }
 

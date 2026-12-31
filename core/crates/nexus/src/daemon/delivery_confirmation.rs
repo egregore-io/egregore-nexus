@@ -640,9 +640,50 @@ mod typed;
 pub(crate) use typed::{SharedTracker, TypedInputs};
 pub(crate) use correlation::Correlation;
 
+const MAX_RECENT_PROMPT_REFS_PER_SESSION: usize = 32;
+
+/// Compact correlation entry associating a Nexus-delivered prompt's normalized SHA-256
+/// digest with its canonical `clientMessageId` (`cmsg_...`, `bus:...`, etc.), forwarded to
+/// the direct proxy recorder without buffering request bodies or leaking prompt text.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveredPromptRef {
+    pub client_message_id: String,
+    pub text_sha256: String,
+}
+
 /// Shared daemon-owned tracker for per-session proxy routing, compaction-safe proxy position
 /// assignment, explicit transcript path hints, confirmation deduplication, and bounded
 /// direct-session transcript confirmation watches.
+/// RAII guard for a `recent_prompts` entry during prompt/steer admission.
+/// Holds the candidate ref privately without publishing it to `recent_prompts` until
+/// [`DeliveredPromptGuard::commit`] is called after admission succeeds, so concurrent proxy
+/// `promptRefs` snapshots never observe or certify an unadmitted or rejected send.
+pub struct DeliveredPromptGuard {
+    tracker: Arc<DeliveryConfirmationTracker>,
+    session_id: String,
+    client_message_id: String,
+    text: String,
+    committed: bool,
+}
+
+impl DeliveredPromptGuard {
+    pub fn commit(mut self) {
+        self.committed = true;
+        self.tracker
+            .note_delivered_prompt(&self.session_id, &self.client_message_id, &self.text);
+    }
+}
+
+impl Drop for DeliveredPromptGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.tracker
+                .forget_delivered_prompt(&self.session_id, &self.client_message_id);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct DeliveryConfirmationTracker {
     proxy_routed: Mutex<HashMap<String, bool>>,
@@ -654,6 +695,7 @@ pub struct DeliveryConfirmationTracker {
     pact_recorded_keys: Mutex<HashSet<String>>,
     accepting: Mutex<HashMap<String, tokio::sync::watch::Receiver<()>>>,
     dispatches: Mutex<std::collections::VecDeque<correlation::Dispatch>>,
+    recent_prompts: Mutex<HashMap<String, std::collections::VecDeque<DeliveredPromptRef>>>,
     proxy_positions: Mutex<HashMap<String, SessionProxySequenceState>>,
     transcript_line_counts: Mutex<HashMap<PathBuf, TranscriptLineCountCacheEntry>>,
 }
@@ -693,6 +735,82 @@ impl DeliveryConfirmationTracker {
             .lock()
             .ok()
             .and_then(|map| map.get(session_id).cloned())
+    }
+
+    /// Record a Nexus-admitted prompt's normalized SHA-256 and `clientMessageId` for
+    /// body-free proxy-recorder correlation (`promptRefs` in `ProxyRequestDecision`).
+    pub fn note_delivered_prompt(&self, session_id: &str, client_message_id: &str, text: &str) {
+        let sid = session_id.trim();
+        let cid = client_message_id.trim();
+        if sid.is_empty() || cid.is_empty() {
+            return;
+        }
+        let Some(digest) = correlation::fingerprint(text) else {
+            return;
+        };
+        let Ok(mut sessions) = self.recent_prompts.lock() else {
+            return;
+        };
+        if sessions.len() >= MAX_TRACKED_SESSIONS && !sessions.contains_key(sid) {
+            sessions.clear();
+        }
+        let ring = sessions.entry(sid.to_string()).or_default();
+        ring.retain(|entry| entry.client_message_id != cid);
+        while ring.len() >= MAX_RECENT_PROMPT_REFS_PER_SESSION {
+            ring.pop_front();
+        }
+        ring.push_back(DeliveredPromptRef {
+            client_message_id: cid.to_string(),
+            text_sha256: digest,
+        });
+    }
+
+    /// Remove a previously noted prompt ref (for example when prompt/steer dispatch is rejected
+    /// before acceptance) so a rejected send can never poison subsequent same-text attribution.
+    pub fn forget_delivered_prompt(&self, session_id: &str, client_message_id: &str) {
+        let sid = session_id.trim();
+        let cid = client_message_id.trim();
+        if sid.is_empty() || cid.is_empty() {
+            return;
+        }
+        if let Ok(mut sessions) = self.recent_prompts.lock() {
+            if let Some(ring) = sessions.get_mut(sid) {
+                ring.retain(|entry| entry.client_message_id != cid);
+                if ring.is_empty() {
+                    sessions.remove(sid);
+                }
+            }
+        }
+    }
+
+    /// Arm a private prompt ref for an in-flight dispatch; publishes into `recent_prompts` only
+    /// when [`DeliveredPromptGuard::commit`] is called after admission succeeds.
+    pub fn arm_delivered_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        client_message_id: &str,
+        text: &str,
+    ) -> DeliveredPromptGuard {
+        DeliveredPromptGuard {
+            tracker: Arc::clone(self),
+            session_id: session_id.to_string(),
+            client_message_id: client_message_id.to_string(),
+            text: text.to_string(),
+            committed: false,
+        }
+    }
+
+    /// Return recent Nexus-admitted prompt correlation refs (newest last) for `session_id`.
+    pub fn recent_prompt_refs(&self, session_id: &str) -> Vec<DeliveredPromptRef> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Vec::new();
+        }
+        self.recent_prompts
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(sid).map(|ring| ring.iter().cloned().collect()))
+            .unwrap_or_default()
     }
 
     /// Normalize and lock in a proxy-observed position for `(session_id, client_message_id)`
@@ -1703,4 +1821,33 @@ fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     let days = era * 146_097 + doe - 719_468;
     let total_secs = days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_secs;
     Some(total_secs * 1000 + ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn armed_prompt_ref_stays_hidden_until_admitted_commit() {
+        let tracker = Arc::new(DeliveryConfirmationTracker::new());
+        {
+            let guard = tracker.arm_delivered_prompt("s_arm", "cm_provisional", "hello model");
+            assert!(
+                tracker.recent_prompt_refs("s_arm").is_empty(),
+                "unadmitted provisional ref must never be snapshotted before admission"
+            );
+            drop(guard);
+        }
+        assert!(
+            tracker.recent_prompt_refs("s_arm").is_empty(),
+            "rejected prompt guard dropped without commit must leave recent_prompt_refs empty"
+        );
+
+        let guard = tracker.arm_delivered_prompt("s_arm", "cm_admitted", "hello model");
+        assert!(tracker.recent_prompt_refs("s_arm").is_empty());
+        guard.commit();
+        let refs = tracker.recent_prompt_refs("s_arm");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].client_message_id, "cm_admitted");
+    }
 }

@@ -25,7 +25,9 @@ use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nexus::daemon::daemon_ipc::{call_daemon_ipc, read_daemon_ipc_endpoint};
+use nexus::daemon::daemon_ipc::{
+    call_daemon_ipc, read_daemon_ipc_endpoint, read_daemon_pid, tray_service_caller,
+};
 use nexus::tray_model::{
     evaluate_quit_request, parse_roster_snapshot, should_complete_deferred_quit, DaemonRunState,
     QuitDecision, TraySnapshot,
@@ -35,10 +37,7 @@ use nexus::tray_model::{
     build_menu, tray_mutex_name, tray_restart_event_name, tray_stop_event_name, LensOpenTarget,
     TrayAction, TrayIconState, TrayMenuItem,
 };
-use nexus_contracts::{
-    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, Tier,
-    DAEMON_IPC_PROTOCOL_VERSION,
-};
+use nexus_contracts::{DaemonIpcCall, DaemonIpcRequest, DAEMON_IPC_PROTOCOL_VERSION};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -459,23 +458,6 @@ fn open_daemon_log(nexus_home: &Path) -> io::Result<fs::File> {
         .open(nexus_home.join("daemon.log"))
 }
 
-fn local_operator_caller() -> DaemonIpcCaller {
-    DaemonIpcCaller {
-        name: Some("operator".into()),
-        project: "default".into(),
-        session_id: Some("local-operator".into()),
-        runtime_id: Some("local-operator".into()),
-        agent_id: None,
-        client_key: None,
-        kind: Kind::Human,
-        locality: Locality::Local,
-        access: None,
-        principal_id: None,
-        tier: Tier::Admin,
-        device_authority: None,
-    }
-}
-
 #[cfg(target_os = "windows")]
 fn resolve_lens_executable(config: &TrayConfig) -> Option<PathBuf> {
     if let Some(explicit) = config.lens_bin.as_ref() {
@@ -549,7 +531,7 @@ async fn fetch_roster_once(nexus_home: &Path) -> Option<nexus::tray_model::Roste
         version: DAEMON_IPC_PROTOCOL_VERSION,
         token: String::new(),
         request_id: format!("tray-roster-{}", uuid::Uuid::new_v4()),
-        caller: Some(local_operator_caller()),
+        caller: Some(tray_service_caller()),
         call: DaemonIpcCall::Query {
             method: "agents.roster".into(),
             params: json!({}),
@@ -566,18 +548,17 @@ async fn fetch_roster_once(nexus_home: &Path) -> Option<nexus::tray_model::Roste
 }
 
 async fn request_daemon_shutdown(nexus_home: &Path, pid: Option<u32>) -> bool {
-    let params = match pid {
-        Some(p) => json!({ "processId": p }),
-        None => json!({}),
+    let Some(resolved_pid) = pid.or_else(|| read_daemon_pid(nexus_home)) else {
+        return false;
     };
     let req = DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
         token: String::new(),
         request_id: format!("tray-stop-{}", uuid::Uuid::new_v4()),
-        caller: Some(local_operator_caller()),
+        caller: Some(tray_service_caller()),
         call: DaemonIpcCall::Query {
             method: "local.daemon.shutdown".into(),
-            params,
+            params: json!({ "processId": resolved_pid, "userInitiated": true }),
         },
     };
     call_daemon_ipc(nexus_home, req, IPC_CALL_TIMEOUT)
@@ -667,7 +648,7 @@ async fn run_live_event_subscriber(
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: endpoint.token,
             request_id: format!("tray-live-{}", uuid::Uuid::new_v4()),
-            caller: Some(local_operator_caller()),
+            caller: Some(tray_service_caller()),
             call: DaemonIpcCall::Query {
                 method: "live.subscribe".into(),
                 params: json!({
@@ -834,14 +815,16 @@ fn spawn_daemon_child(config: &TrayConfig) -> io::Result<Child> {
     cmd.spawn()
 }
 
-async fn drain_daemon_child(nexus_home: &Path, child: &mut Child) {
-    let pid = child.id();
-    let _ = request_daemon_shutdown(nexus_home, pid).await;
-    if tokio::time::timeout(GRACEFUL_DRAIN_BUDGET, child.wait())
-        .await
-        .is_ok()
-    {
-        return;
+async fn drain_daemon_child(nexus_home: &Path, child: &mut Child, user_initiated: bool) {
+    if user_initiated {
+        let pid = child.id();
+        let _ = request_daemon_shutdown(nexus_home, pid).await;
+        if tokio::time::timeout(GRACEFUL_DRAIN_BUDGET, child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
     }
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -933,7 +916,7 @@ async fn run_daemon_supervisor(
                                 STARTUP_READINESS_TIMEOUT.as_secs()
                             );
                         }
-                        drain_daemon_child(&config.nexus_home, &mut child).await;
+                        drain_daemon_child(&config.nexus_home, &mut child, false).await;
                         break;
                     }
                 }
@@ -945,14 +928,19 @@ async fn run_daemon_supervisor(
                                 guard.on_disconnect_or_restart();
                             }
                             ui_notify();
-                            drain_daemon_child(&config.nexus_home, &mut child).await;
+                            drain_daemon_child(&config.nexus_home, &mut child, true).await;
                             crash_timestamps.clear();
                             backoff_idx = 0;
                             restart_immediately = true;
                             break;
                         }
-                        Some(SupervisorCmd::StopAndExit) | None => {
-                            drain_daemon_child(&config.nexus_home, &mut child).await;
+                        Some(SupervisorCmd::StopAndExit) => {
+                            drain_daemon_child(&config.nexus_home, &mut child, true).await;
+                            stop_and_exit = true;
+                            break;
+                        }
+                        None => {
+                            drain_daemon_child(&config.nexus_home, &mut child, false).await;
                             stop_and_exit = true;
                             break;
                         }
@@ -997,7 +985,7 @@ async fn run_daemon_supervisor(
                             };
                             ui_notify();
                             if should_stop {
-                                drain_daemon_child(&config.nexus_home, &mut child).await;
+                                drain_daemon_child(&config.nexus_home, &mut child, true).await;
                                 stop_and_exit = true;
                                 break;
                             }
@@ -2044,6 +2032,18 @@ mod win_ui {
     }
 }
 
+#[cfg(any(test, not(target_os = "windows")))]
+fn forward_ctrl_c_result(result: io::Result<()>, sig_tx: &mpsc::UnboundedSender<SupervisorCmd>) {
+    match result {
+        Ok(()) => {
+            let _ = sig_tx.send(SupervisorCmd::StopAndExit);
+        }
+        Err(err) => {
+            eprintln!("nexus-tray: failed to listen for ctrl-c signal: {err}");
+        }
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn run_non_windows(config: TrayConfig) -> ExitCode {
     match config.mode {
@@ -2087,8 +2087,7 @@ fn run_non_windows(config: TrayConfig) -> ExitCode {
                 ));
                 let sig_tx = cmd_tx.clone();
                 tokio::spawn(async move {
-                    let _ = tokio::signal::ctrl_c().await;
-                    let _ = sig_tx.send(SupervisorCmd::StopAndExit);
+                    forward_ctrl_c_result(tokio::signal::ctrl_c().await, &sig_tx);
                 });
                 run_daemon_supervisor(config, shared, daemon_woke, cmd_rx, ui_notify, ui_exit)
                     .await;
@@ -2351,5 +2350,93 @@ mod tests {
         assert_eq!(r_busy.title, "1 agent is still working");
         assert_eq!(r_busy.confirm_label, "Restart Nexus");
         assert_eq!(r_busy.agent_lines.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_daemon_child_sends_user_shutdown_only_when_user_initiated() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+        let manifest = json!({
+            "version": 1,
+            "path": sock_path,
+            "token": "tok",
+            "daemonBootId": "boot-test",
+            "createdAt": 1,
+        });
+        fs::write(
+            dir.path().join("daemon-ipc-endpoint.json"),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded = Arc::clone(&received);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(frame) = read_frame(&mut stream).await else {
+                    continue;
+                };
+                let req: serde_json::Value = serde_json::from_slice(&frame).expect("decode req");
+                let req_id = req["requestId"].as_str().unwrap_or("").to_string();
+                recorded.lock().unwrap().push(req);
+                let resp = json!({
+                    "version": 1,
+                    "requestId": req_id,
+                    "result": { "ok": true }
+                });
+                let bytes = serde_json::to_vec(&resp).expect("encode resp");
+                let _ = write_frame(&mut stream, &bytes).await;
+            }
+        });
+
+        // Automatic timeout/cleanup path: must NOT send local.daemon.shutdown with userInitiated:true.
+        let mut auto_child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn auto sleep child");
+        drain_daemon_child(dir.path(), &mut auto_child, false).await;
+        assert!(auto_child.try_wait().expect("try_wait auto").is_some());
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "automatic cleanup must not request user-initiated daemon shutdown"
+        );
+
+        // Explicit user quit/restart path: sends local.daemon.shutdown with exact pid and userInitiated:true.
+        let mut user_child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn user sleep child");
+        let user_pid = user_child.id().expect("user child pid");
+        drain_daemon_child(dir.path(), &mut user_child, true).await;
+        assert!(user_child.try_wait().expect("try_wait user").is_some());
+        let calls = received.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["call"]["method"], json!("local.daemon.shutdown"));
+        assert_eq!(calls[0]["call"]["params"]["processId"], json!(user_pid));
+        assert_eq!(calls[0]["call"]["params"]["userInitiated"], json!(true));
+
+        server.abort();
+    }
+
+    #[test]
+    fn forward_ctrl_c_result_stops_only_on_ok_signal() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        forward_ctrl_c_result(
+            Err(io::Error::new(io::ErrorKind::Other, "listener failed")),
+            &tx,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "ctrl_c listener error must not send StopAndExit"
+        );
+        forward_ctrl_c_result(Ok(()), &tx);
+        assert!(matches!(rx.try_recv(), Ok(SupervisorCmd::StopAndExit)));
     }
 }

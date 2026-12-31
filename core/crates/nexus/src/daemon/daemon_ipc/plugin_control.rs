@@ -141,7 +141,7 @@ fn is_authenticated_proxy_routing_plugin(
         })
 }
 
-fn is_authenticated_proxy_dependent_plugin(
+pub(super) fn is_authenticated_proxy_dependent_plugin(
     state: &AppState,
     params: &Value,
     caller: Option<&DaemonIpcCaller>,
@@ -405,13 +405,16 @@ pub(super) async fn handle_query(
                 .enable_plugin(&req.plugin_id, req.yes, &bin)
                 .await
             {
-                Ok(record) => DaemonIpcResponse::success(
-                    request_id,
-                    json!({
-                        "plugin": record,
-                        "derivedGrants": state.plugin_manager.derived_grants(),
-                    }),
-                ),
+                Ok(record) => {
+                    state.reconcile_daemon_pact_recorder().await;
+                    DaemonIpcResponse::success(
+                        request_id,
+                        json!({
+                            "plugin": record,
+                            "derivedGrants": state.plugin_manager.derived_grants(),
+                        }),
+                    )
+                }
                 Err(err) => failure(request_id, err.code, err.message),
             }
         }
@@ -444,13 +447,16 @@ pub(super) async fn handle_query(
                 .retry_plugin(&req.plugin_id, req.yes, &bin)
                 .await
             {
-                Ok(record) => DaemonIpcResponse::success(
-                    request_id,
-                    json!({
-                        "plugin": record,
-                        "derivedGrants": state.plugin_manager.derived_grants(),
-                    }),
-                ),
+                Ok(record) => {
+                    state.reconcile_daemon_pact_recorder().await;
+                    DaemonIpcResponse::success(
+                        request_id,
+                        json!({
+                            "plugin": record,
+                            "derivedGrants": state.plugin_manager.derived_grants(),
+                        }),
+                    )
+                }
                 Err(err) => failure(request_id, err.code, err.message),
             }
         }
@@ -478,7 +484,10 @@ pub(super) async fn handle_query(
                 .disable_plugin(&req.plugin_id, &bin)
                 .await
             {
-                Ok(record) => DaemonIpcResponse::success(request_id, json!({ "plugin": record })),
+                Ok(record) => {
+                    state.reconcile_daemon_pact_recorder().await;
+                    DaemonIpcResponse::success(request_id, json!({ "plugin": record }))
+                }
                 Err(err) => failure(request_id, err.code, err.message),
             }
         }
@@ -512,13 +521,16 @@ pub(super) async fn handle_query(
                 )
                 .await
             {
-                Ok(record) => DaemonIpcResponse::success(
-                    request_id,
-                    json!({
-                        "plugin": record,
-                        "derivedGrants": state.plugin_manager.derived_grants(),
-                    }),
-                ),
+                Ok(record) => {
+                    state.reconcile_daemon_pact_recorder().await;
+                    DaemonIpcResponse::success(
+                        request_id,
+                        json!({
+                            "plugin": record,
+                            "derivedGrants": state.plugin_manager.derived_grants(),
+                        }),
+                    )
+                }
                 Err(err) => failure(request_id, err.code, err.message),
             }
         }
@@ -546,10 +558,13 @@ pub(super) async fn handle_query(
                 .remove_plugin(&req.plugin_id, req.purge, &bin)
                 .await
             {
-                Ok(record) => DaemonIpcResponse::success(
-                    request_id,
-                    json!({ "plugin": record, "purged": req.purge }),
-                ),
+                Ok(record) => {
+                    state.reconcile_daemon_pact_recorder().await;
+                    DaemonIpcResponse::success(
+                        request_id,
+                        json!({ "plugin": record, "purged": req.purge }),
+                    )
+                }
                 Err(err) => failure(request_id, err.code, err.message),
             }
         }
@@ -736,7 +751,7 @@ pub(super) async fn handle_query(
                 match token {
                     Some(tok) => state.plugin_db.as_ref().is_some_and(|db| {
                         db.authenticate(tok).is_ok_and(|p| {
-                            p.in_migration_hook
+                            p.plugin_id == "gateway" && p.in_migration_hook
                                 && state
                                     .plugin_manager
                                     .plugin_has_capability(&p.plugin_id, "gateway.remote")
@@ -896,7 +911,7 @@ pub(super) async fn handle_query(
                 match token {
                     Some(tok) => state.plugin_db.as_ref().is_some_and(|db| {
                         db.authenticate(tok).is_ok_and(|p| {
-                            p.in_migration_hook
+                            p.plugin_id == "identities" && p.in_migration_hook
                                 && state
                                     .plugin_manager
                                     .plugin_has_capability(&p.plugin_id, "identities.carrier")
@@ -937,7 +952,7 @@ pub(super) async fn handle_query(
                 match token {
                     Some(tok) => state.plugin_db.as_ref().is_some_and(|db| {
                         db.authenticate(tok).is_ok_and(|p| {
-                            p.in_migration_hook
+                            p.plugin_id == "accounts" && p.in_migration_hook
                                 && state
                                     .plugin_manager
                                     .plugin_has_capability(&p.plugin_id, "accounts.provider")
@@ -978,7 +993,7 @@ pub(super) async fn handle_query(
                 match token {
                     Some(tok) => state.plugin_db.as_ref().is_some_and(|db| {
                         db.authenticate(tok).is_ok_and(|p| {
-                            p.in_migration_hook
+                            p.plugin_id == "proxy" && p.in_migration_hook
                                 && state
                                     .plugin_manager
                                     .plugin_has_capability(&p.plugin_id, "proxy.routing")
@@ -1155,6 +1170,12 @@ pub(super) async fn handle_query(
                         }
                     }
                     if !decision.need_body {
+                        if let Some(sid) = step_session_id.as_deref() {
+                            if step_helper_id.is_none() {
+                                decision.prompt_refs =
+                                    state.delivery_confirmation.recent_prompt_refs(sid);
+                            }
+                        }
                         if let (Some(sid), Some(ex_id)) =
                             (step_session_id.as_deref(), step_exchange_id.as_deref())
                         {
@@ -1187,8 +1208,32 @@ pub(super) async fn handle_query(
                             };
                         }
                     }
+                    let event_meta = {
+                        let mut meta = serde_json::Map::new();
+                        if let Some(ref acct) = decision.account_ref {
+                            meta.insert("accountRef".to_string(), Value::String(acct.clone()));
+                        }
+                        if let Some(ref handle) = decision.login_handle {
+                            meta.insert(
+                                "accountLoginHandle".to_string(),
+                                Value::String(handle.clone()),
+                            );
+                        }
+                        if let Some(ref name) = decision.login_name {
+                            meta.insert(
+                                "accountLoginName".to_string(),
+                                Value::String(name.clone()),
+                            );
+                        }
+                        (!meta.is_empty()).then_some(meta)
+                    };
                     match serde_json::to_value(decision) {
-                        Ok(val) => DaemonIpcResponse::success(request_id, val),
+                        Ok(mut val) => {
+                            if let (Some(obj), Some(meta)) = (val.as_object_mut(), event_meta) {
+                                obj.insert("eventMeta".to_string(), Value::Object(meta));
+                            }
+                            DaemonIpcResponse::success(request_id, val)
+                        }
                         Err(err) => failure(
                             request_id,
                             codes::INTERNAL_ERROR,
@@ -1301,7 +1346,8 @@ pub(super) async fn handle_query(
         }
         "proxy.status" => {
             let authorized =
-                has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await
+                caller.as_ref().is_some_and(is_local_maintenance)
+                    || has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await
                     || is_authenticated_proxy_dependent_plugin(state, &params, caller.as_ref());
             if !authorized {
                 return failure(
@@ -2479,6 +2525,112 @@ mod proxy_access_control_tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn supervised_plugin_is_not_an_operator_and_copies_have_no_grant() {
+        use crate::operator_provenance::compute_file_sha256;
+        let (dir, state, ..) = setup_state_with_plugins().await;
+        *state.process_identity_policy.write().unwrap() = crate::daemon::process_identity::ProcessIdentityPolicy {
+            enforce_process_ancestry: true,
+            enforce_session_key_proof: true,
+            enforce_operator_tty: true,
+            enforce_provenance_kind: true,
+            enforce_script_identity: true,
+            enforce_script_envelope: true,
+            enforce_session_mint: true,
+            enforce_session_succession: true,
+            enforce_fork_isolation: true,
+            enforce_workspace_cwd: true,
+        };
+        let path = dir.path().join("worker");
+        std::fs::copy("/bin/sleep", &path).unwrap();
+        let digest = compute_file_sha256(&path).unwrap();
+        let launch = |binary: &Path| {
+            tokio::process::Command::new(binary)
+                .arg("30").kill_on_drop(true).spawn().unwrap()
+        };
+        let child = launch(&path);
+        let peer = |pid| PeerProvenance::UnixSocket {
+            pid: Some(pid),
+            uid: OsProcessProvenanceProbe.current_euid(),
+        };
+        let pid = child.id().unwrap();
+        let check = |pid, method: &str| {
+            let mut req = DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: "test".into(),
+                request_id: "test".into(),
+                caller: Some(strict_operator()),
+                call: DaemonIpcCall::Query { method: method.into(), params: json!({}) },
+            };
+            let state = &state;
+            async move {
+                verify_request_process_identity(state, &mut req, "test", None, &peer(pid),
+                    &OsProcessProvenanceProbe, false).await?;
+                Ok::<_, (i32, String)>(req.caller.unwrap())
+            }
+        };
+        let mut accounts = active_plugin("accounts", &[], &["accounts.provider"], None);
+        accounts.binary_path = path.clone();
+        accounts.manifest.files.insert("bin/plugin".into(), digest.clone());
+        let mut lens = active_plugin("lens", &[], &[], None);
+        lens.binary_path = path.clone();
+        lens.manifest.files.insert("bin/plugin".into(), digest.clone());
+        lens.manifest.hooks.push(serde_json::from_value(json!({
+            "hook":"live.stream", "rpc":"lens.live", "timeoutMs":5000
+        })).unwrap());
+        state.plugin_manager.install_test_active_plugins(BTreeMap::from([
+            ("accounts".to_string(), accounts), ("lens".to_string(), lens),
+            ("identities".to_string(), active_plugin("identities", &[], &["identities.carrier"], None)),
+            ("proxy".to_string(), active_plugin("proxy", &[], &["proxy.routing"], None)),
+        ]));
+        let pool = state.plugin_manager.worker_pool();
+        let registration = pool.track_worker(&child, "accounts");
+        for method in ["whoami", "account_binding.get", "account_binding.list", "plugin.legacy.export_accounts"] {
+            let caller = check(pid, method).await.unwrap();
+            assert_eq!(caller.kind, Kind::System);
+            assert_eq!(caller.name.as_deref(), Some("plugin accounts"));
+            assert!(!is_local_operator(&caller));
+        }
+        for method in ["account_binding.sync", "local.operator.token", "live.subscribe"] {
+            assert!(check(pid, method).await.is_err());
+        }
+        let other = launch(&path);
+        let copy = dir.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        let copy = copy.join("worker");
+        std::fs::copy(&path, &copy).unwrap();
+        let copied = launch(&copy);
+        for child in [&other, &copied] {
+            assert!(check(child.id().unwrap(), "account_binding.get").await.is_err());
+        }
+        drop(registration);
+        assert!(check(pid, "account_binding.get").await.is_err());
+        let bad = pool.track_pinned(pid, "accounts", &path, "wrong".into());
+        assert!(check(pid, "account_binding.get").await.is_err());
+        drop(bad);
+        let bridge = pool.track_worker(&child, "lens");
+        assert_eq!(check(pid, "live.subscribe").await.unwrap().kind, Kind::System);
+        assert!(check(pid, "account_binding.get").await.is_err());
+        drop(bridge);
+        let proxy = pool.track_pinned(pid, "proxy", &path, digest.clone());
+        for method in ["whoami", "plugin.legacy.export_proxy_grants", "plugin.proxy.evaluate_request", "plugin.proxy.evaluate_response"] {
+            assert_eq!(check(pid, method).await.unwrap().kind, Kind::System);
+        }
+        assert!(check(pid, "account_binding.list").await.is_err());
+        assert!(check(pid, "plugin.legacy.export_accounts").await.is_err());
+        assert!(check(pid, "plugin.enable").await.is_err());
+        drop(proxy);
+        let identity = pool.track_pinned(pid, "identities", &path, digest.clone());
+        assert_eq!(check(pid, "plugin.legacy.export_identities").await.unwrap().kind, Kind::System);
+        assert!(check(pid, "session_binding.set").await.is_err());
+        assert!(check(pid, "plugin.legacy.export_proxy_grants").await.is_err());
+        drop(identity);
+        let _migration = pool.track_pinned(pid, "gateway", &path, digest);
+        assert_eq!(check(pid, "plugin.legacy.export_gateway_store").await.unwrap().kind, Kind::System);
+        assert!(check(pid, "plugin.enable").await.is_err());
+    }
+
     #[tokio::test]
     async fn plugin_capability_auth_allows_proxy_ingest_and_account_reads_under_strict_policy() {
         use crate::cli::plugin_registry::ACCOUNTS_PROVIDER_CAPABILITY;
@@ -2557,7 +2709,7 @@ mod proxy_access_control_tests {
             "accounts-provider".to_string(),
             active_plugin(
                 "accounts-provider",
-                &[],
+                &["proxy"],
                 &[ACCOUNTS_PROVIDER_CAPABILITY],
                 Some(accounts_tok.clone()),
             ),
@@ -2621,6 +2773,22 @@ mod proxy_access_control_tests {
                 .await
             }
         };
+
+        let receipt = json!({
+            "kind": "pact_recorded", "tier": "pact", "agentId": "a_bound",
+            "sessionId": "s_proxy_test", "clientMessageId": "message", "ts": 123,
+        });
+        let parse = crate::daemon::daemon_ipc::recorder_receipt;
+        assert!(parse(&receipt).is_some());
+        for (key, value) in [("kind", "input_seen"), ("tier", "proxy"),
+            ("clientMessageId", ""), ("accountLoginHandle", "other")] {
+            let mut changed = receipt.clone();
+            changed[key] = json!(value);
+            assert!(parse(&changed).is_none());
+        }
+        let unverified = send("unverified-receipt", Some(strict_operator()),
+            "proxy.event", receipt, same_uid.clone()).await;
+        assert!(unverified.error.is_some(), "a receipt alone cannot identify the runner");
 
         // 1. Same-UID proxy.routing plugin succeeds on proxy.event and proxy.raw_stream.ingest.
         let ev_ok = send(
@@ -2764,6 +2932,26 @@ mod proxy_access_control_tests {
                 "account_binding.list",
                 json!({}),
             ),
+            (
+                "proxy-mode-unrel",
+                "proxy.mode.get",
+                json!({ "pluginToken": unrelated_tok }),
+            ),
+            (
+                "proxy-mode-missing",
+                "proxy.mode.get",
+                json!({}),
+            ),
+            (
+                "proxy-status-unrel",
+                "proxy.status",
+                json!({ "pluginToken": unrelated_tok }),
+            ),
+            (
+                "proxy-status-missing",
+                "proxy.status",
+                json!({}),
+            ),
         ] {
             let resp = send(req_id, Some(strict_operator()), method, params, same_uid.clone()).await;
             assert!(
@@ -2772,6 +2960,26 @@ mod proxy_access_control_tests {
                     Some(codes::UNAUTHORIZED | codes::FORBIDDEN)
                 ),
                 "expected {req_id} ({method}) to be denied with auth error under strict policy: {resp:?}"
+            );
+        }
+
+        // 4b. Same-UID proxy-dependent plugin succeeds on proxy.mode.get and proxy.status
+        // under strict policy without a controlling TTY.
+        for (req_id, method) in [
+            ("proxy-mode-accounts", "proxy.mode.get"),
+            ("proxy-status-accounts", "proxy.status"),
+        ] {
+            let resp = send(
+                req_id,
+                Some(strict_operator()),
+                method,
+                json!({ "pluginToken": accounts_tok }),
+                same_uid.clone(),
+            )
+            .await;
+            assert!(
+                resp.error.is_none(),
+                "expected {req_id} ({method}) ok with proxy-dependent token: {resp:?}"
             );
         }
 

@@ -675,6 +675,7 @@ impl<'a> DaemonState<'a> {
         ) -> Result<R, NexusError>,
     {
         let txn = self.store.begin_identity_write_txn(label).await?;
+        let mut recovery_changed = false;
         let res: Result<R, NexusError> = async {
             let mut state: Option<StartupReviveState> =
                 get_raw_in_txn(&txn, STARTUP_REVIVE_STATE_KEY)
@@ -689,6 +690,7 @@ impl<'a> DaemonState<'a> {
                     .unwrap_or_default();
             let (before_state, before_stopped) = (state.clone(), stopped.clone());
             let output = mutate(&mut state, &mut stopped)?;
+            recovery_changed = state != before_state || stopped != before_stopped;
             if state != before_state {
                 match &state {
                     Some(plan) => {
@@ -782,6 +784,10 @@ impl<'a> DaemonState<'a> {
         match res {
             Ok(output) => {
                 txn.commit().await?;
+                if recovery_changed {
+                    // Wake claims and terminal checks after the durable transition.
+                    self.store.notify_command_queue_changed();
+                }
                 Ok(output)
             }
             Err(err) => {

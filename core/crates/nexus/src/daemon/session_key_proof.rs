@@ -39,7 +39,46 @@ pub struct SessionKeyProof {
     pub ts_ms: i64,
 }
 
+/// Strictly local evidence. Neither a durable mint nor an owner attestation.
+enum LockedBinding {
+    Pending(String),
+    Bound {
+        agent: String,
+        pid: u32,
+        ticks: u64,
+        signature: Signature,
+    },
+}
+
+impl LockedBinding {
+    fn agent(&self) -> &str {
+        match self {
+            Self::Pending(agent) | Self::Bound { agent, .. } => agent,
+        }
+    }
+}
+
+fn boot_payload(
+    record: &SessionKeyRecord,
+    session: &str,
+    agent: &str,
+    pid: u32,
+    ticks: u64,
+) -> Option<Vec<u8>> {
+    serde_json::to_vec(&(
+        "nexus-locked-agent-root",
+        session,
+        agent,
+        pid,
+        ticks,
+        record.verifying_key.to_bytes(),
+        record.client_key_sha256,
+    ))
+    .ok()
+}
+
 struct SessionKeyRecord {
+    locked_binding: Option<LockedBinding>,
     verifying_key: VerifyingKey,
     client_key_sha256: [u8; 32],
     key_file_path: Option<PathBuf>,
@@ -49,6 +88,8 @@ struct SessionKeyRecord {
 /// Process-local registry of per-session Ed25519 verifying keys and root start-time ticks.
 #[derive(Default)]
 pub struct SessionKeyProofRegistry {
+    // Never persisted, exported or reused as an owner signing key.
+    boot_key: std::sync::OnceLock<SigningKey>,
     records: RwLock<HashMap<String, SessionKeyRecord>>,
     root_processes: RwLock<HashMap<String, (u32, Option<u64>)>>,
     auxiliary_roots: RwLock<HashMap<String, Vec<(u32, Option<u64>)>>>,
@@ -99,6 +140,7 @@ impl SessionKeyProofRegistry {
                 verifying_key,
                 client_key_sha256,
                 key_file_path: Some(key_path.clone()),
+                locked_binding: None,
                 seen_request_ids: VecDeque::new(),
             },
         );
@@ -145,6 +187,7 @@ impl SessionKeyProofRegistry {
                 verifying_key,
                 client_key_sha256,
                 key_file_path: Some(key_path.clone()),
+                locked_binding: None,
                 seen_request_ids: VecDeque::new(),
             },
         );
@@ -165,6 +208,7 @@ impl SessionKeyProofRegistry {
                 verifying_key,
                 client_key_sha256: sha256_bytes(client_key.as_bytes()),
                 key_file_path: None,
+                locked_binding: None,
                 seen_request_ids: VecDeque::new(),
             },
         );
@@ -281,10 +325,234 @@ impl SessionKeyProofRegistry {
                 verifying_key,
                 client_key_sha256,
                 key_file_path: Some(key_path.clone()),
+                locked_binding: None,
                 seen_request_ids: VecDeque::new(),
             },
         );
         Some(key_path)
+    }
+
+    /// Look up the unique live session whose primary or auxiliary root process is an ancestor of
+    /// `peer_pid` (verifying `start_ticks` to defeat PID reuse). Returns `Ok(None)` if no live
+    /// bound session contains `peer_pid`, `Ok(Some(session_id))` if exactly one does, or
+    /// `Err("ambiguous_session_ancestry")` if multiple live sessions match.
+    pub fn find_unique_session_by_peer_ancestry(
+        &self,
+        peer_pid: u32,
+        probe: &dyn crate::operator_provenance::ProcessProvenanceProbe,
+    ) -> Result<Option<String>, &'static str> {
+        let mut matched = HashSet::new();
+        {
+            let roots = self
+                .root_processes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            for (session_id, &(root_pid, expected_start_ticks)) in roots.iter() {
+                if super::handle_binding::verify_single_live_root(
+                    peer_pid,
+                    root_pid,
+                    expected_start_ticks,
+                    probe,
+                )
+                .is_ok()
+                {
+                    matched.insert(session_id.clone());
+                }
+            }
+        }
+        {
+            let aux = self
+                .auxiliary_roots
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            for (session_id, entries) in aux.iter() {
+                if matched.contains(session_id) {
+                    continue;
+                }
+                if entries.iter().any(|&(aux_pid, aux_start_ticks)| {
+                    super::handle_binding::verify_single_live_root(
+                        peer_pid,
+                        aux_pid,
+                        aux_start_ticks,
+                        probe,
+                    )
+                    .is_ok()
+                }) {
+                    matched.insert(session_id.clone());
+                }
+            }
+        }
+        match matched.len() {
+            0 => Ok(None),
+            1 => Ok(matched.into_iter().next()),
+            _ => Err("ambiguous_session_ancestry"),
+        }
+    }
+
+    /// Verify an Ed25519 session key proof for an anonymous (client-key-less) `whoami` request
+    /// bound by OS peer ancestry. Always fails closed when no key is registered, `daemon_boot_id`
+    /// is empty, or the proof is missing, expired, invalid, or replayed.
+    pub fn verify_proof_by_session(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        daemon_boot_id: &str,
+        proof: Option<&SessionKeyProof>,
+        now_ms: i64,
+    ) -> Result<(), HandleBindingDenied> {
+        if daemon_boot_id.is_empty() {
+            return Err(HandleBindingDenied::KeyProofInvalid);
+        }
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        let Some(record) = guard.get_mut(session_id) else {
+            return Err(HandleBindingDenied::KeyProofMissing);
+        };
+        let Some(proof) = proof else {
+            return Err(HandleBindingDenied::KeyProofMissing);
+        };
+        if (now_ms.saturating_sub(proof.ts_ms)).abs() > PROOF_FRESHNESS_WINDOW_MS {
+            return Err(HandleBindingDenied::KeyProofExpired);
+        }
+        let sig_bytes = decode_base64url_nopad(&proof.signature)
+            .ok_or(HandleBindingDenied::KeyProofInvalid)?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| HandleBindingDenied::KeyProofInvalid)?;
+        let signature = Signature::from_bytes(&sig_arr);
+        let payload = build_signing_payload(request_id, daemon_boot_id, "", proof.ts_ms);
+        record
+            .verifying_key
+            .verify(&payload, &signature)
+            .map_err(|_| HandleBindingDenied::KeyProofInvalid)?;
+
+        let cutoff = now_ms.saturating_sub(PROOF_FRESHNESS_WINDOW_MS);
+        while record
+            .seen_request_ids
+            .front()
+            .is_some_and(|(_, ts)| *ts < cutoff)
+        {
+            record.seen_request_ids.pop_front();
+        }
+        if record
+            .seen_request_ids
+            .iter()
+            .any(|(seen_id, _)| seen_id == request_id)
+        {
+            return Err(HandleBindingDenied::KeyProofReplayed);
+        }
+        if record.seen_request_ids.len() >= MAX_REPLAY_ENTRIES_PER_SESSION {
+            record.seen_request_ids.pop_front();
+        }
+        record
+            .seen_request_ids
+            .push_back((request_id.to_string(), proof.ts_ms));
+        Ok(())
+    }
+
+    /// Called only by the launch path that just minted this session key.
+    pub(super) fn prepare_locked_binding(&self, session: &str, agent: &str, client: &str) -> bool {
+        let Ok(mut records) = self.records.write() else {
+            return false;
+        };
+        let Some(record) = records.get_mut(session) else {
+            return false;
+        };
+        if client.is_empty()
+            || agent.is_empty()
+            || record.locked_binding.is_some()
+            || record.client_key_sha256 != sha256_bytes(client.as_bytes())
+        {
+            return false;
+        }
+        record.locked_binding = Some(LockedBinding::Pending(agent.to_owned()));
+        true
+    }
+
+    pub(super) fn pending_generation(&self, session: &str) -> Option<(String, [u8; 32])> {
+        let records = self.records.read().ok()?;
+        let record = records.get(session)?;
+        let LockedBinding::Pending(agent) = record.locked_binding.as_ref()? else {
+            return None;
+        };
+        Some((agent.clone(), record.verifying_key.to_bytes()))
+    }
+
+    /// Root changes require a fresh launch. Do not update a signed record in place.
+    pub(super) fn pin_locked_binding(
+        &self,
+        session: &str,
+        agent: &str,
+        pid: u32,
+        ticks: u64,
+        expected: ([u8; 32], &str),
+    ) {
+        if pid == 0 || ticks == 0 || self.root_process(session) != Some((pid, Some(ticks))) {
+            return;
+        }
+        let Ok(mut records) = self.records.write() else {
+            return;
+        };
+        let Some(record) = records.get_mut(session) else {
+            return;
+        };
+        let (generation, handle) = expected;
+        if generation != record.verifying_key.to_bytes()
+            || parse_stored_client_key_sha256(handle) != Some(record.client_key_sha256)
+            || !matches!(&record.locked_binding, Some(LockedBinding::Pending(id)) if id == agent)
+        {
+            return;
+        }
+        let Some(payload) = boot_payload(record, session, agent, pid, ticks) else {
+            return;
+        };
+        let key = self.boot_key.get_or_init(|| {
+            let mut seed = [0; 32];
+            fill_csprng_bytes(&mut seed);
+            let key = SigningKey::from_bytes(&seed);
+            seed.fill(0);
+            key
+        });
+        record.locked_binding = Some(LockedBinding::Bound {
+            agent: agent.to_owned(),
+            pid,
+            ticks,
+            signature: key.sign(&payload),
+        });
+    }
+
+    pub(super) fn requires_revalidation(&self, agent: &str, session: Option<&str>) -> bool {
+        let Ok(records) = self.records.read() else {
+            return true;
+        };
+        match session {
+            Some(id) => records.get(id).is_some_and(|r| r.locked_binding.is_some()),
+            None => records.values().any(|r| {
+                r.locked_binding
+                    .as_ref()
+                    .is_some_and(|b| b.agent() == agent)
+            }),
+        }
+    }
+
+    pub(super) fn locked_binding(&self, session: &str) -> Option<(String, u32, u64)> {
+        let records = self.records.read().ok()?;
+        let record = records.get(session)?;
+        let LockedBinding::Bound {
+            agent,
+            pid,
+            ticks,
+            signature,
+        } = record.locked_binding.as_ref()?
+        else {
+            return None;
+        };
+        let payload = boot_payload(record, session, agent, *pid, *ticks)?;
+        self.boot_key
+            .get()?
+            .verifying_key()
+            .verify_strict(&payload, signature)
+            .ok()?;
+        Some((agent.clone(), *pid, *ticks))
     }
 
     /// Returns `true` when this daemon boot minted/registered an Ed25519 key for `session_id`.
@@ -304,6 +572,26 @@ impl SessionKeyProofRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    /// Under the identity write lease, replace the session's ephemeral Ed25519 keypair (invalidating the previous
+    /// verifying key, replay window, and on-disk `.key` file immediately) while preserving
+    /// recorded `root_processes` and `auxiliary_roots` so a live running session keeps its
+    /// verified process ancestry without restarting.
+    pub fn rotate_session_key_preserving_roots(
+        &self,
+        nexus_home: &Path,
+        session_id: &str,
+        stored_client_key: &str,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let old_path = {
+            let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+            guard.remove(session_id).and_then(|r| r.key_file_path)
+        };
+        if let Some(path) = old_path {
+            let _ = std::fs::remove_file(path);
+        }
+        self.mint_session_key_from_stored_handle(nexus_home, session_id, stored_client_key)
     }
 
     /// Revoke the session's verifying key, clear its root process records, and unlink its

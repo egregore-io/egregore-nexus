@@ -120,6 +120,8 @@ fn status_exit_codes_are_scriptable() {
         gateway_retention: None,
         unlinked_agents: Vec::new(),
         failed_plugins: Vec::new(),
+        owner_locked: false,
+        pact_recorder: None,
         store_error: None,
     };
     assert_eq!(base.exit_code(), ExitCode::SUCCESS);
@@ -651,6 +653,8 @@ fn doctor_findings_flags_gateway_storage_and_retention_issues() {
         }),
         unlinked_agents: Vec::new(),
         failed_plugins: Vec::new(),
+        owner_locked: false,
+        pact_recorder: None,
         store_error: None,
     };
 
@@ -659,6 +663,13 @@ fn doctor_findings_flags_gateway_storage_and_retention_issues() {
         !healthy_findings.iter().any(|f| f.contains("gateway")),
         "healthy gateway storage should emit no gateway findings: {healthy_findings:?}"
     );
+
+    let mut locked = healthy.clone();
+    locked.owner_locked = true;
+    let mut expected = healthy_findings;
+    expected.insert(0, OWNER_LOCKED_NOTICE.into());
+    assert_eq!(doctor_findings(&locked), expected);
+    assert_eq!(locked.exit_code(), healthy.exit_code());
 
     let mut unhealthy = healthy;
     unhealthy.gateway_storage = Some(crate::gateway_lifecycle::GatewayStorageDiagnostics {

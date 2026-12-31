@@ -194,6 +194,9 @@ impl AppState {
             client_key,
         ) {
             Ok(key_path) => {
+                if self.session_mints.is_owner_key_locked() {
+                    self.session_key_proofs.prepare_locked_binding(&session.0, agent_id, client_key);
+                }
                 env.push((
                     crate::daemon::session_key_proof::NEXUS_SESSION_KEY_FILE_ENV.to_string(),
                     key_path.to_string_lossy().into_owned(),
@@ -299,6 +302,10 @@ impl AppState {
         client_key: &str,
         explicit_reason: Option<nexus_store::repos::MintReason>,
     ) -> Result<(), NexusError> {
+        // launch_client_key uses the session ID as a noncredential after revocation.
+        if client_key == session_id {
+            return Err(NexusError::Invalid("session launch key revoked".into()));
+        }
         let policy = *self
             .process_identity_policy
             .read()
@@ -340,7 +347,7 @@ impl AppState {
             // previously-signed resumed session bound to its Nexus-started root process.
             let prior_mint = match &existing_mint {
                 Some(m)
-                    if crate::daemon::session_mint::verify_mint_record(m).is_ok() =>
+                    if m.agent_id == agent_id && crate::daemon::session_mint::verify_mint_record(m).is_ok() =>
                 {
                     Some(m.clone())
                 }
@@ -350,7 +357,7 @@ impl AppState {
                         .await
                         .ok()
                         .flatten()
-                        .filter(|m| crate::daemon::session_mint::verify_mint_record(m).is_ok()),
+                        .filter(|m| m.agent_id == agent_id && crate::daemon::session_mint::verify_mint_record(m).is_ok()),
                     _ => None,
                 },
                 _ => None,
@@ -393,6 +400,11 @@ impl AppState {
                         if let Err(err) = repo.upsert_pending_signature(&pending_row).await {
                             Err(err)
                         } else {
+                            if self.session_key_proofs.pending_generation(session_id).is_some() {
+                                let session = SessionId(session_id.to_owned());
+                                // The process ledger may arrive later on headless launch.
+                                let _ = crate::daemon::boot_authority::bind_root(self, &session).await;
+                            }
                             // Recheck after enqueue so an unlock racing with upsert never strands the row.
                             if !self.session_mints.is_owner_key_locked() {
                                 self.session_mints.unlock_notify().notify_one();
@@ -426,7 +438,7 @@ impl AppState {
                 }
             } else {
                 Err(NexusError::Invalid(
-                    "owner keyring is locked; cannot mint unattested session or session without complete root evidence".into(),
+                    crate::daemon::lifecycle::OWNER_LOCKED_NOTICE.into(),
                 ))
             }
         } else {
@@ -523,6 +535,10 @@ impl AppState {
         transport: &str,
         owner: Option<&Caller>,
     ) -> Result<(), NexusError> {
+        if nexus_store::repos::SessionBindings::new(&self.store).get(&registered.agent_id).await?
+            .is_some_and(|b| b.status == nexus_store::repos::SessionBindingStatus::Archived) {
+            return Err(NexusError::Unauthorized);
+        }
         self.bind_member(
             &registered.session,
             &registered.agent_id,
@@ -644,6 +660,11 @@ impl AppState {
                 error = %error,
                 "failed to persist runtime process ledger"
             );
+        } else if self.session_mints.is_owner_key_locked()
+            && self.session_key_proofs.pending_generation(&session.0).is_some()
+            && crate::daemon::boot_authority::bind_root(self, session).await.is_err()
+        {
+            tracing::warn!(session = %session, "locked session remains pending without live evidence");
         }
     }
 

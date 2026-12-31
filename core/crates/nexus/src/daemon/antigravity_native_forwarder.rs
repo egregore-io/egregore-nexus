@@ -15,8 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nexus_common::input_receipt::{
     carries_expected_ids, exact_normalized_match, matches_input_with_kind, normalize_line_endings,
-    queue_carries_expected_ids, queue_preview_prefix, record_ids,
-    refresh_transcript_fence_at_enter, row_is_fresh_for_pending, row_is_pre_fence_on_same_file,
+    queue_carries_expected_ids, queue_preview_prefix, record_ids, row_is_fresh_for_pending,
     sha256_hex_parts, unique_queue_prefix, InputReceiptKind, RowIdentityFence, RowTimestamp,
 };
 use nexus_common::NexusError;
@@ -1977,8 +1976,20 @@ impl AntigravityTurnCompletion {
         let accepted = Arc::new(AtomicBool::new(false));
         let terminal = Arc::new(AtomicBool::new(false));
         let registered_at_ns = nexus_common::time::now_ns();
-        let (transcript_after_offset, transcript_file_id) =
-            self.snapshot_transcript_tail_for_registration();
+        let (transcript_after_offset, transcript_file_id) = {
+            let source = self.transcript_source.lock().unwrap().clone();
+            match source {
+                Some((path, cached_id, cached_len)) => match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_file() => {
+                        (meta.len(), Some(file_identity(&meta)))
+                    }
+                    Ok(_) => (cached_len, cached_id),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+                    Err(_) => (cached_len, cached_id),
+                },
+                None => (0, None),
+            }
+        };
         let state = self.activity.lock().unwrap();
         let after_offset = self
             .hook_log
@@ -2027,19 +2038,6 @@ impl AntigravityTurnCompletion {
         }
     }
 
-    fn snapshot_transcript_tail_for_registration(&self) -> (u64, Option<String>) {
-        let source = self.transcript_source.lock().unwrap().clone();
-        match source {
-            Some((path, cached_id, cached_len)) => match std::fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_file() => (meta.len(), Some(file_identity(&meta))),
-                Ok(_) => (cached_len, cached_id),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
-                Err(_) => (cached_len, cached_id),
-            },
-            None => (0, None),
-        }
-    }
-
     /// The composer driver is about to paste `written`: no receipt binds to its registration
     /// until [`release_receipts_after_enter`](Self::release_receipts_after_enter).
     pub(crate) fn hold_receipts_until_enter(
@@ -2056,12 +2054,9 @@ impl AntigravityTurnCompletion {
     }
 
     /// The composer driver is about to press its first Enter for `written`: from now on a
-    /// receipt recorded after this moment may bind (hook log offset, transcript file identity/EOF,
-    /// and wall-clock time move up to now), never an identical submit that was already under way
-    /// or appended during paste before Enter.
+    /// receipt recorded after this moment may bind (hook log offset and transcript time move up
+    /// to now), never an identical submit that was already under way.
     pub(crate) fn release_receipts_after_enter(&self, written: &str) {
-        let (transcript_after_offset, transcript_file_id) =
-            self.snapshot_transcript_tail_for_registration();
         let state = self.activity.lock().unwrap();
         let offset = self
             .hook_log
@@ -2077,12 +2072,6 @@ impl AntigravityTurnCompletion {
                 pending.stop_queue_entered = true;
                 pending.after_offset = pending.after_offset.max(offset);
                 pending.registered_at_ns = pending.registered_at_ns.max(now_ns);
-                refresh_transcript_fence_at_enter(
-                    &mut pending.transcript_file_id,
-                    &mut pending.transcript_after_offset,
-                    transcript_file_id.as_deref(),
-                    transcript_after_offset,
-                );
             }
         });
         self.receipt_poll_wake.notify_waiters();
@@ -2178,7 +2167,7 @@ impl AntigravityTurnCompletion {
                     step_index: None,
                     raw_timestamp: Some(nexus_common::time::format_rfc3339_ns(ts_ns)),
                     timestamp: Some(RowTimestamp::from_unix_ns(ts_ns, true)),
-                    end_offset: seq,
+                    end_offset: 0,
                 }
             })
             .collect();
@@ -2186,20 +2175,11 @@ impl AntigravityTurnCompletion {
     }
 
     /// [`credit_transcript_user_inputs`](Self::credit_transcript_user_inputs) with each row's
-    /// `created_at` (synthetic fallback when no transcript file is attached).
+    /// `created_at` (synthetic fallback when `end_offset == 0`).
     pub(crate) fn credit_transcript_user_input_rows(&self, rows: &[(String, Option<u64>)]) {
-        static SYNTHETIC_ROW_SEQ: AtomicU64 = AtomicU64::new(1);
-        let has_source = self.transcript_source.lock().unwrap().is_some();
         let rows: Vec<(String, Option<u64>, u64)> = rows
             .iter()
-            .map(|(prompt, at_ms)| {
-                let offset = if has_source {
-                    0
-                } else {
-                    SYNTHETIC_ROW_SEQ.fetch_add(1, Ordering::Relaxed)
-                };
-                (prompt.clone(), *at_ms, offset)
-            })
+            .map(|(prompt, at_ms)| (prompt.clone(), *at_ms, 0))
             .collect();
         self.credit_transcript_user_input_rows_with_offsets(&rows);
     }
@@ -2264,6 +2244,48 @@ impl AntigravityTurnCompletion {
                     {
                         continue;
                     }
+                    let fresh_cold_start = transcript.as_ref().is_some_and(|(path, file_id, _)| {
+                        file_id.is_some()
+                            && pending.transcript_file_id.is_none()
+                            && pending.transcript_after_offset == 0
+                            && row.step_index == Some(0)
+                            && row.end_offset > 0
+                            && row.timestamp.is_some_and(|ts| {
+                                !ts.has_subsecond
+                                    && ts.is_not_before_for_same_file_append(
+                                        pending.registered_at_ns,
+                                    )
+                            })
+                            && state.first_root_start.as_ref().is_some_and(|start| {
+                                // A first-root file has no pre-Enter inode. Only a verified root
+                                // Start and the registration's own subsequent PreInvocation can
+                                // substitute for its byte floor. Existing and rotated roots still
+                                // use the shared freshness rules.
+                                pending.after_offset < start.end_offset
+                                    && start
+                                        .transcript_path
+                                        .as_deref()
+                                        .is_some_and(|p| Path::new(p) == path)
+                                    && pending.receipt.as_ref().is_some_and(|submit| {
+                                        submit.is_turn_start()
+                                            && start.end_offset < submit.end_offset
+                                            && submit.conversation_id == start.conversation_id
+                                            && submit.conversation_id == state.native_session
+                                    })
+                            })
+                    });
+                    if !fresh_cold_start
+                        && !row_is_fresh_for_pending(
+                            pending.transcript_file_id.as_deref(),
+                            pending.transcript_after_offset,
+                            pending.registered_at_ns,
+                            current_file_id,
+                            row.end_offset,
+                            row.timestamp,
+                        )
+                    {
+                        continue;
+                    }
                     let (entry_is_bus, expected_ids) = match &pending.receipt_kind {
                         InputReceiptKind::BusEnvelope { expected_ids }
                             if !expected_ids.is_empty() =>
@@ -2286,69 +2308,6 @@ impl AntigravityTurnCompletion {
                         exact_normalized_match(&pending.text, &row.prompt)
                     };
                     if !matched {
-                        continue;
-                    }
-                    if row_is_pre_fence_on_same_file(
-                        pending.transcript_file_id.as_deref(),
-                        pending.transcript_after_offset,
-                        current_file_id,
-                        row.end_offset,
-                    ) {
-                        continue;
-                    }
-                    // Independent clock-free structural continuity across cold start or verified
-                    // root conversation rotation:
-                    // - Cold start: no pre-Enter file existed, `step_index == 0`, and verified
-                    //   post-Enter `Start` + `PreInvocation` hooks bind this exact file and root.
-                    // - Verified rotated root: post-Enter `PreInvocation` (`invocation_num == 0`)
-                    //   binds the new `conversation_id` and `transcript_path` directly.
-                    let verified_structural_continuity =
-                        transcript.as_ref().is_some_and(|(path, file_id, _)| {
-                            let is_cold_start = file_id.is_some()
-                                && pending.transcript_file_id.is_none()
-                                && pending.transcript_after_offset == 0
-                                && row.step_index == Some(0)
-                                && row.end_offset > 0
-                                && state.first_root_start.as_ref().is_some_and(|start| {
-                                    pending.after_offset < start.end_offset
-                                        && start
-                                            .transcript_path
-                                            .as_deref()
-                                            .is_some_and(|p| Path::new(p) == path)
-                                        && pending.receipt.as_ref().is_some_and(|submit| {
-                                            submit.is_turn_start()
-                                                && start.end_offset < submit.end_offset
-                                                && submit.conversation_id == start.conversation_id
-                                                && submit.conversation_id == state.native_session
-                                        })
-                                });
-                            let is_verified_rotated_root = file_id.is_some()
-                                && pending.transcript_file_id.as_deref() != file_id.as_deref()
-                                && row.end_offset > 0
-                                && pending.receipt.as_ref().is_some_and(|submit| {
-                                    submit.is_turn_start()
-                                        && submit.invocation_num == Some(0)
-                                        && pending.after_offset < submit.end_offset
-                                        && submit.conversation_id.is_some()
-                                        && submit.conversation_id == state.native_session
-                                        && submit
-                                            .transcript_path
-                                            .as_deref()
-                                            .is_some_and(|p| Path::new(p) == path)
-                                });
-                            is_cold_start || is_verified_rotated_root
-                        });
-                    let has_continuity = expected_ids.is_some()
-                        || verified_structural_continuity
-                        || row_is_fresh_for_pending(
-                            pending.transcript_file_id.as_deref(),
-                            pending.transcript_after_offset,
-                            pending.registered_at_ns,
-                            current_file_id,
-                            row.end_offset,
-                            row.timestamp,
-                        );
-                    if !has_continuity {
                         continue;
                     }
                     if entry_is_bus {
@@ -3216,11 +3175,12 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
 }
 
 fn agy_row_identity(row: &AntigravityTranscriptUserInputRow, file_id: Option<&str>) -> String {
-    if let Some(step) = row.step_index {
-        let step_str = step.to_string();
+    if row.step_index.is_some() || row.raw_timestamp.is_some() {
+        let step = row.step_index.map(|s| s.to_string()).unwrap_or_default();
         sha256_hex_parts(&[
             "agy-row",
-            &step_str,
+            &step,
+            row.raw_timestamp.as_deref().unwrap_or(""),
             normalize_line_endings(&row.prompt).as_ref(),
         ])
     } else {

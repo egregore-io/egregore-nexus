@@ -247,6 +247,11 @@ impl ReadClient {
         serde_json::from_value(response.result.unwrap_or(serde_json::Value::Null)).map_err(json_err)
     }
 
+    /// Read the live daemon report without invoking the proxy's operator-only worker.
+    pub async fn proxy_health(&self) -> Result<serde_json::Value, ContractError> {
+        self.daemon_query("proxy.status", &serde_json::Value::Null).await
+    }
+
     /// Inspect proxy registration through daemon IPC without opening or creating its database.
     pub async fn proxy_status(
         &self,

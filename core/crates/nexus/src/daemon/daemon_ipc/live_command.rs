@@ -149,12 +149,18 @@ fn verified_proof(
     Ok((proof, digest))
 }
 
-pub(super) fn operator_caller(state: &AppState) -> Caller {
+pub(super) fn operator_caller(state: &AppState, caller: Option<&DaemonIpcCaller>) -> Caller {
+    // Project selects the workspace. Never inherit identity or authority
+    // from the request when constructing a verified operator.
+    let project = caller.map(|c| c.project.trim())
+        .filter(|p| !p.is_empty())
+        .or_else(|| Some(state.project.trim()).filter(|p| !p.is_empty()))
+        .unwrap_or("default");
     Caller {
         agent_id: None,
         session: SessionId(LOCAL_OPERATOR_SESSION_ID.to_string()),
         name: local_operator_display_name(),
-        project: state.project.clone(),
+        project: project.to_owned(),
         tier: Tier::Admin,
         locality: Default::default(),
         access: None,
@@ -265,10 +271,17 @@ pub(super) async fn handle_register_operator_key(
             .operator_proofs
             .bind_daemon_boot_id(&secrets.daemon_boot_id);
     }
-    match state
-        .operator_proofs
-        .register_operator_pubkey(&req.pubkey, peer_pid, now())
-    {
+    #[cfg(target_os = "linux")]
+    let registered = {
+        let binding = match super::desktop_peer::verify(state, provenance, probe).await {
+            Ok(binding) => binding,
+            Err(reason) => return failure(request_id, codes::FORBIDDEN, reason),
+        };
+        state.operator_proofs.enroll_desktop(&req.pubkey, binding, probe, now())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let registered = state.operator_proofs.register_operator_pubkey(&req.pubkey, peer_pid, now());
+    match registered {
         Ok(attestation) => DaemonIpcResponse::success(
             request_id,
             json!({
@@ -288,7 +301,9 @@ pub(super) async fn handle_verify_operator_proof(
     state: &AppState,
     request_id: String,
     params: Value,
-    boot_secrets: Option<&DaemonIpcBootSecrets>,
+    _boot_secrets: Option<&DaemonIpcBootSecrets>,
+    _caller: Option<&DaemonIpcCaller>,
+    _probe: &dyn ProcessProvenanceProbe,
 ) -> DaemonIpcResponse {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -315,8 +330,29 @@ pub(super) async fn handle_verify_operator_proof(
             "action is required for local.operator.proof.verify",
         );
     }
-    match verified_proof(state, boot_secrets, req.operator_proof.as_ref(), req.action.trim(), &req.target) {
-        Ok((proof, _)) => DaemonIpcResponse::success(
+    #[cfg(target_os = "linux")]
+    let verified = {
+        if _caller.and_then(|c| c.access.as_deref()) != Some("system:plugin:lens")
+            || req.action != "bridge.connect"
+        {
+            return failure(request_id, codes::FORBIDDEN, "verified desktop bridge required");
+        }
+        let proof = match SignedOperatorProof::from_wire_value(&req.operator_proof.unwrap_or_default()) {
+            Ok(proof) => proof,
+            Err(err) => return proof_failure(request_id, err),
+        };
+        let binding = match super::desktop_peer::verify_live(state, proof.attestation.pid, _probe).await {
+            Ok(binding) => binding,
+            Err(reason) => return failure(request_id, codes::FORBIDDEN, reason),
+        };
+        state.operator_proofs.verify_desktop(binding, &proof, &req.action, &req.target, now())
+            .map(|_| proof)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let verified = verified_proof(state, _boot_secrets, req.operator_proof.as_ref(), req.action.trim(), &req.target)
+        .map(|(proof, _)| proof);
+    match verified {
+        Ok(proof) => DaemonIpcResponse::success(
             request_id,
             json!({
                 "ok": true,
@@ -396,7 +432,7 @@ pub(super) async fn handle_live_command(
                 !v.trim().is_empty() && v.len() <= 1024 && v.trim() == v)) {
             return failure(request_id, codes::INVALID_PARAMS, "invalid object fields");
         }
-        let operator = operator_caller(state);
+        let operator = operator_caller(state, caller.as_ref());
         if let Err(e) = nexus_identity::permissions::authorize(&operator, "thread.write") {
             return failure(request_id, codes::FORBIDDEN, e.to_string());
         }
@@ -466,7 +502,7 @@ pub(super) async fn handle_live_command(
 
     let persist_call_id = call_id.clone();
     let persist_digest = expected_digest.clone();
-    let op_caller = operator_caller(state);
+    let op_caller = operator_caller(state, caller.as_ref());
     let response = match method.as_str() {
         "chat.prompt" => {
             Box::pin(dispatch_chat_prompt(
@@ -816,20 +852,7 @@ pub(super) async fn handle_live_command(
         | "settings.agentMemory.setAgent"
         | "settings.agentMemory.deleteAgent" => {
             let local_method = format!("local.{method}");
-            let op_ipc_caller = DaemonIpcCaller {
-                name: Some(local_operator_display_name()),
-                project: state.project.clone(),
-                session_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
-                agent_id: None,
-                runtime_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
-                client_key: None,
-                kind: Kind::Human,
-                locality: Default::default(),
-                access: None,
-                principal_id: None,
-                tier: Tier::Admin,
-                device_authority: None,
-            };
+            let op_ipc_caller = super::operator_evidence(&op_caller);
             let resp = Box::pin(super::handle_local_agent_memory_query(
                 state,
                 request_id.clone(),
@@ -2880,7 +2903,7 @@ async fn dispatch_agent_stop(
         .filter(|s| !s.is_empty())
     {
         nexus_store::repos::Sessions::new(&state.store)
-            .find_by_name(&state.project, name)
+            .find_by_name(&op_caller.project, name)
             .await
             .ok()
             .flatten()
@@ -3042,7 +3065,7 @@ async fn dispatch_agent_model(
             .flatten()
     } else if let Some(ref name) = name_in {
         nexus_store::repos::Sessions::new(&state.store)
-            .find_by_name(&state.project, name)
+            .find_by_name(&op_caller.project, name)
             .await
             .ok()
             .flatten()

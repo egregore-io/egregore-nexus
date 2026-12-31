@@ -1,6 +1,6 @@
 {
   "name": "@egregore/nexus",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "private": false,
   "os": [
     "linux",
@@ -36,8 +36,8 @@
     "access": "public"
   },
   "dependencies": {
-    "@egregore/nexus-cli": "0.3.9",
-    "@egregore/nexus-gateway": "0.3.9"
+    "@egregore/nexus-cli": "0.3.10",
+    "@egregore/nexus-gateway": "0.3.10"
   },
   "repository": {
     "type": "git",

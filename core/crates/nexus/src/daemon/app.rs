@@ -750,6 +750,9 @@ pub struct AppState {
     /// Daemon state root containing the boot-scoped IPC manifest. Daemon-launched harnesses inherit
     /// this value so their CLI/MCP children discover the owner without receiving store credentials.
     nexus_home: String,
+    /// Optional test-only override for the persistent PACT read server binding (root + off-disk
+    /// HMAC grant issuer) when tests run an in-process read server without a full feeder child.
+    test_pact_read_binding: Arc<std::sync::Mutex<Option<(Option<std::path::PathBuf>, crate::daemon::pact_recorder::ReadGrantIssuer)>>>,
     /// Heartbeat freshness window used by daemon presence reconciliation.
     heartbeat_ttl_ms: i64,
     /// Retention window for terminal command-intent queue rows.
@@ -918,6 +921,16 @@ pub struct AppState {
     /// Live status snapshot of the daemon-supervised Gateway child (when enabled).
     pub gateway_supervisor_status:
         Arc<std::sync::RwLock<crate::daemon::gateway_supervisor::GatewaySupervisorSnapshot>>,
+    /// Live status snapshot of the daemon-owned PACT recorder supervisor.
+    pact_recorder_status:
+        Arc<std::sync::RwLock<crate::daemon::pact_recorder::DaemonPactRecorderStatus>>,
+    /// Serializes boot and hot plugin lifecycle reconciliation of the daemon PACT recorder.
+    pact_recorder_reconcile_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Active `(config, binary_sha256)` fingerprint for the currently attached daemon PACT feeder.
+    pact_recorder_active_fingerprint:
+        Arc<Mutex<Option<(crate::daemon::pact_recorder::PactWriterConfig, Option<String>)>>>,
+    /// Prevents hot plugin reconciliation from spawning a new PACT recorder during daemon shutdown.
+    pact_recorder_shutting_down: Arc<AtomicBool>,
     /// The plugins notified when a message delivery settles.
     settled_listeners: Arc<crate::daemon::plugin_hooks::MessageListeners>,
     /// Per-boot local-operator Ed25519 proof service for `bridge.connect` and `live.command`.
@@ -927,6 +940,9 @@ pub struct AppState {
     /// Shared live slot mirroring `plugin_runtime` into `DaemonAcpHost` and `PtySupervisor`.
     shared_plugin_runtime:
         Arc<std::sync::RwLock<Option<Arc<crate::daemon::plugin_runtime::PluginRuntime>>>>,
+    /// Read leases span proof verification and each act, never a connection or queued wait.
+    /// Exclusive identity mutations drain admitted acts before publishing a change.
+    pub(crate) identity_dispatch: Arc<super::routing::IdentityDispatch>,
     /// Per-session ephemeral Ed25519 verifying key registry & root start-ticks cache (`T-1241`).
     pub session_key_proofs: Arc<crate::daemon::session_key_proof::SessionKeyProofRegistry>,
     /// Cryptographic session mint service: per-boot operator session key + Nexus-held identity
@@ -997,6 +1013,13 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .get(session)
             .copied()
+    }
+
+    /// Shared handle to the live session-to-proxy-slot table for single-owner recording checks.
+    pub fn session_proxy_slots_handle(
+        &self,
+    ) -> Arc<Mutex<HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>>> {
+        self.session_proxy_slots.clone()
     }
 
     /// Assemble `AppState` from pre-built port `Arc`s and the shared store + sink. The
@@ -1119,6 +1142,7 @@ impl AppState {
             presence,
             project,
             nexus_home: default_nexus_home.to_string_lossy().into_owned(),
+            test_pact_read_binding: Arc::new(std::sync::Mutex::new(None)),
             heartbeat_ttl_ms: Config::default().heartbeat_ttl_ms,
             command_intent_retention_ms: Config::default().command_intent_retention_ms,
             reap_size_threshold_mb: Config::default().reap_size_threshold_mb,
@@ -1204,9 +1228,16 @@ impl AppState {
             gateway_supervisor_status: Arc::new(std::sync::RwLock::new(
                 crate::daemon::gateway_supervisor::GatewaySupervisorSnapshot::default(),
             )),
+            pact_recorder_status: Arc::new(std::sync::RwLock::new(
+                crate::daemon::pact_recorder::DaemonPactRecorderStatus::default(),
+            )),
+            pact_recorder_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pact_recorder_active_fingerprint: Arc::new(Mutex::new(None)),
+            pact_recorder_shutting_down: Arc::new(AtomicBool::new(false)),
             settled_listeners: Arc::default(),
             operator_proofs,
             account_logins,
+            identity_dispatch: Arc::default(),
             session_key_proofs: Arc::new(
                 crate::daemon::session_key_proof::SessionKeyProofRegistry::new(),
             ),
@@ -1222,6 +1253,290 @@ impl AppState {
                 crate::daemon::process_identity::ProcessIdentityAuditor::new(),
             ),
         }
+    }
+
+    /// Current live health/status snapshot of the daemon-owned PACT recorder.
+    pub fn daemon_pact_recorder_status(
+        &self,
+    ) -> crate::daemon::pact_recorder::DaemonPactRecorderStatus {
+        let mut status = self
+            .pact_recorder_status
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if let Some(gw) = self.ws.gateway_stream_publisher() {
+            status.open_proxy_turns = gw.open_proxy_turn_warnings();
+            if let Some(feeder) = gw.daemon_pact_feeder() {
+                let acquired = feeder.is_healthy();
+                status.acquired = acquired;
+                status.state = if acquired {
+                    "running".to_string()
+                } else {
+                    "acquiring".to_string()
+                };
+                status.root = Some(feeder.config().root.display().to_string());
+            }
+        }
+        status
+    }
+
+    fn update_pact_recorder_status(
+        &self,
+        next: crate::daemon::pact_recorder::DaemonPactRecorderStatus,
+    ) -> bool {
+        let mut guard = self
+            .pact_recorder_status
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let changed = *guard != next;
+        *guard = next;
+        changed
+    }
+
+    /// Start, restart, or stop the daemon-owned PACT recorder to match the current
+    /// `recording.pact` plugin state, `nexus.toml`, and environment without restarting the daemon.
+    pub async fn reconcile_daemon_pact_recorder(
+        &self,
+    ) -> crate::daemon::pact_recorder::DaemonPactRecorderStatus {
+        use crate::daemon::pact_recorder::{
+            daemon_recorder_cutover_enabled, pact_writer_fingerprint,
+            resolve_pact_writer_config_detailed, DaemonPactRecorderStatus, PactRecorderFeeder,
+            PactRecorderNotConfiguredReason, PactWriterResolution,
+        };
+
+        let _guard = self.pact_recorder_reconcile_lock.lock().await;
+        if self.pact_recorder_shutting_down.load(Ordering::SeqCst) {
+            return self.daemon_pact_recorder_status();
+        }
+        let Some(gateway_stream) = self.ws.gateway_stream_publisher() else {
+            let status = DaemonPactRecorderStatus {
+                state: "not_configured".to_string(),
+                reason: Some("gateway_stream_absent".to_string()),
+                message: Some(
+                    "daemon PACT recorder unavailable: gateway stream publisher is not wired"
+                        .to_string(),
+                ),
+                root: None,
+                acquired: false,
+                open_proxy_turns: Vec::new(),
+            };
+            let _ = self.update_pact_recorder_status(status.clone());
+            return status;
+        };
+
+        // Never detach or replace an already-running daemon PACT recorder while Nexus is running:
+        // disabling, upgrading, toggling cutover, or changing the recording folder takes effect
+        // on the next Nexus restart so in-flight turns and queued spool records are never
+        // disrupted mid-session. Only daemon exit shuts down an active recorder.
+        if let Some(active) = gateway_stream.daemon_pact_feeder() {
+            let acquired = active.is_healthy();
+            let active_root = active.config().root.display().to_string();
+            let still_matches = if !daemon_recorder_cutover_enabled() {
+                false
+            } else {
+                match resolve_pact_writer_config_detailed(self.nexus_home_path()) {
+                    Ok(PactWriterResolution::Ready(writer_cfg)) => {
+                        let desired_fp = pact_writer_fingerprint(&writer_cfg);
+                        self.pact_recorder_active_fingerprint
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            == Some(&desired_fp)
+                    }
+                    _ => false,
+                }
+            };
+            let status = if still_matches {
+                DaemonPactRecorderStatus {
+                    state: if acquired { "running" } else { "acquiring" }.to_string(),
+                    reason: None,
+                    message: None,
+                    root: Some(active_root.clone()),
+                    acquired,
+                    open_proxy_turns: Vec::new(),
+                }
+            } else {
+                DaemonPactRecorderStatus {
+                    state: if acquired { "running" } else { "acquiring" }.to_string(),
+                    reason: Some("restart_required".to_string()),
+                    message: Some(
+                        "PACT recorder plugin or configuration changed while running; change takes effect on next Nexus restart"
+                            .to_string(),
+                    ),
+                    root: Some(active_root.clone()),
+                    acquired,
+                    open_proxy_turns: Vec::new(),
+                }
+            };
+            if self.update_pact_recorder_status(status.clone()) && !still_matches {
+                tracing::info!(
+                    target: "nexus::pact_recorder",
+                    active_root = %active_root,
+                    "PACT recorder plugin or configuration changed while running; keeping active recorder until next Nexus restart"
+                );
+            }
+            return status;
+        }
+
+        if !daemon_recorder_cutover_enabled() {
+            gateway_stream.set_agent_hook_superseded_by_daemon(false);
+            let reason = PactRecorderNotConfiguredReason::CutoverDisabled;
+            let status = DaemonPactRecorderStatus {
+                state: "not_configured".to_string(),
+                reason: Some(reason.as_str().to_string()),
+                message: Some(reason.message().to_string()),
+                root: None,
+                acquired: false,
+                open_proxy_turns: Vec::new(),
+            };
+            if self.update_pact_recorder_status(status.clone()) {
+                tracing::info!(
+                    target: "nexus::pact_recorder",
+                    reason = reason.as_str(),
+                    message = reason.message(),
+                    "daemon-owned PACT recorder not started"
+                );
+            }
+            return status;
+        }
+
+        match resolve_pact_writer_config_detailed(self.nexus_home_path()) {
+            Ok(PactWriterResolution::Ready(writer_cfg)) => {
+                let desired_fp = pact_writer_fingerprint(&writer_cfg);
+                match PactRecorderFeeder::start_or_reacquire(writer_cfg.clone()).await {
+                    Ok(feeder) => {
+                        feeder.attach_store(self.store.clone());
+                        let acquired = feeder.is_healthy();
+                        let root_str = feeder.config().root.display().to_string();
+                        gateway_stream.attach_daemon_pact_recorder(feeder);
+                        crate::daemon::pact_spool::recovery::resume(gateway_stream.clone(), self.store.clone());
+                        *self
+                            .pact_recorder_active_fingerprint
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(desired_fp);
+                        let status = DaemonPactRecorderStatus {
+                            state: if acquired { "running" } else { "acquiring" }.to_string(),
+                            reason: None,
+                            message: None,
+                            root: Some(root_str.clone()),
+                            acquired,
+                            open_proxy_turns: Vec::new(),
+                        };
+                        let _ = self.update_pact_recorder_status(status.clone());
+                        tracing::info!(
+                            target: "nexus::pact_recorder",
+                            root = %root_str,
+                            acquired,
+                            "daemon-owned PACT recorder feeder attached"
+                        );
+                        status
+                    }
+                    Err(error) => {
+                        *self
+                            .pact_recorder_active_fingerprint
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = None;
+                        gateway_stream.set_agent_hook_superseded_by_daemon(false);
+                        let err_msg = error.to_string();
+                        let status = DaemonPactRecorderStatus {
+                            state: "error".to_string(),
+                            reason: Some("startup_failed".to_string()),
+                            message: Some(err_msg.clone()),
+                            root: Some(writer_cfg.root.display().to_string()),
+                            acquired: false,
+                            open_proxy_turns: Vec::new(),
+                        };
+                        let _ = self.update_pact_recorder_status(status.clone());
+                        tracing::error!(
+                            target: "nexus::pact_recorder",
+                            error = %err_msg,
+                            "daemon-owned PACT recorder startup failed; leaving legacy agent_hook unsuperseded"
+                        );
+                        status
+                    }
+                }
+            }
+            Ok(PactWriterResolution::NotConfigured(reason)) => {
+                // Recording disabled or plugin not enabled/registered; block legacy Gateway writer attach.
+                gateway_stream.set_agent_hook_superseded_by_daemon(true);
+                let status = DaemonPactRecorderStatus {
+                    state: "not_configured".to_string(),
+                    reason: Some(reason.as_str().to_string()),
+                    message: Some(reason.message().to_string()),
+                    root: None,
+                    acquired: false,
+                    open_proxy_turns: Vec::new(),
+                };
+                if self.update_pact_recorder_status(status.clone()) {
+                    match reason {
+                        PactRecorderNotConfiguredReason::PluginNotRegistered
+                        | PactRecorderNotConfiguredReason::PluginDisabled => {
+                            tracing::warn!(
+                                target: "nexus::pact_recorder",
+                                reason = reason.as_str(),
+                                message = reason.message(),
+                                "daemon-owned PACT recorder not started"
+                            );
+                        }
+                        _ => {
+                            tracing::info!(
+                                target: "nexus::pact_recorder",
+                                reason = reason.as_str(),
+                                message = reason.message(),
+                                "daemon-owned PACT recorder not started"
+                            );
+                        }
+                    }
+                }
+                status
+            }
+            Err(error) => {
+                gateway_stream.set_agent_hook_superseded_by_daemon(false);
+                let err_msg = error.to_string();
+                let status = DaemonPactRecorderStatus {
+                    state: "error".to_string(),
+                    reason: Some("config_invalid".to_string()),
+                    message: Some(err_msg.clone()),
+                    root: None,
+                    acquired: false,
+                    open_proxy_turns: Vec::new(),
+                };
+                if self.update_pact_recorder_status(status.clone()) {
+                    tracing::error!(
+                        target: "nexus::pact_recorder",
+                        error = %err_msg,
+                        "daemon-owned PACT recorder configuration invalid; leaving legacy agent_hook unsuperseded"
+                    );
+                }
+                status
+            }
+        }
+    }
+
+    /// Report retained chat pieces once per agent at a daemon lifecycle boundary.
+    pub async fn warn_pending_chat_backups(&self, reason: &str) {
+        if let Some(gw) = self.ws.gateway_stream_publisher() {
+            gw.warn_pending_backups(&self.store, self.nexus_home_path(), None, reason).await;
+        }
+    }
+
+    /// Gracefully detach and shut down any running daemon-owned PACT recorder on daemon exit.
+    pub async fn shutdown_daemon_pact_recorder(&self) {
+        self.pact_recorder_shutting_down
+            .store(true, Ordering::SeqCst);
+        let _guard = self.pact_recorder_reconcile_lock.lock().await;
+        *self
+            .pact_recorder_active_fingerprint
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(feeder) = self
+            .ws
+            .gateway_stream_publisher()
+            .and_then(|gw| gw.detach_daemon_pact_recorder())
+        {
+            feeder.shutdown().await;
+        }
+        self.warn_pending_chat_backups("daemon_stopped").await;
     }
 
     /// Override the upper bound on the pre-handover initial-prompt bus-delivery hold (tests).
@@ -2475,6 +2790,7 @@ impl AppState {
         );
         let codex_setup_hook_slot = routing_turn_exec.codex_setup_hook_slot();
         let sign_in_hook_slot = routing_turn_exec.sign_in_hook_slot();
+        let turn_exec_delivery_confirmation = routing_turn_exec.delivery_confirmation_slot();
         let turn_exec: Arc<dyn AgentTurnExecutionPort> = routing_turn_exec;
         // Live protocol attachment follows the same existing headed ownership, independently of
         // legacy text delivery. Bound-but-unsupported never starts a hidden headless backend.
@@ -2520,6 +2836,7 @@ impl AppState {
         }
 
         supervisor.attach_delivery_confirmation(state.delivery_confirmation.clone());
+        let _ = turn_exec_delivery_confirmation.set(state.delivery_confirmation.clone());
         supervisor.transport().set_paste_recovery(Arc::new(
             crate::daemon::bus_paste_recovery::PasteRecoveryReporter::new(
                 state.store.clone(),
@@ -2536,7 +2853,7 @@ impl AppState {
             state.plugin_manager.arm_boot_migration_barrier();
         }
         if wait_for_proxy_boot {
-            state.proxy_boot_ready.send_replace(ProxyBootPhase::Pending);
+            state.arm_proxy_boot_pending();
         }
         // Post-commit retry lane. Do not keep a stopped daemon or disabled
         // worker alive. A lost ACK remains pending across process restarts.

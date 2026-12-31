@@ -167,7 +167,7 @@ enum Done {
     CancelReady(
         String,
         AcpMessage,
-        io::Result<crate::daemon::runtime_revive_gate::LifecycleLease>,
+        io::Result<super::services::acp_channel::Boundary>,
         OwnedSemaphorePermit,
         OwnedSemaphorePermit,
     ),
@@ -189,7 +189,7 @@ async fn live_boundary(
     authority: &Authority,
     retired: &tokio_util::sync::CancellationToken,
     write: bool,
-) -> io::Result<crate::daemon::runtime_revive_gate::LifecycleLease> {
+) -> io::Result<super::services::acp_channel::Boundary> {
     tokio::select! {biased;
         _=retired.cancelled()=>Err(invalid()),
         result=authority.boundary(write)=>result.map_err(|_|invalid()),
@@ -467,7 +467,8 @@ where
                         operations.push(async move {
                             let _bytes=bytes;
                             let Ok(gate)=authority.boundary(write).await else {return Done::Local(key,Err(invalid()));};
-                            drop(gate);
+                            let (lifecycle, _identity) = gate;
+                            drop(lifecycle);
                             let res=handle_session_queue_request(&authority,&method,&params,&id_lexeme).await.map_err(|_|invalid());
                             Done::Local(key,res)
                         }.boxed());

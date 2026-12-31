@@ -1204,6 +1204,114 @@ pub async fn revoke_tokens_best_effort(nexus_home: &Path, params: &HubTokenRevok
 
 /// Best-effort auth/tier sync over plugin IPC (`hub.sock`) when an agent's tier changes or keys are
 /// revoked.
+fn format_socket_call_error(err: SocketCallError) -> String {
+    match err {
+        SocketCallError::Offline => "hub IPC socket offline".to_string(),
+        SocketCallError::Protocol { code, message } => format!("{code}: {message}"),
+        SocketCallError::Transport(message) => message,
+    }
+}
+
+/// Revoke all live MCP Hub tokens for an agent, failing closed if an enabled `mcp.hub` plugin has
+/// missing/invalid discovery or a running hub cannot be reached or rejects the revocation.
+/// Returns `Ok(())` when no `mcp.hub` plugin is enabled.
+pub async fn revoke_agent_tokens_required(
+    nexus_home: &Path,
+    agent_id: &str,
+) -> Result<(), String> {
+    let discovery = match read_and_validate_discovery(nexus_home) {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            if find_enabled_mcp_hub_plugin(nexus_home).is_some() {
+                return Err(
+                    "MCP Hub discovery is missing while mcp.hub plugin is enabled; token revocation cannot be confirmed"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
+        Err(err) => return Err(format!("invalid MCP Hub discovery: {err}")),
+    };
+    call_hub_socket_raw(
+        &discovery.ipc_socket,
+        "tokens.revoke",
+        json!({ "agentId": agent_id }),
+        REVOKE_TIMEOUT,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| format!("tokens.revoke failed for agent '{agent_id}': {}", format_socket_call_error(err)))
+}
+
+/// Synchronize an agent's tier and revoked keys to the live MCP Hub, failing closed if a running
+/// hub cannot be reached or rejects the update.
+///
+/// Returns `Ok(true)` when a live Hub confirmed the sync (including `grantsReset: true` when
+/// `revoke_excess_grants` is set), or `Ok(false)` when no `mcp.hub` plugin is enabled so callers
+/// never clear durable pending reset markers without Hub confirmation. When an `mcp.hub` plugin IS
+/// enabled and discovery is missing, returns `Err(...)` for all syncs (including key-only rotations).
+pub async fn sync_agent_auth_required(
+    nexus_home: &Path,
+    agent_id: &str,
+    tier: &str,
+    tier_version: u64,
+    revoked_key_ids: &[String],
+    revoke_excess_grants: bool,
+) -> Result<bool, String> {
+    let discovery = match read_and_validate_discovery(nexus_home) {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            if find_enabled_mcp_hub_plugin(nexus_home).is_some() {
+                return Err(
+                    "MCP Hub discovery is missing while mcp.hub plugin is enabled; auth sync cannot be confirmed"
+                        .to_string(),
+                );
+            }
+            return Ok(false);
+        }
+        Err(err) => return Err(format!("invalid MCP Hub discovery: {err}")),
+    };
+    let payload = json!({
+        "agentId": agent_id,
+        "tier": tier,
+        "tierVersion": tier_version,
+        "revokeExcessGrants": revoke_excess_grants,
+    });
+    let tier_reply = call_hub_socket_raw(
+        &discovery.ipc_socket,
+        "tokens.update_tier",
+        payload,
+        REVOKE_TIMEOUT,
+    )
+    .await
+    .map_err(|err| format!("tokens.update_tier failed: {}", format_socket_call_error(err)))?;
+    if revoke_excess_grants
+        && tier_reply.get("grantsReset").and_then(Value::as_bool) != Some(true)
+    {
+        return Err("tokens.update_tier did not confirm requested grants reset".to_string());
+    }
+    for key_id in revoked_key_ids {
+        let rev_payload = json!({
+            "agentId": agent_id,
+            "keyId": key_id,
+        });
+        call_hub_socket_raw(
+            &discovery.ipc_socket,
+            "tokens.revoke",
+            rev_payload,
+            REVOKE_TIMEOUT,
+        )
+        .await
+        .map_err(|err| {
+            format!(
+                "tokens.revoke failed for key '{key_id}': {}",
+                format_socket_call_error(err)
+            )
+        })?;
+    }
+    Ok(true)
+}
+
 pub async fn sync_agent_auth_best_effort(
     nexus_home: &Path,
     agent_id: &str,

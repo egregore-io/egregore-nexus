@@ -83,6 +83,7 @@ pub struct OpenAiRequestSummary {
     pub model: Option<String>,
     pub stream: Option<bool>,
     pub tool_count: usize,
+    pub user_message_digests: Vec<String>,
     pub last_user_text: Option<String>,
     pub last_user_sha256: Option<String>,
     pub trailing_tool_results: Vec<OpenAiToolResult>,
@@ -136,21 +137,36 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
     };
 
     // Responses API shape: `{ input: [...] }` or `{ input: "..." }`.
+    fn is_trailing_system_item(m: &serde_json::Map<String, Value>) -> bool {
+        matches!(
+            m.get("role").and_then(Value::as_str),
+            Some("system" | "developer")
+        ) && m.get("type").and_then(Value::as_str) != Some("function_call_output")
+    }
+
     if let Some(input) = obj.get("input") {
         match input {
             Value::String(s) => {
                 if !s.trim().is_empty() {
-                    summary.last_user_sha256 = Some(prompt_text_sha256(s));
+                    let digest = prompt_text_sha256(s);
+                    summary.user_message_digests.push(digest.clone());
+                    summary.last_user_sha256 = Some(digest);
                     summary.last_user_text = Some(s.clone());
                 }
             }
             Value::Array(items) => {
-                if let Some(last) = items.last().and_then(Value::as_object) {
+                // Trim only trailing system/developer objects without filtering out raw strings.
+                let trimmed_len = items
+                    .iter()
+                    .rposition(|item| !item.as_object().is_some_and(is_trailing_system_item))
+                    .map_or(0, |i| i + 1);
+                let active_items = &items[..trimmed_len];
+                if let Some(last) = active_items.last().and_then(Value::as_object) {
                     if last.get("type").and_then(Value::as_str) == Some("function_call_output") {
                         summary.last_message_is_tool_result = true;
                     }
                 }
-                for item in items.iter().rev() {
+                for item in active_items.iter().rev() {
                     let Some(m) = item.as_object() else {
                         break;
                     };
@@ -169,12 +185,13 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
                 }
                 summary.trailing_tool_results.reverse();
 
-                for item in items.iter().rev() {
+                for item in items {
                     if let Some(s) = item.as_str() {
                         if !s.trim().is_empty() {
-                            summary.last_user_sha256 = Some(prompt_text_sha256(s));
+                            let digest = prompt_text_sha256(s);
+                            summary.user_message_digests.push(digest.clone());
+                            summary.last_user_sha256 = Some(digest);
                             summary.last_user_text = Some(s.to_string());
-                            break;
                         }
                     } else if let Some(m) = item.as_object() {
                         let role = m.get("role").and_then(Value::as_str);
@@ -182,9 +199,10 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
                         if role == Some("user") && itype != Some("function_call_output") {
                             let text = m.get("content").map(content_to_text).unwrap_or_default();
                             if !text.trim().is_empty() {
-                                summary.last_user_sha256 = Some(prompt_text_sha256(&text));
+                                let digest = prompt_text_sha256(&text);
+                                summary.user_message_digests.push(digest.clone());
+                                summary.last_user_sha256 = Some(digest);
                                 summary.last_user_text = Some(text);
-                                break;
                             }
                         }
                     }
@@ -197,12 +215,17 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
 
     // Chat Completions shape: `{ messages: [...] }`.
     if let Some(messages) = obj.get("messages").and_then(Value::as_array) {
-        if let Some(last) = messages.last().and_then(Value::as_object) {
+        let trimmed_len = messages
+            .iter()
+            .rposition(|item| !item.as_object().is_some_and(is_trailing_system_item))
+            .map_or(0, |i| i + 1);
+        let active_messages = &messages[..trimmed_len];
+        if let Some(last) = active_messages.last().and_then(Value::as_object) {
             if last.get("role").and_then(Value::as_str) == Some("tool") {
                 summary.last_message_is_tool_result = true;
             }
         }
-        for item in messages.iter().rev() {
+        for item in active_messages.iter().rev() {
             let Some(m) = item.as_object() else {
                 break;
             };
@@ -221,16 +244,17 @@ pub fn summarize_openai_request(body: &Value) -> Option<OpenAiRequestSummary> {
         }
         summary.trailing_tool_results.reverse();
 
-        for item in messages.iter().rev() {
+        for item in messages {
             let Some(m) = item.as_object() else {
                 continue;
             };
             if m.get("role").and_then(Value::as_str) == Some("user") {
                 let text = m.get("content").map(content_to_text).unwrap_or_default();
                 if !text.trim().is_empty() {
-                    summary.last_user_sha256 = Some(prompt_text_sha256(&text));
+                    let digest = prompt_text_sha256(&text);
+                    summary.user_message_digests.push(digest.clone());
+                    summary.last_user_sha256 = Some(digest);
                     summary.last_user_text = Some(text);
-                    break;
                 }
             }
         }
@@ -1177,5 +1201,55 @@ mod tests {
         let p_eof = parse_openai_response_chunks(&eof_tool);
         assert!(p_eof.had_unfinished_tool_calls);
         assert!(p_eof.has_unfinished_choice());
+    }
+
+    #[test]
+    fn trailing_system_and_developer_items_do_not_hide_tool_results() {
+        let responses_req = json!({
+            "model": "gpt-5.4",
+            "input": [
+                { "role": "user", "content": "run checks" },
+                { "type": "function_call_output", "call_id": "call_1", "output": "ok-1" },
+                { "type": "function_call_output", "call_id": "call_2", "output": "ok-2" },
+                { "role": "system", "content": "budget status" },
+                { "role": "developer", "content": "reminder" }
+            ]
+        });
+        let sr = summarize_openai_request(&responses_req).unwrap();
+        assert!(sr.last_message_is_tool_result);
+        assert_eq!(sr.trailing_tool_results.len(), 2);
+        assert_eq!(sr.trailing_tool_results[0].call_id, "call_1");
+        assert_eq!(sr.trailing_tool_results[1].call_id, "call_2");
+
+        let chat_req = json!({
+            "model": "gpt-5.4",
+            "messages": [
+                { "role": "user", "content": "run checks" },
+                { "role": "tool", "tool_call_id": "tc_1", "content": "done-1" },
+                { "role": "tool", "tool_call_id": "tc_2", "content": "done-2" },
+                { "role": "system", "content": "budget status" },
+                { "role": "developer", "content": "reminder" }
+            ]
+        });
+        let sc = summarize_openai_request(&chat_req).unwrap();
+        assert!(sc.last_message_is_tool_result);
+        assert_eq!(sc.trailing_tool_results.len(), 2);
+        assert_eq!(sc.trailing_tool_results[0].call_id, "tc_1");
+        assert_eq!(sc.trailing_tool_results[1].call_id, "tc_2");
+
+        // Raw string user input between `function_call_output` and trailing `system` MUST NOT
+        // be skipped by trimming; it is a new user turn, not a tool continuation.
+        let raw_string_after_tool = json!({
+            "model": "gpt-5.4",
+            "input": [
+                { "type": "function_call_output", "call_id": "call_1", "output": "ok-1" },
+                "new user message",
+                { "role": "system", "content": "budget status" }
+            ]
+        });
+        let sraw = summarize_openai_request(&raw_string_after_tool).unwrap();
+        assert!(!sraw.last_message_is_tool_result);
+        assert!(sraw.trailing_tool_results.is_empty());
+        assert_eq!(sraw.last_user_text.as_deref(), Some("new user message"));
     }
 }

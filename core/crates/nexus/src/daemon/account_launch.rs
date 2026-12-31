@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use super::plugin_manager::PluginManager;
 use crate::cli::external_subcommand::resolve_manifest_plugin_command;
 use crate::cli::plugin_registry::{
     enabled_accounts_provider, find_enabled_plugin_id_by_capability, get_plugin,
@@ -187,7 +188,7 @@ pub async fn agent_proxy_enabled_in_store(store: &Store, agent_id: &str) -> bool
 }
 
 /// Read the durable per-agent proxy package choice from `agents.metadata_json` (defaults to
-/// [`ProxySlot::Legacy`]).
+/// [`ProxySlot::Generic`]).
 pub async fn agent_proxy_choice_in_store(
     store: &Store,
     agent_id: &str,
@@ -202,11 +203,11 @@ pub async fn agent_proxy_choice_in_store(
                 nexus_store::repos::resolve_agent_proxy_choice(row.metadata_json.as_deref()),
             )
         })
-        .unwrap_or(crate::daemon::proxy_control::lifecycle::ProxySlot::Legacy)
+        .unwrap_or(crate::daemon::proxy_control::lifecycle::ProxySlot::Generic)
 }
 
 /// Single source of truth for whether `agent_id`'s selected proxy slot is enabled:
-/// checks ONLY the agent's own slot (`Legacy` by default or `Generic`), never the other slot
+/// checks ONLY the agent's own slot (`Generic` by default or explicit `Legacy`), never the other slot
 /// or "either slot", combined with the durable per-agent `proxyEnabled` metadata flag.
 pub async fn resolve_agent_proxy_slot_enabled(
     store: &Store,
@@ -650,6 +651,7 @@ pub async fn resolve_launch_account_with_proxy_context(
                     event = "agent.launch.credentials_direct_proxy_inactive",
                     agent_id = agent_id,
                     harness = eff_harness,
+                    proxy_slot = proxy_slot.as_str(),
                     policy_allows_proxy = decision.policy_allows_proxy,
                     supervisor_ready = decision.supervisor_ready,
                     session_route_active = decision.session_route_active,
@@ -715,6 +717,18 @@ pub async fn resolve_launch_account_with_proxy_context(
                         return Ok(resolve_passthrough_launch_account(store, agent_id).await);
                     }
                     return Err(NexusError::Invalid(err.message));
+                }
+                Err(err)
+                    if err.message.contains("while the proxy is off")
+                        && decision.policy_allows_proxy
+                        && decision.plugin_has_proxy_cap
+                        && !decision.supervisor_ready
+                        && proxy_slot == crate::daemon::proxy_control::lifecycle::ProxySlot::Generic =>
+                {
+                    return Err(NexusError::Invalid(format!(
+                        "{} (default Rust proxy slot 'generic' is unavailable or did not finish starting; never falling back silently to legacy — inspect daemon.log for proxy.supervisor.package_absent or restart with NEXUS_PROXY_IMPL=js / set agent proxyChoice to legacy)",
+                        err.message
+                    )));
                 }
                 Err(err) => return Err(NexusError::Invalid(err.message)),
             };
@@ -892,7 +906,7 @@ pub async fn resolve_launch_account_with_proxy_context(
             // account-id migration orphaned the binding). Fall back to canonical binding/autolink.
             if resolved.account_ref.is_none() && resolved.env_overrides.is_empty() {
                 if let Ok(fallback) =
-                    resolve_launch_account_binding(store, nexus_home, agent_id, harness).await
+                    resolve_binding_with_provider(store, nexus_home, agent_id, harness, plugin_runtime.map(|rt| rt.manager().as_ref())).await
                 {
                     if fallback.account_ref.is_some() || !fallback.env_overrides.is_empty() {
                         tracing::info!(
@@ -919,7 +933,7 @@ pub async fn resolve_launch_account_with_proxy_context(
     if matches!(proxy_context, ProxyLaunchContext::Inactive) {
         validate_agent_proxy_disable_allowed(store, agent_id, Some(eff_harness)).await?;
     }
-    resolve_launch_account_binding(store, nexus_home, agent_id, harness).await
+    resolve_binding_with_provider(store, nexus_home, agent_id, harness, plugin_runtime.map(|rt| rt.manager().as_ref())).await
 }
 
 /// Resolve the launch-time account binding for `(agent_id, harness)`.
@@ -928,6 +942,16 @@ pub async fn resolve_launch_account_binding(
     nexus_home: &Path,
     agent_id: &str,
     harness: &str,
+) -> Result<ResolvedLaunchAccount, NexusError> {
+    resolve_binding_with_provider(store, nexus_home, agent_id, harness, None).await
+}
+
+async fn resolve_binding_with_provider(
+    store: &Store,
+    nexus_home: &Path,
+    agent_id: &str,
+    harness: &str,
+    manager: Option<&PluginManager>,
 ) -> Result<ResolvedLaunchAccount, NexusError> {
     let agent_proxy_override = AccountBindings::new(store)
         .get_agent_proxy_override(agent_id)
@@ -956,7 +980,7 @@ pub async fn resolve_launch_account_binding(
         }
         // T-1520: when exactly one active account exists for this harness in the enabled
         // accounts provider, auto-link it and proceed instead of failing cold after reboot.
-        match try_autolink_single_account(Some(store), nexus_home, agent_id, canonical_harness)
+        match autolink_with_provider(Some(store), nexus_home, agent_id, canonical_harness, manager)
             .await
         {
             Ok(Some((account, fallback_projection))) => {
@@ -1704,7 +1728,19 @@ fn provider_rpc_spec(nexus_home: &Path) -> Option<(String, PathBuf, Vec<String>)
 async fn call_accounts_provider_rpc(
     nexus_home: &Path,
     req: &serde_json::Value,
+    manager: Option<&PluginManager>,
 ) -> Result<Option<serde_json::Value>, String> {
+    if let Some(manager) = manager {
+        let Some(record) = enabled_accounts_provider(nexus_home) else {
+            return Ok(None);
+        };
+        let token = manager.db_token_for(&record.id)
+            .ok_or_else(|| "accounts provider is not active".to_string())?;
+        let method = req["method"].as_str().ok_or("missing accounts method")?;
+        return super::accounts_bridge::call_accounts_rpc_raw(
+            nexus_home, Some(&token), method, req["params"].clone(), Duration::from_secs(5),
+        ).await.map(Some).map_err(|err| err.message);
+    }
     let Some((_, binary, rpc_cmd)) = provider_rpc_spec(nexus_home) else {
         return Ok(None);
     };
@@ -1784,9 +1820,17 @@ pub async fn list_active_provider_accounts_for_harness(
     nexus_home: &Path,
     canonical_harness: &str,
 ) -> Result<Vec<ProviderAccountOption>, String> {
+    list_provider_accounts(nexus_home, canonical_harness, None).await
+}
+
+async fn list_provider_accounts(
+    nexus_home: &Path,
+    canonical_harness: &str,
+    manager: Option<&PluginManager>,
+) -> Result<Vec<ProviderAccountOption>, String> {
     let canonical = canonical_harness_name(canonical_harness).map_err(|e| e.to_string())?;
     let req = serde_json::json!({ "method": "accounts.list", "params": {} });
-    let Some(resp) = call_accounts_provider_rpc(nexus_home, &req).await? else {
+    let Some(resp) = call_accounts_provider_rpc(nexus_home, &req, manager).await? else {
         return Ok(Vec::new());
     };
     let accounts = resp
@@ -1865,8 +1909,10 @@ pub async fn resolve_default_provider_account_for_harness(
 pub async fn reconcile_upgrade_binding_parity_via_provider(
     nexus_home: &Path,
     identity: &nexus_store::Store,
+    manager: &PluginManager,
 ) -> Result<(), String> {
-    let target = resolve_default_provider_account_for_harness(nexus_home, "antigravity").await?;
+    let target = list_provider_accounts(nexus_home, "antigravity", Some(manager)).await?
+        .into_iter().find(|account| account.is_default).map(|account| account.id);
     nexus_store::daemon_store::reconcile_upgrade_binding_parity(identity, target.as_deref())
         .await
         .map_err(|e| e.to_string())
@@ -1876,6 +1922,7 @@ async fn resolve_provider_launch_projection(
     nexus_home: &Path,
     account_id: &str,
     canonical_harness: &str,
+    manager: Option<&PluginManager>,
 ) -> Result<Option<ResolvedLaunchAccount>, String> {
     let req = serde_json::json!({
         "method": "accounts.resolveForLaunch",
@@ -1884,7 +1931,7 @@ async fn resolve_provider_launch_projection(
             "harness": canonical_harness,
         }
     });
-    let Some(resp) = call_accounts_provider_rpc(nexus_home, &req).await? else {
+    let Some(resp) = call_accounts_provider_rpc(nexus_home, &req, manager).await? else {
         return Ok(None);
     };
     let result = resp.get("result").unwrap_or(&resp);
@@ -2034,6 +2081,16 @@ pub async fn try_autolink_single_account(
     agent_id: &str,
     harness: &str,
 ) -> Result<Option<(ProviderAccountOption, Option<ResolvedLaunchAccount>)>, String> {
+    autolink_with_provider(store, nexus_home, agent_id, harness, None).await
+}
+
+async fn autolink_with_provider(
+    store: Option<&Store>,
+    nexus_home: &Path,
+    agent_id: &str,
+    harness: &str,
+    manager: Option<&PluginManager>,
+) -> Result<Option<(ProviderAccountOption, Option<ResolvedLaunchAccount>)>, String> {
     if !has_enabled_accounts_provider(nexus_home) {
         return Ok(None);
     }
@@ -2048,7 +2105,7 @@ pub async fn try_autolink_single_account(
             return Ok(None);
         }
     }
-    let accounts = list_active_provider_accounts_for_harness(nexus_home, canonical).await?;
+    let accounts = list_provider_accounts(nexus_home, canonical, manager).await?;
     if accounts.len() != 1 {
         return Ok(None);
     }
@@ -2056,7 +2113,7 @@ pub async fn try_autolink_single_account(
     // Fail closed if operator-signed attachment via the `identities` plugin fails; never bypass
     // `identities` authorization or falsely report that the agent was linked.
     attach_account_via_identities(nexus_home, agent_id, &sole.id).await?;
-    let fallback_proj = resolve_provider_launch_projection(nexus_home, &sole.id, canonical).await?;
+    let fallback_proj = resolve_provider_launch_projection(nexus_home, &sole.id, canonical, manager).await?;
     Ok(Some((sole, fallback_proj)))
 }
 
@@ -2136,7 +2193,7 @@ pub async fn resolve_claude_catalog_probe_context(
         );
     }
 
-    if let Some(proj) = resolve_provider_launch_projection(nexus_home, trimmed, "claude")
+    if let Some(proj) = resolve_provider_launch_projection(nexus_home, trimmed, "claude", plugin_runtime.map(|rt| rt.manager().as_ref()))
         .await
         .map_err(NexusError::Invalid)?
     {

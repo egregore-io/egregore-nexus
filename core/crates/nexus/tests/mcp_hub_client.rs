@@ -270,3 +270,188 @@ async fn refuses_non_loopback_malformed_discovery_and_broker_mode_mismatch() {
     assert!(err4.to_string().contains("mismatch"));
     srv.abort();
 }
+
+#[tokio::test]
+async fn sync_agent_auth_required_and_archive_revoke_fail_while_offline_then_reconcile_on_recovery() {
+    use nexus::daemon::mcp_hub_client::{
+        revoke_agent_tokens_required, sync_agent_auth_required,
+    };
+
+    let dir = short_tmp();
+    let state_dir = register_fake_mcp_hub_plugin(dir.path(), "retry-hub-state");
+    let sock_path = state_dir.join("hub.sock");
+    let discovery = json!({
+        "pid": std::process::id(),
+        "mcpUrl": "http://127.0.0.1:4102/mcp",
+        "ipcSocket": sock_path.display().to_string(),
+        "brokerMode": "live",
+        "ready": true
+    });
+    write_private_file_atomic(
+        &state_dir.join("hub.json"),
+        &serde_json::to_string_pretty(&discovery).unwrap(),
+    )
+    .unwrap();
+
+    let revoked = vec!["key_old_1".to_string(), "key_old_2".to_string()];
+
+    // 0. Disabled / no enabled mcp.hub plugin returns Ok(false) / Ok(()) without confirming reset.
+    let no_hub_dir = short_tmp();
+    assert_eq!(
+        sync_agent_auth_required(no_hub_dir.path(), "agt_r", "agent", 2, &revoked, true)
+            .await
+            .expect("no enabled mcp.hub plugin returns Ok(false), never confirmed"),
+        false
+    );
+    assert_eq!(
+        sync_agent_auth_required(no_hub_dir.path(), "agt_r", "agent", 2, &revoked, false)
+            .await
+            .expect("no enabled mcp.hub plugin key-only sync returns Ok(false)"),
+        false
+    );
+    revoke_agent_tokens_required(no_hub_dir.path(), "agt_r")
+        .await
+        .expect("no enabled mcp.hub plugin archive revoke returns Ok(())");
+
+    // Enabled mcp.hub plugin with missing hub.json fails closed for downgrade, key-only rotation,
+    // AND archive revoke (including retries), then reconciles cleanly on recovery.
+    let absent_dir = short_tmp();
+    let absent_state = register_fake_mcp_hub_plugin(absent_dir.path(), "absent-hub-state");
+    for _attempt in 0..2 {
+        assert!(
+            sync_agent_auth_required(absent_dir.path(), "agt_r", "agent", 2, &revoked, true)
+                .await
+                .is_err(),
+            "missing hub.json with enabled mcp.hub plugin must fail closed for pending reset"
+        );
+        assert!(
+            sync_agent_auth_required(absent_dir.path(), "agt_r", "agent", 2, &revoked, false)
+                .await
+                .is_err(),
+            "missing hub.json with enabled mcp.hub plugin must fail closed for key-only rotation"
+        );
+        assert!(
+            revoke_agent_tokens_required(absent_dir.path(), "agt_r")
+                .await
+                .is_err(),
+            "missing hub.json with enabled mcp.hub plugin must fail closed for archive revoke"
+        );
+    }
+    let absent_sock = absent_state.join("hub.sock");
+    let absent_seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let absent_seen_clone = Arc::clone(&absent_seen);
+    let absent_srv = spawn_fake_hub_ipc_socket(absent_sock.clone(), move |method, params| {
+        absent_seen_clone
+            .lock()
+            .unwrap()
+            .push((method.to_string(), params));
+        Ok(json!({ "ok": true, "grantsReset": true }))
+    })
+    .await;
+    write_private_file_atomic(
+        &absent_state.join("hub.json"),
+        &serde_json::to_string_pretty(&json!({
+            "pid": std::process::id(),
+            "mcpUrl": "http://127.0.0.1:4103/mcp",
+            "ipcSocket": absent_sock.display().to_string(),
+            "brokerMode": "live",
+            "ready": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        sync_agent_auth_required(absent_dir.path(), "agt_r", "agent", 2, &revoked, false)
+            .await
+            .expect("absent hub recovered key-only rotation must confirm"),
+        true
+    );
+    assert_eq!(
+        sync_agent_auth_required(absent_dir.path(), "agt_r", "agent", 2, &revoked, true)
+            .await
+            .expect("absent hub recovered with grantsReset=true must confirm"),
+        true
+    );
+    revoke_agent_tokens_required(absent_dir.path(), "agt_r")
+        .await
+        .expect("absent hub recovered archive revoke must succeed");
+    assert!(
+        absent_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| m == "tokens.revoke" && p.get("keyId").is_none())
+            .count()
+            == 1,
+        "recovered archive revoke must reach Hub exactly once"
+    );
+    absent_srv.abort();
+
+    // 1. Hub socket unavailable: both initial sync and identical retry fail closed.
+    assert!(sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
+        .await
+        .is_err());
+    assert!(sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
+        .await
+        .is_err());
+    assert!(revoke_agent_tokens_required(dir.path(), "agt_r")
+        .await
+        .is_err());
+
+    // 2. Hub recovers with grantsReset: false -> requested reset still fails closed!
+    let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+    let fail_reset = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_reset_clone = Arc::clone(&fail_reset);
+    let srv = spawn_fake_hub_ipc_socket(sock_path, move |method, params| {
+        seen_clone.lock().unwrap().push((method.to_string(), params));
+        let reset_ok = !fail_reset_clone.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(json!({ "ok": true, "grantsReset": reset_ok }))
+    })
+    .await;
+
+    assert!(
+        sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
+            .await
+            .is_err(),
+        "tokens.update_tier returning grantsReset=false must fail closed"
+    );
+
+    // 3. Ordinary sync (revokeExcessGrants: false) succeeds even when grantsReset is false.
+    assert_eq!(
+        sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, false)
+            .await
+            .expect("ordinary sync without reset must succeed"),
+        true
+    );
+
+    // 4. Retry after reset succeeds: reconciles authoritative tier, reset, and full revoked set.
+    fail_reset.store(false, std::sync::atomic::Ordering::Relaxed);
+    seen.lock().unwrap().clear();
+    assert_eq!(
+        sync_agent_auth_required(dir.path(), "agt_r", "agent", 2, &revoked, true)
+            .await
+            .expect("retry after hub recovery must succeed"),
+        true
+    );
+    revoke_agent_tokens_required(dir.path(), "agt_r")
+        .await
+        .expect("archive revoke after hub recovery must succeed");
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded[0].0, "tokens.update_tier");
+    assert_eq!(recorded[0].1["agentId"], "agt_r");
+    assert_eq!(recorded[0].1["tier"], "agent");
+    assert_eq!(recorded[0].1["tierVersion"], 2);
+    assert_eq!(recorded[0].1["revokeExcessGrants"], true);
+    assert_eq!(recorded[1].0, "tokens.revoke");
+    assert_eq!(recorded[1].1["keyId"], "key_old_1");
+    assert_eq!(recorded[2].0, "tokens.revoke");
+    assert_eq!(recorded[2].1["keyId"], "key_old_2");
+    assert_eq!(recorded[3].0, "tokens.revoke");
+    assert_eq!(recorded[3].1["agentId"], "agt_r");
+    assert!(recorded[3].1.get("keyId").is_none());
+
+    srv.abort();
+}

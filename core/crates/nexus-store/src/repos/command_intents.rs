@@ -1583,7 +1583,7 @@ impl<'a> CommandIntents<'a> {
                      revision = revision + 1, claimed_at = ?1, started_at = NULL, lease_until = ?2 \
                      WHERE command_id = ?3 AND \
                      (status = 'pending' OR (status = 'claimed' AND lease_until <= ?1)) \
-                     AND {PROMPT_RECLAIM_SAFE} \
+                     AND {PROMPT_RECLAIM_SAFE} AND {PROMPT_RECOVERY_READY} \
                      RETURNING {COLUMNS}"
                 ),
                 params![now, now + lease_ms, command_id],
@@ -1877,7 +1877,7 @@ impl<'a> CommandIntents<'a> {
                                  claimed_at = NULL, lease_until = NULL, revision = revision + 1 \
                              WHERE command_id = ?3 \
                                AND status = 'pending' \
-                               AND started_at IS NULL \
+                               AND started_at IS NULL AND {PROMPT_RECOVERY_READY} \
                                AND EXISTS ( \
                                    SELECT 1 FROM agent_runtimes \
                                    WHERE runtime_id = ?4 AND active = 0 \
@@ -1898,7 +1898,7 @@ impl<'a> CommandIntents<'a> {
                                  claimed_at = NULL, lease_until = NULL, revision = revision + 1 \
                              WHERE command_id = ?3 \
                                AND status = 'pending' \
-                               AND started_at IS NULL \
+                               AND started_at IS NULL AND {PROMPT_RECOVERY_READY} \
                              RETURNING {COLUMNS}"
                         ),
                         params![error_json, now_ms, candidate.command_id.clone()],
@@ -2169,7 +2169,7 @@ impl<'a> CommandIntents<'a> {
              WHERE command_id = ( \
                  SELECT command_id FROM command_intents \
                  WHERE (status = 'pending' OR (status = 'claimed' AND lease_until <= ?1)) \
-                 AND {PROMPT_RECLAIM_SAFE}");
+                 AND {PROMPT_RECLAIM_SAFE} AND {PROMPT_RECOVERY_READY}");
         let suffix = format!(
             ") \
              AND (status = 'pending' OR (status = 'claimed' AND lease_until <= ?1)) \
@@ -2799,6 +2799,28 @@ pub fn registration_uncertain_error_json() -> String {
     serde_json::json!({ "code": nexus_contracts::codes::DELIVERY_UNCERTAIN,
         "message": "Registration outcome is unknown; private files may exist. Do not automatically retry." }).to_string()
 }
+
+// The startup plan and command intents live on the same identity connection.
+// Check inside the claim / terminal UPDATE so a concurrent boot cannot turn
+// temporary absence into a delivery failure. Explicit operator stops win.
+const PROMPT_RECOVERY_READY: &str = r#"
+CASE WHEN kind IN ('harness.prompt', 'harness.steer') AND json_valid(request_json)
+THEN NOT EXISTS (
+    SELECT 1 FROM daemon_state plan, json_each(plan.value, '$.candidates') candidate
+    WHERE plan.key = 'startup_revive_state'
+      AND json_extract(plan.value, '$.boot_epoch') = (SELECT value FROM daemon_state WHERE key = 'boot_epoch')
+      AND json_extract(candidate.value, '$.state') IN ('pending', 'in_progress')
+      AND CASE WHEN coalesce(json_extract(request_json, '$.expectedSessionId'), json_extract(request_json, '$.sessionId')) IS NOT NULL
+          THEN json_extract(candidate.value, '$.runtime_id') =
+               coalesce(json_extract(request_json, '$.expectedSessionId'), json_extract(request_json, '$.sessionId'))
+          ELSE json_extract(candidate.value, '$.agent_id') = json_extract(request_json, '$.agentId') END
+      AND NOT EXISTS (
+          SELECT 1 FROM daemon_state stopped, json_each(stopped.value, '$.entries') entry
+          WHERE stopped.key = 'startup_revive_operator_stopped'
+            AND (json_extract(entry.value, '$.runtime_id') = json_extract(candidate.value, '$.runtime_id')
+              OR json_extract(entry.value, '$.agent_id') = json_extract(candidate.value, '$.agent_id'))
+      )
+) ELSE 1 END"#;
 
 const PROMPT_RECLAIM_SAFE: &str =
     "NOT (kind IN ('harness.prompt', 'harness.steer', 'plugin.register') \

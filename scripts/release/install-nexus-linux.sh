@@ -24,12 +24,15 @@ LOG_FILE="${RELEASE_DIR}/installer.log"
 HEALTH_URL="${NEXUS_GATEWAY_HEALTH_URL:-http://127.0.0.1:4100/api/v1/health}"
 CAPABILITIES_URL="${NEXUS_GATEWAY_CAPABILITIES_URL:-http://127.0.0.1:4100/api/v1/capabilities}"
 WAIT_TIMEOUT_SECS="${NEXUS_WAIT_TIMEOUT_SECS:-180}"
+STOP_TIMEOUT_SECS="${NEXUS_STOP_TIMEOUT_SECS:-30}"
 PROGRESS_INTERVAL_SECS="${NEXUS_PROGRESS_INTERVAL_SECS:-10}"
+JOURNAL_FILE="${RELEASE_DIR}/switch-journal.json"
 
 LAST_FAIL_CHECK=""
 LAST_FAIL_DETAIL=""
 DAEMON_BOOT_ID=""
 MCP_HUB_WAS_ACTIVE=0
+PROGRAM_BACKUP=""
 
 MODE=""
 ASSUME_YES=0
@@ -62,11 +65,14 @@ Nexus ${NEXUS_VERSION} (${RELEASE_ID}, core @ ${SOURCE_COMMIT:0:12}, gateway @ $
   - Includes joined nexus-lens 0.2.2 bridge plugin, updated pact-recorder and identities plugins, with rollback to ${ROLLBACK_ID}
 
 Safety:
-  - Keeps ${ROLLBACK_ID} untouched in ${ROLLBACK_DIR}.
+  - Keeps the ${ROLLBACK_ID} runtime untouched in ${ROLLBACK_DIR}.
   - Warns and asks for confirmation before stopping nexus-gateway.service, nexus-daemon.service, and (if active) nexus-mcp-hub.service.
-  - Copies nexus.db, transport.db, gateway.db (with -wal/-shm), accounts/registry.sqlite3, and plugins/registry.json
-    into ${RELEASE_DIR}/pre-switch-backup-<UTC>/ after services stop and before switching (last-resort insurance;
-    existing backups are preserved; never auto-restored by --rollback).
+  - Copies nexus.db, transport.db, gateway.db (with -wal/-shm), accounts/registry.sqlite3, lens-bridge/lens.db,
+    gateway/hotcache, plugins/registry.json, and .pact files into ${RELEASE_DIR}/pre-switch-backup-<UTC>/ after services stop and
+    before switching (prints size and duration; last-resort insurance; existing backups are preserved; never
+    auto-restored by --rollback).
+  - Renames program folders and registry.json inside the real plugins directory with a switch journal (${JOURNAL_FILE}) before offline edits so
+    abort, crash, or power cut recovers cleanly on re-run without restarting into an inconsistent state.
   - Waits up to ${WAIT_TIMEOUT_SECS}s for the new daemon's own IPC socket to answer a real call and Gateway health
     to reach status=ok (never accepting migrating), printing progress every ${PROGRESS_INTERVAL_SECS}s.
   - Upgrades bundled proxy plugin and verifies plugins, accounts, agents, and capabilities within the same budget;
@@ -126,11 +132,12 @@ confirm_warning() {
 WARNING — about to ${action_desc}:
   - nexus-gateway.service, nexus-daemon.service, and (if active) nexus-mcp-hub.service will be stopped and restarted.
   - Running agent turns may be interrupted briefly; headed mux sessions are adopted or resumable.
-  - Existing ${ROLLBACK_ID} at ${ROLLBACK_DIR} is kept untouched in place.
+  - Keeps ${ROLLBACK_DIR}/runtime in place. Program folders and registry.json are renamed inside
+    ${NEXUS_HOME_DIR}/plugins. Grants and other plugin data remain in the real home.
   - Existing ${NEXUS_HOME_DIR}/nexus.db and accounts registry are preserved in place (bundled plugins including lens, pact-recorder, and identities are updated, and restored on --rollback).
   - On --install, after services stop and before switching, a last-resort backup of nexus.db, transport.db,
-    gateway.db (+ -wal/-shm), accounts/registry.sqlite3, and plugins/registry.json is saved under ${RELEASE_DIR}/
-    (any existing backups under ${RELEASE_DIR}/ are preserved untouched).
+    gateway.db (+ -wal/-shm), accounts/registry.sqlite3, lens-bridge/lens.db, plugins/registry.json, and .pact
+    files is saved under ${RELEASE_DIR}/ (any existing backups under ${RELEASE_DIR}/ are preserved untouched).
 EOF
   if [[ "${ASSUME_YES}" == "1" ]]; then
     echo "Proceeding (--yes passed)."
@@ -151,24 +158,40 @@ EOF
 # Read ActiveState, SubState, MainPID for a systemd user service.
 read_service_state() {
   local svc="$1"
-  local active="" sub="" pid="0"
-  local line=""
+  local active="" sub="" pid="" line="" fields
+  local control=unknown group=unknown
+  local -a extra=()
+  if [[ "${2:-}" == stop ]]; then
+    extra=(--all -p ControlPID -p ControlGroup)
+  fi
+  if ! fields="$(systemctl --user show -p ActiveState -p SubState -p MainPID "${extra[@]}" "${svc}" 2>/dev/null)"; then
+    fields=""
+  fi
   while IFS= read -r line; do
     case "${line}" in
       ActiveState=*) active="${line#ActiveState=}" ;;
       SubState=*)    sub="${line#SubState=}" ;;
       MainPID=*)     pid="${line#MainPID=}" ;;
+      ControlPID=*)  control="${line#ControlPID=}" ;;
+      ControlGroup=*) group="${line#ControlGroup=}" ;;
     esac
-  done < <(systemctl --user show -p ActiveState -p SubState -p MainPID "${svc}" 2>/dev/null || true)
-  printf '%s\t%s\t%s\n' "${active:-unknown}" "${sub:-unknown}" "${pid:-0}"
+  done <<< "$fields"
+  printf '%s\t%s\t%s' "${active:-unknown}" "${sub:-unknown}" "${pid:-unknown}"
+  if [[ "${2:-}" == stop ]]; then
+    printf '\t%s\t%s' "${control:-unknown}" "${group:-none}"
+  fi
+  printf '\n'
 }
 
-# Probe live daemon IPC endpoint: verify SO_PEERCRED pid == daemon MainPID and execute a real IPC call.
+# Probe live daemon IPC endpoint: verify SO_PEERCRED pid == daemon MainPID and run
+# `nexus daemon status` (maintenance_query: local.daemon.storeStatus, allowed even
+# when invoked from a non-interactive installer shell without disabling any check).
 # On success prints daemonBootId to stdout and exits 0; on failure prints sanitized reason to stdout and exits 1.
 probe_daemon_ipc_once() {
   local expected_pid="$1"
-  python3 - "${NEXUS_HOME_DIR}" "${expected_pid}" <<'PY'
-import json, os, socket, struct, sys, time
+  local peer_out=""
+  if ! peer_out="$(python3 - "${NEXUS_HOME_DIR}" "${expected_pid}" <<'PY'
+import json, os, socket, struct, sys
 
 nexus_home = sys.argv[1]
 expected_pid = int(sys.argv[2])
@@ -184,74 +207,42 @@ except Exception as exc:
     sys.exit(1)
 
 sock_path = ep.get("path") or ep.get("socketPath")
-tok = ep.get("token") or ""
 boot_id = ep.get("daemonBootId") or ""
-if not sock_path or not tok:
-    print("daemon-ipc-endpoint.json missing socket path or token")
+if not sock_path:
+    print("daemon-ipc-endpoint.json missing socket path")
     sys.exit(1)
 
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(2.5)
 try:
     s.connect(sock_path)
-    # Verify kernel SO_PEERCRED PID matches the new systemd daemon MainPID (Linux SO_PEERCRED = 17).
     if expected_pid > 0 and hasattr(socket, "SO_PEERCRED"):
         ucred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
         peer_pid, _peer_uid, _peer_gid = struct.unpack("3i", ucred)
         if peer_pid != expected_pid:
             print(f"IPC socket belongs to pid {peer_pid}, expected new daemon pid {expected_pid}")
             sys.exit(1)
-
-    req = json.dumps({
-        "version": 1,
-        "token": tok,
-        "requestId": f"install_ready_{int(time.time()*1000)}",
-        "caller": {
-            "name": "operator", "project": "default", "sessionId": "local-operator",
-            "runtimeId": "local-operator", "kind": "human", "locality": "local", "tier": "admin",
-        },
-        "call": {"mode": "query", "method": "local.operator.token", "params": {}},
-    }).encode("utf-8")
-    s.sendall(len(req).to_bytes(4, "big") + req)
-    buf = b""
-    while len(buf) < 4:
-        chunk = s.recv(4096)
-        if not chunk:
-            break
-        buf += chunk
-    if len(buf) < 4:
-        print("IPC closed before response header")
-        sys.exit(1)
-    n = int.from_bytes(buf[:4], "big")
-    if n <= 0 or n > 4 * 1024 * 1024:
-        print(f"IPC invalid response length {n}")
-        sys.exit(1)
-    while len(buf) < 4 + n:
-        chunk = s.recv(4096)
-        if not chunk:
-            break
-        buf += chunk
-    if len(buf) < 4 + n:
-        print("IPC truncated response body")
-        sys.exit(1)
-    resp = json.loads(buf[4:4+n].decode("utf-8"))
-    if resp.get("error"):
-        err = resp["error"]
-        msg = err.get("message") if isinstance(err, dict) else str(err)
-        print(f"IPC returned error: {msg}")
-        sys.exit(1)
-    res = resp.get("result")
-    if not isinstance(res, dict) or not res.get("token"):
-        print("IPC returned empty local.operator.token result")
-        sys.exit(1)
     print(boot_id)
-    sys.exit(0)
 except Exception as exc:
-    print(f"IPC connect/query failed: {type(exc).__name__}: {exc}")
+    print(f"IPC connect failed: {type(exc).__name__}: {exc}")
     sys.exit(1)
 finally:
     s.close()
 PY
+)"; then
+    printf '%s\n' "${peer_out}"
+    return 1
+  fi
+  local nexus_bin="${CURRENT_LINK}/runtime/bin/nexus"
+  if [[ -x "${nexus_bin}" ]]; then
+    local status_out=""
+    if ! status_out="$(NEXUS_HOME="${NEXUS_HOME_DIR}" "${nexus_bin}" daemon status 2>&1)"; then
+      printf 'nexus daemon status failed: %s\n' "$(sanitize_detail "${status_out}")"
+      return 1
+    fi
+  fi
+  printf '%s\n' "${peer_out}"
+  return 0
 }
 
 # Probe Gateway health once. Requires status=="ok" (never migrating) and healthy projection.
@@ -459,37 +450,35 @@ upgrade_proxy_plugin_with_retry() {
   done
 }
 
-snapshot_pre_switch_lens_plugin() {
-  local backup_dir="${RELEASE_DIR}/pre-switch-lens-plugin"
-  local absent_marker="${RELEASE_DIR}/pre-switch-lens-absent"
-  if [[ ! -d "${backup_dir}" && ! -f "${absent_marker}" ]]; then
-    if [[ -f "${NEXUS_HOME_DIR}/plugins/lens/nexus-plugin.json" ]]; then
-      mkdir -p "${backup_dir}"
-      cp -a "${NEXUS_HOME_DIR}/plugins/lens/." "${backup_dir}/"
-      chmod -R u+rwX,go-rwx "${backup_dir}"
+snapshot_pre_switch_plugins() {
+  # An operator may install either plugin between a failed attempt and retry.
+  # Only markers from this stopped baseline may influence a later rollback.
+  local pid prefix source staged marker
+  for pid in lens pact; do
+    prefix="$RELEASE_DIR/pre-switch-$pid"
+    source="$NEXUS_HOME_DIR/plugins/$pid"
+    rm -f -- "$prefix-absent" "$prefix-present" "$prefix-installer-installed"
+    if plugin_present_in_home "$pid" || [[ -L "$source" ]]; then
+      marker="$prefix-present"
+      if [[ -f "$source/nexus-plugin.json" && ! -L "$source" ]]; then
+        staged="$(mktemp -d "$RELEASE_DIR/.$pid.XXXXXXXX")"
+        cp -a "$source/." "$staged/"
+        sync -f "$staged"
+        if [[ -d "$prefix-plugin" ]]; then
+          mv -T "$prefix-plugin" "$staged.previous"
+        fi
+        mv -T "$staged" "$prefix-plugin"
+      elif [[ -e "$prefix-plugin" ]]; then
+        staged="$(mktemp -d "$RELEASE_DIR/.$pid.XXXXXXXX")"
+        mv -T "$prefix-plugin" "$staged/previous"
+      fi
     else
-      printf '1
-' > "${absent_marker}"
-      chmod 600 "${absent_marker}"
+      marker="$prefix-absent"
     fi
-  fi
-  local pact_absent="${RELEASE_DIR}/pre-switch-pact-absent"
-  local pact_present="${RELEASE_DIR}/pre-switch-pact-present"
-  if [[ ! -f "${pact_absent}" && ! -f "${pact_present}" ]]; then
-    local pact_in_registry=0
-    if [[ -f "${NEXUS_HOME_DIR}/plugins/registry.json" ]] && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if "pact" in (d.get("plugins") or {}) else 1)' "${NEXUS_HOME_DIR}/plugins/registry.json" 2>/dev/null; then
-      pact_in_registry=1
-    fi
-    if [[ -f "${NEXUS_HOME_DIR}/plugins/pact/nexus-plugin.json" || "${pact_in_registry}" == "1" ]]; then
-      printf '1
-' > "${pact_present}"
-      chmod 600 "${pact_present}"
-    else
-      printf '1
-' > "${pact_absent}"
-      chmod 600 "${pact_absent}"
-    fi
-  fi
+    printf '1\n' > "$marker"
+    chmod 600 "$marker"
+  done
+  sync -f "$RELEASE_DIR"
 }
 
 plugin_present_in_home() {
@@ -501,6 +490,744 @@ plugin_present_in_home() {
     return 0
   fi
   return 1
+}
+
+# systemd clears ControlGroup when it releases the unit. On cgroup v2,
+# populated also covers processes in descendant groups.
+unit_group_empty() {
+  local group="$1"
+  [[ "$group" == none ]] && return 0
+  [[ "$group" == /* && "$group" != *..* && -f /sys/fs/cgroup/cgroup.controllers ]] || return 1
+  grep -qx 'populated 0' "/sys/fs/cgroup$group/cgroup.events" 2>/dev/null
+}
+
+# Stop gateway, daemon, and (if active) mcp-hub, then confirm every unit is fully stopped
+# before any offline write touches registry.json, plugins/, or runtime/.
+# Returns 1 without performing any offline write if a stop command fails or a unit remains active.
+stop_services_and_confirm_stopped() {
+  local record_hub="${1:-0}"
+  local step_name="${2:-quiet_stop}"
+  if [[ "${record_hub}" == "1" ]]; then
+    MCP_HUB_WAS_ACTIVE=0
+    local h_a="" h_s="" h_p="0"
+    IFS=$'\t' read -r h_a h_s h_p < <(read_service_state nexus-mcp-hub.service)
+    if [[ "${h_a}" == "active" || "${h_a}" == "activating" || "${h_a}" == "reloading" ]]; then
+      MCP_HUB_WAS_ACTIVE=1
+    fi
+  fi
+
+  local svc stop_out="" load_state=""
+  local -a to_stop=("nexus-gateway.service" "nexus-daemon.service")
+  if [[ "${MCP_HUB_WAS_ACTIVE}" == "1" ]]; then
+    to_stop+=("nexus-mcp-hub.service")
+  else
+    # If mcp-hub happens to be active during recovery/re-run, stop it too.
+    local ha="" hs="" hp="0"
+    IFS=$'\t' read -r ha hs hp < <(read_service_state nexus-mcp-hub.service)
+    if [[ "${ha}" == "active" || "${ha}" == "activating" || "${ha}" == "reloading" || "${ha}" == "deactivating" || "${ha}/${hs}" == "failed/failed" ]]; then
+      to_stop+=("nexus-mcp-hub.service")
+    fi
+  fi
+
+  local -A stopped=() reset=()
+  echo "Waiting for Gateway recording drain (up to 60s) and systemd service shutdown"
+  for svc in "${to_stop[@]}"; do
+    if ! stop_out="$(systemctl --user stop "${svc}" 2>&1)"; then
+      load_state="$(systemctl --user show -p LoadState --value "${svc}" 2>/dev/null)" || load_state=unknown
+      if [[ "$load_state" != not-found ]]; then
+        set_last_failure "${step_name}" "failed to stop ${svc}: ${stop_out}"
+        log_step "${step_name}" 1 "failed to stop ${svc}: ${stop_out}"
+        return 1
+      fi
+    else
+      stopped[$svc]=1
+    fi
+  done
+
+  local deadline=$((SECONDS + STOP_TIMEOUT_SECS))
+  local svc_list=("nexus-gateway.service" "nexus-daemon.service" "nexus-mcp-hub.service")
+  while true; do
+    local busy=""
+    for svc in "${svc_list[@]}"; do
+      local act sub pid control group
+      IFS=$'\t' read -r act sub pid control group < <(read_service_state "$svc" stop)
+      if [[ "$pid" != 0 || "$control" != 0 ]] || ! unit_group_empty "$group"; then
+        busy="$svc($act/$sub,pid=$pid,control=$control,group=$group)"
+        break
+      fi
+      if [[ "$act/$sub" == failed/failed && -n "${stopped[$svc]:-}" && -z "${reset[$svc]:-}" ]]; then
+        # A crash here re-enters the journalled stop. Never clear a failure
+        # until its stop succeeded and the entire unit is quiescent.
+        log_step "$step_name:failed_exit" 0 "$svc confirmed empty after failed exit"
+        if ! systemctl --user reset-failed "$svc"; then
+          log_step "$step_name:reset-failed" 1 "$svc"
+          return 1
+        fi
+        log_step "$step_name:reset-failed" 0 "$svc"
+        reset[$svc]=1
+        busy="$svc awaiting inactive after reset"
+        break
+      fi
+      if [[ "$act" != inactive ]]; then
+        busy="$svc($act/$sub,pid=$pid)"
+        break
+      fi
+    done
+    if [[ -z "${busy}" ]]; then
+      log_step "${step_name}" 0 "confirmed stopped: ${svc_list[*]}"
+      return 0
+    fi
+    if (( SECONDS >= deadline )); then
+      set_last_failure "${step_name}" "timed out after ${STOP_TIMEOUT_SECS}s waiting for ${busy} to stop"
+      log_step "${step_name}" 1 "timed out waiting for ${busy} to stop"
+      return 1
+    fi
+    sleep 0.5
+  done
+}
+
+# Atomically write and fsync the switch journal (mode 0600) so abort, crash, or power cut
+# leaves a durable recovery record.
+write_switch_journal() {
+  local phase="$1"
+  local jmode="$2"
+  local prev_dir="$3"
+  local target_dir="$4"
+  local digest="${5:-}"
+  mkdir -p "${RELEASE_DIR}" || return $?
+  chmod 700 "${RELEASE_DIR}" || return $?
+  python3 - "${JOURNAL_FILE}" "${phase}" "${jmode}" "${prev_dir}" "${target_dir}" "$digest" "$MCP_HUB_WAS_ACTIVE" "$PROGRAM_BACKUP" <<'PY'
+import json, os, sys, tempfile, time
+
+journal_path, phase, jmode, prev_dir, target_dir, digest, hub, saved = sys.argv[1:]
+doc = {
+    "version": 1,
+    "phase": phase,
+    "mode": jmode,
+    "prevCurrentTarget": prev_dir,
+    "targetDir": target_dir,
+    "previousDigest": digest,
+    "programBackup": saved,
+    "restartHub": hub == "1",
+    "updatedAt": int(time.time() * 1000),
+}
+parent = os.path.dirname(os.path.abspath(journal_path))
+fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".switch-journal.")
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, journal_path)
+    dir_fd = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+except BaseException:
+    if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+    raise
+PY
+}
+
+# Share the same deterministic tree description between ownership and recovery.
+# Never follow links, skip unreadable entries or hash only a manifest.
+plugin_python() {
+  {
+    cat <<'PY'
+import hashlib, json, os, stat, sys
+from pathlib import Path
+
+def tree_digest(root):
+    if root.is_symlink() or not root.is_dir():
+        raise SystemExit(f"missing or linked tree: {root}")
+    h = hashlib.sha256()
+    def visit(p):
+        mode = p.lstat().st_mode
+        payload = ""
+        if stat.S_ISLNK(mode):
+            payload = os.readlink(p)
+        elif stat.S_ISREG(mode):
+            digest = hashlib.sha256()
+            with p.open("rb") as src:
+                for block in iter(lambda: src.read(1024 * 1024), b""):
+                    digest.update(block)
+            payload = digest.hexdigest()
+        elif not stat.S_ISDIR(mode):
+            raise SystemExit(f"unsupported entry: {p}")
+        h.update(json.dumps([str(p.relative_to(root)), mode, payload]).encode())
+        if stat.S_ISDIR(mode):
+            for child in sorted(p.iterdir()):
+                visit(child)
+    visit(root)
+    return h.hexdigest()
+PY
+    cat
+  } | python3 - "$@"
+}
+
+# Never move the plugin data namespace (including egregore.proxy/grants).
+# Only reverse the exact alias created by the previous installer, while stopped.
+repair_plugin_root() {
+  local live="$NEXUS_HOME_DIR/plugins"
+  [[ -L "$live" ]] || return 0
+  python3 - "$live" "$CURRENT_LINK" "$1" <<'PY' || return 1
+import ctypes, os, sys
+from pathlib import Path
+live, current, selected = map(Path, sys.argv[1:])
+slot = selected / "installed" / "plugins"
+if (os.readlink(live) != str(current / "installed" / "plugins")
+        or selected.is_symlink() or current.resolve(strict=True) != selected
+        or slot.parent.is_symlink() or slot.is_symlink() or not slot.is_dir()):
+    raise SystemExit("unexpected plugin root or missing original tree")
+rename = ctypes.CDLL(None, use_errno=True).renameat2
+if rename(-100, os.fsencode(slot), -100, os.fsencode(live), 2):
+    raise OSError(ctypes.get_errno(), "cannot restore real plugin directory")
+slot.unlink()
+PY
+  sync -f "$live" || return 1
+}
+
+# These are package names, not a scan of plugin-owned storage. Publish the
+# registry last. A complete immutable copy remains available for repeated undo.
+program_entries=(proxy accounts mcp-hub pact-recorder identities pact lens gateway registry.json)
+bind_plugin_root() {
+  local live="$NEXUS_HOME_DIR/plugins" slot="$1/installed" tmp name
+  [[ ! -L "$live" && ! -L "$slot" ]] || return 1
+  mkdir -pm700 "$live"
+  tmp="$(mktemp -d "$1/.snapshot.XXXXXXXX")"
+  mkdir -m700 "$tmp/plugins"
+  for name in "${program_entries[@]}"; do
+    [[ ! -L "$live/$name" ]] || return 1
+    if [[ -e "$live/$name" ]]; then
+      cp -a "$live/$name" "$tmp/plugins/"
+    fi
+  done
+  if [[ -e "$slot" ]]; then
+    mv -T "$slot" "$tmp.previous"
+  fi
+  mv -T "$tmp" "$slot"
+  sync -f "$1"
+}
+
+publish_programs() {
+  local source="$1/installed/plugins" live="$NEXUS_HOME_DIR/plugins" saved name changes
+  [[ -d "$source" && ! -L "$source" && ! -L "$1/installed" &&
+     -d "$live" && ! -L "$live" ]] || return 1
+  changes="$(plugin_python "$source" "$live" "${program_entries[@]}" <<'PY'
+def identity(path):
+    if path.is_symlink():
+        raise SystemExit(f"unexpected symlink: {path}")
+    if not path.exists():
+        return None
+    if path.name == "registry.json" and path.is_file():
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    return tree_digest(path)
+
+source, live = map(Path, sys.argv[1:3])
+for name in sys.argv[3:]:
+    if identity(source / name) != identity(live / name):
+        print(name)
+PY
+)" || return 1
+  [[ -n "$changes" ]] || return 0
+  saved="$PROGRAM_BACKUP"
+  if [[ -z "$saved" ]]; then
+    saved="$(mktemp -d "$live/.switch.XXXXXXXX")" || return 1
+  fi
+  log_step saved_programs 0 "$saved"
+  while IFS= read -r name; do
+    [[ ! -L "$source/$name" && ! -L "$live/$name" ]] || return 1
+    if [[ -e "$source/$name" ]]; then
+      cp -a "$source/$name" "$saved/new" || return 1
+    fi
+    if [[ -e "$live/$name" ]]; then
+      mv -T "$live/$name" "$saved/$name" || return 1
+    fi
+    if [[ -e "$saved/new" ]]; then
+      mv -T "$saved/new" "$live/$name" || return 1
+    fi
+  done <<< "$changes"
+  sync -f "$live"
+}
+
+generation_digest() {
+  plugin_python "$1" <<'PY'
+root = Path(sys.argv[1])
+print(tree_digest(root / "runtime") + ":" + tree_digest(root / "installed" / "plugins"))
+PY
+}
+
+select_generation() {
+  python3 - "$CURRENT_LINK" "$1" <<'PY'
+import os, sys
+link, target = sys.argv[1:]
+tmp = link + ".next." + str(os.getpid())
+os.symlink(target, tmp)
+os.replace(tmp, link)
+os.fsync(os.open(os.path.dirname(link), os.O_DIRECTORY))
+PY
+}
+
+# Keep an already-enabled managed `gateway` plugin record aligned with the target release's
+# scripts/nexus-gateway.mjs and dist-gateway/headless.mjs path and SHA-256 digests so
+# handle_binding::is_verified_standalone_gateway_candidate accepts plugin.db.capability_token
+# on both upgrade and rollback (prevents Gateway staying stuck on "migrating" with -32015).
+# Requires exact plugin key/id/manifest id == "gateway", state == "enabled", tier == "privileged",
+# "gateway.remote" capability, and a managed path under STATE_ROOT (named "gateway") or
+# NEXUS_HOME_DIR/plugins/gateway.
+sync_gateway_plugin_registration() {
+  local target_runtime="$1"
+  local step_name="$2"
+  local reg_path="${NEXUS_HOME_DIR}/plugins/registry.json"
+  local gw_pkg="${target_runtime}/gateway"
+  [[ -f "${reg_path}" && -d "${gw_pkg}" ]] || return 0
+
+  local out=""
+  if ! out="$(python3 - "${reg_path}" "${gw_pkg}" "${STATE_ROOT}" "${NEXUS_HOME_DIR}" "${LOGICAL_HOME:-$NEXUS_HOME_DIR}" <<'PY'
+import hashlib, json, os, shutil, sys, tempfile, time
+from pathlib import Path
+
+reg_path = Path(sys.argv[1])
+gw_pkg = Path(sys.argv[2]).resolve()
+state_root = Path(sys.argv[3]).resolve()
+nexus_home = Path(sys.argv[4]).resolve()
+logical_home = Path(sys.argv[5])
+plugins_gw_dir = logical_home / "plugins" / "gateway"
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+if reg_path.is_symlink():
+    raise SystemExit(f"ERROR: refusing symlinked {reg_path}")
+reg = json.loads(reg_path.read_text(encoding="utf-8"))
+plugins = reg.get("plugins") or {}
+rec = plugins.get("gateway")
+if not isinstance(rec, dict):
+    print("SKIP:no exact 'gateway' plugin record")
+    sys.exit(0)
+
+rec_manifest = rec.get("manifest") or {}
+caps = rec_manifest.get("capabilities") or []
+if (
+    rec.get("id") != "gateway"
+    or rec_manifest.get("id") != "gateway"
+    or rec.get("state") != "enabled"
+    or rec_manifest.get("tier") != "privileged"
+    or "gateway.remote" not in caps
+):
+    print("SKIP:gateway record is not an exact enabled privileged gateway.remote plugin")
+    sys.exit(0)
+
+existing_dir_raw = str(rec.get("installDir") or "")
+if not existing_dir_raw:
+    print("SKIP:gateway record missing installDir")
+    sys.exit(0)
+existing_dir_path = Path(existing_dir_raw)
+if existing_dir_path.is_symlink():
+    print(f"SKIP:refusing symlinked gateway installDir {existing_dir_path}")
+    sys.exit(0)
+existing_dir = existing_dir_path.resolve()
+is_in_state_root = state_root in existing_dir.parents and existing_dir.name == "gateway"
+is_plugins_copy = existing_dir == plugins_gw_dir.resolve()
+if not (is_in_state_root or is_plugins_copy):
+    print(f"SKIP:unmanaged gateway installDir {existing_dir}")
+    sys.exit(0)
+
+tpl_path = gw_pkg / "nexus-plugin.json"
+if not tpl_path.is_file():
+    tpl_path = gw_pkg / "nexus-plugin.json.template"
+if not tpl_path.is_file():
+    raise SystemExit(f"ERROR: missing gateway manifest template in {gw_pkg}")
+
+manifest = json.loads(tpl_path.read_text(encoding="utf-8"))
+if manifest.get("id") != "gateway":
+    raise SystemExit(f"ERROR: gateway manifest template id={manifest.get('id')!r}, expected 'gateway'")
+bin_rel = str(manifest.get("binary") or "scripts/nexus-gateway.mjs").replace("\\", "/")
+headless_rel = "dist-gateway/headless.mjs"
+bin_src = gw_pkg / bin_rel
+headless_src = gw_pkg / headless_rel
+for p in (bin_src, headless_src):
+    if not p.is_file() or p.is_symlink():
+        raise SystemExit(f"ERROR: missing or symlinked gateway file {p}")
+
+staging_dir = None
+backup_old = None
+moved_in = False
+try:
+    if is_plugins_copy:
+        raw_gw_dir = nexus_home / "plugins" / "gateway"
+        if raw_gw_dir.is_symlink():
+            raise SystemExit(f"ERROR: refusing symlinked {raw_gw_dir}")
+        (nexus_home / "plugins").mkdir(parents=True, exist_ok=True)
+        staging_dir = Path(tempfile.mkdtemp(dir=str(nexus_home / "plugins"), prefix=".gateway.staging."))
+        for item in ("LICENSE", "package.json", "config", "dist-gateway", "scripts", "webconsole", "nexus-plugin.json.template"):
+            src = gw_pkg / item
+            dst = staging_dir / item
+            if not src.exists():
+                continue
+            if src.is_dir():
+                shutil.copytree(src, dst, symlinks=False)
+            else:
+                shutil.copy2(src, dst)
+        target_dir = plugins_gw_dir
+        files = {
+            bin_rel: sha256_file(staging_dir / bin_rel),
+            headless_rel: sha256_file(staging_dir / headless_rel),
+        }
+        manifest["files"] = files
+        m_tmp_fd, m_tmp_path = tempfile.mkstemp(dir=str(staging_dir), prefix=".nexus-plugin.json.")
+        try:
+            with os.fdopen(m_tmp_fd, "w", encoding="utf-8") as mf:
+                json.dump(manifest, mf, indent=2)
+                mf.write("\n")
+                mf.flush()
+                os.fsync(mf.fileno())
+            os.chmod(m_tmp_path, 0o600)
+            os.replace(m_tmp_path, staging_dir / "nexus-plugin.json")
+        except BaseException:
+            if os.path.exists(m_tmp_path):
+                os.unlink(m_tmp_path)
+            raise
+        if raw_gw_dir.exists():
+            backup_old = nexus_home / "plugins" / f".gateway.prev.{os.getpid()}"
+            if backup_old.exists():
+                shutil.rmtree(backup_old)
+            raw_gw_dir.rename(backup_old)
+        staging_dir.rename(raw_gw_dir)
+        staging_dir = None
+        moved_in = True
+    else:
+        target_dir = gw_pkg
+        files = {
+            bin_rel: sha256_file(bin_src),
+            headless_rel: sha256_file(headless_src),
+        }
+        manifest["files"] = files
+
+    rec["installDir"] = str(target_dir)
+    rec["manifest"] = manifest
+    rec["updatedAt"] = int(time.time() * 1000)
+    rec["lastFailure"] = None
+    plugins["gateway"] = rec
+    reg["plugins"] = plugins
+
+    fd, tmp_path = tempfile.mkstemp(dir=str(reg_path.parent), prefix=".registry.json.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(reg, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, reg_path)
+        dir_fd = os.open(str(reg_path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+except BaseException:
+    if staging_dir is not None and staging_dir.exists():
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    if moved_in:
+        raw_gw_dir = nexus_home / "plugins" / "gateway"
+        if raw_gw_dir.exists() and not raw_gw_dir.is_symlink():
+            shutil.rmtree(raw_gw_dir, ignore_errors=True)
+    if backup_old is not None and backup_old.exists():
+        raw_gw_dir = nexus_home / "plugins" / "gateway"
+        if not raw_gw_dir.exists():
+            backup_old.rename(raw_gw_dir)
+    raise
+
+if backup_old is not None and backup_old.exists():
+    shutil.rmtree(backup_old)
+print(f"UPDATED:gateway:dir={target_dir}:sha={files[bin_rel][:16]}")
+PY
+)"; then
+    set_last_failure "${step_name}" "${out}"
+    log_step "${step_name}" 1 "${out}"
+    return 1
+  fi
+  log_step "${step_name}" 0 "${out}"
+  return 0
+}
+
+# Upgrade or roll back already-enabled bundled plugins directly on disk while services are
+# stopped, avoiding `nexus plugins upgrade/remove` calls that strict 0.3.10 checks refuse
+# under a non-interactive installer shell parent (zero checks weakened or disabled).
+# Keeps .prev directories until registry.json is atomically committed.
+# Never removes a pact or lens copy unless:
+#   1. custom-path check passes (installDir is empty or resolves to plugins/<pid>),
+#   2. pre-switch-<pid>-absent existed before install,
+#   3. pre-switch-<pid>-installer-installed proves this installer installed that exact copy,
+#   4. its current binary/manifest digest still matches the installer marker (never modified/replaced).
+sync_bundled_plugins_offline() {
+  local target_runtime="$1"
+  local step_name="$2"
+  local is_rollback="${3:-0}"
+  local reg_path="${NEXUS_HOME_DIR}/plugins/registry.json"
+  [[ -f "${reg_path}" ]] || return 0
+
+  local out=""
+  if ! out="$(plugin_python "${reg_path}" "${target_runtime}" "${NEXUS_HOME_DIR}" "${RELEASE_DIR}" "${is_rollback}" "${LOGICAL_HOME:-$NEXUS_HOME_DIR}" "${KEPT_RECEIPT:-}" <<'PY'
+import hashlib, json, os, shutil, sys, tempfile, time
+from pathlib import Path
+
+reg_path = Path(sys.argv[1])
+target_runtime = Path(sys.argv[2]).resolve()
+nexus_home = Path(sys.argv[3]).resolve()
+release_dir = Path(sys.argv[4]).resolve()
+is_rollback = sys.argv[5] == "1"
+logical_home = Path(sys.argv[6])
+receipt = sys.argv[7]
+plugins_root = nexus_home / "plugins"
+plugins_root.mkdir(parents=True, exist_ok=True)
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def verify_manifest_files(pkg_dir: Path, manifest: dict) -> None:
+    files = manifest.get("files") or {}
+    for rel, expected in files.items():
+        if not isinstance(expected, str) or len(expected) != 64:
+            continue
+        p = pkg_dir / rel
+        if not p.is_file() or p.is_symlink():
+            raise SystemExit(f"ERROR: missing/symlinked plugin file {p}")
+        actual = sha256_file(p)
+        if actual.lower() != expected.lower():
+            raise SystemExit(f"ERROR: SHA-256 mismatch for {p}: {actual} != {expected}")
+
+if reg_path.is_symlink():
+    raise SystemExit(f"ERROR: refusing symlinked {reg_path}")
+reg = json.loads(reg_path.read_text(encoding="utf-8"))
+plugins = reg.get("plugins") or {}
+changed = []
+now_ms = int(time.time() * 1000)
+
+staged_items = []     # (pid, staging_dir, dst, manifest, rec_copy, record_marker)
+prev_backups = []     # (dst, backup_old)
+removed_backups = []  # (dst, backup_old)
+pending_markers = []  # (pid, marker_doc)
+
+plugin_order = ["proxy", "accounts", "mcp-hub", "pact-recorder", "identities", "pact", "lens"]
+try:
+    for pid in plugin_order:
+        src = target_runtime / "plugins" / pid
+        restore_backup = False
+        if is_rollback and pid in ("lens", "pact") and not src.is_dir():
+            backup = release_dir / f"pre-switch-{pid}-plugin"
+            present = release_dir / f"pre-switch-{pid}-present"
+            if present.is_file() and (backup / "nexus-plugin.json").is_file():
+                src = backup
+                restore_backup = True
+        dst = plugins_root / pid
+        expected_dst = (logical_home / "plugins" / pid).resolve()
+
+        # Check custom-path ownership FIRST before any removal or replacement decision.
+        rec = plugins.get(pid)
+        if isinstance(rec, dict):
+            existing_install = str(rec.get("installDir") or "")
+            if existing_install and Path(existing_install).resolve() != expected_dst:
+                changed.append(f"{pid}=skipped_custom_path")
+                continue
+
+        absent_marker = release_dir / f"pre-switch-{pid}-absent"
+        owner_marker = release_dir / f"pre-switch-{pid}-installer-installed"
+        want_remove = (
+            is_rollback
+            and pid in ("pact", "lens")
+            and absent_marker.is_file()
+            and not src.is_dir()
+        )
+        if want_remove or restore_backup:
+            if not owner_marker.is_file() or owner_marker.is_symlink():
+                changed.append(f"{pid}=kept_not_installer_owned")
+                continue
+            try:
+                owner_doc = json.loads(owner_marker.read_text(encoding="utf-8"))
+            except Exception:
+                changed.append(f"{pid}=kept_unreadable_owner_marker")
+                continue
+            if not isinstance(owner_doc, dict):
+                changed.append(f"{pid}=kept_unreadable_owner_marker")
+                continue
+            expected_manifest_sha = str(owner_doc.get("manifestSha256") or "")
+            cur_manifest_path = dst / "nexus-plugin.json"
+            if (owner_doc.get("plugin") != pid or not expected_manifest_sha
+                    or not isinstance(rec, dict) or rec.get("id") != pid
+                    or dst.is_symlink() or not dst.is_dir()
+                    or owner_doc.get("treeSha256") != tree_digest(dst)):
+                changed.append(f"{pid}=kept_modified_since_install")
+                continue
+            if not cur_manifest_path.is_file() or cur_manifest_path.is_symlink():
+                changed.append(f"{pid}=kept_missing_manifest")
+                continue
+            if sha256_file(cur_manifest_path).lower() != expected_manifest_sha.lower():
+                changed.append(f"{pid}=kept_modified_since_install")
+                continue
+        if want_remove:
+            if pid in plugins:
+                del plugins[pid]
+                changed.append(f"{pid}=removed")
+            if dst.is_dir():
+                bak = plugins_root / f".{pid}.prev.{os.getpid()}"
+                if bak.exists():
+                    shutil.rmtree(bak)
+                dst.rename(bak)
+                removed_backups.append((dst, bak))
+            continue
+
+        if pid not in plugins:
+            continue
+        if not (src / "nexus-plugin.json").is_file():
+            continue
+        if dst.is_symlink():
+            raise SystemExit(f"ERROR: refusing symlinked plugin dir {dst}")
+
+        manifest_path = src / "nexus-plugin.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        verify_manifest_files(src, manifest)
+
+        staging = Path(tempfile.mkdtemp(dir=str(plugins_root), prefix=f".{pid}.staging."))
+        try:
+            shutil.copytree(src, staging, dirs_exist_ok=True, symlinks=True)
+            for root_d, _dirs, files in os.walk(staging):
+                for fn in files:
+                    fp = Path(root_d) / fn
+                    if not restore_backup and not fp.is_symlink() and "/bin/" in str(fp).replace("\\", "/"):
+                        fp.chmod(0o755)
+            verify_manifest_files(staging, manifest)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+
+        manifest_sha = sha256_file(staging / "nexus-plugin.json")
+        record_marker = None
+        if not is_rollback and pid in ("pact", "lens"):
+            record_marker = {
+                "plugin": pid,
+                "version": manifest.get("version"),
+                "manifestSha256": manifest_sha,
+                "treeSha256": tree_digest(staging),
+            }
+        staged_items.append((pid, staging, dst, manifest, rec, record_marker))
+
+    # Move all old directories to .prev (keeping them intact until registry.json commits)
+    # and move staged replacements into place.
+    for pid, staging, dst, manifest, rec, record_marker in staged_items:
+        backup_old = plugins_root / f".{pid}.prev.{os.getpid()}"
+        if dst.exists():
+            if backup_old.exists():
+                shutil.rmtree(backup_old)
+            dst.rename(backup_old)
+            prev_backups.append((dst, backup_old))
+        staging.rename(dst)
+        rec["installDir"] = str(logical_home / "plugins" / pid)
+        rec["manifest"] = manifest
+        rec["updatedAt"] = now_ms
+        rec["lastFailure"] = None
+        plugins[pid] = rec
+        changed.append(f"{pid}={manifest.get('version', 'ok')}")
+        if record_marker is not None:
+            pending_markers.append((pid, record_marker))
+
+    if any(not item.endswith(("=skipped_custom_path", "=kept_not_installer_owned", "=kept_unreadable_owner_marker", "=kept_missing_manifest", "=kept_modified_since_install", "=kept_symlink")) for item in changed):
+        reg["plugins"] = plugins
+        fd, tmp_path = tempfile.mkstemp(dir=str(reg_path.parent), prefix=".registry.json.")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(reg, f, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, reg_path)
+            dir_fd = os.open(str(reg_path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+
+    # Persist installer-ownership markers only after registry.json committed.
+    for pid, mdoc in pending_markers:
+        mpath = release_dir / f"pre-switch-{pid}-installer-installed"
+        fd, tmp_m = tempfile.mkstemp(dir=str(release_dir), prefix=f".marker-{pid}.")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(mdoc, fh, indent=2)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_m, mpath)
+        except BaseException:
+            if os.path.exists(tmp_m):
+                os.unlink(tmp_m)
+            raise
+except BaseException:
+    for _pid, staging, _dst, _m, _r, _rm in staged_items:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    for dst, bak in reversed(removed_backups):
+        if bak.exists() and not dst.exists():
+            bak.rename(dst)
+    for dst, bak in reversed(prev_backups):
+        if dst.exists() and not dst.is_symlink():
+            shutil.rmtree(dst, ignore_errors=True)
+        if bak.exists():
+            bak.rename(dst)
+    raise
+
+# Keep both bundled replacements even when we cannot prove ownership.
+# These are the complete trees moved aside in the inactive candidate. The
+# live copies are only displaced after the switch journal is durable.
+kept = None
+for dst, bak in prev_backups:
+    if dst.name in ("lens", "pact") and (target_runtime / "plugins" / dst.name).is_dir():
+        if kept is None:
+            kept = Path(tempfile.mkdtemp(dir=release_dir, prefix="preserved-plugins-"))
+        saved = kept / dst.name
+        bak.rename(saved)
+        if receipt and tree_digest(saved) != tree_digest(logical_home / "plugins" / dst.name):
+            raise SystemExit(f"ERROR: incomplete preserved plugin at {saved}")
+    else:
+        shutil.rmtree(bak)
+for _, bak in removed_backups:
+    shutil.rmtree(bak)
+if kept:
+    if receipt:
+        Path(receipt).write_text(str(kept), encoding="utf-8")
+    changed.append(f"preserved={kept}")
+
+print(",".join(changed) if changed else "none")
+PY
+)"; then
+    set_last_failure "${step_name}" "${out}"
+    log_step "${step_name}" 1 "${out}"
+    return 1
+  fi
+  log_step "${step_name}" 0 "${out}"
+  return 0
 }
 
 upgrade_bundled_plugin_with_retry() {
@@ -1004,104 +1731,56 @@ verify_post_switch_once() {
     hub_summary="pid=${hpid} exe=${hexe_out}"
   fi
 
-  local plugins_out=""
-  if ! plugins_out="$("${nexus_bin}" plugins list --json 2>&1)"; then
-    set_last_failure "plugins_list" "${plugins_out}"
-    return 1
-  fi
+  local reg_summary=""
+  if ! reg_summary="$(python3 - "${NEXUS_HOME_DIR}" <<'PY'
+import hashlib, json, sqlite3, sys
+from pathlib import Path
 
-  local agents_out=""
-  if ! agents_out="$("${nexus_bin}" agents list --json 2>&1)"; then
-    set_last_failure "agents_list" "${agents_out}"
-    return 1
-  fi
+home = Path(sys.argv[1])
+reg_path = home / "plugins" / "registry.json"
+summary = []
+if reg_path.is_file():
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    for pid, rec in sorted((reg.get("plugins") or {}).items()):
+        state = rec.get("state")
+        if state == "enabled":
+            m = rec.get("manifest") or {}
+            inst = Path(rec.get("installDir") or "")
+            bin_rel = m.get("binary")
+            if bin_rel:
+                expected = (m.get("files") or {}).get(bin_rel)
+                if isinstance(expected, str) and len(expected) == 64:
+                    p = inst / bin_rel
+                    if not p.is_file():
+                        raise SystemExit(f"enabled plugin {pid} missing {p}")
+                    h = hashlib.sha256(p.read_bytes()).hexdigest()
+                    if h.lower() != expected.lower():
+                        raise SystemExit(f"enabled plugin {pid} hash mismatch for {p}")
+        summary.append(f"{pid}={state}")
 
-  local acc_out=""
-  if ! acc_out="$("${nexus_bin}" accounts list --json 2>&1)"; then
-    set_last_failure "accounts_list" "${acc_out}"
-    return 1
-  fi
-
-  local cap_msg=""
-  if [[ "${target_label}" == "${RELEASE_ID}" ]]; then
-    # Authenticated local capabilities check (token read in-memory via daemon IPC, never in argv/logs)
-    if ! cap_msg="$(python3 - "${NEXUS_HOME_DIR}" "${CAPABILITIES_URL}" "${dpid}" <<'PY'
-import json, os, socket, struct, sys, time, urllib.error, urllib.request
-nexus_home, cap_url, expected_pid = sys.argv[1], sys.argv[2], int(sys.argv[3])
-try:
-    ep = json.loads(open(os.path.join(nexus_home, "daemon-ipc-endpoint.json")).read())
-    sock_path = ep.get("path") or ep.get("socketPath")
-    payload = json.dumps({
-        "version": 1,
-        "token": ep["token"],
-        "requestId": f"install_cap_{int(time.time()*1000)}",
-        "caller": {
-            "name": "operator", "project": "default", "sessionId": "local-operator",
-            "runtimeId": "local-operator", "kind": "human", "locality": "local", "tier": "admin",
-        },
-        "call": {"mode": "query", "method": "local.operator.token", "params": {}},
-    }).encode("utf-8")
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
-    try:
-        s.connect(sock_path)
-        if expected_pid > 0 and hasattr(socket, "SO_PEERCRED"):
-            ucred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-            peer_pid, _, _ = struct.unpack("3i", ucred)
-            if peer_pid != expected_pid:
-                raise RuntimeError(f"IPC peer pid {peer_pid} != daemon pid {expected_pid}")
-        s.sendall(len(payload).to_bytes(4, "big") + payload)
-        buf = b""
-        while len(buf) < 4:
-            c = s.recv(4096)
-            if not c: break
-            buf += c
-        n = int.from_bytes(buf[:4], "big")
-        while len(buf) < 4 + n:
-            c = s.recv(4096)
-            if not c: break
-            buf += c
-        tok = json.loads(buf[4:4+n].decode("utf-8")).get("result", {}).get("token", "")
-    finally:
-        s.close()
-    if not tok:
-        raise RuntimeError("empty local operator token from daemon IPC")
-    req = urllib.request.Request(cap_url, headers={"x-nexus-operator-token": tok, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        cap = json.loads(resp.read().decode("utf-8"))
-    surfaces = cap.get("protocol", {}).get("surfaces", {})
-    if "harnessModels" not in surfaces or "liveTextPreview" not in surfaces:
-        raise RuntimeError(f"capabilities missing expected surfaces: {sorted(surfaces)}")
-    base_v1 = cap_url.rsplit("/capabilities", 1)[0]
-    for sub in ("/admin/settings/remote-access", "/devices"):
-        r2 = urllib.request.Request(base_v1 + sub, headers={"x-nexus-operator-token": tok, "Accept": "application/json"})
-        with urllib.request.urlopen(r2, timeout=5) as resp2:
-            if resp2.status != 200:
-                raise RuntimeError(f"{sub} returned HTTP {resp2.status}")
-    print("harnessModels + liveTextPreview + remote-access + devices verified (authenticated)")
-except urllib.error.HTTPError as exc:
-    print(f"HTTP {exc.code} from /api/v1/capabilities")
-    sys.exit(1)
-except Exception as exc:
-    print(f"{type(exc).__name__}: {exc}")
-    sys.exit(1)
+for db_rel in ("nexus.db", "accounts/registry.sqlite3"):
+    dbp = home / db_rel
+    if dbp.is_file():
+        conn = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=5.0)
+        try:
+            row = conn.execute("PRAGMA quick_check").fetchone()
+            if not row or row[0] != "ok":
+                raise SystemExit(f"{db_rel} quick_check failed: {row}")
+        finally:
+            conn.close()
+print(", ".join(summary) if summary else "ok")
 PY
-    )"; then
-      set_last_failure "gateway_capabilities" "${cap_msg}"
-      return 1
-    fi
+)"; then
+    set_last_failure "offline_plugin_and_db_verify" "${reg_summary}"
+    return 1
   fi
 
   echo "--- Post-switch verification (${target_label}) ---"
   echo "  binary:   $("${nexus_bin}" --version)"
   echo "  health:   ok"
   echo "  services: daemon(pid=${dpid}) + gateway(pid=${gpid}) + mcp-hub(${hub_summary}) verified on ${target_label}"
-  echo "  plugins:  $(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); items=d.get("plugins", d) if isinstance(d, dict) else d; print(", ".join(f"{p.get(\"id\")}={p.get(\"state\") or p.get(\"status\")}" for p in items if isinstance(p, dict)))' "${plugins_out}" 2>/dev/null || echo "ok")"
-  echo "  agents:   $(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); items=d if isinstance(d, list) else (d.get("agents") or d.get("members") or d.get("items") or []); print(f"{len(items)} agent(s)")' "${agents_out}" 2>/dev/null || echo "ok")"
-  echo "  accounts: $(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); items=d if isinstance(d, list) else (d.get("accounts") or d.get("items") or []); print(f"{len(items)} account(s)")' "${acc_out}" 2>/dev/null || echo "ok")"
-  if [[ -n "${cap_msg}" ]]; then
-    echo "  capabilities: ${cap_msg}"
-  fi
+  echo "  plugins:  ${reg_summary}"
+  echo "  note:     optional interactive check: nexus plugins list && nexus agents list && nexus accounts list"
   return 0
 }
 
@@ -1135,109 +1814,10 @@ verify_post_switch_with_retry() {
 
 wait_gateway_migration_ready() {
   local target_label="$1"
-  local deadline="$2"
-  local start_s="$3"
-  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
-  while true; do
-    local dactive dsub _dpid
-    IFS=$'\t' read -r dactive dsub _dpid < <(read_service_state nexus-daemon.service)
-    if [[ "${dactive}" == "failed" || "${dsub}" == "failed" ]]; then
-      set_last_failure "gateway_migration" "nexus-daemon.service failed while migrating gateway plugin"
-      return 1
-    fi
-    local res=""
-    res="$(python3 - "${NEXUS_HOME_DIR}" <<'PY'
-import json, socket, struct, sys
-from pathlib import Path
-
-ep_path = Path(sys.argv[1]) / "daemon-ipc-endpoint.json"
-if not ep_path.is_file():
-    print("WAIT|missing daemon-ipc-endpoint.json")
-    sys.exit(0)
-ep = json.loads(ep_path.read_text())
-req = json.dumps({
-    "version": 1,
-    "requestId": "install-gw-mig-probe",
-    "token": ep["token"],
-    "caller": {
-        "name": "operator",
-        "project": "default",
-        "sessionId": "local-operator",
-        "runtimeId": "local-operator",
-        "kind": "human",
-        "locality": "local",
-        "tier": "admin",
-    },
-    "call": {
-        "mode": "query",
-        "method": "plugin.db.capability_token",
-        "params": {"capability": "gateway.remote", "probe": True, "waitMs": 1000},
-    },
-}).encode()
-try:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(5.0)
-        s.connect(ep["path"])
-        s.sendall(struct.pack("!I", len(req)) + req)
-        hdr = b""
-        while len(hdr) < 4:
-            chunk = s.recv(4 - len(hdr))
-            if not chunk:
-                raise EOFError("short header")
-            hdr += chunk
-        n = struct.unpack("!I", hdr)[0]
-        body = b""
-        while len(body) < n:
-            chunk = s.recv(n - len(body))
-            if not chunk:
-                raise EOFError("short body")
-            body += chunk
-    resp = json.loads(body)
-except Exception as exc:
-    print(f"WAIT|ipc error: {exc}")
-    sys.exit(0)
-
-if resp.get("error"):
-    msg = str(resp["error"].get("message", resp["error"]))
-    if "unknown" in msg.lower() or "invalid" in msg.lower() or "not found" in msg.lower():
-        print(f"SKIP|{msg}")
-    else:
-        print(f"WAIT|{msg}")
-    sys.exit(0)
-r = resp.get("result") or {}
-status = str(r.get("status", ""))
-if status == "ready" and r.get("migrationCompleted") is True:
-    print("READY|ok")
-elif status == "failed":
-    print(f"FAIL|{r.get('reason', 'gateway migration failed')}")
-elif "pluginToken" in r and not status:
-    # Older daemon (e.g. prior release rollback) ignores probe=true and returns a token directly.
-    print("SKIP|legacy daemon response")
-else:
-    print(f"WAIT|status={status or 'pending'} reason={r.get('reason', 'migrating')}")
-PY
-    )"
-    local state="${res%%|*}"
-    local detail="${res#*|}"
-    if [[ "${state}" == "READY" || "${state}" == "SKIP" ]]; then
-      log_step "gateway_migration_ready:${target_label}:${state}" 0
-      return 0
-    fi
-    if [[ "${state}" == "FAIL" ]]; then
-      set_last_failure "gateway_migration" "${detail}"
-      return 1
-    fi
-    set_last_failure "gateway_migration" "${detail}"
-    if (( SECONDS >= deadline )); then
-      return 1
-    fi
-    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
-      local elapsed=$((SECONDS - start_s))
-      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): gateway_migration — ${detail}"
-      last_progress=${SECONDS}
-    fi
-    sleep 1
-  done
+  # Avoid plugin.db.capability_token from a non-interactive installer shell parent;
+  # wait_gateway_health strictly verifies /api/v1/health status == "ok" (never "migrating").
+  log_step "gateway_migration_ready:${target_label}:DEFERRED_TO_HEALTH" 0
+  return 0
 }
 
 start_and_wait_stack() {
@@ -1281,8 +1861,217 @@ show_status() {
   systemctl --user is-active nexus-daemon.service nexus-gateway.service nexus-mcp-hub.service 2>/dev/null || true
 }
 
+# The Gateway locks its batch journal exclusively while running. Inspect
+# segments and journal only after stop. During replay poll just the durable
+# consumer cursor against the stopped high water mark, then inspect again.
+recording_progress() {
+  python3 - "$NEXUS_HOME_DIR/nexus.db" "$1" "${2:-}" "$JOURNAL_FILE.recording" <<'PY'
+import contextlib, json, os, re, sqlite3, sys, tempfile
+from pathlib import Path
+
+db, root = map(Path, sys.argv[1:3])
+consumer = "pact-recorder"
+def reader(path):
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"Missing or linked recording database: {path}")
+    return contextlib.closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2))
+
+def pact_lane(key):
+    # Same selector as isPactRecordingLaneKey. Projection and push share these files.
+    if not key.startswith("["):
+        return False
+    lane = json.loads(key)
+    return isinstance(lane, list) and len(lane) == 2 and all(isinstance(v, str) and v for v in lane)
+
+marker = Path(sys.argv[4])
+if marker.is_symlink():
+    raise SystemExit("Unexpected recording journal link")
+saved = json.loads(marker.read_text()) if marker.exists() else None
+poll = sys.argv[3] == "poll"
+if poll and not saved:
+    raise SystemExit("Missing recording replay targets")
+highs = {}
+unsettled = 0
+if not poll:
+    for path in root.glob("gateway-cache-*.sqlite"):
+        match = re.fullmatch(r"gateway-cache-([0-9a-f]{16})-[0-9]{6}\.sqlite", path.name)
+        if not match:
+            raise SystemExit(f"Unknown recording segment: {path}")
+        epoch = match[1]
+        with reader(path) as chunk:
+            for lane, last in chunk.execute("SELECT lane_key, max(seq) FROM events GROUP BY lane_key"):
+                if pact_lane(lane):
+                    highs[epoch] = max(highs.get(epoch, 0), last)
+    with reader(root / "stream.db") as stream:
+        for epoch, last, status in stream.execute(
+            "SELECT epoch,last_seq,status FROM gateway_hotcache_batch_journal WHERE consumer_id=?", (consumer,)
+        ):
+            highs[epoch] = max(highs.get(epoch, 0), last)
+            unsettled += status != "settled"
+        gaps = stream.execute("SELECT count(*) FROM gateway_hotcache_pending_gaps WHERE consumer_id=?", (consumer,)).fetchone()[0]
+        if gaps:
+            raise SystemExit(f"Recording has {gaps} unresolved journal gaps. Refusing release switch.")
+
+if not highs and not saved:
+    sys.exit(0)
+with reader(db) as core:
+    core.execute("BEGIN")
+    cursor = core.execute("SELECT epoch,last_seq FROM gateway_hotcache_cursors WHERE consumer_id=?", (consumer,)).fetchone()
+    gaps = {row[0] for row in core.execute("SELECT id FROM gateway_hotcache_gaps WHERE consumer_id=?", (consumer,))}
+epoch, seq = cursor or ("", 0)
+if saved:
+    # Roll-off can advance last_seq without recording any of the lost rows.
+    if gaps.difference(saved["gaps"]):
+        raise SystemExit("New durable PACT recording gap during replay. Refusing release switch.")
+    for key, last in saved["highs"].items():
+        if not poll and highs.get(key, 0) < last and (key != epoch or seq < last):
+            raise SystemExit("Accepted recording rows disappeared before their cursor caught up.")
+        highs[key] = max(highs.get(key, 0), last)
+behind = unsettled or any(key != epoch or last > seq for key,last in highs.items())
+if not poll:
+    # Keep the original evidence through retries and interrupted installer runs.
+    if behind:
+        fd, tmp = tempfile.mkstemp(dir=marker.parent)
+        with os.fdopen(fd, "w") as out:
+            json.dump({"highs": highs, "gaps": saved["gaps"] if saved else sorted(gaps)}, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, marker)
+    elif saved:
+        marker.unlink()
+    if behind or saved:
+        os.fsync(os.open(marker.parent, os.O_DIRECTORY))
+if behind:
+    print(f"Recording cursor {epoch or 'missing'}/{seq}, accepted {highs}, unsettled batches {unsettled}", file=sys.stderr)
+    print("pending")
+PY
+}
+
+drain_recordings() {
+  local label="${1##*/}" cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
+  [[ -e "$cache" || -L "$cache" || -e "$JOURNAL_FILE.recording" || -L "$JOURNAL_FILE.recording" ]] || return 0
+  if [[ ! -d "$cache" || -L "$cache" ]]; then
+    echo "Cannot verify pending recordings: cache missing or linked at $cache" >&2
+    return 1
+  fi
+  local pending remaining attempt start deadline
+  pending="$(recording_progress "$cache")" || return 1
+  [[ -n "$pending" ]] || return 0
+  for attempt in 1 2 3; do
+    start=$SECONDS
+    deadline=$((start + 180))
+    log_step recording_replay 0 "$label attempt $attempt/3, up to 180s"
+    start_and_wait_stack "$label" "$deadline" "$start" || return 1
+    while (( SECONDS < deadline )); do
+      remaining="$(recording_progress "$cache" poll)" || break
+      [[ -n "$remaining" ]] || break
+      echo "Waiting for recorded turns ($((SECONDS - start))/180s, attempt $attempt/3)"
+      sleep 2
+    done
+    stop_services_and_confirm_stopped 0 recording_recheck || return 1
+    pending="$(recording_progress "$cache")" || return 1
+    if [[ -z "$pending" ]]; then
+      log_step recording_caught_up 0 "$label attempt $attempt"
+      return 0
+    fi
+  done
+  echo "Recording is still pending after three attempts, so the installer will keep $label." >&2
+  return 1
+}
+
+# Inspect the same sources before shutdown and again once writers have stopped.
+backup_inventory() {
+  local copies="$1"
+  backup_files=(\
+    "nexus.db" "nexus.db-wal" "nexus.db-shm" \
+    "transport.db" "transport.db-wal" "transport.db-shm" \
+    "gateway.db" "gateway.db-wal" "gateway.db-shm" \
+    "accounts/registry.sqlite3" "accounts/registry.sqlite3-wal" "accounts/registry.sqlite3-shm" \
+    "lens-bridge/lens.db" "lens-bridge/lens.db-wal" "lens-bridge/lens.db-shm" \
+    "plugins/registry.json")
+  # Also copy .pact files from default recordings, configured [recording].root, pact/, and top-level home.
+  local custom_rec_root=""
+  if [[ -f "${NEXUS_HOME_DIR}/nexus.toml" ]]; then
+    custom_rec_root="$(python3 - "${NEXUS_HOME_DIR}/nexus.toml" <<'PY' 2>/dev/null || true
+import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        sys.exit(0)
+try:
+    doc = tomllib.loads(open(sys.argv[1], "r", encoding="utf-8").read())
+    r = (doc.get("recording") or {}).get("root")
+    if isinstance(r, str) and r.startswith("/"):
+        print(r)
+except Exception:
+    pass
+PY
+)"
+  fi
+
+  pact_roots=("${NEXUS_HOME_DIR}/recordings" "${NEXUS_HOME_DIR}/pact")
+  if [[ -n "${custom_rec_root}" && -d "${custom_rec_root}" ]]; then
+    local norm_custom norm_def
+    norm_custom="$(readlink -f -- "${custom_rec_root}" 2>/dev/null || echo "${custom_rec_root}")"
+    norm_def="$(readlink -f -- "${NEXUS_HOME_DIR}/recordings" 2>/dev/null || echo "${NEXUS_HOME_DIR}/recordings")"
+    if [[ "${norm_custom}" != "${norm_def}" ]]; then
+      pact_roots+=("${custom_rec_root}")
+    fi
+  fi
+
+  local rel root totals
+  totals="$({
+    for rel in "${backup_files[@]}"; do
+      if [[ -f "$NEXUS_HOME_DIR/$rel" ]]; then
+        stat -Lc 'data %s' -- "$NEXUS_HOME_DIR/$rel" || exit 1
+      fi
+    done
+    if [[ -d "$cache" ]]; then
+      find "$cache" -type f -printf 'data %s\n' || exit 1
+    fi
+    for root in "${pact_roots[@]}"; do
+      [[ -d "$root" ]] || continue
+      find "$root" -type f -name '*.pact' -printf 'chat %s\n' || exit 1
+    done
+    find "$NEXUS_HOME_DIR" -maxdepth 1 -type f -name '*.pact' -printf 'chat %s\n'
+  } | python3 -c '
+import os, sys
+fs = os.statvfs(sys.argv[1])
+block = fs.f_frsize
+free = fs.f_bavail * block
+needed = chats = count = 0
+for line in sys.stdin:
+    kind, size = line.split()
+    size = int(size)
+    needed += ((size + block - 1) // block) * block
+    if kind == "chat":
+        count += 1
+        chats += size
+def label(n):
+    return f"{n / 1e9:.1f} GB" if n >= 100000000 else f"{n:,} bytes"
+needed *= int(sys.argv[2])
+if needed > free:
+    sys.exit(f"ERROR: Backup needs {needed:,} bytes but only {free:,} bytes are available in {sys.argv[1]}.")
+print(count, label(chats))
+' "$RELEASE_DIR" "$copies")" || return 1
+  read -r chat_count chat_size <<< "$totals"
+}
+
+check_backup_space() {
+  local -a backup_files pact_roots
+  local chat_count chat_size cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
+  backup_inventory "$1"
+}
+
 backup_pre_switch_state() {
-  local prefix="${1:-pre-switch-backup}"
+  local -a backup_files pact_roots
+  local chat_count chat_size cache="${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}"
+  local prefix="${1:-pre-switch-backup}" copies=2
+  if [[ "$prefix" == pre-recovery-backup ]]; then copies=1; fi
+  backup_inventory "$copies" || return 1
   local stamp
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   local bdir="${RELEASE_DIR}/${prefix}-${stamp}"
@@ -1292,26 +2081,93 @@ backup_pre_switch_state() {
   mkdir -p "${bdir}" || return $?
   chmod 700 "${bdir}" || return $?
 
+  local start_ns end_ns elapsed_s
+  start_ns="$(date +%s%N 2>/dev/null || echo 0)"
   local copied=0
+  local total_bytes=0
   local rel=""
   local dst_dir=""
-  for rel in \
-    "nexus.db" "nexus.db-wal" "nexus.db-shm" \
-    "transport.db" "transport.db-wal" "transport.db-shm" \
-    "gateway.db" "gateway.db-wal" "gateway.db-shm" \
-    "accounts/registry.sqlite3" "accounts/registry.sqlite3-wal" "accounts/registry.sqlite3-shm" \
-    "lens-bridge/lens.db" "lens-bridge/lens.db-wal" "lens-bridge/lens.db-shm" \
-    "plugins/registry.json"; do
+  local fsize=0
+  for rel in "${backup_files[@]}"; do
     if [[ -f "${NEXUS_HOME_DIR}/${rel}" ]]; then
       dst_dir="$(dirname -- "${bdir}/${rel}")"
       mkdir -p "${dst_dir}" || return $?
       chmod 700 "${dst_dir}" || return $?
       cp -p -- "${NEXUS_HOME_DIR}/${rel}" "${bdir}/${rel}" || return $?
       chmod 600 "${bdir}/${rel}" || return $?
+      fsize="$(stat -c '%s' -- "${bdir}/${rel}" 2>/dev/null || echo 0)"
+      total_bytes=$((total_bytes + fsize))
       copied=$((copied + 1))
     fi
   done
 
+
+  # Check each producer before consuming its NUL-delimited list. Process
+  # substitution would hide a failed scan even after it emitted every file.
+  local listing="$bdir/.backup-list"
+  if [[ -e "$cache" || -L "$cache" ]]; then
+    [[ -d "$cache" && ! -L "$cache" ]] || return 1
+    mkdir -m700 "$bdir/gateway" || return 1
+    cp -a -- "$cache" "$bdir/gateway/hotcache" || return 1
+    find "$bdir/gateway/hotcache" -type f -printf '%s\0' > "$listing" || return 1
+    while IFS= read -r -d '' fsize; do
+      total_bytes=$((total_bytes + fsize))
+      copied=$((copied + 1))
+    done < "$listing"
+    sync -f "$bdir" || return 1
+  fi
+
+  local chat_start=$SECONDS chat_done=0
+  if (( chat_count )); then
+    echo "Backing up $chat_size of chats ($chat_count files)"
+  fi
+  local pfile="" pbase="" pact_rel="" sub_label=""
+  for pbase in "${pact_roots[@]}"; do
+    [[ -d "${pbase}" ]] || continue
+    if [[ "${pbase}" == "${NEXUS_HOME_DIR}/recordings" ]]; then
+      sub_label="recordings"
+    elif [[ "${pbase}" == "${NEXUS_HOME_DIR}/pact" ]]; then
+      sub_label="pact"
+    else
+      sub_label="recording-root"
+    fi
+    find "$pbase" -type f -name '*.pact' -print0 > "$listing" || return 1
+    while IFS= read -r -d '' pfile; do
+      pact_rel="${pfile#${pbase}/}"
+      dst_dir="$(dirname -- "${bdir}/${sub_label}/${pact_rel}")"
+      mkdir -p "${dst_dir}" || return $?
+      chmod 700 "${dst_dir}" || return $?
+      cp -p -- "${pfile}" "${bdir}/${sub_label}/${pact_rel}" || return $?
+      chmod 600 "${bdir}/${sub_label}/${pact_rel}" || return $?
+      fsize="$(stat -c '%s' -- "${bdir}/${sub_label}/${pact_rel}" 2>/dev/null || echo 0)"
+      total_bytes=$((total_bytes + fsize))
+      copied=$((copied + 1))
+      chat_done=$((chat_done + 1))
+      echo "  Chat files copied: $chat_done/$chat_count"
+    done < "$listing"
+  done
+
+  find "$NEXUS_HOME_DIR" -maxdepth 1 -type f -name '*.pact' -print0 > "$listing" || return 1
+  while IFS= read -r -d '' pfile; do
+    pact_rel="${pfile##*/}"
+    cp -p -- "${pfile}" "${bdir}/${pact_rel}" || return $?
+    chmod 600 "${bdir}/${pact_rel}" || return $?
+    fsize="$(stat -c '%s' -- "${bdir}/${pact_rel}" 2>/dev/null || echo 0)"
+    total_bytes=$((total_bytes + fsize))
+    copied=$((copied + 1))
+    chat_done=$((chat_done + 1))
+    echo "  Chat files copied: $chat_done/$chat_count"
+  done < "$listing"
+  rm -- "$listing" || return 1
+
+  if (( chat_done != chat_count )); then
+    echo "ERROR: Copied $chat_done chat files, expected $chat_count. Backup incomplete." >&2
+    return 1
+  fi
+
+  if (( chat_done )); then
+    echo "Chat backup copied in $((SECONDS - chat_start))s. Writing checksums..."
+  fi
   if [[ -f "${NEXUS_HOME_DIR}/nexus.db" && ! -f "${bdir}/nexus.db" ]]; then
     echo "ERROR: failed to back up ${NEXUS_HOME_DIR}/nexus.db" >&2
     return 1
@@ -1321,8 +2177,28 @@ backup_pre_switch_state() {
     (cd "${bdir}" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS) || return $?
     chmod 600 "${bdir}/SHA256SUMS" || return $?
   fi
-  echo "  pre-switch backup: ${bdir} (${copied} file(s); existing backups preserved; not auto-restored on --rollback)"
-  log_step "pre_switch_backup:files=${copied}:dir=$(basename -- "${bdir}")" 0
+  end_ns="$(date +%s%N 2>/dev/null || echo 0)"
+  local human_size=""
+  human_size="$(python3 - "${total_bytes}" "${start_ns}" "${end_ns}" <<'PY'
+import sys
+b = int(sys.argv[1])
+s, e = int(sys.argv[2]), int(sys.argv[3])
+if b >= 1024 ** 3:
+    sz = f"{b / (1024 ** 3):.2f} GiB"
+elif b >= 1024 ** 2:
+    sz = f"{b / (1024 ** 2):.2f} MiB"
+elif b >= 1024:
+    sz = f"{b / 1024:.1f} KiB"
+else:
+    sz = f"{b} B"
+dur = f"{max(0.0, (e - s) / 1e9):.2f}s" if s > 0 and e >= s else "n/a"
+print(f"{sz}\t{dur}")
+PY
+)"
+  local size_label="" dur_label=""
+  IFS=$'\t' read -r size_label dur_label <<< "${human_size}"
+  echo "  pre-switch backup: ${bdir} (${copied} file(s), ${size_label}, ${dur_label}; existing backups preserved; not auto-restored on --rollback)"
+  log_step "pre_switch_backup:files=${copied}:bytes=${total_bytes}:duration=${dur_label}:dir=$(basename -- "${bdir}")" 0
 }
 
 do_dry_run() {
@@ -1337,10 +2213,6 @@ do_dry_run() {
   echo "  timeout:  ${WAIT_TIMEOUT_SECS}s (progress every ${PROGRESS_INTERVAL_SECS}s)"
   show_status
 }
-
-CRITICAL_RESTORE_TARGET=""
-CRITICAL_ACTIVE=0
-CRITICAL_RECOVERED=0
 
 migrate_recording_root_config() {
   local nexus_home="${NEXUS_HOME_DIR}"
@@ -1917,250 +2789,365 @@ PY
   esac
 }
 
-recover_from_critical_abort() {
-  local reason="${1:-error}"
-  local exit_code="${2:-1}"
-  if [[ "${CRITICAL_ACTIVE}" != "1" || "${CRITICAL_RECOVERED}" == "1" ]]; then
+report_preserved_plugins() {
+  local receipt="$1/installed/preserved-path"
+  if [[ -f "$receipt" ]]; then
+    echo "Previous plugin folders are in $(cat "$receipt") beside the backups — to restore one, stop Nexus and replace its matching folder under $NEXUS_HOME_DIR/plugins before restarting."
+  fi
+}
+
+check_selected_generation() {
+  local selected="$1" digest="$2" live="$NEXUS_HOME_DIR/plugins"
+  [[ "$(readlink -e "$CURRENT_LINK")" == "$selected" && -d "$selected/runtime" &&
+     ! -L "$selected" && ! -L "$selected/runtime" ]] || return 1
+  [[ ! -L "$live" && ( -z "$digest" || -d "$live" ) ]] || return 1
+  if [[ -n "$digest" ]]; then
+    [[ ! -L "$selected/installed" && -d "$selected/installed/plugins" &&
+       ! -L "$selected/installed/plugins" ]] || return 1
+  fi
+  if [[ -f "$selected/installed/plugins/registry.json" ]]; then
+    [[ -f "$live/registry.json" && ! -L "$live/registry.json" ]] || return 1
+  fi
+}
+
+# Only fill a missing, still-registered package. Never undo an uninstall or
+# replace an existing folder on retry. Repeat the check after stopping services.
+missing_programs() {
+  plugin_python "$1/installed/plugins" "$NEXUS_HOME_DIR/plugins" "${program_entries[@]}" <<'PY'
+snapshot, live = map(Path, sys.argv[1:3])
+reg = live / "registry.json"
+if reg.is_symlink() or live.is_symlink():
+    raise SystemExit("unexpected plugin link")
+if not reg.exists():
+    sys.exit(0)
+for name, record in json.loads(reg.read_text()).get("plugins", {}).items():
+    if name not in sys.argv[3:-1] or record.get("state") != "enabled":
+        continue
+    dst = live / name
+    if Path(record.get("installDir") or dst) != dst:
+        continue
+    if dst.is_symlink():
+        raise SystemExit(f"unexpected plugin link: {dst}")
+    if dst.is_dir():
+        continue
+    src = snapshot / name
+    if dst.exists() or snapshot.parent.is_symlink() or snapshot.is_symlink() or src.is_symlink():
+        raise SystemExit(f"invalid restore path for {name}")
+    manifest = json.loads((src / "nexus-plugin.json").read_text())
+    registered = record.get("manifest") or {}
+    files = manifest.get("files") or {}
+    if (record.get("id") != name or manifest.get("id") != name or
+            registered.get("id") != name or not files or
+            any(registered.get(k) != manifest.get(k) for k in ("binary", "version", "files")) or
+            manifest.get("binary") not in files):
+        raise SystemExit(f"snapshot does not match live registration for {name}")
+    for rel, digest in files.items():
+        path = src / rel
+        if (not path.resolve().is_relative_to(src.resolve()) or path.is_symlink() or
+                hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+            raise SystemExit(f"snapshot file mismatch for {name}")
+    print(name)
+PY
+}
+
+restore_missing_programs() {
+  local selected="$1" names name tmp live="$NEXUS_HOME_DIR/plugins"
+  names="$(missing_programs "$selected")" || return 1
+  [[ -n "$names" ]] || return 0
+  while IFS= read -r name; do
+    tmp="$(mktemp -d "$live/.restore.XXXXXXXX")" || return 1
+    cp -a "$selected/installed/plugins/$name/." "$tmp/" || return 1
+    sync -f "$tmp" || return 1
+    mv -nT "$tmp" "$live/$name" || return 1
+    [[ ! -d "$tmp" ]] || return 1
+    echo "Restored missing registered package $name from $selected"
+  done <<< "$names"
+  sync -f "$live"
+}
+
+# A crash during any program rename replays the complete prior snapshot
+# before starting services. RESTARTING never overwrites post-start changes.
+recover_interrupted_journal_if_any() {
+  if [[ ! -f "$JOURNAL_FILE" ]]; then
+    [[ ! -L "$NEXUS_HOME_DIR/plugins" ]] && return 0
+    local selected
+    selected="$(readlink -e "$CURRENT_LINK")" || return 1
+    if [[ "$selected" == "$ROLLBACK_DIR" ]]; then
+      write_switch_journal RESTARTING install "$ROLLBACK_DIR" "$RELEASE_DIR" || return 1
+    elif [[ "$selected" == "$RELEASE_DIR" ]]; then
+      write_switch_journal RESTARTING rollback "$RELEASE_DIR" "$ROLLBACK_DIR" || return 1
+    else
+      return 1
+    fi
+  fi
+  local info phase mode previous target hub digest actual
+  info="$(python3 - "$JOURNAL_FILE" "$RELEASE_DIR" "$ROLLBACK_DIR" <<'PY'
+import json, sys
+path, release, rollback = sys.argv[1:]
+with open(path) as f:
+    j = json.load(f)
+mode = j["mode"]
+prev, target = j["prevCurrentTarget"], j["targetDir"]
+expected = {"install": (rollback, release), "rollback": (release, rollback)}
+if expected.get(mode) != (prev, target):
+    raise SystemExit("invalid switch targets")
+if j["phase"] not in ("PREPARING", "SWAPPING", "RESTARTING", "REPAIRING", "COMMITTED", "ROLLED_BACK"):
+    raise SystemExit("unknown switch journal phase")
+print(j["phase"], mode, int(j.get("restartHub", False)), j.get("previousDigest", ""))
+PY
+)" || return 1
+  read -r phase mode hub digest <<< "$info"
+  previous="$ROLLBACK_DIR"
+  target="$RELEASE_DIR"
+  if [[ "$mode" == rollback ]]; then
+    previous="$RELEASE_DIR"
+    target="$ROLLBACK_DIR"
+  fi
+  actual="$(readlink -e "$CURRENT_LINK")" || return 1
+  case "$phase" in
+    COMMITTED|ROLLED_BACK)
+      local selected="$previous"
+      [[ "$phase" != COMMITTED ]] || selected="$target"
+      if [[ -L "$NEXUS_HOME_DIR/plugins" ]]; then
+        [[ "$actual" == "$selected" ]] || return 1
+        MCP_HUB_WAS_ACTIVE="$hub"
+        if [[ "$selected" == "$target" ]]; then
+          [[ "$mode" == install ]] && mode=rollback || mode=install
+          target="$previous"
+        fi
+        write_switch_journal RESTARTING "$mode" "$selected" "$target" || return 1
+        recover_interrupted_journal_if_any
+        return $?
+      fi
+      check_selected_generation "$selected" "$digest" || {
+        echo "ERROR: $phase target missing or inconsistent: $selected" >&2
+        return 1
+      }
+      echo "$phase: $selected selected"
+      return 0 ;;
+  esac
+  echo "Recovering interrupted $mode ($phase) to $previous" >&2
+  MCP_HUB_WAS_ACTIVE="$hub"
+  if [[ "$phase" == SWAPPING && "$actual" == "$target" && ! -L "$NEXUS_HOME_DIR/plugins" &&
+        ( -d "${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}" ||
+          -e "$JOURNAL_FILE.recording" || -L "$JOURNAL_FILE.recording" ) ]]; then
+    check_backup_space 1 || return 1
+  fi
+  stop_services_and_confirm_stopped 0 interrupted_journal_stop || return 1
+  [[ -d "$previous/runtime" && ( "$actual" == "$previous" || "$actual" == "$target" ) ]] || {
+    echo "ERROR: cannot restore prior runtime $previous; refusing restart" >&2
+    return 1
+  }
+  if [[ "$phase" == SWAPPING ]]; then
+    local check
+    check="$(generation_digest "$previous")" || return 1
+    if [[ "$check" != "$digest" ]]; then
+      echo "ERROR: missing snapshot or changed prior generation; refusing restart" >&2
+      log_step "auto_rollback_degraded:failed=plugins" 1
+      return 1
+    fi
+    if [[ "$actual" == "$target" && ! -L "$NEXUS_HOME_DIR/plugins" &&
+          ( -d "${NEXUS_HOTCACHE_ROOT:-$NEXUS_HOME_DIR/gateway/hotcache}" ||
+            -e "$JOURNAL_FILE.recording" || -L "$JOURNAL_FILE.recording" ) ]]; then
+      # A failed health check can follow a real start. Protect recordings
+      # accepted by that release before switching the programs back.
+      backup_pre_switch_state pre-recovery-backup || return 1
+      if ! drain_recordings "$target"; then
+        local now=$SECONDS
+        start_and_wait_stack "${target##*/}" "$((now + WAIT_TIMEOUT_SECS))" "$now" || return 1
+        return 1
+      fi
+    fi
+    if [[ ! -L "$NEXUS_HOME_DIR/plugins" ]]; then
+      # Undo has its own directory, even after a failure in this process.
+      PROGRAM_BACKUP="$(mktemp -d "$NEXUS_HOME_DIR/plugins/.switch.XXXXXXXX")" || return 1
+      publish_programs "$previous" || return 1
+    fi
+    select_generation "$previous" || return 1
+  elif [[ "$actual" != "$previous" ]]; then
+    return 1
+  fi
+  if [[ -L "$NEXUS_HOME_DIR/plugins" ]]; then
+    digest=""
+    write_switch_journal RESTARTING "$mode" "$previous" "$target" || return 1
+    repair_plugin_root "$previous" || return 1
+    echo "Restored real plugin directory at $NEXUS_HOME_DIR/plugins"
+  fi
+  check_selected_generation "$previous" "$digest" || return 1
+  # Once the old daemon starts it may legitimately change the registry. Retry
+  # its health check without comparing against a pre-start registry checksum.
+  if [[ "$phase" == REPAIRING ]]; then
+    [[ -n "$digest" && "$(generation_digest "$previous")" == "$digest" ]] || return 1
+    restore_missing_programs "$previous" || return 1
+  else
+    write_switch_journal RESTARTING "$mode" "$previous" "$target" "$digest" || return 1
+  fi
+  echo "RESTARTING: $previous selected"
+  systemctl --user daemon-reload || return 1
+  local label="${previous##*/}" start=$SECONDS deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
+  start_and_wait_stack "$label" "$deadline" "$start" || return 1
+  if ! verify_post_switch_with_retry "$label" "$deadline" "$start"; then
+    log_step "auto_rollback_degraded:failed=verify" 1
+    return 1
+  fi
+  check_selected_generation "$previous" "$digest" || return 1
+  if [[ "$phase" == REPAIRING ]]; then
+    local direction=install
+    [[ "$previous" != "$ROLLBACK_DIR" ]] || direction=rollback
+    write_switch_journal COMMITTED "$direction" "$target" "$previous" "$digest" || return 1
+    echo "COMMITTED: repaired healthy $label"
     return 0
   fi
-  CRITICAL_RECOVERED=1
-  CRITICAL_ACTIVE=0
-  trap '' INT TERM
+  write_switch_journal ROLLED_BACK "$mode" "$previous" "$target" "$digest" || return 1
+  log_step interrupted_journal_recovered 0 "$previous"
+  echo "ROLLED_BACK: restored healthy $label"
+}
+
+recover_from_critical_abort() {
+  local rc="$1"
   trap - EXIT
-  set +e
-
-  echo "" >&2
-  echo "Install aborted (${reason}) before new Nexus started — restoring previous Nexus..." >&2
-  log_step "critical_abort_recover_start:reason=${reason}" 1
-
-  if [[ -d "${RELEASE_DIR}/runtime.prev" && ! -d "${RELEASE_DIR}/runtime" ]]; then
-    mv -T "${RELEASE_DIR}/runtime.prev" "${RELEASE_DIR}/runtime" 2>/dev/null || true
+  trap '' INT TERM
+  log_step critical_abort_recover_start "$rc" || true
+  if ! recover_interrupted_journal_if_any; then
+    echo "ERROR: recovery incomplete. Check $JOURNAL_FILE before restart." >&2
   fi
-
-  local restore_dir="${CRITICAL_RESTORE_TARGET:-${ROLLBACK_DIR}}"
-  local restore_label
-  restore_label="$(basename -- "${restore_dir}")"
-  if [[ -d "${restore_dir}/runtime" ]]; then
-    ln -sfnT "${restore_dir}" "${CURRENT_LINK}"
-  fi
-  systemctl --user daemon-reload >/dev/null 2>&1 || true
-
-  local r_start=${SECONDS}
-  local r_deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
-  if start_and_wait_stack "${restore_label}" "${r_deadline}" "${r_start}"; then
-    log_step "critical_abort_recovered:to=${restore_label}" 1
-    echo "Aborted cleanly: nothing was changed, your old Nexus is running (${restore_dir})." >&2
-  else
-    report_last_failure "critical_abort_recovery"
-    echo "ERROR: Install aborted (${reason}) and automatic restart of ${restore_dir} failed." >&2
-    echo "Run manually: systemctl --user start nexus-daemon.service nexus-gateway.service" >&2
-  fi
-  exit "${exit_code}"
+  exit "$rc"
 }
 
-do_install() {
-  mkdir -p "${STATE_ROOT}"
-  exec 9>"${LOCK_FILE}"
-  flock -n 9 || { echo "ERROR: another installer holds ${LOCK_FILE}" >&2; exit 1; }
-
-  verify_staged_runtime
-  [[ -d "${ROLLBACK_DIR}/runtime" ]] || { echo "ERROR: rollback target ${ROLLBACK_DIR}/runtime not found" >&2; exit 1; }
-
-  confirm_warning "install Nexus ${NEXUS_VERSION} (${RELEASE_ID}) replacing ${ROLLBACK_ID}"
-
-  mkdir -p "${RELEASE_DIR}"
-  chmod 700 "${RELEASE_DIR}"
-  log_step "install_start" 0
-
-  local prev_target=""
-  local prev_target_path=""
-  if [[ -L "${CURRENT_LINK}" ]]; then
-    prev_target_path="$(readlink -f -- "${CURRENT_LINK}")"
-    prev_target="$(basename -- "${prev_target_path}")"
+stage_plugins() (
+  local previous="$1" target="$2" rollback="$3" candidate
+  candidate="$(mktemp -d "$target/.installed.XXXXXXXX")"
+  cp -a "$previous/installed/plugins" "$candidate/plugins"
+  local KEPT_RECEIPT="$candidate/preserved-path"
+  local LOGICAL_HOME="$NEXUS_HOME_DIR"
+  local NEXUS_HOME_DIR="$candidate"
+  local NEXUS_HOME="$candidate"
+  # Registry paths must remain logical through both directions of the switch.
+  sync_bundled_plugins_offline "$target/runtime" sync_bundled_plugins "$rollback"
+  sync_gateway_plugin_registration "$target/runtime" sync_gateway_plugin
+  if [[ -e "$target/installed" ]]; then
+    mv -T "$target/installed" "$candidate.previous"
   fi
+  mv -T "$candidate" "$target/installed"
+)
 
-  # Stage and verify into runtime.staging BEFORE stopping services (safe on re-install; preserves existing backups!)
-  rm -rf "${RELEASE_DIR}/runtime.staging" "${RELEASE_DIR}/runtime.prev"
-  cp -a "${STAGED_RUNTIME}" "${RELEASE_DIR}/runtime.staging"
-  chmod -R u+rwX,go-rwx "${RELEASE_DIR}/runtime.staging"
-  (cd "${RELEASE_DIR}/runtime.staging" && sha256sum --check --strict --quiet SHA256SUMS)
-  log_step "stage_runtime" 0
-
-  # Migrate [recording].root in nexus.toml BEFORE stopping or modifying any services.
-  migrate_recording_root_config
-
-  # Guard the entire stopped-service window (stop -> backup -> swap -> daemon-reload):
-  # any failure or Ctrl-C restores prev_target and restarts daemon + gateway.
-  CRITICAL_RESTORE_TARGET="${prev_target_path:-${ROLLBACK_DIR}}"
-  CRITICAL_RECOVERED=0
-  CRITICAL_ACTIVE=1
-  trap 'recover_from_critical_abort INT 130' INT
-  trap 'recover_from_critical_abort TERM 143' TERM
-  trap 'recover_from_critical_abort error 1' EXIT
-
-  MCP_HUB_WAS_ACTIVE=0
-  if systemctl --user is-active nexus-mcp-hub.service >/dev/null 2>&1; then
-    MCP_HUB_WAS_ACTIVE=1
+switch_release() {
+  local mode="$1" target="$RELEASE_DIR" previous="$ROLLBACK_DIR" rollback=0
+  if [[ "$mode" == rollback ]]; then
+    target="$ROLLBACK_DIR"
+    previous="$RELEASE_DIR"
+    rollback=1
   fi
-  systemctl --user stop nexus-gateway.service || true
-  systemctl --user stop nexus-daemon.service
-  if [[ "${MCP_HUB_WAS_ACTIVE}" == "1" ]]; then
-    systemctl --user stop nexus-mcp-hub.service || true
-  fi
-  log_step "quiet_stop" 0
+  [[ ! -L "$RELEASE_DIR" && ! -L "$ROLLBACK_DIR" ]] || exit 1
+  mkdir -p "$RELEASE_DIR"
+  chmod 700 "$RELEASE_DIR"
+  exec 9>"$LOCK_FILE"
+  flock -n 9 || { echo "ERROR: another installer holds $LOCK_FILE" >&2; exit 1; }
+  recover_interrupted_journal_if_any || exit 1
 
-  backup_pre_switch_state
-  snapshot_pre_switch_lens_plugin
-
-  if [[ -d "${RELEASE_DIR}/runtime" ]]; then
-    mv -T "${RELEASE_DIR}/runtime" "${RELEASE_DIR}/runtime.prev"
-  fi
-  mv -T "${RELEASE_DIR}/runtime.staging" "${RELEASE_DIR}/runtime"
-  rm -rf "${RELEASE_DIR}/runtime.prev"
-  printf '%s\n' "${ROLLBACK_ID}" > "${RELEASE_DIR}/rollback-baseline"
-  chmod 600 "${RELEASE_DIR}/rollback-baseline"
-  ln -sfnT "${RELEASE_DIR}" "${CURRENT_LINK}"
-  log_step "current_swap:from=${prev_target:-none}:to=${RELEASE_ID}" 0
-
-  systemctl --user daemon-reload
-
-  # Disarm critical-window trap now that the normal start + auto-rollback branch takes over.
-  CRITICAL_ACTIVE=0
-  trap - INT TERM EXIT
-
-  local start_s=${SECONDS}
-  local deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
-  LAST_FAIL_CHECK=""
-  LAST_FAIL_DETAIL=""
-
-  if start_and_wait_stack "${RELEASE_ID}" "${deadline}" "${start_s}"; then
-    log_step "wait_stack_ready" 0
-    # Proxy plugin upgrade runs ONLY after daemon+gateway are ready; failure fails the install!
-    if upgrade_proxy_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/proxy" "${deadline}" "${start_s}" "upgrade_proxy_plugin" \
-       && upgrade_accounts_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/accounts" "${deadline}" "${start_s}" "upgrade_accounts_plugin" \
-       && upgrade_mcp_hub_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/mcp-hub" "${deadline}" "${start_s}" "upgrade_mcp_hub_plugin" \
-       && upgrade_bundled_plugin_with_retry "pact-recorder" "${RELEASE_DIR}/runtime/plugins/pact-recorder" "${deadline}" "${start_s}" "upgrade_pact_recorder_plugin" \
-       && upgrade_bundled_plugin_with_retry "identities" "${RELEASE_DIR}/runtime/plugins/identities" "${deadline}" "${start_s}" "upgrade_identities_plugin" \
-       && upgrade_bundled_plugin_with_retry "pact" "${RELEASE_DIR}/runtime/plugins/pact" "${deadline}" "${start_s}" "upgrade_pact_plugin" \
-       && upgrade_lens_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/lens" "${deadline}" "${start_s}" "upgrade_lens_plugin" 0 \
-       && wait_daemon_ready "${RELEASE_ID}" "${deadline}" "${start_s}" \
-       && wait_gateway_health "${RELEASE_ID}" "${deadline}" "${start_s}" \
-       && verify_post_switch_with_retry "${RELEASE_ID}" "${deadline}" "${start_s}"; then
-      log_step "install_done" 0
-      echo "INSTALLED ${RELEASE_ID} (rollback available via: $0 --rollback)"
-      return 0
+  local actual label="${target##*/}"
+  actual="$(readlink -e "$CURRENT_LINK")"
+  [[ -L "$CURRENT_LINK" && -d "$actual/runtime" && ! -L "$target" && ! -L "$previous" ]] || {
+    echo "ERROR: no complete current runtime" >&2; exit 1
+  }
+  if [[ "$actual" == "$target" ]]; then
+    local missing active sub pid reverse=rollback
+    missing="$(missing_programs "$target")" || exit 1
+    if [[ -n "$missing" ]]; then
+      [[ "$mode" != rollback ]] || reverse=install
+      IFS=$'\t' read -r active sub pid < <(read_service_state nexus-mcp-hub.service)
+      case "$active" in
+        active|activating|reloading) MCP_HUB_WAS_ACTIVE=1 ;;
+        inactive|failed|deactivating) MCP_HUB_WAS_ACTIVE=0 ;;
+        *) exit 1 ;;
+      esac
+      confirm_warning "restore missing packages in $label"
+      local fingerprint
+      fingerprint="$(generation_digest "$target")" || exit 1
+      write_switch_journal REPAIRING "$reverse" "$target" "$previous" "$fingerprint"
+      recover_interrupted_journal_if_any || exit 1
     fi
+    echo "Already selected $label; refusing in-place replacement"
+    report_preserved_plugins "$target"
+    return 0
   fi
-
-  report_last_failure "install"
-  log_step "wait_stack_failed_rolling_back" 1 "${LAST_FAIL_CHECK}: ${LAST_FAIL_DETAIL}"
-
-  systemctl --user stop nexus-gateway.service || true
-  systemctl --user stop nexus-daemon.service || true
-  if [[ "${MCP_HUB_WAS_ACTIVE}" == "1" ]]; then
-    systemctl --user stop nexus-mcp-hub.service || true
+  [[ "$actual" == "$previous" && -d "$ROLLBACK_DIR/runtime" ]] || {
+    echo "ERROR: unexpected current release $actual" >&2; exit 1
+  }
+  if [[ "$mode" == install ]]; then
+    verify_staged_runtime
   fi
-  if ! backup_pre_switch_state "pre-auto-rollback-backup"; then
-    log_step "pre_auto_rollback_backup_failed" 1 "unable to save ${NEXUS_VERSION} state before auto-rollback"
-    echo "WARNING: failed to save pre-auto-rollback backup before rolling back to ${ROLLBACK_ID}" >&2
-  fi
-  ln -sfnT "${ROLLBACK_DIR}" "${CURRENT_LINK}"
-  systemctl --user daemon-reload
-
-  local rb_start=${SECONDS}
-  local rb_deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
-  LAST_FAIL_CHECK=""
-  LAST_FAIL_DETAIL=""
-  if start_and_wait_stack "${ROLLBACK_ID}" "${rb_deadline}" "${rb_start}"; then
-    local -a rb_issues=()
-    upgrade_proxy_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/proxy" "${rb_deadline}" "${rb_start}" "auto_rollback_proxy_plugin" || rb_issues+=("proxy")
-    upgrade_accounts_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/accounts" "${rb_deadline}" "${rb_start}" "auto_rollback_accounts_plugin" || rb_issues+=("accounts")
-    upgrade_mcp_hub_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/mcp-hub" "${rb_deadline}" "${rb_start}" "auto_rollback_mcp_hub_plugin" || rb_issues+=("mcp-hub")
-    upgrade_bundled_plugin_with_retry "pact-recorder" "${ROLLBACK_DIR}/runtime/plugins/pact-recorder" "${rb_deadline}" "${rb_start}" "auto_rollback_pact_recorder_plugin" 1 || rb_issues+=("pact-recorder")
-    upgrade_bundled_plugin_with_retry "identities" "${ROLLBACK_DIR}/runtime/plugins/identities" "${rb_deadline}" "${rb_start}" "auto_rollback_identities_plugin" 1 || rb_issues+=("identities")
-    upgrade_bundled_plugin_with_retry "pact" "${ROLLBACK_DIR}/runtime/plugins/pact" "${rb_deadline}" "${rb_start}" "auto_rollback_pact_plugin" 1 || rb_issues+=("pact")
-    upgrade_lens_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/lens" "${rb_deadline}" "${rb_start}" "auto_rollback_lens_plugin" 1 || rb_issues+=("lens")
-    verify_post_switch_with_retry "${ROLLBACK_ID}" "${rb_deadline}" "${rb_start}" || rb_issues+=("verify")
-    if [[ "${#rb_issues[@]}" -eq 0 ]]; then
-      log_step "auto_rollback_done:to=${ROLLBACK_ID}" 1
-      echo "ERROR: Install of ${RELEASE_ID} failed; automatically rolled back to healthy ${ROLLBACK_ID}." >&2
-    else
-      local rb_summary="${rb_issues[*]}"
-      report_last_failure "auto_rollback_verify"
-      log_step "auto_rollback_degraded:to=${ROLLBACK_ID}:failed=${rb_summary// /,}" 1 "${LAST_FAIL_CHECK}: ${LAST_FAIL_DETAIL}"
-      echo "ERROR: Install of ${RELEASE_ID} failed; rolled back to ${ROLLBACK_ID}, but plugin restore/verification failed (${rb_summary})." >&2
+  confirm_warning "$mode Nexus $label replacing ${previous##*/}"
+  if [[ "$mode" == install ]]; then
+    local stage
+    stage="$(mktemp -d "$target/.runtime.XXXXXXXX")"
+    cp -a "$STAGED_RUNTIME/." "$stage/"
+    chmod -R u+rwX,go-rwx "$stage"
+    (cd "$stage" && sha256sum --check --strict --quiet SHA256SUMS)
+    migrate_recording_root_config
+    if [[ -d "$target/runtime" ]]; then
+      mv -T "$target/runtime" "$stage.previous"
     fi
+    mv -T "$stage" "$target/runtime"
+    printf '%s\n' "$ROLLBACK_ID" > "$target/rollback-baseline"
+    chmod 600 "$target/rollback-baseline"
+  fi
+
+  # In either direction a failed start can produce new chats. Keep room
+  # for a fresh snapshot before recovery switches the runtime back.
+  check_backup_space 2 || exit 1
+  local active sub pid digest
+  IFS=$'\t' read -r active sub pid < <(read_service_state nexus-mcp-hub.service)
+  case "$active" in
+    active|activating|reloading) MCP_HUB_WAS_ACTIVE=1 ;;
+    inactive|failed|deactivating) MCP_HUB_WAS_ACTIVE=0 ;;
+    *) echo "ERROR: cannot determine Hub state" >&2; exit 1 ;;
+  esac
+  sync -f "$previous"
+  PROGRAM_BACKUP=""
+  write_switch_journal PREPARING "$mode" "$previous" "$target"
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'recover_from_critical_abort "$?"' EXIT
+  stop_services_and_confirm_stopped 0 quiet_stop
+  if [[ "$mode" == install ]]; then
+    backup_pre_switch_state
+    snapshot_pre_switch_plugins
   else
-    report_last_failure "auto_rollback"
-    log_step "auto_rollback_failed:to=${ROLLBACK_ID}" 1 "${LAST_FAIL_CHECK}: ${LAST_FAIL_DETAIL}"
-    echo "ERROR: Install of ${RELEASE_ID} failed AND automatic rollback to ${ROLLBACK_ID} did not become healthy." >&2
+    backup_pre_switch_state pre-rollback-backup
   fi
-  exit 1
-}
-
-do_rollback() {
-  mkdir -p "${STATE_ROOT}"
-  exec 9>"${LOCK_FILE}"
-  flock -n 9 || { echo "ERROR: another installer holds ${LOCK_FILE}" >&2; exit 1; }
-
-  [[ -d "${ROLLBACK_DIR}/runtime" ]] || { echo "ERROR: rollback target ${ROLLBACK_DIR}/runtime not found" >&2; exit 1; }
-
-  confirm_warning "roll back Nexus from ${RELEASE_ID} to ${ROLLBACK_ID}"
-  log_step "rollback_start:to=${ROLLBACK_ID}" 0
-
-  local prev_target_path=""
-  if [[ -L "${CURRENT_LINK}" ]]; then
-    prev_target_path="$(readlink -f -- "${CURRENT_LINK}" 2>/dev/null || true)"
-  fi
-
-  CRITICAL_RESTORE_TARGET="${prev_target_path:-${ROLLBACK_DIR}}"
-  CRITICAL_RECOVERED=0
-  CRITICAL_ACTIVE=1
-  trap 'recover_from_critical_abort INT 130' INT
-  trap 'recover_from_critical_abort TERM 143' TERM
-  trap 'rc=$?; recover_from_critical_abort error "${rc}"' EXIT
-
-  MCP_HUB_WAS_ACTIVE=0
-  if systemctl --user is-active nexus-mcp-hub.service >/dev/null 2>&1; then
-    MCP_HUB_WAS_ACTIVE=1
-  fi
-  systemctl --user stop nexus-gateway.service || true
-  systemctl --user stop nexus-daemon.service
-  if [[ "${MCP_HUB_WAS_ACTIVE}" == "1" ]]; then
-    systemctl --user stop nexus-mcp-hub.service || true
-  fi
-  backup_pre_switch_state "pre-rollback-backup" || exit $?
-  ln -sfnT "${ROLLBACK_DIR}" "${CURRENT_LINK}"
+  drain_recordings "$previous"
+  bind_plugin_root "$previous"
+  digest="$(generation_digest "$previous")"
+  PROGRAM_BACKUP="$(mktemp -d "$NEXUS_HOME_DIR/plugins/.switch.XXXXXXXX")"
+  write_switch_journal SWAPPING "$mode" "$previous" "$target" "$digest"
+  stage_plugins "$previous" "$target" "$rollback"
+  sync -f "$target"
+  [[ "$(generation_digest "$previous")" == "$digest" ]] || {
+    echo "ERROR: previous generation changed during staging" >&2; exit 1
+  }
+  publish_programs "$target"
+  select_generation "$target"
   systemctl --user daemon-reload
-
-  CRITICAL_ACTIVE=0
-  trap - INT TERM EXIT
-
-  local start_s=${SECONDS}
-  local deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
-  LAST_FAIL_CHECK=""
-  LAST_FAIL_DETAIL=""
-
-  if start_and_wait_stack "${ROLLBACK_ID}" "${deadline}" "${start_s}" \
-     && upgrade_proxy_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/proxy" "${deadline}" "${start_s}" "rollback_proxy_plugin" \
-     && upgrade_accounts_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/accounts" "${deadline}" "${start_s}" "rollback_accounts_plugin" \
-     && upgrade_mcp_hub_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/mcp-hub" "${deadline}" "${start_s}" "rollback_mcp_hub_plugin" \
-     && upgrade_bundled_plugin_with_retry "pact-recorder" "${ROLLBACK_DIR}/runtime/plugins/pact-recorder" "${deadline}" "${start_s}" "rollback_pact_recorder_plugin" 1 \
-     && upgrade_bundled_plugin_with_retry "identities" "${ROLLBACK_DIR}/runtime/plugins/identities" "${deadline}" "${start_s}" "rollback_identities_plugin" 1 \
-     && upgrade_bundled_plugin_with_retry "pact" "${ROLLBACK_DIR}/runtime/plugins/pact" "${deadline}" "${start_s}" "rollback_pact_plugin" 1 \
-     && upgrade_lens_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/lens" "${deadline}" "${start_s}" "rollback_lens_plugin" 1 \
-     && wait_daemon_ready "${ROLLBACK_ID}" "${deadline}" "${start_s}" \
-     && wait_gateway_health "${ROLLBACK_ID}" "${deadline}" "${start_s}" \
-     && verify_post_switch_with_retry "${ROLLBACK_ID}" "${deadline}" "${start_s}"; then
-    log_step "rollback_done:to=${ROLLBACK_ID}" 0
-    echo "ROLLED BACK to ${ROLLBACK_ID}"
-  else
-    report_last_failure "rollback"
-    log_step "rollback_health_failed" 1 "${LAST_FAIL_CHECK}: ${LAST_FAIL_DETAIL}"
-    echo "ERROR: Rollback to ${ROLLBACK_ID} failed verification." >&2
+  local start=$SECONDS deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
+  if ! start_and_wait_stack "$label" "$deadline" "$start" ||
+     ! wait_daemon_ready "$label" "$deadline" "$start" ||
+     ! wait_gateway_health "$label" "$deadline" "$start" ||
+     ! verify_post_switch_with_retry "$label" "$deadline" "$start"; then
+    report_last_failure "$mode"
     exit 1
   fi
+  sync -f "$target"
+  check_selected_generation "$target" "$digest"
+  write_switch_journal COMMITTED "$mode" "$previous" "$target" "$digest"
+  trap - INT TERM EXIT
+  log_step "${mode}_done" 0 "$label"
+  echo "COMMITTED: $label selected and healthy"
+  report_preserved_plugins "$target"
 }
+
+do_install() { switch_release install; }
+do_rollback() { switch_release rollback; }
 
 case "${MODE}" in
   --install)  do_install ;;

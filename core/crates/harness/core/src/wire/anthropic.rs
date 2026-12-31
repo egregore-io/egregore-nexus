@@ -23,6 +23,7 @@ pub struct AnthropicRequestSummary {
     pub tool_count: usize,
     pub has_any_messages: bool,
     pub user_texts: Vec<String>,
+    pub user_message_digests: Vec<String>,
     pub first_user_sha256: Option<String>,
     pub last_user_text: Option<String>,
     pub last_user_sha256: Option<String>,
@@ -244,6 +245,7 @@ pub fn summarize_anthropic_request(req_json: &Value) -> Option<AnthropicRequestS
                 if let Some(content) = mobj.get("content") {
                     let cleaned = extract_clean_user_text(content);
                     if !cleaned.is_empty() {
+                        summary.user_message_digests.push(prompt_text_sha256(&cleaned));
                         summary.user_texts.push(cleaned);
                     }
                 }
@@ -258,7 +260,14 @@ pub fn summarize_anthropic_request(req_json: &Value) -> Option<AnthropicRequestS
             summary.last_user_sha256 = Some(prompt_text_sha256(last));
         }
 
-        if let Some(last_msg) = messages.last().and_then(Value::as_object) {
+        // Skip any trailing `role: "system"` messages (e.g. Claude Code `<total_tokens>` blocks)
+        // when inspecting the latest conversational message for `tool_result` continuation.
+        if let Some(last_msg) = messages
+            .iter()
+            .rev()
+            .filter_map(Value::as_object)
+            .find(|m| m.get("role").and_then(Value::as_str) != Some("system"))
+        {
             if last_msg.get("role").and_then(Value::as_str) == Some("user") {
                 if let Some(items) = last_msg.get("content").and_then(Value::as_array) {
                     let mut tool_results = Vec::new();
@@ -1206,5 +1215,66 @@ data: {"type":"content_block_stop","index":1}"#,
             }]
         );
         assert!(buffered_stop.finish_live().is_empty());
+    }
+
+    #[test]
+    fn trailing_system_messages_do_not_hide_tool_results() {
+        let single_trailing = json!({
+            "model": "claude-haiku-5-5",
+            "max_tokens": 128000,
+            "tools": [{ "name": "Bash" }],
+            "messages": [
+                { "role": "user", "content": "Run echo ONE and echo TWO." },
+                { "role": "system", "content": [{ "type": "text", "text": "# Environment" }] },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": { "command": "echo ONE" } },
+                    { "type": "tool_use", "id": "toolu_2", "name": "Bash", "input": { "command": "echo TWO" } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_1", "content": "ONE", "is_error": false },
+                    { "type": "tool_result", "tool_use_id": "toolu_2", "content": "TWO", "is_error": false }
+                ]},
+                { "role": "system", "content": [{ "type": "text", "text": "<total_tokens>14965979 tokens left</total_tokens>" }] }
+            ]
+        });
+        let s1 = summarize_anthropic_request(&single_trailing).unwrap();
+        assert!(s1.last_message_is_tool_result);
+        assert_eq!(s1.trailing_tool_results.len(), 2);
+        assert_eq!(s1.trailing_tool_results[0].tool_use_id, "toolu_1");
+        assert_eq!(s1.trailing_tool_results[1].tool_use_id, "toolu_2");
+
+        let multiple_trailing = json!({
+            "model": "claude-haiku-5-5",
+            "max_tokens": 128000,
+            "tools": [{ "name": "Bash" }],
+            "messages": [
+                { "role": "user", "content": "Run echo THREE." },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "toolu_3", "name": "Bash", "input": { "command": "echo THREE" } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_3", "content": "THREE", "is_error": false }
+                ]},
+                { "role": "system", "content": [{ "type": "text", "text": "<total_tokens>15000000 tokens left</total_tokens>" }] },
+                { "role": "system", "content": [{ "type": "text", "text": "<runtime_note>ok</runtime_note>" }] }
+            ]
+        });
+        let s2 = summarize_anthropic_request(&multiple_trailing).unwrap();
+        assert!(s2.last_message_is_tool_result);
+        assert_eq!(s2.trailing_tool_results.len(), 1);
+        assert_eq!(s2.trailing_tool_results[0].tool_use_id, "toolu_3");
+
+        let plain_user_then_system = json!({
+            "model": "claude-haiku-5-5",
+            "max_tokens": 128000,
+            "tools": [{ "name": "Bash" }],
+            "messages": [
+                { "role": "user", "content": "Hello" },
+                { "role": "system", "content": [{ "type": "text", "text": "<total_tokens>15000000 tokens left</total_tokens>" }] }
+            ]
+        });
+        let s3 = summarize_anthropic_request(&plain_user_then_system).unwrap();
+        assert!(!s3.last_message_is_tool_result);
+        assert!(s3.trailing_tool_results.is_empty());
     }
 }

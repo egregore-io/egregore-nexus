@@ -26,6 +26,8 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod account_bindings;
+#[cfg(target_os = "linux")]
+mod desktop_peer;
 mod events;
 mod lens_store;
 pub(crate) mod live_command;
@@ -34,6 +36,8 @@ mod live_stream;
 mod local_bridge;
 mod peer_visibility_group;
 mod plugin_control;
+#[cfg(target_os = "linux")]
+mod plugin_terminal;
 pub use plugin_control::parse_home_only_from_proc_environ;
 mod plugin_db;
 mod plugin_mcp;
@@ -64,8 +68,10 @@ use super::system_identities::{resolve_detected_script_identity, DetectedScriptR
 /// verification and stripped unconditionally from all untrusted wire frames on ingress.
 pub(crate) const DAEMON_PROVENANCE_PARAM_KEY: &str = "_daemonProvenance";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct VerifiedIpcIdentityContext {
+    lease: Option<super::routing::IdentityLease>,
+    recorder_receipt: Option<Box<super::proxy_control::events::ProxyDeliveryEvent>>,
     /// True only when the daemon itself rewrote `request.caller` to a verified system identity
     /// (never settable from wire input).
     daemon_stamped_system_caller: bool,
@@ -77,6 +83,9 @@ struct VerifiedIpcIdentityContext {
     /// True when a previously-signed resumed session was allowed under `SignaturePending` while
     /// the owner keyring is locked (no new rights granted).
     signature_pending: bool,
+    /// Authoritative session resolved by daemon from OS peer ancestry + fresh Ed25519 proof for
+    /// an anonymous (`caller: null`) `whoami` query (never settable from wire input).
+    daemon_resolved_whoami_session: Option<SessionRow>,
 }
 
 fn strip_reserved_daemon_params(call: &mut DaemonIpcCall) {
@@ -192,6 +201,8 @@ struct DaemonIpcWireRequest {
     request: DaemonIpcRequest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_proof: Option<SessionKeyProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operator_proof: Option<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     persistent: bool,
 }
@@ -298,6 +309,9 @@ pub struct DaemonIpcEndpoint {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonStoreStatusSnapshot {
+    /// Only report lock state. Detailed identity evidence stays in the operator audit.
+    #[serde(default)]
+    pub owner_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     pub lane_depths: Vec<DaemonLaneDepth>,
@@ -313,6 +327,8 @@ pub struct DaemonStoreStatusSnapshot {
     pub unlinked_agents: Vec<crate::daemon::account_launch::UnlinkedAgent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_history_import_warning: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pact_recorder: Option<crate::daemon::pact_recorder::DaemonPactRecorderStatus>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -677,7 +693,7 @@ pub async fn call_daemon_ipc(
                 now(),
             )
         });
-    let wire = DaemonIpcWireRequest { request, key_proof, persistent: false };
+    let wire = DaemonIpcWireRequest { request, key_proof, operator_proof: None, persistent: false };
     tokio::time::timeout(timeout, call_daemon_endpoint(&endpoint, &wire))
         .await
         .map_err(|_| {
@@ -1008,6 +1024,7 @@ where
     };
     let mut request = wire.request;
     let key_proof = wire.key_proof;
+    let operator_proof = wire.operator_proof;
     // These keep the connection open after the answer.
     let subscribes_events = matches!(&request.call, DaemonIpcCall::Query { method, .. }
         if method == events::SUBSCRIBE);
@@ -1026,7 +1043,7 @@ where
                 &provenance,
                 probe.as_ref(),
                 boot_secrets.as_deref(),
-                key_proof.as_ref(), None,
+                key_proof.as_ref(), operator_proof.as_ref(), None,
             )
             .await;
             return write_connection_response(&mut stream, &state, &response).await;
@@ -1035,11 +1052,12 @@ where
             .as_deref()
             .map(|s| s.daemon_boot_id.as_str())
             .unwrap_or("");
-        if let Err((code, reason)) = Box::pin(verify_request_process_identity(
+        if let Err((code, reason)) = Box::pin(verify_frame_identity(
             &state,
             &mut request,
             daemon_boot_id,
             key_proof.as_ref(),
+            operator_proof.as_ref(),
             &provenance,
             probe.as_ref(),
             false,
@@ -1060,7 +1078,14 @@ where
         if subscribes_live {
             let request_id = request.request_id;
             let caller = request.caller;
-            return live_stream::serve(stream, &state, request_id, caller, plugin, params).await;
+            // An ancestor is useful for attribution but cannot grant a subscription.
+            let direct = caller.as_ref().and_then(|c| c.access.as_deref())
+                .and_then(|access| access.strip_prefix("system:plugin:")).map(str::to_owned);
+            if plugin.is_some() && direct.is_none() {
+                let response = failure(request_id, codes::FORBIDDEN, "live stream requires a verified plugin process");
+                return write_connection_response(&mut stream, &state, &response).await;
+            }
+            return live_stream::serve(stream, &state, request_id, caller, direct, params).await;
         }
         // Open cancels each pre-ownership/read wait internally. Do not select/drop the whole
         // future: it may own an attachment whose explicit close must be joined before return.
@@ -1089,7 +1114,7 @@ where
         };
     }
     let persistent = wire.persistent;
-    let mut frame = DaemonIpcWireRequest { request, key_proof, persistent };
+    let mut frame = DaemonIpcWireRequest { request, key_proof, operator_proof, persistent };
     let mut reader = tokio::io::BufReader::with_capacity(128 * 1024, stream);
     loop {
         let mut admissions = Admissions::default();
@@ -1116,7 +1141,8 @@ where
                     break;
                 }
                 boxed_dispatch(|| serve_rpc(reader.get_mut(), &state, &expected_token, &provenance,
-                    view.as_ref(), boot_secrets.as_deref(), frame, &mut admissions)).await?;
+                    if frame.operator_proof.is_some() { probe.as_ref() } else { view.as_ref() },
+                    boot_secrets.as_deref(), frame, &mut admissions)).await?;
                 if !persistent || !object { break; }
                 // Never wait for another byte while reusing this group's OS view.
                 let buf = reader.buffer();
@@ -1173,12 +1199,28 @@ impl Admissions {
     }
 }
 
-async fn serve_rpc<W: AsyncWrite + Unpin>(
-    writer: &mut W, state: &AppState, expected_token: &str, provenance: &PeerProvenance,
+async fn wait_for_peer_disconnect<R: AsyncRead + Unpin>(reader: &mut R) {
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => continue,
+        }
+    }
+}
+
+async fn serve_rpc<S: AsyncRead + AsyncWrite + Unpin>(
+    writer: &mut S, state: &AppState, expected_token: &str, provenance: &PeerProvenance,
     probe: &dyn ProcessProvenanceProbe, boot_secrets: Option<&DaemonIpcBootSecrets>, wire: DaemonIpcWireRequest,
     admissions: &mut Admissions,
 ) -> std::io::Result<()> {
-    let DaemonIpcWireRequest { request, key_proof, .. } = wire;
+    let cancel_on_peer_close = !wire.persistent
+        && matches!(
+            &wire.request.call,
+            DaemonIpcCall::Query { method, .. }
+                if matches!(method.as_str(), "session.history" | "session.history.block")
+        );
+    let DaemonIpcWireRequest { request, key_proof, operator_proof, .. } = wire;
     let shutdown = matches!(&request.call, DaemonIpcCall::Query { method, .. }
         if method == "local.daemon.shutdown");
     let ipc_started = std::time::Instant::now();
@@ -1221,12 +1263,23 @@ async fn serve_rpc<W: AsyncWrite + Unpin>(
     let mut pending = None;
     let response = {
         use tracing::Instrument as _;
-        tokio::select! {
-            response = boxed_dispatch(|| handle_request_inner(
-                state, expected_token, request, provenance, probe, boot_secrets,
-                key_proof.as_ref(), boot_secrets.map(|_| &mut pending),
-            )).instrument(ipc_span.clone()) => response,
-            _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
+        if cancel_on_peer_close {
+            tokio::select! {
+                response = boxed_dispatch(|| handle_request_inner(
+                    state, expected_token, request, provenance, probe, boot_secrets,
+                    key_proof.as_ref(), operator_proof.as_ref(), boot_secrets.map(|_| &mut pending),
+                )).instrument(ipc_span.clone()) => response,
+                _ = state.acp_channel_shutdown.cancelled() => return Ok(()),
+                _ = wait_for_peer_disconnect(writer) => return Ok(()),
+            }
+        } else {
+            tokio::select! {
+                response = boxed_dispatch(|| handle_request_inner(
+                    state, expected_token, request, provenance, probe, boot_secrets,
+                    key_proof.as_ref(), operator_proof.as_ref(), boot_secrets.map(|_| &mut pending),
+                )).instrument(ipc_span.clone()) => response,
+                _ = state.acp_channel_shutdown.cancelled() => return Ok(()),
+            }
         }
     };
     if let Some(row) = pending {
@@ -1467,7 +1520,7 @@ pub async fn handle_request_with_provenance(
         provenance,
         probe,
         None,
-        None, None,
+        None, None, None,
     )
     .await
 }
@@ -1494,7 +1547,7 @@ pub async fn handle_request_with_key_proof(
         provenance,
         probe,
         secrets.as_ref(),
-        key_proof, None,
+        key_proof, None, None,
     )
     .await
 }
@@ -1505,6 +1558,54 @@ fn ipc_call_audit_label(call: &DaemonIpcCall) -> String {
         DaemonIpcCall::Command { kind, .. } => format!("command:{kind:?}"),
         DaemonIpcCall::Enqueue { kind, .. } => format!("enqueue:{kind:?}"),
     }
+}
+
+// This marker is stripped from wire callers before verification. It conveys no operator
+// privileges and is accepted only by the corresponding local health handlers.
+const LOCAL_MAINTENANCE: &str = "system:local_maintenance";
+
+fn is_local_maintenance(caller: &DaemonIpcCaller) -> bool {
+    caller.kind == Kind::System && caller.tier == Tier::System
+        && caller.access.as_deref() == Some(LOCAL_MAINTENANCE)
+}
+
+fn maintenance_query(call: &DaemonIpcCall) -> bool {
+    matches!(call, DaemonIpcCall::Query { method, .. } if matches!(method.as_str(),
+        "local.daemon.storeStatus" | "local.daemon.gatewayStatus"
+        | "proxy.status" | "whoami"))
+}
+
+/// Discovery files and a service name alone do not prove the Linux Gateway.
+async fn verified_gateway_forwarder(
+    home: &Path,
+    peer: &crate::operator_provenance::PeerCredentialsSummary,
+    probe: &dyn ProcessProvenanceProbe,
+) -> bool {
+    let Some(pid) = peer.pid else { return false };
+    if !cfg!(target_os = "linux") && super::handle_binding::is_verified_gateway_peer(
+        pid, super::handle_binding::gateway_pid(home), probe,
+    ) {
+        return true;
+    }
+    if peer.script_path.is_none() || peer.script_sha256.is_none() {
+        return false;
+    }
+    super::handle_binding::is_verified_gateway_candidate(home.to_path_buf(), peer).await
+}
+
+/// Only the notification emitted after a successful recorder write.
+fn recorder_receipt(params: &serde_json::Value) -> Option<super::proxy_control::events::ProxyDeliveryEvent> {
+    let fields = params.as_object()?;
+    if fields.keys().any(|key| !matches!(key.as_str(),
+        "kind" | "tier" | "agentId" | "sessionId" | "clientMessageId" | "traceId" | "ts"))
+        || params["kind"] != "pact_recorded" || params["tier"] != "pact"
+        || ["agentId", "sessionId", "clientMessageId"].iter().any(|key| {
+            !params[*key].as_str().is_some_and(|s| !s.trim().is_empty())
+        })
+    {
+        return None;
+    }
+    serde_json::from_value(params.clone()).ok()
 }
 
 /// Unified T-1234 + T-1241 + T-1225 + T-940 peer provenance, process-ancestry, session-key-proof,
@@ -1576,9 +1677,129 @@ async fn verify_request_process_identity(
                     request.caller.as_ref(),
                     crate::cli::plugin_registry::ACCOUNTS_PROVIDER_CAPABILITY,
                 ))
+            || (matches!(method.as_str(), "proxy.mode.get" | "proxy.status")
+                && plugin_control::is_authenticated_proxy_dependent_plugin(
+                    state,
+                    params,
+                    request.caller.as_ref(),
+                ))
     ) {
         if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
             return Err((codes::UNAUTHORIZED, denial.message()));
+        }
+        return Ok(VerifiedIpcIdentityContext::default());
+    }
+
+    // Only direct, daemon-spawned programs can use these grants. Discard all
+    // wire identity fields, including claims of local operator authority.
+    let pid = match provenance {
+        PeerProvenance::UnixSocket { pid, .. } | PeerProvenance::WindowsNamedPipe { pid } => *pid,
+        _ => None,
+    };
+    if let Some(pid) = pid {
+        if let DaemonIpcCall::Query { method, params } = &request.call {
+            if method == "proxy.event" {
+                if let Some(feeder) = state.ws.gateway_stream_publisher()
+                    .and_then(|gateway| gateway.daemon_pact_feeder())
+                {
+                    let owns_peer = match feeder.supervisor() {
+                        Some(recorder) if feeder.is_healthy() => {
+                            recorder.owns_receipt_peer(pid, probe).await
+                        }
+                        _ => false,
+                    };
+                    if owns_peer {
+                        verify_operator_provenance_with_probe(provenance, probe)
+                            .map_err(|reason| (codes::UNAUTHORIZED, reason.message()))?;
+                        let receipt = recorder_receipt(params)
+                            .ok_or_else(|| (codes::FORBIDDEN, "invalid recorder receipt".into()))?;
+                        request.caller = None;
+                        return Ok(VerifiedIpcIdentityContext {
+                            recorder_receipt: Some(Box::new(receipt)),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+        let manager = &state.plugin_manager;
+        if let Some(id) = manager.worker_pool().direct_program(manager, pid, probe)
+            .map_err(|reason| (codes::UNAUTHORIZED, reason.into()))?
+        {
+            verify_operator_provenance_with_probe(provenance, probe)
+                .map_err(|reason| (codes::UNAUTHORIZED, reason.message()))?;
+            let method = match &request.call {
+                DaemonIpcCall::Query { method, .. } => method.as_str(),
+                _ => return Err((codes::FORBIDDEN, "plugin cannot submit commands".into())),
+            };
+            let allowed = match id.as_str() {
+                "lens" => matches!(method, live_stream::SUBSCRIBE | "local.operator.proof.verify"
+                    | "live.command" | "live.command.status") && manager
+                    .bindings_for(crate::cli::plugin_registry::ExtensionPointKind::LiveStream)
+                    .iter().any(|binding| binding.plugin_id == id),
+                // The export handlers also require a matching active migration credential.
+                "identities" => method == "plugin.legacy.export_identities"
+                    && manager.plugin_has_capability(&id, "identities.carrier"),
+                "accounts" => matches!(method, "whoami" | "account_binding.get" | "account_binding.list"
+                    | "plugin.legacy.export_accounts")
+                    && manager.plugin_has_capability(&id, crate::cli::plugin_registry::ACCOUNTS_PROVIDER_CAPABILITY),
+                // The handler still authenticates the proxy.routing token.
+                "proxy" => matches!(method, "whoami" | "plugin.legacy.export_proxy_grants"
+                    | "plugin.proxy.evaluate_request" | "plugin.proxy.evaluate_response")
+                    && manager.plugin_has_capability(&id, "proxy.routing"),
+                // The handler additionally requires an active migration token.
+                "gateway" => method == "plugin.legacy.export_gateway_store",
+                _ => false,
+            };
+            if !allowed {
+                return Err((codes::FORBIDDEN, format!("plugin {id} cannot call {method}")));
+            }
+            request.caller = Some(DaemonIpcCaller {
+                name: Some(format!("plugin {id}")),
+                session_id: Some(format!("plugin:{id}")),
+                access: Some(format!("system:plugin:{id}")),
+                kind: Kind::System,
+                tier: Tier::System,
+                locality: Locality::Local,
+                ..anonymous_caller()
+            });
+            return Ok(VerifiedIpcIdentityContext {
+                daemon_stamped_system_caller: true,
+                ..Default::default()
+            });
+        }
+    }
+
+    // Verified sibling `nexus-tray` service principal: never claims `Kind::Human`, never carries
+    // operator/wildcard authority, and is restricted strictly to `agents.roster`, scoped
+    // `live.subscribe`, and user-initiated `local.daemon.shutdown` with exact `processId`.
+    if request.caller.as_ref().is_some_and(is_tray_service_caller) {
+        if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
+            return Err((codes::UNAUTHORIZED, denial.message()));
+        }
+        let expected_tray = expected_sibling_tray_exe();
+        if let Err(msg) = verify_tray_service_peer(provenance, probe, expected_tray.as_deref()) {
+            return Err((codes::UNAUTHORIZED, msg));
+        }
+        let allowed_method = matches!(
+            &request.call,
+            DaemonIpcCall::Query { method, .. }
+                if matches!(
+                    method.as_str(),
+                    "agents.roster" | "live.subscribe" | "local.daemon.shutdown"
+                )
+        );
+        if !allowed_method {
+            return Err((
+                codes::FORBIDDEN,
+                "tray service may only call agents.roster, live.subscribe, or local.daemon.shutdown"
+                    .into(),
+            ));
+        }
+        if let Some(caller) = request.caller.as_mut() {
+            caller.kind = Kind::System;
+            caller.tier = Tier::System;
+            caller.access = Some(TRAY_SERVICE_ACCESS.to_string());
         }
         return Ok(VerifiedIpcIdentityContext::default());
     }
@@ -1613,31 +1834,33 @@ async fn verify_request_process_identity(
     } else {
         state.nexus_home_path().to_path_buf()
     };
-    let forwarder_pid = super::handle_binding::gateway_pid(&home);
     let hub_identity = allow_mcp_hub
         .then(|| super::handle_binding::mcp_hub_peer_identity(&home))
         .flatten();
-    let mut is_gateway_forwarder = peer_creds.pid.is_some_and(|pid| {
-        super::handle_binding::is_verified_gateway_peer(pid, forwarder_pid, probe)
-    });
-    if !is_gateway_forwarder
-        && peer_creds.pid.is_some()
-        && peer_creds.script_path.is_some()
-        && peer_creds.script_sha256.is_some()
-        && request.caller.as_ref().is_some_and(is_gateway_service)
-    {
-        is_gateway_forwarder =
-            super::handle_binding::is_verified_standalone_gateway_candidate(
-                home.clone(),
-                &peer_creds,
-            )
-            .await;
-    }
+    let is_gateway_forwarder = verified_gateway_forwarder(&home, &peer_creds, probe).await;
+    let forwarder_pid = peer_creds.pid.filter(|_| is_gateway_forwarder);
     let is_mcp_hub_forwarder = allow_mcp_hub
         && peer_creds.pid.is_some_and(|pid| {
             super::handle_binding::is_verified_mcp_hub_peer(pid, hub_identity.as_ref(), probe)
         });
     let is_trusted_forwarder = is_gateway_forwarder || is_mcp_hub_forwarder;
+
+    #[cfg(target_os = "linux")]
+    let peer_creds = {
+        let mut creds = peer_creds;
+        if !is_trusted_forwarder
+            && (request.caller.as_ref().is_some_and(is_local_operator)
+                || (request.caller.is_none()
+                    && matches!(&request.call, DaemonIpcCall::Query { method, .. } if method == "whoami")))
+            && check_operator_tty_reason(&creds) == Some("non_interactive_shell_parent")
+            && Box::pin(plugin_terminal::verified(state, &home, provenance, probe, &creds)).await.is_some()
+        {
+            // Classify the verified CLI handoff using its shell. Retain the socket PID
+            // and executable for all subsequent identity, audit and session checks.
+            creds.parent_is_interactive_shell = Some(true);
+        }
+        creds
+    };
 
     let claimed_name = request.caller.as_ref().and_then(|c| c.name.clone());
     let claimed_kind = request.caller.as_ref().map(|c| c.kind);
@@ -1665,6 +1888,35 @@ async fn verify_request_process_identity(
 
         let is_raw_local_operator = request.caller.as_ref().is_some_and(is_local_operator);
         if is_raw_local_operator && !is_trusted_forwarder {
+            // A service or SSH command running this very Nexus executable can inspect
+            // health. Never turn its whoami into admin proof for a plugin.
+            if maintenance_query(&request.call) && check_operator_tty_reason(&peer_creds).is_some() {
+                if let PeerProvenance::UnixSocket { pid: Some(pid), uid: Some(uid) } = provenance {
+                    if probe.current_euid() == Some(*uid)
+                        && std::env::current_exe().is_ok_and(|exe| probe.process_exe(*pid).as_ref() == Some(&exe))
+                        && calling_plugin(state, provenance, probe).is_none()
+                    {
+                        Box::pin(check_strict_local_operator_provenance(
+                            state, request.caller.as_ref(), provenance, probe, &method_label,
+                        )).await?;
+                        if !matches!(state.session_key_proofs.find_unique_session_by_peer_ancestry(*pid, probe), Ok(None)) {
+                            return Err((codes::FORBIDDEN, "agent session cannot claim local maintenance".into()));
+                        }
+                        request.caller = Some(DaemonIpcCaller {
+                            name: Some("nexus".into()),
+                            project: state.project.clone(),
+                            session_id: Some("sys:local-maintenance".into()),
+                            kind: Kind::System,
+                            tier: Tier::System,
+                            locality: Locality::Local,
+                            access: Some(LOCAL_MAINTENANCE.into()),
+                            ..anonymous_caller()
+                        });
+                        ctx.daemon_stamped_system_caller = true;
+                        return Ok(ctx);
+                    }
+                }
+            }
             // Resolve verified program/script identity BEFORE applying `operator_tty` refusal so
             // registered services do not emit false `operator_tty` would-deny warnings or fail
             // under enforcement once stamped as `Kind::System`.
@@ -1991,6 +2243,9 @@ async fn verify_request_process_identity(
             .await
             .ok()
             .flatten();
+        let lease = session.as_ref().and_then(|s| s.agent_id.as_deref())
+            .map(|id| super::routing::identity_lease(state, id)).transpose()
+            .map_err(|e| (e.code, e.message))?;
         let resolved_session_id = session
             .as_ref()
             .map(|s| s.session_id.0.clone())
@@ -2407,11 +2662,15 @@ async fn verify_request_process_identity(
                                 return Err((codes::UNAUTHORIZED, denied.message()));
                             }
                         }
-                    } else if key_proof.is_none() {
+                    } else {
                         audit.record_gate_event(
                             policy.enforce_session_key_proof,
                             "session_key_proof",
-                            "bare_client_key_without_session_proof",
+                            if key_proof.is_none() {
+                                "bare_client_key_without_session_proof"
+                            } else {
+                                "unregistered_session_key_with_proof"
+                            },
                             &method_label,
                             claimed_name.as_deref(),
                             claimed_kind,
@@ -2497,7 +2756,7 @@ async fn verify_request_process_identity(
                         return Err((
                             codes::UNAUTHORIZED,
                             format!(
-                                "session '{}' has no verified Nexus session mint",
+                                "session '{}' has no verified Nexus session mint; if this agent was started before upgrading Nexus, restart it to receive a verified session",
                                 sess.session_id.0
                             ),
                         ));
@@ -2605,6 +2864,7 @@ async fn verify_request_process_identity(
         }
 
         let mut ctx = VerifiedIpcIdentityContext {
+            lease,
             unminted_lowest_tier,
             signature_pending,
             ..VerifiedIpcIdentityContext::default()
@@ -2650,6 +2910,143 @@ async fn verify_request_process_identity(
             });
         }
         return Ok(ctx);
+    }
+
+    // Anonymous (`caller: null`) `whoami`: resolve strictly from OS peer provenance + unique live
+    // session ancestry + fresh Ed25519 session key proof (or an interactive foreground TTY outside
+    // any bound session tree). Never trusts env vars or forwarders and never defaults non-TTY
+    // processes to operator.
+    if request.caller.is_none()
+        && matches!(&request.call, DaemonIpcCall::Query { method, .. } if method == "whoami")
+    {
+        if is_trusted_forwarder {
+            return Err((
+                codes::UNAUTHORIZED,
+                "anonymous whoami is not permitted from a forwarder principal".to_string(),
+            ));
+        }
+        let peer_pid = match provenance {
+            PeerProvenance::UnixSocket { pid: Some(pid), uid: Some(peer_uid) } => {
+                if let Some(daemon_uid) = probe.current_euid() {
+                    if *peer_uid != daemon_uid {
+                        return Err((
+                            codes::UNAUTHORIZED,
+                            format!(
+                                "anonymous whoami refused: peer uid {peer_uid} does not match daemon uid {daemon_uid}"
+                            ),
+                        ));
+                    }
+                }
+                *pid
+            }
+            PeerProvenance::WindowsNamedPipe { pid: Some(pid) } => *pid,
+            PeerProvenance::UnixSocket { .. } | PeerProvenance::WindowsNamedPipe { .. } => {
+                return Err((
+                    codes::UNAUTHORIZED,
+                    "anonymous whoami refused: unable to verify calling process PID/UID".to_string(),
+                ));
+            }
+            _ => {
+                return Err((
+                    codes::UNAUTHORIZED,
+                    "anonymous whoami requires a direct OS socket or named pipe peer".to_string(),
+                ));
+            }
+        };
+        match state
+            .session_key_proofs
+            .find_unique_session_by_peer_ancestry(peer_pid, probe)
+        {
+            Err(reason) => {
+                return Err((
+                    codes::UNAUTHORIZED,
+                    format!(
+                        "anonymous whoami refused ({reason}): multiple live sessions match calling process ancestry"
+                    ),
+                ));
+            }
+            Ok(Some(session_id)) => {
+                let mut sess = Sessions::new(&state.store)
+                    .find_by_session_id(&SessionId(session_id.clone()))
+                    .await
+                    .map_err(|e| (codes::INTERNAL_ERROR, format!("session lookup failed: {e}")))?
+                    .ok_or_else(|| {
+                        (
+                            codes::UNAUTHORIZED,
+                            format!(
+                                "anonymous whoami refused: bound session '{session_id}' is no longer active; restart this agent"
+                            ),
+                        )
+                    })?;
+                if let Some(rt) = nexus_store::repos::AgentRuntimes::new(&state.store)
+                    .find_by_runtime_id(&session_id)
+                    .await
+                    .map_err(|e| (codes::INTERNAL_ERROR, format!("runtime lookup failed: {e}")))?
+                {
+                    if !rt.active || rt.stopped_at.is_some() {
+                        return Err((
+                            codes::UNAUTHORIZED,
+                            format!(
+                                "anonymous whoami refused: bound session '{session_id}' has stopped; restart this agent"
+                            ),
+                        ));
+                    }
+                }
+                let lease = sess.agent_id.as_deref().map(|id| super::routing::identity_lease(state, id))
+                    .transpose().map_err(|e| (e.code, e.message))?;
+                if let Some(agent_id) = sess.agent_id.as_deref() {
+                    if let Some(tier) = super::routing::live_authority(state, agent_id, Some(&sess.session_id.0), None, "whoami")
+                        .await.map_err(|e| (e.code, e.message))? {
+                        sess.tier = tier.token().to_string();
+                    }
+                }
+                if let Err(denied) = state.session_key_proofs.verify_proof_by_session(
+                    &session_id,
+                    &request.request_id,
+                    daemon_boot_id,
+                    key_proof,
+                    now(),
+                ) {
+                    audit.record_gate_event(
+                        true,
+                        "session_key_proof",
+                        denied.reason_code(),
+                        &method_label,
+                        None,
+                        None,
+                        VerifiedSenderKind::Agent,
+                        "anonymous_whoami",
+                        Some(&session_id),
+                        &peer_creds,
+                    );
+                    return Err((codes::UNAUTHORIZED, denied.message()));
+                }
+                let mut ctx = VerifiedIpcIdentityContext::default();
+                ctx.lease = lease;
+                ctx.daemon_resolved_whoami_session = Some(sess);
+                return Ok(ctx);
+            }
+            Ok(None) => {
+                // Only after confirming the caller is NOT inside a bound agent session do we
+                // apply full operator provenance (rejecting unbound AI harness processes/cgroups)
+                // and require an interactive foreground TTY.
+                if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
+                    return Err((codes::UNAUTHORIZED, denial.message()));
+                }
+                if let Some(tty_reason) = check_operator_tty_reason(&peer_creds) {
+                    return Err((
+                        codes::UNAUTHORIZED,
+                        format!(
+                            "caller identity could not be verified ({tty_reason}): not inside a live bound agent session and not an interactive foreground terminal"
+                        ),
+                    ));
+                }
+                request.caller = Some(operator_evidence(&live_command::operator_caller(
+                    state, request.caller.as_ref(),
+                )));
+                return Ok(VerifiedIpcIdentityContext::default());
+            }
+        }
     }
 
     // Non-operator, non-client-key caller over a direct OS socket/pipe: still audit sender-kind
@@ -2784,12 +3181,76 @@ fn requesting_plugin(
 
 // Construct large dispatch futures outside the caller's stack frame, including in debug builds.
 #[inline(never)]
-fn boxed_dispatch<'a, T: 'a, F>(make: impl FnOnce() -> F)
+pub(super) fn boxed_dispatch<'a, T: 'a, F>(make: impl FnOnce() -> F)
     -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
 where
     F: std::future::Future<Output = T> + Send + 'a,
 {
     Box::pin(make())
+}
+
+// Used by both ordinary RPCs and the long-lived subscription entry point.
+#[allow(clippy::too_many_arguments)]
+async fn verify_frame_identity(
+    state: &AppState,
+    request: &mut DaemonIpcRequest,
+    boot: &str,
+    key: Option<&SessionKeyProof>,
+    signed: Option<&Value>,
+    peer: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+    allow_hub: bool,
+) -> Result<VerifiedIpcIdentityContext, (i32, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        use super::operator_proof::SignedOperatorProof;
+        let denied = |message: String| (codes::FORBIDDEN, message);
+        let method = match &request.call {
+            DaemonIpcCall::Query { method, .. } => method.as_str(),
+            _ => "",
+        };
+        // The program SDK authenticates independently. Never translate its
+        // scoped Gateway exchange into a human operator request.
+        let program_exchange = matches!(method, "local.system.mint" | "local.system.gatewayToken");
+        if let Some(raw) = signed {
+            if key.is_some() || program_exchange || matches!(method, "local.operator.token"
+                | "local.operator.proof.register" | "local.operator.proof.verify")
+            {
+                return Err(denied("invalid desktop credential request".into()));
+            }
+            let proof = SignedOperatorProof::from_wire_value(raw)
+                .map_err(|e| denied(e.message()))?;
+            let binding = desktop_peer::verify(state, peer, probe).await.map_err(denied)?;
+            if let DaemonIpcCall::Query { method, params } = &request.call {
+                if matches!(method.as_str(), "live.command" | "live.command.status") {
+                    let inner = SignedOperatorProof::from_wire_value(&params["operatorProof"])
+                        .map_err(|e| denied(e.message()))?;
+                    if inner.attestation != proof.attestation {
+                        return Err(denied("command signer does not match desktop peer".into()));
+                    }
+                }
+            }
+            let target = serde_json::to_value(&request.call).map_err(|e| denied(e.to_string()))?;
+            state.operator_proofs.verify_desktop(binding, &proof, "daemon.ipc", &target, now())
+                .map_err(|e| denied(e.message()))?;
+            strip_reserved_daemon_params(&mut request.call);
+            request.caller = Some(operator_evidence(&live_command::operator_caller(
+                state, request.caller.as_ref(),
+            )));
+            return Ok(VerifiedIpcIdentityContext::default());
+        }
+        if matches!(method, "live.command" | "live.command.status")
+            || (!program_exchange && method != "local.operator.proof.register"
+                && peer.pid().is_some_and(|pid| state.operator_proofs.desktop_registered(pid, probe)))
+        {
+            return Err(denied("missing_operator_proof".into()));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    if signed.is_some() {
+        return Err((codes::FORBIDDEN, "desktop proof is unavailable on this platform".into()));
+    }
+    verify_request_process_identity(state, request, boot, key, peer, probe, allow_hub).await
 }
 
 async fn handle_request_inner(
@@ -2800,6 +3261,7 @@ async fn handle_request_inner(
     probe: &dyn ProcessProvenanceProbe,
     boot_secrets: Option<&DaemonIpcBootSecrets>,
     key_proof: Option<&SessionKeyProof>,
+    operator_proof: Option<&Value>,
     pending: Option<&mut Option<NewCommandIntent>>,
 ) -> DaemonIpcResponse {
     let request_id = request.request_id.clone();
@@ -2823,11 +3285,12 @@ async fn handle_request_inner(
     let daemon_boot_id = boot_secrets
         .map(|s| s.daemon_boot_id.as_str())
         .unwrap_or("");
-    let mut verified_ctx = match Box::pin(verify_request_process_identity(
+    let mut verified_ctx = match Box::pin(verify_frame_identity(
         state,
         &mut request,
         daemon_boot_id,
         key_proof,
+        operator_proof,
         provenance,
         probe,
         true,
@@ -2837,6 +3300,21 @@ async fn handle_request_inner(
         Ok(ctx) => ctx,
         Err((code, reason)) => return failure(request_id, code, reason),
     };
+    if let Some(receipt) = verified_ctx.recorder_receipt.take() {
+        let sid = nexus_contracts::SessionId(receipt.session_id.clone().unwrap_or_default());
+        let session = nexus_store::repos::Sessions::new(&state.store)
+            .find_by_session_id(&sid).await;
+        if !matches!(session, Ok(Some(row)) if row.agent_id == receipt.agent_id) {
+            return failure(request_id, codes::FORBIDDEN, "recorder session owner unavailable");
+        }
+        return match Box::pin(super::proxy_control::events::ingest_proxy_event_for_verified_plugin(
+            state, *receipt,
+        )).await {
+            Ok(ack) => DaemonIpcResponse::success(request_id, serde_json::to_value(ack).unwrap()),
+            Err(error) => store_failure(request_id, error),
+        };
+    }
+    let lease = verified_ctx.lease.take();
     match sending_plugin(state, &request.call, provenance, probe) {
         Ok(None) => {}
         Ok(plugin) => {
@@ -2856,7 +3334,7 @@ async fn handle_request_inner(
             idempotency_key,
         } => {
             boxed_dispatch(|| handle_command(
-                state,
+                state, lease,
                 request_id,
                 request.caller,
                 provenance,
@@ -2890,11 +3368,25 @@ async fn handle_request_inner(
             .await
         }
         DaemonIpcCall::Query { method, params } => {
+            // Local-only query handlers may return before the general RPC router.
+            if let Some(evidence) = request.caller.as_ref().filter(|c| {
+                !session_bindings::is_session_binding_method(&method) && !is_local_operator(c) && c.client_key.is_some() && c.device_authority.is_none()
+                    && c.locality == Locality::Local && c.kind == Kind::Agent
+            }) {
+                let mut current = match resolve_registered_query_caller(state, evidence).await {
+                    Ok(caller) => caller,
+                    Err(e) => return store_failure(request_id, e),
+                };
+                if let Err(e) = super::routing::enforce_live_caller_binding(state, &mut current, &method).await {
+                    return failure(request_id, e.code, e.message);
+                }
+            }
             boxed_dispatch(|| handle_query(
                 state,
                 request_id,
                 request.caller,
                 verified_ctx.daemon_stamped_system_caller,
+                verified_ctx.daemon_resolved_whoami_session,
                 provenance,
                 probe,
                 method,
@@ -3041,6 +3533,7 @@ async fn handle_query(
     request_id: String,
     caller: Option<DaemonIpcCaller>,
     daemon_stamped_system_caller: bool,
+    daemon_resolved_whoami_session: Option<SessionRow>,
     provenance: &PeerProvenance,
     probe: &dyn ProcessProvenanceProbe,
     method: String,
@@ -3327,7 +3820,7 @@ async fn handle_query(
         return peer_visibility_group::handle_query(state, request_id, caller, params).await;
     }
     if session_bindings::is_session_binding_method(&method) {
-        return session_bindings::handle_query(state, request_id, caller, &method, params).await;
+        return boxed_dispatch(|| session_bindings::handle_query(state, request_id, caller, &method, params)).await;
     }
     if account_bindings::is_account_binding_method(&method) {
         return account_bindings::handle_query(state, request_id, caller, &method, params).await;
@@ -3513,10 +4006,17 @@ async fn handle_query(
             .process_identity_policy
             .read()
             .unwrap_or_else(|e| e.into_inner());
+        let report = super::process_identity::ProcessIdentityPolicy::load_persisted(
+            state.nexus_home_path(),
+        );
         return DaemonIpcResponse::success(
             request_id,
             json!({
                 "policy": policy,
+                "disabledGates": policy.disabled_gates(),
+                "legacyPolicyIgnored": report.legacy_policy_ignored,
+                "legacyDisabledGates": report.legacy_disabled_gates,
+                "unreadablePolicy": report.unreadable_policy,
                 "envOverrides": super::process_identity::ProcessIdentityPolicy::env_overrides(),
             }),
         );
@@ -3564,26 +4064,8 @@ async fn handle_query(
                 | PeerProvenance::Missing
         );
         if is_os_peer && patch.enables_any(&current) {
-            let forwarder_pid = super::handle_binding::gateway_pid(state.nexus_home_path());
-            let peer_pid = match provenance {
-                PeerProvenance::UnixSocket { pid, .. }
-                | PeerProvenance::WindowsNamedPipe { pid } => *pid,
-                _ => None,
-            };
-            let mut is_gateway = peer_pid.is_some_and(|pid| {
-                super::handle_binding::is_verified_gateway_peer(pid, forwarder_pid, probe)
-            });
-            if !is_gateway && peer_pid.is_some() {
-                let peer_creds = extract_peer_credentials(provenance, probe);
-                if peer_creds.script_path.is_some() && peer_creds.script_sha256.is_some() {
-                    is_gateway =
-                        super::handle_binding::is_verified_standalone_gateway_candidate(
-                            state.nexus_home_path().to_path_buf(),
-                            &peer_creds,
-                        )
-                        .await;
-                }
-            }
+            let peer = extract_peer_credentials(provenance, probe);
+            let is_gateway = verified_gateway_forwarder(state.nexus_home_path(), &peer, probe).await;
             if !is_gateway {
                 return failure(
                     request_id,
@@ -3592,14 +4074,20 @@ async fn handle_query(
                 );
             }
         }
-        let updated = patch.apply(current);
-        if let Err(error) = updated.save_atomic(state.nexus_home_path()) {
+        let persisted_before = super::process_identity::ProcessIdentityPolicy::load_persisted(
+            state.nexus_home_path(),
+        )
+        .persisted;
+        let updated_persisted = patch.apply(persisted_before);
+        if let Err(error) = updated_persisted.save_atomic(state.nexus_home_path()) {
             return failure(
                 request_id,
                 codes::INTERNAL_ERROR,
                 format!("failed to persist process identity policy: {error}"),
             );
         }
+        let env_overrides = super::process_identity::ProcessIdentityPolicy::env_overrides();
+        let updated = env_overrides.apply(updated_persisted);
         {
             let mut guard = state
                 .process_identity_policy
@@ -3613,6 +4101,13 @@ async fn handle_query(
             enforce_session_key_proof = updated.enforce_session_key_proof,
             enforce_operator_tty = updated.enforce_operator_tty,
             enforce_provenance_kind = updated.enforce_provenance_kind,
+            enforce_script_identity = updated.enforce_script_identity,
+            enforce_script_envelope = updated.enforce_script_envelope,
+            enforce_session_mint = updated.enforce_session_mint,
+            enforce_session_succession = updated.enforce_session_succession,
+            enforce_fork_isolation = updated.enforce_fork_isolation,
+            enforce_workspace_cwd = updated.enforce_workspace_cwd,
+            disabled_gates = ?updated.disabled_gates(),
             "auth.identity.policy_changed"
         );
         return DaemonIpcResponse::success(
@@ -3621,12 +4116,32 @@ async fn handle_query(
                 "policy": updated,
                 "previous": current,
                 "persisted": true,
-                "envOverrides": super::process_identity::ProcessIdentityPolicy::env_overrides(),
+                "disabledGates": updated.disabled_gates(),
+                "envOverrides": env_overrides,
             }),
         );
     }
+    if method == "agents.roster"
+        && caller
+            .as_ref()
+            .is_some_and(is_verified_tray_service_ipc_caller)
+    {
+        return match crate::daemon::session_views::handle_agents_roster_for_verified_tray(
+            state,
+            (!params.is_null()).then_some(&params),
+        )
+        .await
+        {
+            Ok(val) => DaemonIpcResponse::success(request_id, val),
+            Err(err) => DaemonIpcResponse::failure(request_id, err),
+        };
+    }
     if method == "local.daemon.shutdown" {
-        if !caller.as_ref().is_some_and(is_local_operator) {
+        let is_operator = caller.as_ref().is_some_and(is_local_operator);
+        let is_tray = caller
+            .as_ref()
+            .is_some_and(is_verified_tray_service_ipc_caller);
+        if !is_operator && !is_tray {
             return failure(
                 request_id,
                 codes::UNAUTHORIZED,
@@ -3637,6 +4152,8 @@ async fn handle_query(
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct ShutdownRequest {
             process_id: u32,
+            #[serde(default)]
+            user_initiated: bool,
         }
         let Ok(request) = serde_json::from_value::<ShutdownRequest>(params) else {
             return failure(
@@ -3645,6 +4162,13 @@ async fn handle_query(
                 "daemon shutdown requires exact processId",
             );
         };
+        if is_tray && !request.user_initiated {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "tray shutdown requires explicit user action",
+            );
+        }
         if request.process_id != std::process::id() {
             return failure(
                 request_id,
@@ -3696,7 +4220,7 @@ async fn handle_query(
         .await;
     }
     if method == "local.operator.proof.verify" {
-        return live_command::handle_verify_operator_proof(state, request_id, params, boot_secrets)
+        return live_command::handle_verify_operator_proof(state, request_id, params, boot_secrets, caller.as_ref(), probe)
             .await;
     }
     if method == "live.command" {
@@ -3734,7 +4258,7 @@ async fn handle_query(
                 "permissions.autoApprove.get requires local operator authority",
             );
         }
-        let op_caller = live_command::operator_caller(state);
+        let op_caller = live_command::operator_caller(state, caller.as_ref());
         return match super::local_gaps::handle_auto_approve_get(state, &op_caller, &params).await {
             Ok(val) => DaemonIpcResponse::success(request_id, val),
             Err(err) => failure(request_id, err.code, err.message),
@@ -3761,7 +4285,7 @@ async fn handle_query(
                 "notification.feed requires local operator authority",
             );
         }
-        let op_caller = live_command::operator_caller(state);
+        let op_caller = live_command::operator_caller(state, caller.as_ref());
         return match super::local_gaps::handle_notification_feed(state, &op_caller, &params).await {
             Ok(val) => DaemonIpcResponse::success(request_id, val),
             Err(err) => failure(request_id, err.code, err.message),
@@ -3836,6 +4360,38 @@ async fn handle_query(
         "local.terminal.describe" | "local.terminal.revivePlan" | "local.terminal.switchSession"
     ) {
         return handle_local_terminal_query(state, request_id, caller, &method, &params).await;
+    }
+    if method == "whoami" {
+        if let Some(row) = daemon_resolved_whoami_session {
+            let locality = match row.entity_kind() {
+                Ok((locality, _)) => locality,
+                Err(error) => return store_failure(request_id, error.to_contract_error()),
+            };
+            let access = match row.access() {
+                Ok(access) => access,
+                Err(error) => return store_failure(request_id, error.to_contract_error()),
+            };
+            let resolved_caller = Caller {
+                agent_id: row.agent_id.clone().map(AgentId),
+                session: row.session_id.clone(),
+                name: row.name.clone().unwrap_or_else(|| row.session_id.0.clone()),
+                project: row.project.clone(),
+                tier: Tier::from_stored(row.tier.as_str()),
+                locality,
+                access,
+                principal_id: None,
+            };
+            return match state.identity.whoami(&resolved_caller).await {
+                Ok(mut who) => {
+                    who.tier = resolved_caller.tier;
+                    DaemonIpcResponse::success(
+                        request_id,
+                        serde_json::to_value(who).unwrap_or(Value::Null),
+                    )
+                }
+                Err(error) => store_failure(request_id, error),
+            };
+        }
     }
     if method == "whoami" && daemon_stamped_system_caller {
         if let Some(caller) = caller {
@@ -3914,16 +4470,7 @@ async fn handle_query(
             None,
         ),
         Some(caller) if is_local_operator(&caller) => (
-            Some(Caller {
-                agent_id: None,
-                session: SessionId(LOCAL_OPERATOR_SESSION_ID.into()),
-                name: local_operator_display_name(),
-                project: caller.project,
-                tier: Tier::Admin,
-                locality: Default::default(),
-                access: None,
-                principal_id: None,
-            }),
+            Some(live_command::operator_caller(state, Some(&caller))),
             None,
         ),
         Some(evidence) if is_gateway_service(&evidence) => {
@@ -4004,7 +4551,7 @@ async fn handle_query(
             }
         }
     };
-    let route = crate::daemon::routing::route_request_with_sender_kind(
+    let route = boxed_dispatch(|| crate::daemon::routing::route_request_with_sender_kind(
         state,
         caller,
         Request {
@@ -4015,9 +4562,9 @@ async fn handle_query(
         },
         None,
         peer_kind,
-    );
+    ));
     let response = REGISTERED_QUERY_CREDENTIAL
-        .scope(registered, Box::pin(route))
+        .scope(registered, route)
         .await;
     match (response.result, response.error) {
         (Some(result), None) => DaemonIpcResponse::success(request_id, result),
@@ -5088,20 +5635,23 @@ async fn handle_session_turn_saved(
             "session.turn_saved requires non-empty sessionId",
         );
     }
-    let agent_id = match req
+    let authoritative_agent_id =
+        super::session_views::resolve_agent_id_for_session(&state.store, &session_id).await;
+    if let Some(req_aid) = req
         .agent_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(aid) => Some(aid.to_string()),
-        None => Sessions::new(&state.store)
-            .find_by_session_id(&SessionId(session_id.clone()))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|row| row.agent_id),
-    };
+        if authoritative_agent_id.as_deref() != Some(req_aid) {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "session.turn_saved agentId does not match authoritative session owner",
+            );
+        }
+    }
+    let agent_id = authoritative_agent_id;
     let helper_id = req
         .helper_id
         .as_deref()
@@ -5163,8 +5713,10 @@ async fn handle_session_turn_saved(
         );
     };
 
-    let result = match crate::daemon::pact_history::check_pact_turn_saved(
+    let result = match crate::daemon::pact_history::check_pact_turn_saved_with_active(
         std::path::Path::new(state.nexus_home()),
+        state.active_pact_read_binding(),
+        state.active_pact_hooks_root(),
         &resolved_agent_id,
         &session_id,
         &query,
@@ -5387,7 +5939,7 @@ async fn handle_local_daemon_status_query(
 ) -> DaemonIpcResponse {
     if !caller
         .as_ref()
-        .is_some_and(is_local_operator_or_gateway_service)
+        .is_some_and(|c| is_local_operator_or_gateway_service(c) || is_local_maintenance(c))
     {
         return failure(
             request_id,
@@ -5459,8 +6011,10 @@ async fn handle_local_daemon_status_query(
     };
     let legacy_history_import_warning =
         nexus_store::repos::thread_import::read_legacy_history_import_warning(&state.store).await;
+    let pact_recorder = Some(state.daemon_pact_recorder_status());
     let node_id = nexus_common::derive_node_id().ok();
     let snapshot = DaemonStoreStatusSnapshot {
+        owner_locked: state.session_mints.is_owner_key_locked(),
         node_id,
         lane_depths,
         wedged_intents,
@@ -5471,6 +6025,7 @@ async fn handle_local_daemon_status_query(
         memory,
         unlinked_agents,
         legacy_history_import_warning,
+        pact_recorder,
     };
     match serde_json::to_value(snapshot) {
         Ok(value) => DaemonIpcResponse::success(request_id, value),
@@ -6295,6 +6850,98 @@ pub(super) fn is_local_program_read_ipc_caller(caller: &DaemonIpcCaller) -> bool
         )
 }
 
+/// Session id of the native tray service principal on daemon IPC.
+pub const TRAY_SERVICE_SESSION_ID: &str = "nexus-tray-service";
+
+/// Server-stamped access marker applied exclusively after verifying the sibling `nexus-tray`
+/// binary via OS peer credentials. Never accepted from wire input (stripped under `system:*`).
+pub const TRAY_SERVICE_ACCESS: &str = "system:tray_service";
+
+/// Exact `live.subscribe` event kinds allowed for the native tray service.
+pub const TRAY_SERVICE_LIVE_EVENTS: &[&str] =
+    &["live.agent_status", "live.question", "live.settled"];
+
+/// Caller identity presented by `nexus-tray` (never `Kind::Human`, never `Tier::Admin`).
+pub fn tray_service_caller() -> DaemonIpcCaller {
+    DaemonIpcCaller {
+        name: Some("nexus-tray".into()),
+        project: "default".into(),
+        session_id: Some(TRAY_SERVICE_SESSION_ID.into()),
+        runtime_id: Some(TRAY_SERVICE_SESSION_ID.into()),
+        agent_id: None,
+        client_key: None,
+        kind: Kind::System,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::System,
+        device_authority: None,
+    }
+}
+
+/// Read the daemon PID recorded in `<nexus_home>/daemon.pid`.
+pub fn read_daemon_pid(nexus_home: &Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(nexus_home.join("daemon.pid")).ok()?;
+    raw.trim().parse::<u32>().ok().filter(|&pid| pid > 0)
+}
+
+pub(crate) fn is_tray_service_caller(caller: &DaemonIpcCaller) -> bool {
+    caller.kind == Kind::System
+        && caller.tier == Tier::System
+        && caller.locality == Locality::Local
+        && caller.device_authority.is_none()
+        && caller.client_key.is_none()
+        && caller.agent_id.is_none()
+        && caller.session_id.as_deref() == Some(TRAY_SERVICE_SESSION_ID)
+        && caller
+            .runtime_id
+            .as_deref()
+            .is_none_or(|runtime| runtime == TRAY_SERVICE_SESSION_ID)
+}
+
+pub(crate) fn is_verified_tray_service_ipc_caller(caller: &DaemonIpcCaller) -> bool {
+    is_tray_service_caller(caller) && caller.access.as_deref() == Some(TRAY_SERVICE_ACCESS)
+}
+
+fn expected_sibling_tray_exe() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let bin_name = if cfg!(windows) {
+        "nexus-tray.exe"
+    } else {
+        "nexus-tray"
+    };
+    Some(current.parent()?.join(bin_name))
+}
+
+pub(crate) fn verify_tray_service_peer(
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+    expected_tray_exe: Option<&Path>,
+) -> Result<(), String> {
+    let peer_pid = match provenance {
+        PeerProvenance::UnixSocket { pid: Some(pid), .. }
+        | PeerProvenance::WindowsNamedPipe { pid: Some(pid), .. } => *pid,
+        _ => return Err("tray service requires OS peer credentials".into()),
+    };
+    let Some(expected) = expected_tray_exe else {
+        return Err("installed nexus-tray binary path unavailable".into());
+    };
+    let expected_canon = std::fs::canonicalize(expected)
+        .map_err(|_| "installed nexus-tray binary is missing".to_string())?;
+    let peer_exe = probe
+        .process_exe(peer_pid)
+        .ok_or_else(|| "tray service peer executable could not be verified".to_string())?;
+    if peer_exe.to_string_lossy().ends_with(" (deleted)") {
+        return Err("tray service peer executable has been replaced or deleted".into());
+    }
+    let peer_canon = std::fs::canonicalize(&peer_exe)
+        .map_err(|_| "tray service peer executable could not be canonicalized".to_string())?;
+    if peer_canon != expected_canon {
+        return Err("tray service caller executable does not match installed nexus-tray".into());
+    }
+    Ok(())
+}
+
 /// T-1234: session id of the Gateway's own service principal on daemon IPC.
 pub const GATEWAY_SERVICE_SESSION_ID: &str = "gateway-service";
 
@@ -6597,6 +7244,7 @@ async fn handle_local_runtime_subagents_recent_query(
 #[allow(clippy::too_many_arguments)]
 async fn handle_command(
     state: &AppState,
+    lease: Option<super::routing::IdentityLease>,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
     provenance: &PeerProvenance,
@@ -6636,6 +7284,7 @@ async fn handle_command(
         Err(error) => return store_failure(request_id, error),
     };
 
+    drop(lease); // The worker rechecks the current identity under its own lease.
     loop {
         // Snapshot before reading so a completion racing the SELECT cannot be lost.
         let epoch = state.store.command_completions_epoch();
@@ -6878,7 +7527,14 @@ async fn command_row_for_acceptance(
         ));
     }
 
-    let (caller, session) = resolve_registered_query_caller_with_session(state, &evidence).await?;
+    let (mut caller, session) = resolve_registered_query_caller_with_session(state, &evidence).await?;
+    let checked_method = super::command_worker::command_method(&kind).unwrap_or(kind.as_str());
+    super::routing::enforce_live_caller_binding(state, &mut caller, checked_method)
+        .await
+        .map_err(|e| ContractError {
+            code: e.code,
+            message: e.message,
+        })?;
     // The registered session's kind and tier, never the client's assertion (T-1234).
     let (_, session_kind) = session
         .entity_kind()
@@ -8020,5 +8676,220 @@ mod ipc_log_summary_tests {
         let action_id = generated["actionId"].as_str().unwrap();
         assert!(action_id.starts_with("tr_"));
         assert_eq!(generated["traceId"], action_id);
+    }
+
+    #[test]
+    fn tray_service_caller_and_peer_verification_enforce_exact_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_tray = dir.path().join("nexus-tray");
+        let fake_tray = dir.path().join("fake-tray");
+        std::fs::write(&real_tray, b"bin").expect("write real tray");
+        std::fs::write(&fake_tray, b"bin").expect("write fake tray");
+
+        struct ExeProbe {
+            exe: PathBuf,
+        }
+        impl ProcessProvenanceProbe for ExeProbe {
+            fn current_euid(&self) -> Option<u32> {
+                Some(1000)
+            }
+            fn inspect_process(
+                &self,
+                pid: u32,
+            ) -> Result<crate::operator_provenance::ProcessSnapshot, String> {
+                Ok(crate::operator_provenance::ProcessSnapshot {
+                    pid,
+                    ppid: Some(1),
+                    comm: Some("nexus-tray".into()),
+                    cmdline: vec!["nexus-tray".into()],
+                    cgroup_text: None,
+                })
+            }
+            fn process_exe(&self, _pid: u32) -> Option<PathBuf> {
+                Some(self.exe.clone())
+            }
+            fn process_start_ticks(&self, _pid: u32) -> Option<u64> {
+                Some(1)
+            }
+            fn process_tty(
+                &self,
+                _pid: u32,
+            ) -> Option<crate::operator_provenance::ProcessTtyInfo> {
+                None
+            }
+        }
+
+        let caller = tray_service_caller();
+        assert_eq!(caller.kind, Kind::System);
+        assert_eq!(caller.tier, Tier::System);
+        assert!(is_tray_service_caller(&caller));
+        assert!(!is_verified_tray_service_ipc_caller(&caller));
+        assert!(!is_local_operator(&caller));
+
+        let mut stamped = caller.clone();
+        stamped.access = Some(TRAY_SERVICE_ACCESS.to_string());
+        assert!(is_verified_tray_service_ipc_caller(&stamped));
+
+        let mut spoofed_human = caller.clone();
+        spoofed_human.kind = Kind::Human;
+        assert!(!is_tray_service_caller(&spoofed_human));
+
+        let mut spoofed_admin = caller.clone();
+        spoofed_admin.tier = Tier::Admin;
+        assert!(!is_tray_service_caller(&spoofed_admin));
+
+        let prov = PeerProvenance::UnixSocket {
+            pid: Some(4242),
+            uid: Some(1000),
+        };
+        assert!(verify_tray_service_peer(
+            &prov,
+            &ExeProbe {
+                exe: real_tray.clone(),
+            },
+            Some(&real_tray),
+        )
+        .is_ok());
+        assert!(verify_tray_service_peer(
+            &prov,
+            &ExeProbe { exe: fake_tray },
+            Some(&real_tray),
+        )
+        .is_err());
+        assert!(verify_tray_service_peer(
+            &prov,
+            &ExeProbe {
+                exe: PathBuf::from(format!("{} (deleted)", real_tray.display())),
+            },
+            Some(&real_tray),
+        )
+        .is_err());
+        assert!(verify_tray_service_peer(
+            &PeerProvenance::Missing,
+            &ExeProbe {
+                exe: real_tray.clone(),
+            },
+            Some(&real_tray),
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn tray_service_shutdown_requires_user_initiated_and_exact_pid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("nexus.db");
+        let store = Arc::new(
+            nexus_store::Store::open(&db_path.to_string_lossy())
+                .await
+                .expect("open store"),
+        );
+        store.migrate().await.expect("migrate");
+        let mut cfg = nexus_common::Config::default();
+        cfg.db_path = db_path.to_string_lossy().into_owned();
+        let state = AppState::wire(store, &cfg);
+        let mut tray = tray_service_caller();
+        tray.access = Some(TRAY_SERVICE_ACCESS.to_string());
+        let probe = crate::operator_provenance::OsProcessProvenanceProbe;
+        let prov = PeerProvenance::InProcessTest;
+
+        let missing_flag = handle_query(
+            &state,
+            "r1".into(),
+            Some(tray.clone()),
+            false,
+            None,
+            &prov,
+            &probe,
+            "local.daemon.shutdown".into(),
+            json!({ "processId": std::process::id() }),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            missing_flag.error.as_ref().map(|e| e.code),
+            Some(codes::FORBIDDEN)
+        );
+
+        let wrong_pid = handle_query(
+            &state,
+            "r2".into(),
+            Some(tray.clone()),
+            false,
+            None,
+            &prov,
+            &probe,
+            "local.daemon.shutdown".into(),
+            json!({ "processId": std::process::id() + 1, "userInitiated": true }),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            wrong_pid.error.as_ref().map(|e| e.code),
+            Some(codes::INVALID_PARAMS)
+        );
+
+        let ok = handle_query(
+            &state,
+            "r3".into(),
+            Some(tray),
+            false,
+            None,
+            &prov,
+            &probe,
+            "local.daemon.shutdown".into(),
+            json!({ "processId": std::process::id(), "userInitiated": true }),
+            None,
+            None,
+        )
+        .await;
+        assert!(ok.error.is_none(), "expected tray shutdown ok: {ok:?}");
+        assert_eq!(ok.result.expect("result")["accepted"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn tray_service_live_stream_restricts_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("nexus.db");
+        let store = Arc::new(
+            nexus_store::Store::open(&db_path.to_string_lossy())
+                .await
+                .expect("open store"),
+        );
+        store.migrate().await.expect("migrate");
+        let mut cfg = nexus_common::Config::default();
+        cfg.db_path = db_path.to_string_lossy().into_owned();
+        let state = AppState::wire(store, &cfg);
+        let mut tray = tray_service_caller();
+        tray.access = Some(TRAY_SERVICE_ACCESS.to_string());
+
+        assert!(live_stream::allowed(
+            &state,
+            Some(&tray),
+            None,
+            json!({ "events": ["live.agent_status", "live.question", "live.settled"] }),
+        )
+        .is_ok());
+        assert_eq!(
+            live_stream::allowed(&state, Some(&tray), None, json!({}))
+                .err()
+                .map(|(c, _)| c),
+            Some(codes::FORBIDDEN)
+        );
+        for forbidden in ["live.piece", "live.accounts", "live.message", "command.done"] {
+            assert_eq!(
+                live_stream::allowed(
+                    &state,
+                    Some(&tray),
+                    None,
+                    json!({ "events": [forbidden] }),
+                )
+                .err()
+                .map(|(c, _)| c),
+                Some(codes::FORBIDDEN),
+                "expected tray denied for {forbidden}"
+            );
+        }
     }
 }

@@ -130,8 +130,8 @@ async fn test_state() -> AppState {
         .wait_for_runtime_identity_ready()
         .await
         .expect("runtime identity ready");
-    // Ensure clean default all-OFF policy regardless of host environment.
-    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    // Ensure clean log-only policy regardless of host environment.
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::log_only();
     state
 }
 
@@ -263,7 +263,7 @@ async fn seed_agent_session(
 async fn default_policy_is_log_only_and_preserves_all_inventory_callers() {
     let state = test_state().await;
     let default_policy = *state.process_identity_policy.read().unwrap();
-    assert_eq!(default_policy, ProcessIdentityPolicy::default());
+    assert_eq!(default_policy, ProcessIdentityPolicy::log_only());
 
     // Register `build-queue` as an env-key service (from T-1225 inventory, no spawned runtime).
     seed_agent_session(
@@ -677,7 +677,7 @@ async fn session_key_proof_switch_enforces_ed25519_proof_and_allows_gateway_forw
     .await;
     assert_eq!(replayed.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
 
-    // Verified Gateway forwarder (nexus-gateway.service) still ALLOWED without direct client proof.
+    // A service name alone does not establish an installed Gateway on Linux.
     let gw_fwd = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
@@ -688,6 +688,9 @@ async fn session_key_proof_switch_enforces_ed25519_proof_and_allows_gateway_forw
         None,
     )
     .await;
+    #[cfg(target_os = "linux")]
+    assert!(gw_fwd.error.is_some());
+    #[cfg(not(target_os = "linux"))]
     assert!(gw_fwd.error.is_none(), "verified Gateway forwarder must remain allowed: {gw_fwd:?}");
 }
 
@@ -968,13 +971,17 @@ async fn owner_user_services_auto_register_mint_and_flag_script_change_in_health
         Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 511, tpgid: 511 }),
     );
 
-    // 1. Relay listening with client_key auto-registers and gets a signed mint.
+    // Isolate the request from boot reconciliation, then run that sweep explicitly.
+    state.wait_initial_presence_ready().await.unwrap();
+    let mints = nexus_store::repos::SessionMints::new(&state.store);
+    assert!(mints.find_by_session_id("s_demo_relay").await.unwrap().is_none());
     let relay_session = Sessions::new(&state.store)
         .find_by_client_key_any_project("ck_demo_relay")
         .await
         .unwrap()
         .expect("demo-relay session lookup");
     assert_eq!(relay_session.kind, "local.app");
+    assert_eq!(relay_session.agent_id.as_deref(), Some("a_demo_relay"));
     let r_relay = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
@@ -991,6 +998,31 @@ async fn owner_user_services_auto_register_mint_and_flag_script_change_in_health
     )
     .await;
     assert!(r_relay.error.is_none(), "relay must succeed in log-only: {r_relay:?}");
+
+    let service = Agents::new(&state.store)
+        .list(None, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.metadata_json.as_deref().is_some_and(|m| m.contains("demo-relay.service")))
+        .expect("registered relay");
+    assert_ne!(service.agent_id, "a_demo_relay");
+    for reconcile in [false, true] {
+        if reconcile {
+            state.reconcile_missing_service_mints().await.unwrap();
+        }
+        let persisted = Sessions::new(&state.store)
+            .find_by_client_key_any_project("ck_demo_relay")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.session_id, relay_session.session_id);
+        assert_eq!(persisted.agent_id, relay_session.agent_id);
+        assert!(mints.find_by_session_id("s_demo_relay").await.unwrap().is_none());
+        let head = mints.get_head(&service.agent_id).await.unwrap();
+        let synthetic = mints.find_by_session_id(&format!("sys:{}", service.agent_id)).await.unwrap();
+        assert!(head.is_none(), "unexpected service mint after reconciliation={reconcile}, synthetic={}", synthetic.is_some());
+    }
 
     // 2. Timer sending as operator fallback auto-registers and gets a signed mint.
     let r_timer = daemon_ipc::handle_request_with_key_proof(
@@ -1508,11 +1540,16 @@ async fn gateway_service_capability_token_preserves_app_kind_under_enforced_prov
         None,
     )
     .await;
-    assert!(gw_resp.error.is_none(), "verified gateway service probe must succeed: {gw_resp:?}");
-    let gw_result = gw_resp.result.expect("probe result");
-    assert_eq!(gw_result["status"], "migrating");
-    assert_eq!(gw_result["pluginId"], "gateway");
-    assert_eq!(gw_result["migrationCompleted"], false);
+    #[cfg(target_os = "linux")]
+    assert!(gw_resp.error.is_some(), "missing installed entrypoint must refuse");
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(gw_resp.error.is_none(), "verified gateway service probe must succeed: {gw_resp:?}");
+        let gw_result = gw_resp.result.expect("probe result");
+        assert_eq!(gw_result["status"], "migrating");
+        assert_eq!(gw_result["pluginId"], "gateway");
+        assert_eq!(gw_result["migrationCompleted"], false);
+    }
 
     // 2. Managed agent scope claiming `gateway-service` is strictly refused.
     let agent_resp = daemon_ipc::handle_request_with_key_proof(
@@ -1773,30 +1810,30 @@ async fn standalone_gateway_bootstrap_requires_enabled_privileged_sha_verified_e
         None,
     )
     .await;
-    let unit_resp = probe_call(913, "req-gw-unit-ok").await;
-    assert!(unit_resp.error.is_none(), "unit peer must succeed: {unit_resp:?}");
+    assert_eq!(
+        nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home),
+        before
+    );
+    let unit_resp = probe_call(913, "req-gw-unit").await;
     std::fs::write(
         nexus_home.join("gateway.json"),
         serde_json::to_string(&json!({ "pid": 911 })).unwrap(),
     )
     .unwrap();
-    let pid_resp = probe_call(911, "req-gw-pid-ok").await;
-    assert!(pid_resp.error.is_none(), "gateway.json PID peer must succeed: {pid_resp:?}");
+    let pid_resp = probe_call(911, "req-gw-pid").await;
     std::fs::remove_file(nexus_home.join("gateway.json")).unwrap();
-    assert_eq!(
-        nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home),
-        before,
-        "ordinary requests and established unit/PID peers must trigger zero standalone disk verifications"
-    );
-
-    // 1. Enabled privileged SHA-verified entrypoint succeeds even with no gateway.json/service unit.
-    let ok_resp = probe_call(911, "req-gw-boot-ok").await;
-    assert!(ok_resp.error.is_none(), "verified standalone gateway entrypoint must succeed: {ok_resp:?}");
-    assert_eq!(ok_resp.result.unwrap()["status"], "migrating");
-    assert_eq!(
-        nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home),
-        before + 1
-    );
+    let standalone = probe_call(911, "req-gw-boot").await;
+    #[cfg(target_os = "linux")]
+    for response in [unit_resp, pid_resp, standalone] {
+        assert!(response.error.is_some(), "no supervised child or installed service");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(unit_resp.error.is_none());
+        assert!(pid_resp.error.is_none());
+        assert_eq!(standalone.result.unwrap()["status"], "migrating");
+        assert_eq!(nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home), before + 1);
+    }
 
     // 2. Identical bytes outside plugins/gateway are refused.
     let decoy_resp = probe_call(912, "req-gw-boot-decoy").await;
@@ -1816,4 +1853,304 @@ async fn standalone_gateway_bootstrap_requires_enabled_privileged_sha_verified_e
     write_registry("enabled", "privileged", &"0".repeat(64));
     let bad_sha_resp = probe_call(911, "req-gw-boot-badsha").await;
     assert_eq!(bad_sha_resp.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+}
+
+#[tokio::test]
+async fn anonymous_whoami_resolves_bound_agent_with_ed25519_proof_and_fails_closed() {
+    let state = test_state().await;
+    seed_agent_session(&state, "a_alpha", "s_alpha", "alpha", "ck_alpha_anon", Some((600, Some(6000), true))).await;
+    seed_agent_session(&state, "a_beta", "s_beta", "beta", "ck_beta_anon", Some((610, Some(6100), true))).await;
+
+    let seed_alpha = [11u8; 32];
+    let sk_alpha = SigningKey::from_bytes(&seed_alpha);
+    state
+        .session_key_proofs
+        .register_verifying_key("s_alpha", "ck_alpha_anon", sk_alpha.verifying_key());
+    state
+        .session_key_proofs
+        .record_root_process("s_alpha", 600, Some(6000));
+
+    let seed_beta = [22u8; 32];
+    let sk_beta = SigningKey::from_bytes(&seed_beta);
+    state
+        .session_key_proofs
+        .register_verifying_key("s_beta", "ck_beta_anon", sk_beta.verifying_key());
+    state
+        .session_key_proofs
+        .record_root_process("s_beta", 610, Some(6100));
+
+    let mut probe = SyntheticProbe::new(1000);
+    probe.add_proc(
+        600,
+        Some(1),
+        "claude",
+        vec!["claude".into()],
+        Some("0::/user.slice/user-1000.slice/session-alpha.scope\n".into()),
+        Some("/usr/bin/claude"),
+        Some(6000),
+        None,
+    );
+    probe.add_proc(
+        601,
+        Some(600),
+        "nexus-identities",
+        vec!["nexus-identities".into(), "inbox".into(), "list".into()],
+        Some("0::/user.slice/user-1000.slice/session-alpha.scope\n".into()),
+        Some("/usr/local/bin/nexus-identities"),
+        Some(6001),
+        None,
+    );
+    // Child nested beneath both s_alpha (600) and s_beta (610) -> ambiguous!
+    probe.add_proc(
+        610,
+        Some(600),
+        "claude",
+        vec!["claude".into()],
+        Some("0::/user.slice/user-1000.slice/session-beta.scope\n".into()),
+        Some("/usr/bin/claude"),
+        Some(6100),
+        None,
+    );
+    probe.add_proc(
+        611,
+        Some(610),
+        "nexus-identities",
+        vec!["nexus-identities".into(), "inbox".into(), "list".into()],
+        Some("0::/user.slice/user-1000.slice/session-beta.scope\n".into()),
+        Some("/usr/local/bin/nexus-identities"),
+        Some(6101),
+        None,
+    );
+    // Interactive TTY under an interactive shell outside any bound session tree -> local-operator.
+    probe.add_proc(
+        619,
+        Some(1),
+        "bash",
+        vec!["-bash".into()],
+        Some("0::/user.slice/user-1000.slice/session-op.scope\n".into()),
+        Some("/bin/bash"),
+        Some(6199),
+        Some(ProcessTtyInfo {
+            tty_nr: 1,
+            pgrp: 620,
+            tpgid: 620,
+        }),
+    );
+    probe.add_proc(
+        620,
+        Some(619),
+        "nexus-identities",
+        vec!["nexus-identities".into(), "inbox".into(), "list".into()],
+        Some("0::/user.slice/user-1000.slice/session-op.scope\n".into()),
+        Some("/usr/local/bin/nexus-identities"),
+        Some(6200),
+        Some(ProcessTtyInfo {
+            tty_nr: 1,
+            pgrp: 620,
+            tpgid: 620,
+        }),
+    );
+    // Non-TTY outside any bound session tree -> refused (never defaults to operator).
+    probe.add_proc(
+        630,
+        Some(1),
+        "nexus-identities",
+        vec!["nexus-identities".into(), "inbox".into(), "list".into()],
+        Some("0::/user.slice/user-1000.slice/session-cron.scope\n".into()),
+        Some("/usr/local/bin/nexus-identities"),
+        Some(6300),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 630,
+            tpgid: -1,
+        }),
+    );
+
+    let anon_req = |req_id: &str| DaemonIpcRequest {
+        version: nexus_contracts::DAEMON_IPC_PROTOCOL_VERSION,
+        token: TEST_IPC_TOKEN.to_string(),
+        request_id: req_id.to_string(),
+        caller: None,
+        call: DaemonIpcCall::Query {
+            method: "whoami".to_string(),
+            params: json!({}),
+        },
+    };
+
+    // 1. Valid fresh Ed25519 proof (empty client_key) resolves the exact bound agent session.
+    let ok_proof = sign_with_seed(&seed_alpha, "anon-ok-1", TEST_BOOT_ID, "", now());
+    let ok_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-ok-1"),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&ok_proof),
+    )
+    .await;
+    assert!(ok_resp.error.is_none(), "anonymous whoami with valid proof must succeed: {ok_resp:?}");
+    let who = ok_resp.result.expect("whoami result");
+    assert_eq!(who["agentId"], "a_alpha");
+    assert_eq!(who["sessionId"], "s_alpha");
+    assert_eq!(who["tier"], "agent");
+
+    // 2. Missing proof refused (no ancestry-only bypass).
+    let no_proof = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-missing-1"),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(no_proof.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 3. Proof signed with wrong session key refused.
+    let wrong_proof = sign_with_seed(&seed_beta, "anon-wrong-1", TEST_BOOT_ID, "", now());
+    let wrong_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-wrong-1"),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&wrong_proof),
+    )
+    .await;
+    assert_eq!(wrong_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 4. Replayed request_id refused.
+    let replay_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-ok-1"),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&ok_proof),
+    )
+    .await;
+    assert_eq!(replay_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 5. Ambiguous ancestry (nested under two live bound sessions) refused.
+    let ambig_proof = sign_with_seed(&seed_beta, "anon-ambig-1", TEST_BOOT_ID, "", now());
+    let ambig_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-ambig-1"),
+        &PeerProvenance::UnixSocket { pid: Some(611), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&ambig_proof),
+    )
+    .await;
+    assert_eq!(ambig_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 6. Interactive foreground TTY outside any bound session resolves to local-operator.
+    let op_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-op-1"),
+        &PeerProvenance::UnixSocket { pid: Some(620), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(op_resp.error.is_none(), "interactive TTY outside agent tree must resolve to local-operator: {op_resp:?}");
+    let op_who = op_resp.result.expect("operator whoami");
+    assert!(op_who["agentId"].is_null());
+    assert_eq!(op_who["sessionId"], "local-operator");
+    assert_eq!(op_who["tier"], "admin");
+
+    // 7. Non-TTY outside any bound session refused (never defaults to operator).
+    let nontty_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-nontty-1"),
+        &PeerProvenance::UnixSocket { pid: Some(630), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(nontty_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 8. Different UID refused even with valid proof and matching ancestry.
+    let diff_uid_proof = sign_with_seed(&seed_alpha, "anon-uid-1", TEST_BOOT_ID, "", now());
+    let diff_uid_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-uid-1"),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(9999) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&diff_uid_proof),
+    )
+    .await;
+    assert_eq!(diff_uid_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_maintenance_is_scoped_to_the_daemon_cli_and_never_proves_operator_rights() {
+    let state = test_state().await;
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    let exe = std::env::current_exe().unwrap();
+    for (source, parent, tty, unit, uid, same_binary, allowed) in [
+        ("terminal", "bash", true, false, 1000, true, true),
+        ("ssh command", "sshd", false, false, 1000, true, true),
+        ("service", "systemd", false, true, 1000, true, true),
+        ("agent", "codex", false, false, 1000, true, false),
+        ("agent terminal", "codex", true, false, 1000, true, false),
+        ("other uid", "sshd", false, false, 1001, true, false),
+        ("unverified binary", "sshd", false, false, 1000, false, false),
+    ] {
+        let mut probe = SyntheticProbe::new(1000);
+        probe.add_proc(20, Some(1), parent, vec![if parent == "bash" { "-bash" } else { parent }.into()],
+            None, None, Some(10), None);
+        let binary = if same_binary { exe.to_str().unwrap() } else { "/tmp/nexus" };
+        probe.add_proc(21, Some(20), "nexus", vec!["nexus".into()],
+            unit.then(|| "0::/user.slice/user-1000.slice/user@1000.service/app.slice/monitor.service\n".into()),
+            Some(binary), Some(11), Some(ProcessTtyInfo {
+                tty_nr: if tty { 34817 } else { 0 }, pgrp: 21, tpgid: if tty { 21 } else { -1 },
+            }));
+        let peer = PeerProvenance::UnixSocket { pid: Some(21), uid: Some(uid) };
+        for method in ["local.daemon.storeStatus", "local.daemon.gatewayStatus", "proxy.status", "whoami"] {
+            let mut caller = local_operator_caller();
+            caller.access = Some("system:local_maintenance".into());
+            let response = daemon_ipc::handle_request_with_provenance(
+                &state, TEST_IPC_TOKEN, query_req("check", caller, method, json!({})), &peer, &probe,
+            ).await;
+            let code = response.error.as_ref().map(|e| e.code);
+            if !allowed {
+                assert!(matches!(code, Some(codes::UNAUTHORIZED | codes::FORBIDDEN)), "{source} {method}: {code:?}");
+            } else {
+                assert_eq!(code, None, "{source} {method}");
+                if method == "whoami" {
+                    assert_eq!(response.result.unwrap()["tier"], if tty { "admin" } else { "system" });
+                }
+            }
+        }
+        if source != "terminal" {
+            let shutdown = daemon_ipc::handle_request_with_provenance(
+                &state, TEST_IPC_TOKEN,
+                query_req("stop", local_operator_caller(), "local.daemon.shutdown",
+                          json!({"processId": std::process::id(), "userInitiated": true})),
+                &peer, &probe,
+            ).await;
+            assert_eq!(shutdown.error.map(|e| e.code), Some(codes::UNAUTHORIZED), "{source}");
+            for method in ["local.auth.identity_audit", "local.operator.token", "local.auth.identity_policy.set", "local.system.ensure",
+                           "accounts.list", "accounts.login.status", "accounts.rename", "plugin.enable",
+                           "local.deviceAuthority.syncDevice", "agent.setTier", "proxy.status.extra"] {
+                let result = daemon_ipc::handle_request_with_provenance(
+                    &state, TEST_IPC_TOKEN, query_req("deny", local_operator_caller(), method, json!({})), &peer, &probe,
+                ).await;
+                assert_eq!(result.error.map(|e| e.code), Some(codes::UNAUTHORIZED), "{source} {method}");
+            }
+        }
+    }
 }

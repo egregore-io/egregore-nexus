@@ -32,18 +32,34 @@ impl<'a> HookNotices<'a> {
         if listeners.is_empty() {
             return Ok(());
         }
-        txn.execute(
-            "INSERT INTO hook_notices (hook, payload) VALUES (?1, ?2)",
-            params![hook, payload.to_string()],
-        )
-        .await?;
-        let seq = txn.last_insert_rowid();
-        for listener in listeners {
-            txn.execute(
-                "INSERT INTO hook_notices_due (listener, seq) VALUES (?1, ?2)",
-                params![listener.as_str(), seq],
+        let seq = txn
+            .insert_id(
+                "INSERT INTO hook_notices (hook, payload) VALUES (?1, ?2) RETURNING seq",
+                params![hook, payload.to_string()],
             )
             .await?;
+        // One statement keeps the audience atomic on ABORT. A savepoint rollback
+        // could also undo unrelated stream writes on this shared connection.
+        if let Err(error) = txn
+            .execute(
+                "INSERT INTO hook_notices_due (listener, seq)
+                 SELECT value, ?1 FROM json_each(?2) WHERE true
+                 ON CONFLICT(listener, seq) DO NOTHING",
+                params![seq, serde_json::json!(listeners).to_string()],
+            )
+            .await
+        {
+            if let Err(cleanup) = txn
+                .execute(
+                    "DELETE FROM hook_notices WHERE seq = ?1
+                     AND NOT EXISTS (SELECT 1 FROM hook_notices_due WHERE seq = ?1)",
+                    params![seq],
+                )
+                .await
+            {
+                tracing::error!(%cleanup, seq, "could not clean up failed notice");
+            }
+            return Err(error);
         }
         Ok(())
     }

@@ -396,18 +396,7 @@ impl ProcessProvenanceProbe for OsProcessProvenanceProbe {
     }
 
     fn process_exe(&self, pid: u32) -> Option<std::path::PathBuf> {
-        #[cfg(target_os = "linux")]
-        {
-            if pid == 0 {
-                return None;
-            }
-            std::fs::read_link(format!("/proc/{pid}/exe")).ok()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = pid;
-            None
-        }
+        os_process_exe(pid)
     }
 
     fn process_cwd(&self, pid: u32) -> Option<std::path::PathBuf> {
@@ -432,6 +421,102 @@ impl ProcessProvenanceProbe for OsProcessProvenanceProbe {
     fn process_tty(&self, pid: u32) -> Option<ProcessTtyInfo> {
         os_process_tty(pid)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn os_process_exe(pid: u32) -> Option<std::path::PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn os_process_exe(pid: u32) -> Option<std::path::PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe extern "C" {
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+    // PROC_PIDPATHINFO_MAXSIZE is 4 * MAXPATHLEN (4096) on macOS.
+    let mut buf = vec![0u8; 4096];
+    let len = unsafe { proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    let path = std::str::from_utf8(&buf[..len as usize]).ok()?;
+    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+}
+
+#[cfg(windows)]
+fn os_process_exe(pid: u32) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: requests query and wait rights only; handle is checked and closed exactly once.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return None;
+    }
+    let mut result = None;
+    let mut cap = 1024usize;
+    while cap <= 32 * 1024 {
+        let mut image = vec![0u16; cap];
+        let mut image_len = image.len() as u32;
+        // SAFETY: `image` is writable for `image_len` UTF-16 code units.
+        let named = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                image.as_mut_ptr(),
+                &mut image_len,
+            )
+        };
+        if named != 0 {
+            // SAFETY: zero-time wait only observes whether the held process handle is still alive.
+            if unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT {
+                let text = String::from_utf16_lossy(&image[..image_len as usize]);
+                if !text.is_empty() {
+                    result = Some(std::path::PathBuf::from(text));
+                }
+            }
+            break;
+        }
+        // SAFETY: reads this thread's last error set by QueryFullProcessImageNameW.
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            break;
+        }
+        cap *= 2;
+    }
+    // SAFETY: `handle` came from OpenProcess and is closed exactly once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    result
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn os_process_exe(_pid: u32) -> Option<std::path::PathBuf> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -2313,5 +2398,18 @@ mod tests {
             assert_eq!(rc, 0, "mkfifo failed");
             assert_eq!(compute_file_sha256(&fifo_path), None);
         }
+    }
+
+    #[test]
+    fn os_process_exe_resolves_current_process_binary() {
+        let probe = OsProcessProvenanceProbe;
+        assert_eq!(probe.process_exe(0), None);
+        let expected = std::fs::canonicalize(std::env::current_exe().expect("current_exe"))
+            .expect("canonicalize current_exe");
+        let observed = probe
+            .process_exe(std::process::id())
+            .expect("process_exe should resolve current process");
+        let observed_canon = std::fs::canonicalize(&observed).expect("canonicalize observed exe");
+        assert_eq!(observed_canon, expected);
     }
 }

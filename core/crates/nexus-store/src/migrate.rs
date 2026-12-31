@@ -587,6 +587,13 @@ impl Store {
         let has_account_bindings = self.object_exists("table", "account_bindings").await?;
         let needs_account_binding_proxy_col = has_account_bindings
             && !self.column_exists("account_bindings", "proxy_url").await?;
+        let has_session_bindings = self.object_exists("table", "session_bindings").await?;
+        let needs_core_agent_id = has_session_bindings
+            && !self.column_exists("session_bindings", "core_agent_id").await?;
+        let needs_pending_hub_reset_col = has_session_bindings
+            && !self
+                .column_exists("session_bindings", "pending_hub_reset_version")
+                .await?;
         let has_session_mints = self.object_exists("table", "session_mints").await?;
         let needs_mint_override_pubkey = has_session_mints
             && !self
@@ -637,7 +644,9 @@ impl Store {
                    tier_signed_by       TEXT,
                    tier_signature       TEXT,
                    scopes_json          TEXT NOT NULL DEFAULT '[]',
-                   updated_at           INTEGER NOT NULL
+                   updated_at           INTEGER NOT NULL,
+                   pending_hub_reset_version INTEGER,
+                   core_agent_id TEXT
                  );
                  CREATE INDEX IF NOT EXISTS idx_session_bindings_active_session
                    ON session_bindings(active_session_id)
@@ -699,6 +708,17 @@ impl Store {
             if needs_account_binding_proxy_col {
                 tx.execute(
                     "ALTER TABLE account_bindings ADD COLUMN proxy_url TEXT",
+                    (),
+                )
+                .await?;
+            }
+            if needs_core_agent_id {
+                tx.execute("ALTER TABLE session_bindings ADD COLUMN core_agent_id TEXT", ()).await?;
+            }
+            tx.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_binding_core_agent ON session_bindings(core_agent_id)", ()).await?;
+            if needs_pending_hub_reset_col {
+                tx.execute(
+                    "ALTER TABLE session_bindings ADD COLUMN pending_hub_reset_version INTEGER",
                     (),
                 )
                 .await?;

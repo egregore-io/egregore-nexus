@@ -303,6 +303,14 @@ pub struct UnpublishedCodexBridge {
 }
 
 impl UnpublishedCodexBridge {
+    /// Shared servers are never the per-session root. Use that session's viewer instead.
+    pub fn exclusive_root_pid(&self) -> Option<u32> {
+        match &self.server {
+            ServerRef::Exclusive(server) => server.process_ledger().map(|entry| entry.os_pid),
+            ServerRef::Shared { .. } => None,
+        }
+    }
+
     pub fn socket(&self) -> &Path {
         &self.socket
     }

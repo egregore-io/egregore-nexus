@@ -115,8 +115,14 @@ fn main() -> ExitCode {
         return exit_code;
     }
 
-    if let Some(code) = cli::external_subcommand::try_run_external_subcommand(&args) {
-        return code;
+    // Only the exact status command belongs to the daemon. Leave worker flags and
+    // plugin administration on the existing manifest-authorized path.
+    let mut words = args.iter().skip(1).map(String::as_str).filter(|s| *s != "--json");
+    let proxy_status = words.next() == Some("proxy") && words.next() == Some("status") && words.next().is_none();
+    if !proxy_status {
+        if let Some(code) = cli::external_subcommand::try_run_external_subcommand(&args) {
+            return code;
+        }
     }
 
     let runtime = match nexus::daemon::memory::build_tokio_runtime(
@@ -129,6 +135,13 @@ fn main() -> ExitCode {
         }
     };
     runtime.block_on(async move {
+        if proxy_status {
+            let report = match cli::read_client::ReadClient::from_config().await {
+                Ok(client) => client.proxy_health().await,
+                Err(error) => Err(error),
+            };
+            return cli::render::finish(report, args.iter().any(|s| s == "--json"));
+        }
         if args.len() == 1 {
             if let Err(error) = nexus::service_upgrade::repair_npm_services().await {
                 eprintln!("error: npm service upgrade incomplete: {error}");
@@ -345,51 +358,11 @@ async fn run_daemon(
             config.gateway_projection,
             boot_epoch.clone(),
         );
-    let pact_recorder_feeder = if nexus::daemon::pact_recorder::daemon_recorder_cutover_enabled() {
-        match nexus::daemon::pact_recorder::resolve_pact_writer_config(&lifecycle_paths.home) {
-            Ok(Some(writer_cfg)) => {
-                match nexus::daemon::pact_recorder::PactRecorderFeeder::start_or_reacquire(
-                    writer_cfg,
-                )
-                .await
-                {
-                    Ok(feeder) => {
-                        feeder.attach_store(store.clone());
-                        tracing::info!(
-                            root = %feeder.config().root.display(),
-                            acquired = feeder.is_healthy(),
-                            "daemon-owned PACT recorder feeder attached"
-                        );
-                        // Marks agent_hook superseded by daemon so any outgoing/incoming Gateway
-                        // yields and releases `.gateway-owner.fence` for bounded reacquisition.
-                        gateway_stream.attach_daemon_pact_recorder(feeder.clone());
-                        Some(feeder)
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            %error,
-                            "daemon-owned PACT recorder startup failed; leaving legacy agent_hook unsuperseded"
-                        );
-                        None
-                    }
-                }
-            }
-            Ok(None) => {
-                // Recording explicitly disabled or unconfigured; block legacy Gateway writer attach.
-                gateway_stream.set_agent_hook_superseded_by_daemon(true);
-                None
-            }
-            Err(error) => {
-                tracing::error!(
-                    %error,
-                    "daemon-owned PACT recorder configuration invalid; leaving legacy agent_hook unsuperseded"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+    if nexus::daemon::pact_recorder::daemon_recorder_cutover_enabled() {
+        // Hold agent_hook supersession across boot until bundled plugins are registered and
+        // `reconcile_daemon_pact_recorder` resolves the authoritative PACT recorder state.
+        gateway_stream.set_agent_hook_superseded_by_daemon(true);
+    }
     let projection_state_resync = gateway_stream.state_resync_notifier();
     let gateway_stream_socket = nexus::daemon::gateway_stream_socket::spawn_gateway_stream_socket(
         store.clone(),
@@ -416,10 +389,41 @@ async fn run_daemon(
     let state = AppState::wire_pty_for_daemon_boot(
         store.clone(),
         &config,
-        Some(gateway_stream),
+        Some(gateway_stream.clone()),
         Some(hook_decisions_broker),
         wait_for_proxy_boot,
     );
+    let proxy_recorder_feed_shutdown = tokio_util::sync::CancellationToken::new();
+    let spawn_proxy_feed = |feeder: nexus::daemon::pact_recorder::PactRecorderFeeder| {
+        let adapters = nexus::harness_registry::builtin_model_exchange_adapters();
+        let adapted_programs: Vec<String> = adapters
+            .iter()
+            .map(|a| a.program().to_string())
+            .collect();
+        let feed_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        gateway_stream.attach_proxy_seen_ownership(
+            state.session_proxy_slots_handle(),
+            adapted_programs,
+            Arc::clone(&feed_ready),
+        );
+        let handler = Arc::new(
+            nexus::daemon::proxy_control::recorder_feed::AdapterRegistryExchangeHandler::open(
+                &lifecycle_paths.home,
+                adapters,
+            ),
+        );
+        nexus::daemon::proxy_control::recorder_feed::spawn_proxy_recorder_feed_client(
+            nexus::daemon::proxy_control::recorder_feed::ProxyRecorderFeedClientConfig {
+                nexus_home: lifecycle_paths.home.clone(),
+                store: store.clone(),
+                feeder,
+                handler,
+                core_events: Some(state.core_events.clone()),
+                feed_ready,
+                shutdown: proxy_recorder_feed_shutdown.clone(),
+            },
+        )
+    };
     struct ProxyBootSettleGuard<'a>(&'a AppState);
     impl Drop for ProxyBootSettleGuard<'_> {
         fn drop(&mut self) {
@@ -562,20 +566,46 @@ async fn run_daemon(
             "pre-proxy plugin reconcile encountered an error"
         );
     }
-    // One-time T-1926 upgrade binding parity via the enabled accounts.provider plugin API
-    // (before proxy/agent launch so no agent silently switches Antigravity accounts on upgrade).
-    if let Err(error) =
-        nexus::daemon::account_launch::reconcile_upgrade_binding_parity_via_provider(
-            state.nexus_home_path(),
-            &state.store,
-        )
-        .await
-    {
-        tracing::warn!(
-            %error,
-            "T-1926 upgrade binding parity reconcile via accounts.provider encountered an error"
-        );
+    let mut mcp_hub_supervisor =
+        nexus::daemon::mcp_hub_supervisor::spawn_mcp_hub_supervisor(lifecycle_paths.home.clone());
+    if let Some(hub) = mcp_hub_supervisor.as_ref() {
+        match hub.wait_initial_ready(Duration::from_secs(10)).await {
+            Ok(()) => tracing::info!(
+                target: "nexus::mcp_hub",
+                "daemon-supervised MCP Hub ready"
+            ),
+            Err(error) => tracing::warn!(
+                target: "nexus::mcp_hub",
+                %error,
+                "daemon-supervised MCP Hub not ready within boot budget"
+            ),
+        }
     }
+    // Reconcile the daemon-owned PACT recorder AFTER bundled plugins are registered on a fresh
+    // home (and before Gateway or agents start) so the very first agent turn records into PACT
+    // without requiring a daemon restart.
+    state.warn_pending_chat_backups("daemon_started").await;
+    state.reconcile_daemon_pact_recorder().await;
+    let mut proxy_recorder_feed_task = gateway_stream.daemon_pact_feeder().map(spawn_proxy_feed);
+    let pact_recorder_watch_shutdown = tokio_util::sync::CancellationToken::new();
+    let pact_recorder_watch_task = {
+        let watch_state = state.clone();
+        let watch_cancel = pact_recorder_watch_shutdown.clone();
+        let mut lifecycle_rx = state.plugin_manager.subscribe_lifecycle_generation();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = watch_cancel.cancelled() => break,
+                    changed = lifecycle_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        watch_state.reconcile_daemon_pact_recorder().await;
+                    }
+                }
+            }
+        })
+    };
     // Start the proxy supervisor BEFORE slow plugin `on-enable` hooks and run `boot_reconcile()`
     // concurrently with initial proxy readiness so a slow `gateway` `on-enable` hook never blocks
     // proxy startup or triggers headed-session respawns on binary upgrade (8.3.71.1).
@@ -629,8 +659,40 @@ async fn run_daemon(
                 );
             }
         }
+        // Use the activated provider credential before releasing the launch fence.
+        if let Err(error) =
+            nexus::daemon::account_launch::reconcile_upgrade_binding_parity_via_provider(
+                state.nexus_home_path(),
+                &state.store,
+                &state.plugin_manager,
+            )
+            .await
+        {
+            tracing::warn!(
+                %error,
+                "upgrade binding parity reconcile via accounts.provider encountered an error"
+            );
+        }
     };
     let (proxy_supervisor, ()) = tokio::join!(proxy_boot_fut, plugin_reconcile_fut);
+    state.reconcile_daemon_pact_recorder().await;
+    if proxy_recorder_feed_task.is_none() {
+        proxy_recorder_feed_task = gateway_stream.daemon_pact_feeder().map(spawn_proxy_feed);
+    }
+    if mcp_hub_supervisor.is_none() {
+        mcp_hub_supervisor = nexus::daemon::mcp_hub_supervisor::spawn_mcp_hub_supervisor(
+            lifecycle_paths.home.clone(),
+        );
+        if let Some(hub) = mcp_hub_supervisor.as_ref() {
+            if let Err(error) = hub.wait_initial_ready(Duration::from_secs(10)).await {
+                tracing::warn!(
+                    target: "nexus::mcp_hub",
+                    %error,
+                    "daemon-supervised MCP Hub not ready after plugin boot reconcile"
+                );
+            }
+        }
+    }
     let gateway_supervisor = nexus::daemon::gateway_supervisor::spawn_gateway_supervisor(
         lifecycle_paths.home.clone(),
         state.gateway_supervisor_status.clone(),
@@ -739,6 +801,12 @@ async fn run_daemon(
             .min(Duration::from_millis(500));
         proxy_supervisor.shutdown_with_budget(proxy_budget).await;
     }
+    if let Some(mcp_hub_supervisor) = mcp_hub_supervisor {
+        let hub_budget = remaining_until(shutdown_deadline)
+            .saturating_sub(Duration::from_millis(425))
+            .min(Duration::from_millis(500));
+        mcp_hub_supervisor.shutdown_with_budget(hub_budget).await;
+    }
     // Terminate supervised plugin workers (and abort their stderr drain tasks) before runtime
     // shutdown so Windows child pipe readers never deadlock `Runtime::drop`.
     let plugin_worker_budget = remaining_until(shutdown_deadline)
@@ -759,9 +827,13 @@ async fn run_daemon(
         .saturating_sub(Duration::from_millis(400))
         .min(Duration::from_millis(350));
     let model_result = state.drain_model_reporting_for_shutdown(model_budget).await;
-    if let Some(feeder) = pact_recorder_feeder {
-        feeder.shutdown().await;
+    proxy_recorder_feed_shutdown.cancel();
+    if let Some(feed_task) = proxy_recorder_feed_task {
+        let _ = tokio::time::timeout(Duration::from_millis(500), feed_task).await;
     }
+    pact_recorder_watch_shutdown.cancel();
+    let _ = pact_recorder_watch_task.await;
+    state.shutdown_daemon_pact_recorder().await;
     finalize_shutdown(
         model_result,
         nexus::daemon::lifecycle::reap_claimed_command_intents(&store),

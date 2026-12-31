@@ -2547,6 +2547,8 @@ async fn no_other_client_keyless_shape_can_enter_the_gateway_transport_principal
 #[tokio::test]
 async fn daemon_accepted_human_command_survives_only_a_real_boot_change() {
     let state = test_state().await;
+    // Fixture registers the human session directly without minting a session_mints row.
+    state.process_identity_policy.write().unwrap().enforce_session_mint = false;
     DaemonState::new(&state.store)
         .set_boot_epoch("boot_accept", 1)
         .await
@@ -2674,6 +2676,8 @@ async fn split_daemon_restart_executes_the_pre_restart_validated_human_command()
             .await
             .unwrap();
         let state = AppState::wire(Arc::new(daemon.compatibility_store()), &Config::default());
+        // Fixture registers the human session directly without minting a session_mints row.
+        state.process_identity_policy.write().unwrap().enforce_session_mint = false;
         DaemonState::new(&state.store)
             .set_boot_epoch("boot_split_accept", 1)
             .await
@@ -3438,7 +3442,7 @@ async fn status_busy_rpc_followed_by_dm_send_rpc_injects_within_two_seconds() {
     };
     let sender_caller = Caller {
         session: sender_reg.session_id.clone(),
-        agent_id: None,
+        agent_id: Some(nexus_contracts::AgentId("a_sender".into())),
         name: "prism".into(),
         project: "default".into(),
         tier: Tier::Admin,
@@ -3463,6 +3467,8 @@ async fn status_busy_rpc_followed_by_dm_send_rpc_injects_within_two_seconds() {
     assert_eq!(status_out["presence"], "busy");
 
     // 3. Sender sends a DM through the `send` RPC (which runs `hold_cold_dm_target` before fan-out).
+    let _carrier = state.identity_dispatch.gate("agt_other").write_owned().await;
+    let _runtime = state.identity_dispatch.gate("a_other").write_owned().await;
     let send_resp = crate::daemon::routing::route_request(
         &state,
         Some(sender_caller),

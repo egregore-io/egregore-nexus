@@ -64,6 +64,59 @@ impl AppState {
         self
     }
 
+    /// Return the active running daemon PACT recorder's `(hooks_root, ReadGrantIssuer)` so
+    /// history reads stay bound to the running recorder's root and off-disk HMAC grant secret
+    /// until restart, even if `nexus.toml` changes while Nexus is running.
+    pub(crate) fn active_pact_read_binding(
+        &self,
+    ) -> Option<(Option<PathBuf>, crate::daemon::pact_recorder::ReadGrantIssuer)> {
+        if let Some(feeder) = self
+            .ws
+            .gateway_stream_publisher()
+            .and_then(|gw| gw.daemon_pact_feeder())
+        {
+            if let Some(issuer) = feeder.read_grant_issuer() {
+                return Some((Some(feeder.active_hooks_root()), issuer));
+            }
+        }
+        self.test_pact_read_binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Return the active running daemon PACT recorder's `hooks_root` even before `read_auth`
+    /// completes (so reads stay pinned to the active root until restart).
+    pub(crate) fn active_pact_hooks_root(&self) -> Option<PathBuf> {
+        if let Some(feeder) = self
+            .ws
+            .gateway_stream_publisher()
+            .and_then(|gw| gw.daemon_pact_feeder())
+        {
+            return Some(feeder.active_hooks_root());
+        }
+        self.test_pact_read_binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|(root, _)| root.clone())
+    }
+
+    /// Attach an off-disk PACT read grant issuer (used by integration tests running an in-process
+    /// read server without spawning a `PactRecorderFeeder` child).
+    #[doc(hidden)]
+    pub fn with_pact_read_grant_issuer(
+        self,
+        hooks_root: Option<PathBuf>,
+        issuer: crate::daemon::pact_recorder::ReadGrantIssuer,
+    ) -> Self {
+        *self
+            .test_pact_read_binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((hooks_root, issuer));
+        self
+    }
+
     /// Override the per-agent auto-reply sliding-window rate cap (used in integration tests).
     #[doc(hidden)]
     pub fn with_auto_reply_rate_limit(self, max_replies: usize, window_ms: i64) -> Self {

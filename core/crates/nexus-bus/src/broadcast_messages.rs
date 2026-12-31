@@ -357,7 +357,11 @@ pub(crate) async fn broadcast_messages(
             .as_ref()
             .map(|id| id.0.as_str())
             .unwrap_or("");
-        if !is_live && stopped_tombstones.contains(&recipient.session.0, stop_aid) {
+        // Archive also stops the process. Keep its delivery reason even when
+        // that stop recorded a tombstone for this session.
+        if !is_live && !archived_recipients.contains(recipient_key)
+            && stopped_tombstones.contains(&recipient.session.0, stop_aid)
+        {
             operator_stopped_recipients.insert(recipient_key.to_string());
             continue;
         }
@@ -966,7 +970,10 @@ async fn write_notes(
     if let Some(stamp) = step {
         stamp_payload_with_step(&mut notice, stamp);
     }
-    HookNotices::add(tx, MESSAGE_ACCEPTED_HOOK, &notice, &plugins).await?;
+    if let Err(error) = HookNotices::add(tx, MESSAGE_ACCEPTED_HOOK, &notice, &plugins).await {
+        tracing::error!(%error, message_id = %msg.id.0, "message accepted without plugin notice");
+        return Ok(false);
+    }
     Ok(true)
 }
 

@@ -134,7 +134,7 @@ pub fn resolve_bundled_gateway_spec(
     let entry_path = runtime_root
         .join("gateway")
         .join("scripts")
-        .join("gateway-serve.mjs");
+        .join(if cfg!(target_os = "linux") { "nexus-gateway.mjs" } else { "gateway-serve.mjs" });
     if entry_path.is_file() {
         return Some(GatewaySpawnSpec {
             executable: node_path,
@@ -327,6 +327,8 @@ async fn run_supervision_loop(
         };
 
         let child_pid = child.id();
+        #[cfg(target_os = "linux")]
+        let registration = child_pid.and_then(ChildRegistration::capture);
         update_status(&status, |s| {
             s.pid = child_pid;
             s.state = GatewaySupervisorState::Starting;
@@ -399,6 +401,8 @@ async fn run_supervision_loop(
             }
         };
 
+        #[cfg(target_os = "linux")]
+        drop(registration);
         if let Some(handle) = stderr_drain {
             handle.abort();
         }
@@ -437,6 +441,38 @@ async fn run_supervision_loop(
         update_status(&status, |s| {
             s.restart_count = s.restart_count.saturating_add(1);
         });
+    }
+}
+
+#[cfg(target_os = "linux")]
+static SUPERVISED_CHILD: std::sync::Mutex<Option<(u32, u64)>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+pub(super) fn supervises(pid: u32, start: u64) -> bool {
+    SUPERVISED_CHILD.lock().is_ok_and(|child| *child == Some((pid, start)))
+}
+
+#[cfg(target_os = "linux")]
+struct ChildRegistration(u32, u64);
+
+#[cfg(target_os = "linux")]
+impl ChildRegistration {
+    fn capture(pid: u32) -> Option<Self> {
+        let identity = nexus_common::process_ids::process_identity_for_pid(pid)?;
+        let start = identity.start_time_ticks.filter(|ticks| identity.is_live && *ticks != 0)?;
+        *SUPERVISED_CHILD.lock().ok()? = Some((pid, start));
+        Some(Self(pid, start))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ChildRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut child) = SUPERVISED_CHILD.lock() {
+            if *child == Some((self.0, self.1)) {
+                *child = None;
+            }
+        }
     }
 }
 

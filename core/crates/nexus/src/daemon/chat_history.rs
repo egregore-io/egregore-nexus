@@ -82,14 +82,23 @@ pub(super) async fn resume(
     }))
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Destination {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Destination {
     Pact,
     Plain,
+    /// Turn was durably committed to local plain SQLite (`chat_plain_pieces`) with `incomplete=1`
+    /// (for example truncated upstream response or dropped flag). Terminal for spool ACK, never
+    /// certified as complete.
+    PlainIncomplete,
+    /// Write failed / could not be durably committed (caller must withhold ACK and retry).
     Incomplete,
+    /// Another durable turn (`turn_id`) already owns this `clientMessageId` or model `toolCallId`
+    /// inside the serialized SQLite write transaction (atomic cross-path dedup between native and
+    /// proxy writers). Caller must skip emitting to PACT/plain and skip duplicate receipts.
+    AlreadyOwnedByPeer,
 }
 
-fn tool_id(data: &Value) -> Option<&str> {
+pub(super) fn tool_id(data: &Value) -> Option<&str> {
     ["toolCallId", "tool_call_id", "id"]
         .iter()
         .find_map(|k| data[*k].as_str().map(str::trim).filter(|s| !s.is_empty()))
@@ -111,8 +120,154 @@ pub(super) async fn sealed_tool(
     row.map(|r| r.get::<String>(0).map_err(error)).transpose()
 }
 
+/// Completion state of one exact proxy-owned PACT turn (`owner = 'pact'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnCompletionState {
+    Completed,
+    Open,
+    Missing,
+}
+
+/// Inspect the completion state of one exact proxy-owned PACT turn by
+/// `(session_id, helper_id, turn_id)`. Requires `finished IS NOT NULL AND incomplete = 0`
+/// (PACT's durable acknowledgement) before reporting `Completed`.
+pub(crate) async fn seen_turn_completion_state(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    turn_id: &str,
+) -> Result<TurnCompletionState, NexusError> {
+    let tid = turn_id.trim();
+    if tid.is_empty() {
+        return Ok(TurnCompletionState::Missing);
+    }
+    let row = store
+        .identity_conn()
+        .query(
+            "SELECT finished, incomplete FROM chat_turn_owners
+             WHERE session_id = ?1 AND helper_id = ?2 AND owner = 'pact' AND turn_id = ?3
+             ORDER BY position DESC LIMIT 1",
+            params![session_id, helper_id, tid],
+        )
+        .await
+        .map_err(error)?
+        .next()
+        .await
+        .map_err(error)?;
+    match row {
+        None => Ok(TurnCompletionState::Missing),
+        Some(r) => {
+            let finished: Option<i64> = r.get(0).map_err(error)?;
+            let incomplete: i64 = r.get(1).map_err(error)?;
+            if finished.is_some() && incomplete == 0 {
+                Ok(TurnCompletionState::Completed)
+            } else {
+                Ok(TurnCompletionState::Open)
+            }
+        }
+    }
+}
+
+/// Consult durable turn ownership for `(session_id, helper_id, client_message_id)` across both
+/// native (`"reported"`) and proxy (`"seen"`) paths so disconnect/reconnect replays never
+/// double-record the same prompt under a second `turn_id`.
+pub(crate) async fn owner_turn_for_client_message(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    client_message_id: &str,
+) -> Result<Option<String>, NexusError> {
+    let cid = client_message_id.trim();
+    if cid.is_empty() {
+        return Ok(None);
+    }
+    let row = store
+        .identity_conn()
+        .query(
+            "SELECT t.turn_id FROM chat_turn_owners t
+             WHERE t.session_id = ?1 AND t.helper_id = ?2
+               AND (
+                 t.client = ?3
+                 OR EXISTS (
+                   SELECT 1 FROM chat_prompt_links l
+                   WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?3
+                 )
+               )
+             ORDER BY t.position DESC LIMIT 1",
+            params![session_id, helper_id, cid],
+        )
+        .await
+        .map_err(error)?
+        .next()
+        .await
+        .map_err(error)?;
+    row.map(|r| r.get::<String>(0).map_err(error)).transpose()
+}
+
+/// Consult durable turn ownership for a model-native `tool_call_id` across both native
+/// (`"reported"`) and proxy (`"seen"`) paths so fallback hooks cannot double what the proxy
+/// already wrote (and vice versa).
+pub(crate) async fn owner_turn_for_tool_call(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    tool_call_id: &str,
+) -> Result<Option<String>, NexusError> {
+    let tid = tool_call_id.trim();
+    if tid.is_empty() {
+        return Ok(None);
+    }
+    let row = store
+        .identity_conn()
+        .query(
+            "SELECT t.turn_id FROM chat_tool_owners o
+             JOIN chat_turn_owners t ON t.position = o.turn_position
+             WHERE o.session_id = ?1 AND o.helper_id = ?2 AND o.tool_id = ?3
+             ORDER BY t.position DESC LIMIT 1",
+            params![session_id, helper_id, tid],
+        )
+        .await
+        .map_err(error)?
+        .next()
+        .await
+        .map_err(error)?;
+    row.map(|r| r.get::<String>(0).map_err(error)).transpose()
+}
+
+/// Look up the `clientMessageId` already durably bound to an exact `(session_id, helper_id,
+/// turn_id)` row so replaying the same proxy spool after restarts or thousands of exchanges
+/// reproduces byte-identical payloads for PACT per-record idempotency.
+pub(crate) async fn client_message_for_turn(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    turn_id: &str,
+) -> Result<Option<String>, NexusError> {
+    let tid = turn_id.trim();
+    if tid.is_empty() {
+        return Ok(None);
+    }
+    let row = store
+        .identity_conn()
+        .query(
+            "SELECT client FROM chat_turn_owners
+             WHERE session_id = ?1 AND helper_id = ?2 AND turn_id = ?3
+             LIMIT 1",
+            params![session_id, helper_id, tid],
+        )
+        .await
+        .map_err(error)?
+        .next()
+        .await
+        .map_err(error)?;
+    Ok(row
+        .and_then(|r| r.get::<Option<String>>(0).ok().flatten())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
 /// Called under the lane lock, before offering any piece to the recorder.
-pub(super) async fn record(
+pub async fn record(
     store: &Store,
     session: &SessionId,
     kind: AgentUpdateKind,
@@ -159,13 +314,68 @@ pub(super) async fn record(
         } else {
             0i64
         };
+        let client_id = data["clientMessageId"]
+            .as_str()
+            .or_else(|| data["client_message_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // Atomic cross-path ownership check inside the serialized SQLite write transaction:
+        // if a peer writer on the opposite path (proxy `seen-turn-*` vs native `turn_*`) already
+        // claimed this `clientMessageId` or model `toolCallId`, refuse to mint a second turn row.
+        // Same-path native splits (e.g. a restarted plain lane settling an interrupted secondary
+        // prompt) share `is_proxy_seen == 0` and are never blocked by their own path.
+        let is_proxy_seen: i64 = i64::from(turn.starts_with("seen-turn-"));
+        if let Some(cid) = client_id {
+            let peer = txn
+                .query(
+                    "SELECT t.turn_id FROM chat_turn_owners t
+                     WHERE t.session_id = ?1 AND t.helper_id = ?2 AND t.turn_id != ?3
+                       AND (CASE WHEN t.turn_id LIKE 'seen-turn-%' THEN 1 ELSE 0 END) != ?5
+                       AND (
+                         t.client = ?4
+                         OR EXISTS (
+                           SELECT 1 FROM chat_prompt_links l
+                           WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?4
+                         )
+                       )
+                     LIMIT 1",
+                    params![sid, helper, turn, cid, is_proxy_seen],
+                )
+                .await?
+                .next()
+                .await
+                .map_err(error)?;
+            if peer.is_some() {
+                return Ok(AlreadyOwnedByPeer);
+            }
+        }
+        if kind == AgentUpdateKind::ToolCall {
+            if let Some(tid) = tool_id(data) {
+                let peer = txn
+                    .query(
+                        "SELECT t.turn_id FROM chat_tool_owners o
+                         JOIN chat_turn_owners t ON t.position = o.turn_position
+                         WHERE o.session_id = ?1 AND o.helper_id = ?2 AND o.tool_id = ?3 AND t.turn_id != ?4
+                           AND (CASE WHEN t.turn_id LIKE 'seen-turn-%' THEN 1 ELSE 0 END) != ?5
+                         LIMIT 1",
+                        params![sid, helper, tid, turn, is_proxy_seen],
+                    )
+                    .await?
+                    .next()
+                    .await
+                    .map_err(error)?;
+                if peer.is_some() {
+                    return Ok(AlreadyOwnedByPeer);
+                }
+            }
+        }
         txn.execute("INSERT INTO chat_turn_owners(session_id,helper_id,turn_id,owner,segment,producer,client,started,incomplete)
           VALUES(?1,?2,?3,?4,COALESCE((SELECT CASE WHEN owner=?4 THEN segment END
           FROM chat_turn_owners WHERE session_id=?1 ORDER BY position DESC LIMIT 1),?3),?5,?6,?7,?8)
           ON CONFLICT(session_id,helper_id,turn_id) DO NOTHING",
-          params![sid,helper,turn,owner,data["producerTurnId"].as_str(),data["clientMessageId"].as_str(),created,initial_incomplete]).await?;
+          params![sid,helper,turn,owner,data["producerTurnId"].as_str(),client_id,created,initial_incomplete]).await?;
     }
-    let row = txn
+    let Some(row) = txn
         .query(
             "SELECT position,owner,finished,incomplete FROM chat_turn_owners
         WHERE session_id=? AND helper_id=? AND turn_id=?",
@@ -175,13 +385,56 @@ pub(super) async fn record(
         .next()
         .await
         .map_err(error)?
-        .ok_or_else(|| error("missing turn owner"))?;
+    else {
+        // Subsequent pieces of a turn whose `seq == 1` was atomically rejected as
+        // `AlreadyOwnedByPeer` have no owner row; check whether a peer turn owns this turn's
+        // client/tool identity or treat missing owner on seq > 1 safely.
+        let is_proxy_seen: i64 = i64::from(turn.starts_with("seen-turn-"));
+        if let Some(cid) = data["clientMessageId"]
+            .as_str()
+            .or_else(|| data["client_message_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if txn
+                .query(
+                    "SELECT 1 FROM chat_turn_owners t
+                     WHERE t.session_id = ?1 AND t.helper_id = ?2 AND t.turn_id != ?3
+                       AND (CASE WHEN t.turn_id LIKE 'seen-turn-%' THEN 1 ELSE 0 END) != ?5
+                       AND (t.client = ?4 OR EXISTS (
+                         SELECT 1 FROM chat_prompt_links l
+                         WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?4
+                       ))
+                     LIMIT 1",
+                    params![sid, helper, turn, cid, is_proxy_seen],
+                )
+                .await?
+                .next()
+                .await
+                .map_err(error)?
+                .is_some()
+            {
+                return Ok(AlreadyOwnedByPeer);
+            }
+        }
+        return Err(error("missing turn owner"));
+    };
     let pos = row.get::<i64>(0).map_err(error)?;
     let local = row.get::<String>(1).map_err(error)? == "sqlite";
     if !late && kind == AgentUpdateKind::ToolCall {
         if let Some(tool) = tool_id(data) {
-            txn.execute("INSERT INTO chat_tool_owners VALUES(?,?,?,?) ON CONFLICT(session_id,helper_id,tool_id)
-                DO UPDATE SET turn_position=excluded.turn_position",params![sid,helper,tool,pos]).await?;
+            // A delayed tool update cannot steal a link reserved by a recovered turn.
+            let inserted = txn.execute(
+                "INSERT INTO chat_tool_owners VALUES(?,?,?,?)
+                 ON CONFLICT(session_id,helper_id,tool_id) DO NOTHING",
+                params![sid,helper,tool,pos],
+            ).await?;
+            if inserted == 0 && txn.query(
+                "SELECT 1 FROM chat_tool_owners WHERE session_id=? AND helper_id=? AND tool_id=? AND turn_position!=?",
+                params![sid,helper,tool,pos],
+            ).await?.next().await.map_err(error)?.is_some() {
+                return Ok(AlreadyOwnedByPeer);
+            }
         }
     }
     if !late && kind == AgentUpdateKind::UserInput {
@@ -221,39 +474,67 @@ pub(super) async fn record(
     if late && local {
         txn.execute("INSERT INTO chat_plain_pieces SELECT ?1,COALESCE(MAX(seq),0)+1,?2,?3,?4 FROM chat_plain_pieces WHERE turn_position=?1",
             params![pos,serde_json::to_value(kind).map_err(error)?.as_str().unwrap_or_default(),data.to_string(),created]).await?;
-    } else if !late && row.get::<Option<i64>>(2).map_err(error)?.is_none() {
+    } else if !late {
+        let already_finished = row.get::<Option<i64>>(2).map_err(error)?.is_some();
         if local {
-            if kind == AgentUpdateKind::TurnEnd {
-                let prior = txn
-                    .query(
-                        "SELECT COUNT(*) FROM chat_plain_pieces WHERE turn_position=?",
-                        params![pos],
+            let name = serde_json::to_value(kind).map_err(error)?;
+            let kind_str = name.as_str().ok_or_else(|| error("invalid kind"))?;
+            let data_str = data.to_string();
+            let existing = txn
+                .query(
+                    "SELECT kind, data FROM chat_plain_pieces WHERE turn_position=?1 AND seq=?2",
+                    params![pos, seq],
+                )
+                .await?
+                .next()
+                .await
+                .map_err(error)?;
+            let is_identical_replay = if let Some(ex_row) = existing {
+                let ex_kind: String = ex_row.get(0).map_err(error)?;
+                let ex_data: String = ex_row.get(1).map_err(error)?;
+                if ex_kind != kind_str || ex_data != data_str {
+                    return Err(error("conflicting replay piece at existing plain seq"));
+                }
+                true
+            } else {
+                false
+            };
+
+            if !already_finished {
+                if kind == AgentUpdateKind::TurnEnd && !incomplete {
+                    let prior = txn
+                        .query(
+                            "SELECT COUNT(*) FROM chat_plain_pieces WHERE turn_position=?",
+                            params![pos],
+                        )
+                        .await?
+                        .next()
+                        .await
+                        .map_err(error)?
+                        .ok_or_else(|| error("missing pieces"))?
+                        .get::<i64>(0)
+                        .map_err(error)?;
+                    let expected_prior = if is_identical_replay { seq } else { seq - 1 };
+                    if prior != expected_prior || data["pieceCount"].as_i64() != Some(seq) {
+                        return Err(error("cannot finalize incomplete plain turn"));
+                    }
+                }
+                if !is_identical_replay {
+                    txn.execute(
+                        "INSERT INTO chat_plain_pieces VALUES(?,?,?,?,?)",
+                        params![pos, seq, kind_str, data_str, created],
                     )
-                    .await?
-                    .next()
-                    .await
-                    .map_err(error)?
-                    .ok_or_else(|| error("missing pieces"))?
-                    .get::<i64>(0)
-                    .map_err(error)?;
-                if prior + 1 != seq || data["pieceCount"].as_i64() != Some(seq) {
-                    return Err(error("cannot finalize incomplete plain turn"));
+                    .await?;
+                }
+                if kind == AgentUpdateKind::TurnEnd {
+                    txn.execute(
+                        "UPDATE chat_turn_owners SET finished=? WHERE position=?",
+                        params![created, pos],
+                    )
+                    .await?;
                 }
             }
-            let name = serde_json::to_value(kind).map_err(error)?;
-            txn.execute(
-                "INSERT INTO chat_plain_pieces VALUES(?,?,?,?,?)",
-                params![
-                    pos,
-                    seq,
-                    name.as_str().ok_or_else(|| error("invalid kind"))?,
-                    data.to_string(),
-                    created
-                ],
-            )
-            .await?;
-        }
-        if kind == AgentUpdateKind::TurnEnd {
+        } else if !already_finished && kind == AgentUpdateKind::TurnEnd {
             txn.execute(
                 "UPDATE chat_turn_owners SET finished=? WHERE position=?",
                 params![created, pos],
@@ -265,7 +546,7 @@ pub(super) async fn record(
     Ok(if !local {
         Pact
     } else if incomplete {
-        Incomplete
+        PlainIncomplete
     } else {
         Plain
     })
@@ -296,7 +577,8 @@ pub(crate) async fn settle_pact_turn_complete(
 }
 
 use super::pact_history::{
-    fetch_pact_turns_page, resolve_pact_reader_config, PactPageCursor, SeamContext,
+    fetch_pact_turns_page, is_recorder_unavailable_error, resolve_pact_reader_config_with_active,
+    PactPageCursor, SeamContext,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nexus_contracts::{codes, RpcError};
@@ -317,6 +599,8 @@ pub(super) struct Page {
     pub segment: String,
     pub turns: Vec<Value>,
     pub next: Option<String>,
+    pub history_source: &'static str,
+    pub history_source_reason: Option<String>,
 }
 
 fn unavailable(reason: impl std::fmt::Display) -> RpcError {
@@ -434,9 +718,12 @@ async fn legacy_replaced(store: &Store, sid: &str, turn: &Value) -> Result<bool,
 }
 
 /// The cursor advances one source at a time. A plain page never opens PACT.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn page(
     store: &Store,
     home: &Path,
+    active_binding: Option<(Option<std::path::PathBuf>, super::pact_recorder::ReadGrantIssuer)>,
+    active_hooks_root: Option<std::path::PathBuf>,
     sid: &str,
     aid: Option<&str>,
     before: Option<&str>,
@@ -495,7 +782,7 @@ pub(super) async fn page(
     while let Some(row) = rows.next().await.map_err(unavailable)? {
         batch.push(SavedTurn::read(&row)?);
     }
-    let (source, segment) = if let Some(first) = batch.first() {
+    let (mut source, mut segment) = if let Some(first) = batch.first() {
         (first.source.clone(), first.segment.clone())
     } else if cursor.archive {
         ("pact".into(), "archive".into())
@@ -510,6 +797,8 @@ pub(super) async fn page(
     };
     let mut turns = Vec::new();
     let mut more = false;
+    let mut history_source: &'static str = if source == "sqlite" { "plain" } else { "recorder" };
+    let mut history_source_reason: Option<String> = None;
     if source == "sqlite" {
         for row in &batch {
             if turns.len() == limit || row.segment != segment {
@@ -522,6 +811,7 @@ pub(super) async fn page(
         if !more
             && !cursor.pact_exhausted
             && (cursor.pact.is_some()
+                || active_hooks_root.is_some()
                 || home.join("recordings/hooks").exists()
                 || super::pact_history::configured_root(home).map_or(true, |p| p.is_some()))
         {
@@ -532,124 +822,233 @@ pub(super) async fn page(
             more = true;
         }
     } else {
-        let cfg = resolve_pact_reader_config(home)
-            .map_err(|_| boundary())?
-            .ok_or_else(boundary)?;
-        let aid = aid.ok_or_else(boundary)?;
-        // Ownership positions, not a count of PACT rows, delimit an interval.
-        // Rewinds can remove multiple turns. A cursor issued while PACT was
-        // offline must also skip newer commits when the archive returns.
-        let ceiling = cursor.before.unwrap_or(i64::MAX);
-        let lower = conn
-            .query(
-                "SELECT max(position) FROM chat_active_turns WHERE session_id=? AND owner='sqlite'
-            AND finished IS NOT NULL AND position<?",
-                params![sid, ceiling],
-            )
-            .await
-            .map_err(unavailable)?
-            .next()
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(boundary)?
-            .get::<Option<i64>>(0)
-            .map_err(unavailable)?;
-        let mut reached_boundary = cursor.pact_exhausted;
-        for _ in 0..32 {
-            if reached_boundary {
-                break;
+        let fallback_plain = |reason: &str| -> Result<(Option<String>, &'static str), RpcError> {
+            Ok((Some(reason.to_string()), "plain"))
+        };
+        let cfg_res = resolve_pact_reader_config_with_active(home, active_binding, active_hooks_root);
+        let cfg_opt = match cfg_res {
+            Ok(Some(c)) => Ok(Some(c)),
+            Ok(None) => {
+                let (r, hs) = fallback_plain("recorder_not_installed")?;
+                history_source_reason = r;
+                history_source = hs;
+                Ok(None)
             }
-            let page = fetch_pact_turns_page(
-                &cfg,
-                aid,
-                sid,
-                limit.max(20),
-                cursor.pact.as_ref(),
-                &SeamContext::default(),
-            )
-            .await
-            .map_err(|_| boundary())?;
-            for item in page.turn_items {
-                let id = item
-                    .canonical_turn_id
-                    .as_deref()
-                    .or_else(|| item.turn_json["turnId"].as_str())
-                    .unwrap_or("");
-                let mut owners=conn.query("SELECT position,owner FROM chat_turn_owners WHERE session_id=? AND turn_id=?",
-                    params![sid,id]).await.map_err(unavailable)?;
-                let position = if let Some(row) = owners.next().await.map_err(unavailable)? {
-                    if row.get::<String>(1).map_err(unavailable)? != "pact" {
-                        continue;
-                    }
-                    row.get::<i64>(0).map_err(unavailable)?
+            Err(err) => {
+                if let Some(reason) = is_recorder_unavailable_error(&err) {
+                    let (r, hs) = fallback_plain(reason)?;
+                    history_source_reason = r;
+                    history_source = hs;
+                    Ok(None)
                 } else {
-                    0
-                }; // The archive can predate the ownership index.
-                if position != 0 && position >= ceiling {
-                    continue;
+                    Err(boundary())
                 }
-                if lower.is_some_and(|n| position < n) {
-                    reached_boundary = true;
+            }
+        }?;
+        if let Some(cfg) = cfg_opt {
+            let aid = aid.ok_or_else(boundary)?;
+            // Ownership positions, not a count of PACT rows, delimit an interval.
+            // Rewinds can remove multiple turns. A cursor issued while PACT was
+            // offline must also skip newer commits when the archive returns.
+            let ceiling = cursor.before.unwrap_or(i64::MAX);
+            let lower = conn
+                .query(
+                    "SELECT max(position) FROM chat_active_turns WHERE session_id=? AND owner='sqlite'
+            AND finished IS NOT NULL AND position<?",
+                    params![sid, ceiling],
+                )
+                .await
+                .map_err(unavailable)?
+                .next()
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(boundary)?
+                .get::<Option<i64>>(0)
+                .map_err(unavailable)?;
+            let mut reached_boundary = cursor.pact_exhausted;
+            let mut hit_sliced_turn = false;
+            let mut fell_back_to_plain = false;
+            for _ in 0..32 {
+                if reached_boundary {
                     break;
                 }
-                // A hidden PACT turn can have been replaced by a plain prompt.
-                if position > 0 {
-                    if conn
-                        .query(
-                            "SELECT 1 FROM chat_active_turns WHERE position=?",
-                            params![position],
-                        )
-                        .await
-                        .map_err(unavailable)?
-                        .next()
-                        .await
-                        .map_err(unavailable)?
-                        .is_none()
-                    {
+                let page = match fetch_pact_turns_page(
+                    &cfg,
+                    aid,
+                    sid,
+                    limit.max(20),
+                    cursor.pact.as_ref(),
+                    &SeamContext::default(),
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if let Some(reason) = is_recorder_unavailable_error(&err) {
+                            history_source = "plain";
+                            history_source_reason = Some(reason.to_string());
+                            fell_back_to_plain = true;
+                            break;
+                        }
+                        return Err(boundary());
+                    }
+                };
+                for item in page.turn_items {
+                    let id = item
+                        .canonical_turn_id
+                        .as_deref()
+                        .or_else(|| item.turn_json["turnId"].as_str())
+                        .unwrap_or("");
+                    let mut owners=conn.query("SELECT position,owner FROM chat_turn_owners WHERE session_id=? AND turn_id=?",
+                        params![sid,id]).await.map_err(unavailable)?;
+                    let position = if let Some(row) = owners.next().await.map_err(unavailable)? {
+                        if row.get::<String>(1).map_err(unavailable)? != "pact" {
+                            continue;
+                        }
+                        row.get::<i64>(0).map_err(unavailable)?
+                    } else {
+                        0
+                    }; // The archive can predate the ownership index.
+                    if position != 0 && position >= ceiling {
                         continue;
                     }
-                } else if legacy_replaced(store, sid, &item.turn_json).await? {
-                    continue;
+                    if lower.is_some_and(|n| position < n) {
+                        reached_boundary = true;
+                        break;
+                    }
+                    // A hidden PACT turn can have been replaced by a plain prompt.
+                    if position > 0 {
+                        if conn
+                            .query(
+                                "SELECT 1 FROM chat_active_turns WHERE position=?",
+                                params![position],
+                            )
+                            .await
+                            .map_err(unavailable)?
+                            .next()
+                            .await
+                            .map_err(unavailable)?
+                            .is_none()
+                        {
+                            continue;
+                        }
+                    } else if legacy_replaced(store, sid, &item.turn_json).await? {
+                        continue;
+                    }
+                    if turns.len() == limit {
+                        break;
+                    }
+                    let is_sliced = item.continues_before;
+                    cursor.pact = item.before_cursor;
+                    turns.push(item.turn_json);
+                    if is_sliced {
+                        hit_sliced_turn = true;
+                        break;
+                    }
+                    // A full page can end exactly on the source boundary. Commit that
+                    // transition now so the next read does not depend on PACT.
+                    if turns.len()==limit && lower.is_some() && conn.query(
+                        "SELECT 1 FROM chat_active_turns WHERE session_id=? AND position>? AND position<? LIMIT 1",
+                        params![sid,lower,position]).await.map_err(unavailable)?.next().await.map_err(unavailable)?.is_none(){
+                        cursor.pact_exhausted=!item.has_older;
+                        reached_boundary=true;
+                        break;
+                    }
+                    if turns.len() == limit && !item.has_older {
+                        cursor.pact_exhausted = true;
+                        reached_boundary = cursor.pact_exhausted;
+                        break;
+                    }
                 }
-                if turns.len() == limit {
+                if reached_boundary || hit_sliced_turn || turns.len() == limit {
                     break;
                 }
-                cursor.pact = item.before_cursor;
-                turns.push(item.turn_json);
-                // A full page can end exactly on the source boundary. Commit that
-                // transition now so the next read does not depend on PACT.
-                if turns.len()==limit && lower.is_some() && conn.query(
-                    "SELECT 1 FROM chat_active_turns WHERE session_id=? AND position>? AND position<? LIMIT 1",
-                    params![sid,lower,position]).await.map_err(unavailable)?.next().await.map_err(unavailable)?.is_none(){
-                    cursor.pact_exhausted=!item.has_older;
-                    reached_boundary=true;
-                    break;
-                }
-                if turns.len() == limit && !item.has_older {
-                    cursor.pact_exhausted = true;
-                    reached_boundary = cursor.pact_exhausted;
-                    break;
+                cursor.pact = page.next_cursor;
+                cursor.pact_exhausted = !page.has_more;
+                reached_boundary = cursor.pact_exhausted;
+                if !reached_boundary && cursor.pact.is_none() {
+                    return Err(boundary());
                 }
             }
-            if reached_boundary || turns.len() == limit {
-                break;
+            if fell_back_to_plain {
+                source = "sqlite".into();
+                segment = "plain".into();
+                turns.clear();
+                let mut plain_rows = conn
+                    .query(
+                        "SELECT position,owner,segment,turn_id,helper_id,started,finished,incomplete
+                         FROM chat_active_turns
+                         WHERE session_id=?1 AND owner='sqlite' AND position<?2
+                         ORDER BY position DESC LIMIT ?3",
+                        params![sid, ceiling, limit as i64 + 1],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                let mut plain_batch = Vec::new();
+                while let Some(row) = plain_rows.next().await.map_err(unavailable)? {
+                    plain_batch.push(SavedTurn::read(&row)?);
+                }
+                if let Some(first_plain) = plain_batch.first() {
+                    segment = first_plain.segment.clone();
+                }
+                for row in &plain_batch {
+                    if turns.len() == limit {
+                        more = true;
+                        break;
+                    }
+                    turns.push(read_plain(store, sid, row, true).await?);
+                    cursor.before = Some(row.position);
+                }
+                if before.is_some() && turns.is_empty() {
+                    return Err(boundary());
+                }
+                cursor.archive = false;
+                cursor.pact = None;
+            } else if reached_boundary {
+                more = lower.is_some();
+                cursor.before = lower.map(|pos| pos + 1);
+                cursor.archive = false;
+            } else {
+                if cursor.pact.is_none() {
+                    return Err(boundary());
+                }
+                more = true;
             }
-            cursor.pact = page.next_cursor;
-            cursor.pact_exhausted = !page.has_more;
-            reached_boundary = cursor.pact_exhausted;
-            if !reached_boundary && cursor.pact.is_none() {
-                return Err(boundary());
-            }
-        }
-        if reached_boundary {
-            more = lower.is_some();
-            cursor.before = lower.map(|pos| pos + 1);
-            cursor.archive = false;
         } else {
-            if cursor.pact.is_none() {
+            // Recorder plugin disabled or not installed: serve plain SQLite turns immediately.
+            let ceiling = cursor.before.unwrap_or(i64::MAX);
+            source = "sqlite".into();
+            segment = "plain".into();
+            let mut plain_rows = conn
+                .query(
+                    "SELECT position,owner,segment,turn_id,helper_id,started,finished,incomplete
+                     FROM chat_active_turns
+                     WHERE session_id=?1 AND owner='sqlite' AND position<?2
+                     ORDER BY position DESC LIMIT ?3",
+                    params![sid, ceiling, limit as i64 + 1],
+                )
+                .await
+                .map_err(unavailable)?;
+            let mut plain_batch = Vec::new();
+            while let Some(row) = plain_rows.next().await.map_err(unavailable)? {
+                plain_batch.push(SavedTurn::read(&row)?);
+            }
+            if let Some(first_plain) = plain_batch.first() {
+                segment = first_plain.segment.clone();
+            }
+            for row in &plain_batch {
+                if turns.len() == limit {
+                    more = true;
+                    break;
+                }
+                turns.push(read_plain(store, sid, row, true).await?);
+                cursor.before = Some(row.position);
+            }
+            if before.is_some() && turns.is_empty() {
                 return Err(boundary());
             }
-            more = true;
+            cursor.archive = false;
+            cursor.pact = None;
         }
     }
     let next = if more {
@@ -668,6 +1067,8 @@ pub(super) async fn page(
         segment,
         turns,
         next,
+        history_source,
+        history_source_reason,
     }))
 }
 
@@ -717,4 +1118,73 @@ pub(super) async fn receipt(
         "expectedPieces":at.map(|_|n),"recordedPieces":n,"missingPieces":[],
         "contiguousFinishedStep":null,"finalizedAt":at}),
     ))
+}
+
+#[cfg(test)]
+mod completion_state_tests {
+    use super::{seen_turn_completion_state, TurnCompletionState};
+    use nexus_store::DaemonStore;
+
+    #[tokio::test]
+    async fn rapid_turn_a_closed_does_not_flag_turn_b_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = DaemonStore::open_with_transport(
+            &dir.path().join("nexus.db").to_string_lossy(),
+            &dir.path().join("transport.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let store = daemon.compatibility_store();
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO chat_turn_owners(session_id,helper_id,turn_id,owner,segment,producer,client,started,finished,incomplete)
+                 VALUES ('s_ab','', 'seen-turn-a', 'pact', 0, 'seen', 'cm_a', 1000, 1005, 0),
+                        ('s_ab','', 'seen-turn-unacked', 'pact', 1, 'seen', 'cm_u', 1005, 1006, 1),
+                        ('s_ab','', 'seen-turn-b', 'pact', 2, 'seen', 'cm_b', 1006, NULL, 0),
+                        ('s_ab','helper_x', 'seen-turn-h', 'pact', 3, 'seen', 'cm_h', 1007, 1008, 0)",
+                (),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-a")
+                .await
+                .unwrap(),
+            TurnCompletionState::Completed
+        );
+        // `finished IS NOT NULL` while `incomplete = 1` (before durable PACT ack) MUST stay Open.
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-unacked")
+                .await
+                .unwrap(),
+            TurnCompletionState::Open
+        );
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-b")
+                .await
+                .unwrap(),
+            TurnCompletionState::Open
+        );
+        // Exact helper_id isolation.
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-h")
+                .await
+                .unwrap(),
+            TurnCompletionState::Missing
+        );
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "helper_x", "seen-turn-h")
+                .await
+                .unwrap(),
+            TurnCompletionState::Completed
+        );
+        assert_eq!(
+            seen_turn_completion_state(&store, "s_ab", "", "seen-turn-missing")
+                .await
+                .unwrap(),
+            TurnCompletionState::Missing
+        );
+    }
 }

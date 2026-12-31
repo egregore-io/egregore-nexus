@@ -986,3 +986,79 @@ async fn single_text(store: &Store, sql: &str) -> String {
         .get::<String>(0)
         .unwrap()
 }
+
+#[tokio::test]
+async fn reopening_transport_repairs_orphan_notices_and_keeps_pending_delivery() {
+    use nexus_store::repos::HookNotices;
+    let dir = std::env::temp_dir().join(format!(
+        "notice-recovery-{}-{}",
+        std::process::id(),
+        nexus_common::now()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("identity.db");
+    let path = path.to_str().unwrap();
+    {
+        let daemon = nexus_store::DaemonStore::open(path).await.unwrap();
+        daemon
+            .transport()
+            .conn
+            .execute_batch(
+                "INSERT INTO hook_notices (seq,hook,payload) VALUES (1,'test','1'),(2,'test','2');
+             INSERT INTO hook_notices_due VALUES ('reader',1),('reader',3);",
+            )
+            .await
+            .unwrap();
+    }
+    {
+        let daemon = nexus_store::DaemonStore::open(path).await.unwrap();
+        let store = daemon.transport();
+        assert_eq!(
+            single_text(store, "SELECT group_concat(seq) FROM hook_notices").await,
+            "1"
+        );
+        let txn = store.begin_write_txn("notice").await.unwrap();
+        HookNotices::add(&txn, "test", &serde_json::json!(3), &["reader".into()])
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let due = HookNotices::new(store, "test")
+            .due("reader", 10, 1024)
+            .await
+            .unwrap();
+        assert_eq!(due.iter().map(|n| n.seq).collect::<Vec<_>>(), [1, 3]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_notice_writers_keep_each_payload_with_its_listener() {
+    use nexus_store::repos::HookNotices;
+    let daemon = nexus_store::DaemonStore::open(":memory:").await.unwrap();
+    let store = daemon.transport();
+    let txn = std::sync::Arc::new(store.begin_write_txn("notices").await.unwrap());
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..128 {
+        let txn = txn.clone();
+        tasks.spawn(async move {
+            HookNotices::add(&txn, "test", &serde_json::json!(i), &[i.to_string()])
+                .await
+                .unwrap();
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+    std::sync::Arc::try_unwrap(txn)
+        .ok()
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    let notices = HookNotices::new(store, "test");
+    for i in 0..128 {
+        let due = notices.due(&i.to_string(), 2, 1024).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].payload, serde_json::json!(i));
+    }
+}

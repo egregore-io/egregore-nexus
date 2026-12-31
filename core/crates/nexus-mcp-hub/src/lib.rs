@@ -14,6 +14,22 @@
 //!   private Unix process-group cleanup, whole-operation deadlines, and service-owned idle reaping
 //! - Central credential vault (`SecretVault` trait + `OsKeyringVault` + honest `UnavailableVault`)
 
+#[derive(Default)]
+pub(crate) struct IdentityDispatch(std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>);
+
+impl IdentityDispatch {
+    pub(crate) fn gate(&self, id: &str) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        let mut gates = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gate) = gates.get(id).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() != 0);
+        let gate = std::sync::Arc::default();
+        gates.insert(id.to_owned(), std::sync::Arc::downgrade(&gate));
+        gate
+    }
+}
+
 pub mod adopted;
 pub mod broker;
 pub mod browser_pool;
@@ -107,6 +123,8 @@ pub struct McpHub {
     mcp_url: String,
     broker_mode: BrokerMode,
     admin_token: String,
+    // Keep an admitted call and its verified token snapshot on one side of a live revocation.
+    dispatch: IdentityDispatch,
     tokens: TokenRegistry,
     forward_proofs: Arc<ForwardProofStore>,
     sessions: Arc<SessionTable>,
@@ -225,6 +243,7 @@ impl McpHub {
             mcp_url: mcp_url.into(),
             broker_mode,
             admin_token: admin_token.into(),
+            dispatch: IdentityDispatch::default(),
             tokens,
             forward_proofs,
             sessions: Arc::new(SessionTable::new()),

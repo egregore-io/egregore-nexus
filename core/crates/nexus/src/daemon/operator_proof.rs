@@ -249,10 +249,15 @@ impl Drop for CommandExecutionGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) type DesktopBinding = (u32, u64, Option<(u32, u64)>);
+
 #[derive(Default)]
 struct ReplayAndOutcomeState {
+    #[cfg(target_os = "linux")]
+    desktop: HashMap<u32, (DesktopBinding, OperatorKeyAttestation)>,
     seen_nonces: HashSet<String>,
-    nonce_order: VecDeque<String>,
+    nonce_order: VecDeque<(String, i64)>,
     outcomes: HashMap<String, (String, Value)>,
     outcome_order: VecDeque<String>,
     in_flight: HashMap<
@@ -265,16 +270,18 @@ struct ReplayAndOutcomeState {
 }
 
 impl ReplayAndOutcomeState {
-    fn record_nonce(&mut self, nonce: &str) -> bool {
-        if !self.seen_nonces.insert(nonce.to_string()) {
-            return false;
-        }
-        self.nonce_order.push_back(nonce.to_string());
-        while self.nonce_order.len() > MAX_REPLAY_NONCES {
-            if let Some(oldest) = self.nonce_order.pop_front() {
+    fn record_nonce(&mut self, nonce: &str, time: i64) -> bool {
+        // Never evict a still-valid nonce to make room for another request.
+        while self.nonce_order.front().is_some_and(|(_, until)| *until < time) {
+            if let Some((oldest, _)) = self.nonce_order.pop_front() {
                 self.seen_nonces.remove(&oldest);
             }
         }
+        if self.nonce_order.len() >= MAX_REPLAY_NONCES || !self.seen_nonces.insert(nonce.into()) {
+            return false;
+        }
+        let until = time.saturating_add(PROOF_MAX_AGE_MS + PROOF_MAX_FUTURE_SKEW_MS);
+        self.nonce_order.push_back((nonce.to_string(), until));
         true
     }
 
@@ -347,6 +354,105 @@ impl OperatorProofService {
         Ok(att)
     }
 
+    /// Keep one exit notification per enrolled process generation. On exit,
+    /// also retire backend keys whose direct parent was that process.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn enroll_desktop(
+        self: &Arc<Self>,
+        key: &str,
+        binding: DesktopBinding,
+        probe: &dyn crate::operator_provenance::ProcessProvenanceProbe,
+        time: i64,
+    ) -> Result<OperatorKeyAttestation, OperatorProofError> {
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        use tokio::io::unix::AsyncFd;
+        let pid = i32::try_from(binding.0).ok().and_then(Pid::from_raw)
+            .ok_or(OperatorProofError::UntrustedAttestation)?;
+        let handle = pidfd_open(pid, PidfdFlags::empty())
+            .map_err(|_| OperatorProofError::UntrustedAttestation)?;
+        let exit = AsyncFd::new(handle).map_err(|_| OperatorProofError::UntrustedAttestation)?;
+        if probe.process_start_ticks(binding.0) != Some(binding.1) {
+            return Err(OperatorProofError::UntrustedAttestation);
+        }
+        let watching = lock(&self.state).desktop.get(&binding.0)
+            .is_some_and(|(old, _)| *old == binding);
+        let att = self.register_desktop(key, binding, time)?;
+        if !watching {
+            let service = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let _ = exit.readable().await;
+                if let Some(service) = service.upgrade() {
+                    lock(&service.state).desktop.retain(|_, (peer, _)| {
+                        *peer != binding && peer.2 != Some((binding.0, binding.1))
+                    });
+                }
+            });
+        }
+        Ok(att)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn register_desktop(
+        &self,
+        key: &str,
+        binding: DesktopBinding,
+        time: i64,
+    ) -> Result<OperatorKeyAttestation, OperatorProofError> {
+        let att = self.register_operator_pubkey(key, binding.0, time)?;
+        let mut state = lock(&self.state);
+        state.desktop.retain(|_, (_, old)| old.expires_at_ms >= time);
+        if let Some((pid, birth)) = binding.2 {
+            if !state.desktop.get(&pid).is_some_and(|(parent, parent_key)| {
+                *parent == (pid, birth, None) && decode_verifying_key(&parent_key.pubkey).ok() != decode_verifying_key(&att.pubkey).ok()
+                    && parent_key.daemon_boot_id == att.daemon_boot_id
+            }) {
+                return Err(OperatorProofError::UntrustedAttestation);
+            }
+        }
+        state.desktop.insert(binding.0, (binding, att.clone()));
+        Ok(att)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn desktop_registered(&self, pid: u32, probe: &dyn crate::operator_provenance::ProcessProvenanceProbe) -> bool {
+        let mut state = lock(&self.state);
+        let Some(((_, birth, _), _)) = state.desktop.get(&pid) else { return false };
+        if probe.process_start_ticks(pid) == Some(*birth) {
+            return true;
+        }
+        state.desktop.remove(&pid);
+        state.desktop.retain(|_, (peer, _)| !peer.2.is_some_and(|(parent, _)| parent == pid));
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_desktop(
+        &self,
+        binding: DesktopBinding,
+        proof: &SignedOperatorProof,
+        action: &str,
+        target: &Value,
+        time: i64,
+    ) -> Result<(), OperatorProofError> {
+        {
+            let state = lock(&self.state);
+            if !state.desktop.get(&binding.0).is_some_and(|(peer, key)| {
+                *peer == binding && *key == proof.attestation
+            }) {
+                return Err(OperatorProofError::UntrustedAttestation);
+            }
+            if let Some((pid, birth)) = binding.2 {
+                if !state.desktop.get(&pid).is_some_and(|(parent, key)| {
+                    *parent == (pid, birth, None) && key.expires_at_ms >= time
+                        && key.daemon_boot_id == proof.daemon_boot_id
+                }) {
+                    return Err(OperatorProofError::UntrustedAttestation);
+                }
+            }
+        }
+        self.verify_proof(proof, action, &canonical_target_digest(target), time)
+    }
+
     /// Verify a signed operator proof for `expected_action` and `expected_target_digest`.
     /// Records `proof.nonce` on success so replays are explicitly refused with `ProofReplayed`.
     pub fn verify_proof(
@@ -395,7 +501,7 @@ impl OperatorProofService {
 
         // 3. Enforce single-use nonce (explicit replay refusal).
         let mut guard = lock(&self.state);
-        if !guard.record_nonce(&proof.nonce) {
+        if !guard.record_nonce(&proof.nonce, now_ms) {
             return Err(OperatorProofError::ProofReplayed);
         }
         Ok(())
@@ -517,6 +623,53 @@ mod tests {
         let sig = client_key.sign(&proof.signing_bytes());
         proof.sig = B64_STD.encode(sig.to_bytes());
         proof
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_exit_retires_child_and_parent_keys() {
+        use crate::operator_provenance::{OsProcessProvenanceProbe, ProcessProvenanceProbe};
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true).spawn().unwrap();
+        let pid = child.id().unwrap();
+        let birth = OsProcessProvenanceProbe.process_start_ticks(pid).unwrap();
+        let service = Arc::new(OperatorProofService::new("boot".into()));
+        let key = || B64_STD.encode(generate_signing_key().verifying_key().as_bytes());
+        service.enroll_desktop(&key(), (pid, birth, None), &OsProcessProvenanceProbe, 1).unwrap();
+        service.register_desktop(&key(), (pid + 1, 21, Some((pid, birth))), 2).unwrap();
+        drop(child.stdin.take());
+        child.wait().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !lock(&service.state).desktop.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("process exit must revoke both keys");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_child_needs_live_registered_parent_and_its_own_single_use_proof() {
+        let svc = OperatorProofService::new("boot".into());
+        let key = generate_signing_key();
+        let public = B64_STD.encode(key.verifying_key().to_bytes());
+        let parent = (41, 123, None);
+        let child = (42, 124, Some((41, 123)));
+        assert!(svc.register_desktop(&public, child, 1).is_err());
+        let root = B64_STD.encode(generate_signing_key().verifying_key().to_bytes());
+        svc.register_desktop(&root, parent, 2).unwrap();
+        assert!(svc.register_desktop(&root, child, 3).is_err());
+        let att = svc.register_desktop(&public, child, 4).unwrap();
+        let call = json!({"mode":"query","method":"live.subscribe","params":{}});
+        let proof = sign_call(&key, &att, "daemon.ipc", "request", &call, 5);
+        let check = |peer| svc.verify_desktop(peer, &proof, "daemon.ipc", &call, 6);
+        assert!(check(parent).is_err());
+        assert!(check((42, 125, child.2)).is_err());
+        assert!(check((42, 124, None)).is_err());
+        assert_eq!(check(child), Ok(()));
+        assert_eq!(check(child), Err(OperatorProofError::ProofReplayed));
+        svc.register_desktop(&root, (41, 999, None), 7).unwrap();
+        assert_eq!(check(child), Err(OperatorProofError::UntrustedAttestation));
     }
 
     #[test]

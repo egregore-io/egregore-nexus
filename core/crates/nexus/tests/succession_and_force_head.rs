@@ -564,7 +564,7 @@ async fn verify_caller_ticket_store_error_fails_closed_when_enforced() {
         let mut pol = state.process_identity_policy.write().unwrap();
         *pol = ProcessIdentityPolicy {
             enforce_session_mint: true,
-            ..ProcessIdentityPolicy::default()
+            ..ProcessIdentityPolicy::log_only()
         };
     }
 

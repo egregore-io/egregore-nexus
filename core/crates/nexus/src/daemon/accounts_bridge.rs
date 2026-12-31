@@ -23,6 +23,7 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use nexus_common::now;
@@ -332,10 +333,36 @@ fn verify_safe_owned_path(path: &Path, expect_dir: bool, label: &str) -> Result<
     Ok(())
 }
 
+// The Linux installer switches the runtime and plugins with one current
+// link. Accept only that exact alias into the running executable's release.
+// Individual plugin directories and every binary component remain unlinked.
+fn verify_plugins_root(root: &Path) -> Result<(), AccountsBridgeError> {
+    #[cfg(target_os = "linux")]
+    if let Ok(link) = fs::read_link(root) {
+        let exe = std::env::current_exe()
+            .map_err(|_| AccountsBridgeError::unavailable("missing daemon image"))?;
+        let release = exe.ancestors().nth(3)
+            .ok_or_else(|| AccountsBridgeError::unavailable("missing daemon release"))?;
+        let expected = release.join("installed/plugins");
+        if let Some(state) = release.parent() {
+            if exe == release.join("runtime/bin/nexus")
+                && link == state.join("current/installed/plugins")
+                && root.canonicalize().ok().as_ref() == Some(&expected)
+            {
+                verify_safe_owned_path(state, true, "release state")?;
+                verify_safe_owned_path(release, true, "selected release")?;
+                verify_safe_owned_path(&release.join("installed"), true, "installation")?;
+                return verify_safe_owned_path(&expected, true, "plugins directory");
+            }
+        }
+    }
+    verify_safe_owned_path(root, true, "plugins directory")
+}
+
 fn find_enabled_plugin_record(nexus_home: &Path, capability: &str) -> Option<PluginRecord> {
     let p_root = plugins_root(nexus_home);
     let reg_path = registry_path(nexus_home);
-    if verify_safe_owned_path(&p_root, true, "plugins directory").is_err() {
+    if verify_plugins_root(&p_root).is_err() {
         return None;
     }
     if reg_path.exists() && verify_safe_owned_path(&reg_path, false, "plugin registry").is_err() {
@@ -362,7 +389,7 @@ pub(crate) fn verify_plugin_binary(
 ) -> Result<PathBuf, AccountsBridgeError> {
     let safe_id = validate_safe_id(&record.id, "plugin id")?;
     let plugins_dir = plugins_root(nexus_home);
-    verify_safe_owned_path(&plugins_dir, true, "plugins directory")?;
+    verify_plugins_root(&plugins_dir)?;
     let plugins_root = fs::canonicalize(&plugins_dir).map_err(|_| {
         AccountsBridgeError::unavailable(format!(
             "plugin '{safe_id}' install root is unavailable"
@@ -725,6 +752,7 @@ fn accounts_bridge_plugin_env_entries(
     source_env: &[(String, String)],
     windows: bool,
     nexus_home: &Path,
+    plugin_token: Option<&str>,
 ) -> Vec<(String, String)> {
     let find_var = |wanted: &str| -> Option<&str> {
         source_env
@@ -786,7 +814,16 @@ fn accounts_bridge_plugin_env_entries(
     if let Some(claude_bin) = resolved_claude_bin_for_env(source_env, windows) {
         out.push(("NEXUS_ACCOUNTS_CLAUDE_BIN".to_string(), claude_bin));
     }
+    if let Some(tok) = plugin_token.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(("NEXUS_PLUGIN_DB_TOKEN".to_string(), tok.to_string()));
+    }
     out
+}
+
+pub(crate) fn accounts_provider_db_token(
+    plugin_manager: Option<&Arc<crate::daemon::plugin_manager::PluginManager>>,
+) -> Option<String> {
+    plugin_manager.and_then(|pm| pm.db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY))
 }
 
 async fn exec_bounded_json_rpc(
@@ -794,6 +831,7 @@ async fn exec_bounded_json_rpc(
     args: &[String],
     stdin_payload: Option<&[u8]>,
     nexus_home: &Path,
+    plugin_token: Option<&str>,
     timeout: Duration,
 ) -> Result<Value, AccountsBridgeError> {
     let mut cmd = Command::new(binary);
@@ -808,7 +846,9 @@ async fn exec_bounded_json_rpc(
         cmd.process_group(0);
     }
     let source_env: Vec<(String, String)> = std::env::vars().collect();
-    for (k, v) in accounts_bridge_plugin_env_entries(&source_env, cfg!(windows), nexus_home) {
+    for (k, v) in
+        accounts_bridge_plugin_env_entries(&source_env, cfg!(windows), nexus_home, plugin_token)
+    {
         cmd.env(k, v);
     }
 
@@ -924,8 +964,9 @@ async fn exec_bounded_json_rpc(
         .map_err(|_| AccountsBridgeError::unavailable("plugin returned invalid JSON output"))
 }
 
-async fn call_accounts_rpc_raw(
+pub(super) async fn call_accounts_rpc_raw(
     nexus_home: &Path,
+    plugin_token: Option<&str>,
     method: &str,
     params: Value,
     timeout: Duration,
@@ -936,18 +977,27 @@ async fn call_accounts_rpc_raw(
         "params": params,
     }))
     .map_err(|_| AccountsBridgeError::unavailable("failed encoding accounts RPC request"))?;
-    let raw = exec_bounded_json_rpc(&binary, &rpc_cmd, Some(&payload), nexus_home, timeout).await?;
+    let raw = exec_bounded_json_rpc(
+        &binary,
+        &rpc_cmd,
+        Some(&payload),
+        nexus_home,
+        plugin_token,
+        timeout,
+    )
+    .await?;
     let unwrapped = raw.get("result").cloned().unwrap_or(raw);
     Ok(unwrapped)
 }
 
 async fn call_accounts_rpc_sanitized(
     nexus_home: &Path,
+    plugin_token: Option<&str>,
     method: &str,
     params: Value,
     timeout: Duration,
 ) -> Result<Value, AccountsBridgeError> {
-    let mut val = call_accounts_rpc_raw(nexus_home, method, params, timeout).await?;
+    let mut val = call_accounts_rpc_raw(nexus_home, plugin_token, method, params, timeout).await?;
     scrub_sensitive_fields(&mut val);
     Ok(val)
 }
@@ -957,7 +1007,8 @@ async fn call_identities_cli(
     args: &[String],
 ) -> Result<Value, AccountsBridgeError> {
     let binary = require_identities_binary(nexus_home)?;
-    let mut raw = exec_bounded_json_rpc(&binary, args, None, nexus_home, DEFAULT_RPC_TIMEOUT).await?;
+    let mut raw =
+        exec_bounded_json_rpc(&binary, args, None, nexus_home, None, DEFAULT_RPC_TIMEOUT).await?;
     scrub_sensitive_fields(&mut raw);
     let valid = raw.get("agentId").and_then(Value::as_str).is_some()
         && raw.get("byHarness").and_then(Value::as_object).is_some();
@@ -1026,6 +1077,7 @@ impl fmt::Debug for PreparedLoginData {
 
 pub(crate) async fn prepare_login_via_provider(
     nexus_home: &Path,
+    plugin_token: Option<&str>,
     harness: &str,
     label: Option<&str>,
     account_id: Option<&str>,
@@ -1049,6 +1101,7 @@ pub(crate) async fn prepare_login_via_provider(
 
     let raw = call_accounts_rpc_raw(
         nexus_home,
+        plugin_token,
         "accounts.prepareLogin",
         Value::Object(rpc_params),
         DEFAULT_RPC_TIMEOUT,
@@ -1128,10 +1181,12 @@ pub(crate) async fn prepare_login_via_provider(
 
 pub(crate) async fn complete_login_via_provider(
     nexus_home: &Path,
+    plugin_token: Option<&str>,
     account_id: &str,
 ) -> Result<Value, AccountsBridgeError> {
     let mut account = call_accounts_rpc_sanitized(
         nexus_home,
+        plugin_token,
         "accounts.completeLogin",
         json!({ "id": account_id }),
         REFRESH_USAGE_TIMEOUT,
@@ -1143,10 +1198,12 @@ pub(crate) async fn complete_login_via_provider(
 
 pub(crate) async fn abort_pending_login_via_provider(
     nexus_home: &Path,
+    plugin_token: Option<&str>,
     account_id: &str,
 ) -> Result<bool, AccountsBridgeError> {
     let val = call_accounts_rpc_sanitized(
         nexus_home,
+        plugin_token,
         "accounts.abortPendingLogin",
         json!({ "id": account_id }),
         DEFAULT_RPC_TIMEOUT,
@@ -1157,10 +1214,12 @@ pub(crate) async fn abort_pending_login_via_provider(
 
 pub(crate) async fn get_account_via_provider(
     nexus_home: &Path,
+    plugin_token: Option<&str>,
     account_id: &str,
 ) -> Result<Value, AccountsBridgeError> {
     let mut account = call_accounts_rpc_sanitized(
         nexus_home,
+        plugin_token,
         "accounts.get",
         json!({ "id": account_id }),
         DEFAULT_RPC_TIMEOUT,
@@ -1172,12 +1231,14 @@ pub(crate) async fn get_account_via_provider(
 
 pub(crate) async fn list_accounts_via_provider(
     nexus_home: &Path,
+    plugin_token: Option<&str>,
 ) -> Result<(Vec<Value>, bool, bool), AccountsBridgeError> {
     if find_enabled_plugin_record(nexus_home, ACCOUNTS_PROVIDER_CAPABILITY).is_none() {
         return Ok((Vec::new(), false, false));
     }
     let val = call_accounts_rpc_sanitized(
         nexus_home,
+        plugin_token,
         "accounts.list",
         json!({}),
         DEFAULT_RPC_TIMEOUT,
@@ -1270,7 +1331,12 @@ async fn enrich_removal_agents(state: &AppState, agents: &mut [Value]) {
 
 async fn infer_agent_harness(state: &AppState, agent_id: &str) -> Option<String> {
     let nexus_home = Path::new(state.nexus_home());
-    if let Ok((accounts, _, _)) = list_accounts_via_provider(nexus_home).await {
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
+    if let Ok((accounts, _, _)) =
+        list_accounts_via_provider(nexus_home, plugin_token.as_deref()).await
+    {
         let mut harnesses = HashSet::new();
         for acc in &accounts {
             let attached = acc
@@ -1317,8 +1383,12 @@ async fn infer_agent_harness(state: &AppState, agent_id: &str) -> Option<String>
     None
 }
 
-async fn resolve_inherited_proxy(nexus_home: &Path, agent_id: &str) -> (Option<String>, Option<String>) {
-    if let Ok((accounts, _, _)) = list_accounts_via_provider(nexus_home).await {
+async fn resolve_inherited_proxy(
+    nexus_home: &Path,
+    plugin_token: Option<&str>,
+    agent_id: &str,
+) -> (Option<String>, Option<String>) {
+    if let Ok((accounts, _, _)) = list_accounts_via_provider(nexus_home, plugin_token).await {
         for acc in accounts {
             let archived = acc
                 .get("status")
@@ -1400,7 +1470,11 @@ pub(crate) async fn handle_query(
 
 async fn query_accounts_list(state: &AppState) -> Result<Value, AccountsBridgeError> {
     let nexus_home = Path::new(state.nexus_home());
-    let (accounts, provider_available, can_remove) = list_accounts_via_provider(nexus_home).await?;
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
+    let (accounts, provider_available, can_remove) =
+        list_accounts_via_provider(nexus_home, plugin_token.as_deref()).await?;
     Ok(json!({
         "accounts": accounts,
         "providerAvailable": provider_available,
@@ -1417,7 +1491,12 @@ async fn query_accounts_get(state: &AppState, params: Value) -> Result<Value, Ac
     let req: GetParams = serde_json::from_value(params)
         .map_err(|e| AccountsBridgeError::invalid_params(format!("invalid accounts.get params: {e}")))?;
     let id = validate_safe_id(&req.id, "account id")?;
-    let account = get_account_via_provider(Path::new(state.nexus_home()), &id).await?;
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
+    let account =
+        get_account_via_provider(Path::new(state.nexus_home()), plugin_token.as_deref(), &id)
+            .await?;
     Ok(json!({ "account": account }))
 }
 
@@ -1440,8 +1519,12 @@ async fn query_accounts_removal(
     })?;
     let id = validate_safe_id(&req.id, "account id")?;
     let signing_in = state.account_logins.is_signing_in(&id);
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
     let mut plan = call_accounts_rpc_sanitized(
         Path::new(state.nexus_home()),
+        plugin_token.as_deref(),
         "accounts.removalPlan",
         json!({ "id": id, "signingIn": signing_in }),
         DEFAULT_RPC_TIMEOUT,
@@ -1470,7 +1553,11 @@ async fn query_login_status(state: &AppState, params: Value) -> Result<Value, Ac
     let login_id = validate_login_id(&req.login_id)?;
     let snap = state
         .account_logins
-        .get_status(Path::new(state.nexus_home()), &login_id)
+        .get_status(
+            Path::new(state.nexus_home()),
+            Some(&state.plugin_manager),
+            &login_id,
+        )
         .await?;
     serde_json::to_value(snap)
         .map_err(|_| AccountsBridgeError::unavailable("failed serializing login status"))
@@ -1494,8 +1581,15 @@ async fn query_identity_proxy(
         .await
         .ok()
         .flatten();
-    let (inherited_proxy, inherited_from) =
-        resolve_inherited_proxy(Path::new(state.nexus_home()), &agent_id).await;
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
+    let (inherited_proxy, inherited_from) = resolve_inherited_proxy(
+        Path::new(state.nexus_home()),
+        plugin_token.as_deref(),
+        &agent_id,
+    )
+    .await;
     let effective = proxy_url.clone().or(inherited_proxy);
     let inherited_from_account_id = if proxy_url.is_some() {
         None
@@ -1585,8 +1679,12 @@ async fn cmd_accounts_rename(state: &AppState, params: Value) -> Result<Value, A
     })?;
     let id = validate_safe_id(&req.id, "account id")?;
     let label = validate_label(&req.label)?;
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
     let account = call_accounts_rpc_sanitized(
         Path::new(state.nexus_home()),
+        plugin_token.as_deref(),
         "accounts.rename",
         json!({ "id": id, "label": label }),
         DEFAULT_RPC_TIMEOUT,
@@ -1609,8 +1707,12 @@ async fn cmd_accounts_pause(state: &AppState, params: Value) -> Result<Value, Ac
         AccountsBridgeError::invalid_params(format!("invalid accounts.pause params: {e}"))
     })?;
     let id = validate_safe_id(&req.id, "account id")?;
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
     let account = call_accounts_rpc_sanitized(
         Path::new(state.nexus_home()),
+        plugin_token.as_deref(),
         "accounts.pause",
         json!({ "id": id }),
         DEFAULT_RPC_TIMEOUT,
@@ -1630,8 +1732,12 @@ async fn cmd_accounts_resume(state: &AppState, params: Value) -> Result<Value, A
         AccountsBridgeError::invalid_params(format!("invalid accounts.resume params: {e}"))
     })?;
     let id = validate_safe_id(&req.id, "account id")?;
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
     let account = call_accounts_rpc_sanitized(
         Path::new(state.nexus_home()),
+        plugin_token.as_deref(),
         "accounts.resume",
         json!({ "id": id }),
         DEFAULT_RPC_TIMEOUT,
@@ -1654,8 +1760,12 @@ async fn cmd_accounts_usage_refresh(
         AccountsBridgeError::invalid_params(format!("invalid accounts.usage.refresh params: {e}"))
     })?;
     let id = validate_safe_id(&req.id, "account id")?;
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
     let mut account = call_accounts_rpc_sanitized(
         Path::new(state.nexus_home()),
+        plugin_token.as_deref(),
         "accounts.refreshUsage",
         json!({ "id": id }),
         REFRESH_USAGE_TIMEOUT,
@@ -1702,8 +1812,12 @@ async fn cmd_accounts_remove(state: &AppState, params: Value) -> Result<Value, A
             });
         }
     };
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
     match call_accounts_rpc_sanitized(
         Path::new(state.nexus_home()),
+        plugin_token.as_deref(),
         "accounts.remove",
         json!({ "id": id, "revision": revision, "signingIn": signing_in }),
         REMOVE_ACCOUNT_TIMEOUT,
@@ -1752,8 +1866,12 @@ async fn cmd_accounts_proxy_set(
         Some(ref s) if s.trim().is_empty() => None,
         Some(ref s) => Some(validate_proxy_url(s)?),
     };
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
     let account = call_accounts_rpc_sanitized(
         Path::new(state.nexus_home()),
+        plugin_token.as_deref(),
         "accounts.setProxy",
         json!({ "id": id, "proxyUrl": clean_proxy }),
         DEFAULT_RPC_TIMEOUT,
@@ -1819,8 +1937,12 @@ async fn cmd_accounts_attach(state: &AppState, params: Value) -> Result<Value, A
             }
             Err(err) => return Err(err),
         };
+        let plugin_token = state
+            .plugin_manager
+            .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
         match call_accounts_rpc_sanitized(
             nexus_home,
+            plugin_token.as_deref(),
             "accounts.setOwnLogin",
             json!({ "agentId": agent_id, "harness": harness, "own": true }),
             DEFAULT_RPC_TIMEOUT,
@@ -1880,8 +2002,12 @@ async fn cmd_accounts_attach(state: &AppState, params: Value) -> Result<Value, A
                 .and_then(|(h, _)| normalize_account_harness(h).ok())
         });
     if let Some(h) = matched_harness {
+        let plugin_token = state
+            .plugin_manager
+            .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
         if let Err(err) = call_accounts_rpc_sanitized(
             nexus_home,
+            plugin_token.as_deref(),
             "accounts.setOwnLogin",
             json!({ "agentId": agent_id, "harness": h, "own": false }),
             DEFAULT_RPC_TIMEOUT,
@@ -1929,8 +2055,12 @@ async fn cmd_accounts_detach(state: &AppState, params: Value) -> Result<Value, A
     ];
     let attachments = call_identities_cli(nexus_home, &args).await?;
 
+    let plugin_token = state
+        .plugin_manager
+        .db_token_for_capability(ACCOUNTS_PROVIDER_CAPABILITY);
     if let Err(err) = call_accounts_rpc_sanitized(
         nexus_home,
+        plugin_token.as_deref(),
         "accounts.setOwnLogin",
         json!({ "agentId": agent_id, "harness": canonical_harness, "own": true }),
         DEFAULT_RPC_TIMEOUT,
@@ -1998,6 +2128,7 @@ async fn cmd_accounts_login_start(
         .account_logins
         .start(
             Path::new(state.nexus_home()),
+            Some(&state.plugin_manager),
             StartLoginRequest {
                 harness,
                 label,
@@ -2030,7 +2161,11 @@ async fn cmd_accounts_login_cancel(
     let login_id = validate_login_id(&req.login_id)?;
     let snap = state
         .account_logins
-        .cancel(Path::new(state.nexus_home()), &login_id)
+        .cancel(
+            Path::new(state.nexus_home()),
+            Some(&state.plugin_manager),
+            &login_id,
+        )
         .await?;
     serde_json::to_value(snap)
         .map_err(|_| AccountsBridgeError::unavailable("failed serializing login cancel snapshot"))
@@ -2056,12 +2191,42 @@ mod tests {
             ),
         ];
         let env_map: HashMap<String, String> =
-            accounts_bridge_plugin_env_entries(&source_env, true, dir.path())
+            accounts_bridge_plugin_env_entries(&source_env, true, dir.path(), None)
                 .into_iter()
                 .collect();
         assert_eq!(
             env_map.get("NEXUS_ACCOUNTS_CLAUDE_BIN").map(String::as_str),
             Some(claude_cmd.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn accounts_bridge_env_injects_plugin_db_token_only_when_supplied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source_env = vec![
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            (
+                "NEXUS_PLUGIN_DB_TOKEN".to_string(),
+                "nx_plg_stale_inherited".to_string(),
+            ),
+        ];
+        let with_tok: HashMap<String, String> = accounts_bridge_plugin_env_entries(
+            &source_env,
+            false,
+            dir.path(),
+            Some("  nx_plg_accounts_live  "),
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            with_tok.get("NEXUS_PLUGIN_DB_TOKEN").map(String::as_str),
+            Some("nx_plg_accounts_live")
+        );
+
+        let without_tok: HashMap<String, String> =
+            accounts_bridge_plugin_env_entries(&source_env, false, dir.path(), None)
+                .into_iter()
+                .collect();
+        assert!(!without_tok.contains_key("NEXUS_PLUGIN_DB_TOKEN"));
     }
 }

@@ -603,9 +603,8 @@ impl AppState {
                 Some(&signing_handled),
             )
             .await?;
-        // Headed/adopted paths already handled signing (minted, queued `signature_pending`,
-        // or logged failure with enforcement off) before publication. For unhandled paths
-        // (including `AlreadyLive` and non-headed transports), delegate directly to
+        // Published replacements already signed their actual launch key. For
+        // unhandled paths such as AlreadyLive, delegate directly to
         // `ensure_signed_session_mint` so ticket checks and lookup-error policy match.
         if !signing_handled.load(std::sync::atomic::Ordering::SeqCst) {
             if let Some(agent_id) = row.agent_id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -2234,7 +2233,7 @@ impl AppState {
         // A respawn hands the new process a handle this daemon can still produce in plaintext
         // (the store keeps only its hash); adopted live processes keep theirs.
         if let RevivePlan::Acp(m, ..)
-        | RevivePlan::CodexAppServer(m, ..)
+        | RevivePlan::CodexAppServer(m, _, _, _, _, _, false, ..)
         | RevivePlan::OpenCodePlugin(m, ..)
         | RevivePlan::HeadedPty(m, ..) = plan
         {
@@ -2242,6 +2241,9 @@ impl AppState {
                 .launch_client_key(&m.row.session_id)
                 .await
                 .map_err(|error| error.to_contract_error())?;
+            if key == m.row.session_id.0 || key.is_empty() {
+                return Err(pty_err("session launch key revoked or missing"));
+            }
             m.row.client_key = Some(key);
         }
         let meta = match plan {
@@ -3426,7 +3428,7 @@ impl AppState {
                 }
             }
         }
-        match Sessions::new(&self.store).find_by_session_id(&sid).await {
+        let current_key = match Sessions::new(&self.store).find_by_session_id(&sid).await {
             Ok(Some(cur)) => {
                 if expected_aid.is_some() && cur.agent_id != expected_aid {
                     return Err(BindFailure::Loser(
@@ -3434,6 +3436,7 @@ impl AppState {
                         BindLoss::LostRace("session identity binding changed during revive"),
                     ));
                 }
+                cur.client_key
             }
             Ok(None) => {
                 return Err(BindFailure::Loser(
@@ -3447,7 +3450,7 @@ impl AppState {
                     err.to_contract_error(),
                 ));
             }
-        }
+        };
         if !aid.is_empty() {
             match self.is_agent_revive_eligible(aid).await {
                 Ok(true) => {}
@@ -3488,6 +3491,54 @@ impl AppState {
             PublicationFence::Coordinator { .. } => nexus_store::repos::MintReason::Resume,
         };
         let fail = |e: ContractError| BindFailure::Error(None, e);
+        // All respawn paths meet here after ownership checks. The launch key
+        // belongs to the winning plan, not the row read before the restart.
+        // A surviving mux or app-server keeps its original ticket.
+        let respawn = match &unpublished {
+            UnpublishedRuntime::Acp(_, u, _) => Some(u.process_ids().map(|ids| ids.os_pid)),
+            UnpublishedRuntime::CodexAppServer(_, u, _) if !u.both_adopted() => {
+                Some(u.root_os_pid())
+            }
+            UnpublishedRuntime::OpenCodePlugin(_, u, _) => Some(u.root_os_pid()),
+            _ => None,
+        };
+        let mut respawn_guard = RootProcessGuard::enter(&self.session_key_proofs, &sid.0);
+        if let Some(pid) = respawn {
+            let meta = unpublished.meta();
+            let Some(key) = meta.row.client_key.as_deref()
+                .filter(|key| {
+                    !key.is_empty()
+                        && *key != sid.0.as_str()
+                        && !nexus_store::client_key::is_stored(key)
+                        && current_key.as_deref().is_some_and(|stored| {
+                            nexus_store::client_key::matches(stored, key)
+                        })
+                })
+            else {
+                return Err(BindFailure::Error(
+                    Some(unpublished), pty_err("session launch key revoked, missing or changed during respawn"),
+                ));
+            };
+            let root = pid.and_then(|pid| {
+                let identity = nexus_common::process_ids::process_identity_for_pid(pid)?;
+                Some((pid, identity.start_time_ticks))
+            });
+            self.session_key_proofs.restore_root_process(&sid.0, root);
+            if let Err(err) = self.ensure_signed_session_mint(
+                &sid.0,
+                meta.row.agent_id.as_deref().unwrap_or(&sid.0),
+                meta.row.agent.as_deref().unwrap_or(meta.row.kind.as_str()),
+                key,
+                Some(initial_mint_reason),
+            ).await {
+                return Err(BindFailure::Error(Some(unpublished), err.to_contract_error()));
+            }
+            if let Some(handled) = signing_handled {
+                handled.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        } else {
+            respawn_guard.commit();
+        }
         match unpublished {
             UnpublishedRuntime::Acp(mut m, u, mut obs) => {
                 let agent = self.agent_concrete.as_ref().expect("checked");
@@ -3514,6 +3565,7 @@ impl AppState {
                         )));
                     }
                 };
+                respawn_guard.commit();
                 let publication = async {
                     if let Some(entry) = receipt.process_ids() {
                         self.set_runtime_process_ledger_best_effort(
@@ -3560,6 +3612,7 @@ impl AppState {
                     m.revoke_mcp_hub_now().await;
                     return Err(fail(pty_err(err)));
                 }
+                respawn_guard.commit();
                 let _ = sup
                     .stamp_codex_appserver_process_ledger(&m.row.session_id)
                     .await;
@@ -3607,6 +3660,7 @@ impl AppState {
                     m.revoke_mcp_hub_now().await;
                     return Err(fail(pty_err(err)));
                 }
+                respawn_guard.commit();
                 let _ = sup.stamp_bound_process_ledger(&m.row.session_id).await;
                 if let Err(err) = self
                     .attach_opencode_plugin_session_machinery(&m.row.session_id, &m.row.project)

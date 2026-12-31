@@ -6,6 +6,8 @@ Before this change, `nexus resume` resolved AttachRevivePlan.session_id, discard
 
 ## Exact route
 
+For adopted identities, the daemon stores the immutable Core agent ID alongside the carrier ID. Archive revokes session proofs, marks pending deliveries `recipient_archived` and stops the runtime. Unarchive checks the stored descriptor against that ID before explicit resume. A failed restart restores the archived binding so the operator can retry. An identity without a saved runtime returns offline.
+
 The durable command kind is `harness.revive`, mapped to daemon method `revive`. Its typed request is `{ sessionId }`, with unknown fields rejected; response reuses `{ sessionId }` and must equal the requested canonical ID. No native ID, mutable name, argv, cwd, backend or initial prompt may override this request. The daemon reads the exact stored session and calls the existing `explicit_resume_row` two-stage lifecycle under ExplicitOperatorResume authority. Agent identity, canonical Nexus SID, persisted conversation and transport stay intact; provider-native IDs remain fields/provenance.
 
 This operation is verified human-admin/operator only, checked before payload parsing or target lookup. It uses the existing command journal and isolated harness-launch worker lane, not a blocking general-control handler or second process supervisor. CLI resume submits its captured canonical session, rejects any replacement SID as an identity failure and never writes an attach event or injects a wake turn. A missing/foreign/unresumable target fails rather than falling through to fresh launch.

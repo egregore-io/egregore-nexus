@@ -101,16 +101,16 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
             caller = caller.with_resolved_model(s.model.as_deref());
         }
 
-        let matched_prompt: Option<PromptOriginRef> = req_summary
-            .as_ref()
-            .and_then(|s| s.last_user_sha256.as_deref())
-            .and_then(|hash| {
-                exchange
-                    .prompt_refs
-                    .iter()
-                    .find(|r| r.text_sha256 == hash)
-                    .cloned()
-            });
+        let matched_prompt: Option<PromptOriginRef> =
+            nexus_harness_core::wire::match_prompt_origin_ref(
+                &exchange.prompt_refs,
+                req_summary
+                    .as_ref()
+                    .map_or(&[][..], |s| s.user_message_digests.as_slice()),
+                req_summary.as_ref().and_then(|s| s.last_user_sha256.as_deref()),
+                &caller,
+                state,
+            );
 
         let classification_kind = if is_google {
             RequestKind::Chat
@@ -487,6 +487,14 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
                         obj.insert("pieceSeq".into(), json!(state.next_turn_piece_seq()));
                     }
                 }
+                if !http_error && !saw_error_event {
+                    if let Some(cid) = state.active_turn_client_message_id.clone() {
+                        state.consume_client_message_id(&cid);
+                    }
+                    if let Some(ref s) = req_summary {
+                        state.record_observed_user_digests(&s.user_message_digests);
+                    }
+                }
                 state.main_awaiting_tool_result = true;
             } else if let Some(ref tid) = turn_id {
                 for piece in &mut recorder_pieces {
@@ -499,6 +507,9 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
                 attach_exchange_fields(&mut obj, tid, exchange);
                 obj.insert("pieceSeq".into(), json!(end_seq));
                 obj.insert("pieceCount".into(), json!(end_seq));
+                if let Some(ref cid) = state.active_turn_client_message_id {
+                    obj.insert("clientMessageId".into(), json!(cid));
+                }
                 if let Some(ref fr) = parsed.finish_reason {
                     obj.insert("stopReason".into(), json!(fr));
                 }
@@ -509,6 +520,14 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
                     kind: AgentUpdateKind::TurnEnd,
                     data: Value::Object(obj),
                 });
+                if !http_error && !saw_error_event {
+                    if let Some(cid) = state.active_turn_client_message_id.clone() {
+                        state.consume_client_message_id(&cid);
+                    }
+                    if let Some(ref s) = req_summary {
+                        state.record_observed_user_digests(&s.user_message_digests);
+                    }
+                }
                 state.finish_active_turn();
             }
         }

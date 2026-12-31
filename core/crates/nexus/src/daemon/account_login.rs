@@ -32,10 +32,11 @@ use url::{Host, Url};
 
 use crate::daemon::accounts_bridge::{
     abort_pending_login_via_provider, accounts_provider_cli_subcommand,
-    complete_login_via_provider, get_account_via_provider, list_accounts_via_provider,
-    prepare_login_via_provider, scrub_sensitive_fields, validate_safe_id, AccountsBridgeError,
-    PreparedLoginData,
+    accounts_provider_db_token, complete_login_via_provider, get_account_via_provider,
+    list_accounts_via_provider, prepare_login_via_provider, scrub_sensitive_fields,
+    validate_safe_id, AccountsBridgeError, PreparedLoginData,
 };
+use crate::daemon::plugin_manager::PluginManager;
 use crate::daemon::core_events::CoreEventHub;
 use crate::daemon::AppState;
 
@@ -980,7 +981,10 @@ pub(crate) async fn discover_registered_login_harnesses(
         }
     }
 
-    if let Ok((accounts, _, _)) = list_accounts_via_provider(Path::new(state.nexus_home())).await {
+    let plugin_token = accounts_provider_db_token(Some(&state.plugin_manager));
+    if let Ok((accounts, _, _)) =
+        list_accounts_via_provider(Path::new(state.nexus_home()), plugin_token.as_deref()).await
+    {
         for acc in accounts {
             let active = acc.get("status").and_then(Value::as_str) == Some("active");
             if active {
@@ -1276,6 +1280,7 @@ impl AccountLoginManager {
     pub(crate) async fn start(
         &self,
         nexus_home: &Path,
+        plugin_manager: Option<&Arc<PluginManager>>,
         req: StartLoginRequest,
     ) -> Result<LoginSessionSnapshot, AccountsBridgeError> {
         self.prune_expired_terminal_sessions();
@@ -1309,7 +1314,7 @@ impl AccountLoginManager {
                     .collect()
             };
             for old_id in existing_ids {
-                let _ = self.cancel(nexus_home, &old_id).await;
+                let _ = self.cancel(nexus_home, plugin_manager, &old_id).await;
             }
         }
 
@@ -1384,8 +1389,10 @@ impl AccountLoginManager {
             armed: true,
         };
 
+        let plugin_token = accounts_provider_db_token(plugin_manager);
         let mut prepared = prepare_login_via_provider(
             nexus_home,
+            plugin_token.as_deref(),
             req.harness.as_str(),
             req.label.as_deref(),
             req.account_id.as_deref(),
@@ -1397,7 +1404,12 @@ impl AccountLoginManager {
             Ok(id) => id,
             Err(err) => {
                 if prepared.created {
-                    let _ = abort_pending_login_via_provider(nexus_home, &prepared.account_id).await;
+                    let _ = abort_pending_login_via_provider(
+                        nexus_home,
+                        plugin_token.as_deref(),
+                        &prepared.account_id,
+                    )
+                    .await;
                 }
                 return Err(err);
             }
@@ -1427,7 +1439,12 @@ impl AccountLoginManager {
         };
         if blocked_by_removal {
             if prepared.created {
-                let _ = abort_pending_login_via_provider(nexus_home, &safe_account_id).await;
+                let _ = abort_pending_login_via_provider(
+                    nexus_home,
+                    plugin_token.as_deref(),
+                    &safe_account_id,
+                )
+                .await;
             }
             return Err(AccountsBridgeError::unavailable(
                 "account removal is currently in progress",
@@ -1475,6 +1492,7 @@ impl AccountLoginManager {
             reservation.disarm();
             self.arm_terminal_ttl_watcher(
                 nexus_home.to_path_buf(),
+                plugin_manager.cloned(),
                 login_id.clone(),
                 ttl_ms,
                 cancel_rx,
@@ -1488,6 +1506,7 @@ impl AccountLoginManager {
 
         let launched = Box::pin(self.launch_vendor_flow_with_fallback(
             nexus_home,
+            plugin_manager,
             &login_id,
             req.harness,
             &bin_path,
@@ -1513,7 +1532,12 @@ impl AccountLoginManager {
             }
             Err(err) => {
                 if prepared.created {
-                    let _ = abort_pending_login_via_provider(nexus_home, &prepared.account_id).await;
+                    let _ = abort_pending_login_via_provider(
+                        nexus_home,
+                        plugin_token.as_deref(),
+                        &prepared.account_id,
+                    )
+                    .await;
                 }
                 Err(err)
             }
@@ -1523,6 +1547,7 @@ impl AccountLoginManager {
     pub(crate) async fn get_status(
         &self,
         nexus_home: &Path,
+        plugin_manager: Option<&Arc<PluginManager>>,
         login_id: &str,
     ) -> Result<LoginSessionSnapshot, AccountsBridgeError> {
         self.prune_expired_terminal_sessions();
@@ -1553,9 +1578,13 @@ impl AccountLoginManager {
         };
 
         if needs_expire {
-            self.expire_session(nexus_home, login_id).await;
+            self.expire_session(nexus_home, plugin_manager, login_id)
+                .await;
         } else if let Some((account_id, created, initial_rev)) = terminal_check {
-            if let Ok(detail) = get_account_via_provider(nexus_home, &account_id).await {
+            let plugin_token = accounts_provider_db_token(plugin_manager);
+            if let Ok(detail) =
+                get_account_via_provider(nexus_home, plugin_token.as_deref(), &account_id).await
+            {
                 let is_active = detail.get("status").and_then(Value::as_str) == Some("active");
                 let rev = detail
                     .get("authRevision")
@@ -1609,6 +1638,7 @@ impl AccountLoginManager {
     pub(crate) async fn cancel(
         &self,
         nexus_home: &Path,
+        plugin_manager: Option<&Arc<PluginManager>>,
         login_id: &str,
     ) -> Result<LoginSessionSnapshot, AccountsBridgeError> {
         let (snap, transitioned, abort_account_id) = {
@@ -1632,14 +1662,25 @@ impl AccountLoginManager {
 
         if transitioned {
             if let Some(account_id) = abort_account_id {
-                let _ = abort_pending_login_via_provider(nexus_home, &account_id).await;
+                let plugin_token = accounts_provider_db_token(plugin_manager);
+                let _ = abort_pending_login_via_provider(
+                    nexus_home,
+                    plugin_token.as_deref(),
+                    &account_id,
+                )
+                .await;
             }
             self.publish_login_event("login_cancelled", &snap);
         }
         Ok(snap)
     }
 
-    async fn expire_session(&self, nexus_home: &Path, login_id: &str) {
+    async fn expire_session(
+        &self,
+        nexus_home: &Path,
+        plugin_manager: Option<&Arc<PluginManager>>,
+        login_id: &str,
+    ) {
         let (snap, abort_account_id) = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = guard.get_mut(login_id) else {
@@ -1657,7 +1698,10 @@ impl AccountLoginManager {
             (session.to_snapshot(), abort_id)
         };
         if let Some(account_id) = abort_account_id {
-            let _ = abort_pending_login_via_provider(nexus_home, &account_id).await;
+            let plugin_token = accounts_provider_db_token(plugin_manager);
+            let _ =
+                abort_pending_login_via_provider(nexus_home, plugin_token.as_deref(), &account_id)
+                    .await;
         }
         self.publish_login_event("login_expired", &snap);
     }
@@ -1665,6 +1709,7 @@ impl AccountLoginManager {
     fn arm_terminal_ttl_watcher(
         &self,
         nexus_home: PathBuf,
+        plugin_manager: Option<Arc<PluginManager>>,
         login_id: String,
         ttl_ms: i64,
         mut cancel_rx: watch::Receiver<bool>,
@@ -1701,7 +1746,13 @@ impl AccountLoginManager {
                 (session.to_snapshot(), abort_id)
             };
             if let Some(account_id) = abort_id {
-                let _ = abort_pending_login_via_provider(&nexus_home, &account_id).await;
+                let plugin_token = accounts_provider_db_token(plugin_manager.as_ref());
+                let _ = abort_pending_login_via_provider(
+                    &nexus_home,
+                    plugin_token.as_deref(),
+                    &account_id,
+                )
+                .await;
             }
             emit_login_event(&core_events, "login_expired", &snap);
         });
@@ -1715,6 +1766,7 @@ impl AccountLoginManager {
     async fn launch_vendor_flow_with_fallback(
         &self,
         nexus_home: &Path,
+        plugin_manager: Option<&Arc<PluginManager>>,
         login_id: &str,
         harness: LoginHarness,
         bin_path: &Path,
@@ -1726,6 +1778,7 @@ impl AccountLoginManager {
         if harness == LoginHarness::Codex && !want_device_code {
             match Box::pin(self.spawn_and_capture_vendor_flow(
                 nexus_home,
+                plugin_manager,
                 login_id,
                 harness,
                 bin_path,
@@ -1741,6 +1794,7 @@ impl AccountLoginManager {
                 Err(CaptureFailure::PortBusy) => {
                     return Box::pin(self.spawn_and_capture_vendor_flow(
                         nexus_home,
+                        plugin_manager,
                         login_id,
                         harness,
                         bin_path,
@@ -1782,6 +1836,7 @@ impl AccountLoginManager {
         };
         Box::pin(self.spawn_and_capture_vendor_flow(
             nexus_home,
+            plugin_manager,
             login_id,
             harness,
             bin_path,
@@ -1805,6 +1860,7 @@ impl AccountLoginManager {
     async fn spawn_and_capture_vendor_flow(
         &self,
         nexus_home: &Path,
+        plugin_manager: Option<&Arc<PluginManager>>,
         login_id: &str,
         harness: LoginHarness,
         bin_path: &Path,
@@ -1990,7 +2046,12 @@ impl AccountLoginManager {
         if let Some(status) = early_exit {
             let _ = fs::remove_dir_all(&shim_dir);
             if status.success() {
-                let account = complete_login_via_provider(nexus_home, &prepared.account_id)
+                let plugin_token = accounts_provider_db_token(plugin_manager);
+                let account = complete_login_via_provider(
+                    nexus_home,
+                    plugin_token.as_deref(),
+                    &prepared.account_id,
+                )
                     .await
                     .map_err(CaptureFailure::Error)?;
                 let (cancel_tx, _cancel_rx) = watch::channel(false);
@@ -2092,6 +2153,7 @@ impl AccountLoginManager {
         let sessions_bg = Arc::clone(&self.sessions);
         let core_events_bg = Arc::clone(&self.core_events);
         let nexus_home_bg = nexus_home.to_path_buf();
+        let plugin_manager_bg = plugin_manager.cloned();
         let login_id_bg = login_id.to_string();
         let account_id_bg = prepared.account_id.clone();
         let created_bg = prepared.created;
@@ -2174,9 +2236,14 @@ impl AccountLoginManager {
                     };
                     if let Some(snap) = updated {
                         if created_bg {
-                            let _ =
-                                abort_pending_login_via_provider(&nexus_home_bg, &account_id_bg)
-                                    .await;
+                            let plugin_token =
+                                accounts_provider_db_token(plugin_manager_bg.as_ref());
+                            let _ = abort_pending_login_via_provider(
+                                &nexus_home_bg,
+                                plugin_token.as_deref(),
+                                &account_id_bg,
+                            )
+                            .await;
                         }
                         emit_login_event(&core_events_bg, "login_expired", &snap);
                     }
@@ -2202,7 +2269,14 @@ impl AccountLoginManager {
                     if !claimed {
                         return;
                     }
-                    match complete_login_via_provider(&nexus_home_bg, &account_id_bg).await {
+                    let plugin_token = accounts_provider_db_token(plugin_manager_bg.as_ref());
+                    match complete_login_via_provider(
+                        &nexus_home_bg,
+                        plugin_token.as_deref(),
+                        &account_id_bg,
+                    )
+                    .await
+                    {
                         Ok(account) => {
                             let updated = {
                                 let mut guard =
@@ -2259,8 +2333,11 @@ impl AccountLoginManager {
                             };
                             if let Some(snap) = updated {
                                 if created_bg {
+                                    let plugin_token =
+                                        accounts_provider_db_token(plugin_manager_bg.as_ref());
                                     let _ = abort_pending_login_via_provider(
                                         &nexus_home_bg,
+                                        plugin_token.as_deref(),
                                         &account_id_bg,
                                     )
                                     .await;
@@ -2290,9 +2367,14 @@ impl AccountLoginManager {
                     };
                     if let Some(snap) = updated {
                         if created_bg {
-                            let _ =
-                                abort_pending_login_via_provider(&nexus_home_bg, &account_id_bg)
-                                    .await;
+                            let plugin_token =
+                                accounts_provider_db_token(plugin_manager_bg.as_ref());
+                            let _ = abort_pending_login_via_provider(
+                                &nexus_home_bg,
+                                plugin_token.as_deref(),
+                                &account_id_bg,
+                            )
+                            .await;
                         }
                         emit_login_event(&core_events_bg, "login_failed", &snap);
                     }
@@ -2975,6 +3057,7 @@ mod tests {
         let snap = manager
             .spawn_and_capture_vendor_flow(
                 dir.path(),
+                None,
                 "login_claude_localhost",
                 LoginHarness::Claude,
                 &fake_claude,
@@ -2988,7 +3071,7 @@ mod tests {
             .expect("must capture localhost callback URL rather than paste-code URL");
 
         assert_eq!(snap.url.as_deref(), Some(localhost_url));
-        let _ = manager.cancel(dir.path(), "login_claude_localhost").await;
+        let _ = manager.cancel(dir.path(), None, "login_claude_localhost").await;
     }
 
     #[cfg(unix)]
@@ -3027,6 +3110,7 @@ mod tests {
         let result = manager
             .spawn_and_capture_vendor_flow(
                 dir.path(),
+                None,
                 "login_claude_paste_only",
                 LoginHarness::Claude,
                 &fake_claude,

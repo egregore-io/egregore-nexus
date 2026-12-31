@@ -53,12 +53,10 @@ pub(crate) struct InterruptedPromptMatch {
     pub(crate) was_native_queued: bool,
 }
 
-/// Outcome of waiting for an operator prompt's native `.jsonl` acceptance, mid-turn native queue
-/// binding, or Stop interruption.
+/// Outcome of waiting for an operator prompt's native `.jsonl` acceptance or Stop interruption.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OperatorAcceptance {
     Accepted,
-    Queued,
     Interrupted,
 }
 
@@ -203,7 +201,7 @@ impl InterruptedPromptTracker {
         {
             tracked.delivered_to_tui = true;
             tracked.delivered_at_ms.get_or_insert_with(delivered_now_ms);
-            if was_native_queued && !tracked.transcript_credited {
+            if was_native_queued {
                 tracked.was_native_queued = true;
             }
         }
@@ -284,10 +282,7 @@ impl InterruptedPromptTracker {
         }
         let now = Instant::now();
         for tracked in self.prompts.iter_mut() {
-            if !tracked.replied
-                && !tracked.transcript_credited
-                && pending_ids.contains(&tracked.pending_id)
-            {
+            if !tracked.replied && pending_ids.contains(&tracked.pending_id) {
                 tracked.was_native_queued = true;
                 mark_tracked_interrupted(tracked, key_mark, now, false);
             }
@@ -888,7 +883,6 @@ impl ClaudeTurnCompletion {
         &self,
         pending_id: u64,
         accepted: &AtomicBool,
-        queued_in_active_turn: &AtomicBool,
         timeout: Duration,
         interrupt_grace: Duration,
     ) -> Result<OperatorAcceptance, String> {
@@ -911,15 +905,15 @@ impl ClaudeTurnCompletion {
                 let in_flight_transcript = inputs
                     .iter()
                     .any(|p| p.id == pending_id && (p.transcript_credited || p.accepting));
-                let interrupted_tracked = state
+                if in_flight_transcript {
+                    None
+                } else if let Some(tracked) = state
                     .interrupted
                     .prompts
                     .iter()
                     .rev()
-                    .find(|t| t.pending_id == pending_id && t.interrupted && !t.replied);
-                if in_flight_transcript {
-                    None
-                } else if let Some(tracked) = interrupted_tracked {
+                    .find(|t| t.pending_id == pending_id && t.interrupted && !t.replied)
+                {
                     if tracked.turn_closed_by_interrupt {
                         return Ok(OperatorAcceptance::Interrupted);
                     }
@@ -943,8 +937,6 @@ impl ClaudeTurnCompletion {
                         );
                         None
                     }
-                } else if queued_in_active_turn.load(Ordering::SeqCst) {
-                    return Ok(OperatorAcceptance::Queued);
                 } else {
                     None
                 }
@@ -1307,7 +1299,6 @@ impl ClaudeTurnCompletion {
         let id = self.next_accepted_input_id.fetch_add(1, Ordering::SeqCst);
         let accepted = Arc::new(AtomicBool::new(false));
         let receipt_bound = Arc::new(AtomicBool::new(false));
-        let queued_in_active_turn = Arc::new(AtomicBool::new(false));
         let terminal = Arc::new(AtomicBool::new(false));
         let settlement_override = Arc::new(Mutex::new(None));
         let receipt_kind = InputReceiptKind::bus_from_envelope(&raw_text);
@@ -1320,7 +1311,6 @@ impl ClaudeTurnCompletion {
             observer: observer.clone(),
             accepted: accepted.clone(),
             receipt_bound: receipt_bound.clone(),
-            queued_in_active_turn,
             owner: self.owner,
             native_session: state.native_session.clone(),
             after_offset,

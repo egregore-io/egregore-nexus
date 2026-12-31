@@ -304,7 +304,7 @@ impl ProxyTurnStopReason {
 fn attached_proxy_slot_for_session(state: &AppState, session: &SessionId) -> Option<ProxySlot> {
     state.session_proxy_slot(session).or_else(|| {
         if state.has_attached_proxy_route(session) {
-            Some(ProxySlot::Legacy)
+            Some(ProxySlot::Generic)
         } else {
             None
         }
@@ -914,7 +914,7 @@ pub async fn build_proxy_status_response(
                 let slot = ProxySlot::parse(nexus_store::repos::resolve_agent_proxy_choice(
                     row.metadata_json.as_deref(),
                 ))
-                .unwrap_or(ProxySlot::Legacy);
+                .unwrap_or(ProxySlot::Generic);
                 per_agent.push(agent_report_from_slot(
                     row.agent_id,
                     row.name,
@@ -1010,7 +1010,7 @@ pub async fn build_mode_response_for(
         ),
         None => (None, None),
     };
-    let effective_slot = explicit_slot.or(agent_proxy_choice).unwrap_or(ProxySlot::Legacy);
+    let effective_slot = explicit_slot.or(agent_proxy_choice).unwrap_or(ProxySlot::Generic);
     let lc = state.proxy_lifecycle_for(effective_slot);
     ProxyModeResponse {
         mode: lc.mode(),
@@ -1351,7 +1351,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(agent_off.agent_proxy_enabled, Some(false));
-        assert_eq!(agent_off.agent_proxy_choice, Some(ProxySlot::Legacy));
+        assert_eq!(agent_off.agent_proxy_choice, Some(ProxySlot::Generic));
         assert!(agent_off.global_enabled);
 
         // Single-agent back on and switched to generic proxy.
@@ -1425,9 +1425,11 @@ mod tests {
         let state = AppState::wire(store, &Config::default());
         let op = local_operator();
 
-        state.proxy_lifecycle.set_global_enabled(true, None);
-        state.proxy_lifecycle.mark_healthy();
-        state.plugin_runtime.set_proxy_routing_endpoint(None);
+        state.generic_proxy_lifecycle.set_global_enabled(true, None);
+        state.generic_proxy_lifecycle.mark_healthy();
+        state
+            .plugin_runtime
+            .set_proxy_routing_endpoint_for(ProxySlot::Generic, None);
         let without_endpoint = handle_mode_get_rpc(
             &state,
             &op,
@@ -1442,7 +1444,7 @@ mod tests {
 
         state
             .plugin_runtime
-            .set_proxy_routing_endpoint(Some("http://127.0.0.1:4198".into()));
+            .set_proxy_routing_endpoint_for(ProxySlot::Generic, Some("http://127.0.0.1:4198".into()));
         let with_endpoint = handle_mode_get_rpc(
             &state,
             &op,
@@ -1456,7 +1458,7 @@ mod tests {
         assert!(with_endpoint.proxy_on);
 
         state
-            .proxy_lifecycle
+            .generic_proxy_lifecycle
             .set_global_enabled(false, Some("disabled".into()));
         let global_disabled = handle_mode_get_rpc(
             &state,
@@ -1521,14 +1523,14 @@ mod tests {
                 .unwrap();
         }
 
-        // Switch only agent_generic_slot to generic; agent_legacy_slot remains legacy by default.
+        // Switch only agent_legacy_slot to legacy; agent_generic_slot remains generic by default.
         handle_mode_set_rpc(
             &state,
             &op,
             ProxyModeSetRequest {
                 enabled: None,
-                agent_id: Some("agent_generic_slot".into()),
-                proxy_choice: Some("generic".into()),
+                agent_id: Some("agent_legacy_slot".into()),
+                proxy_choice: Some("legacy".into()),
                 reason: None,
             },
         )
@@ -1582,16 +1584,16 @@ mod tests {
 
         let started = std::time::Instant::now();
         let (slot, _mode) = state.wait_for_agent_proxy_settled("agent_unsupervised").await;
-        assert_eq!(slot, ProxySlot::Legacy);
+        assert_eq!(slot, ProxySlot::Generic);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "unsupervised lifecycle must not block launches waiting for a non-existent supervisor"
         );
 
         state.arm_proxy_boot_pending();
-        assert!(state.proxy_lifecycle.is_supervised());
-        state.proxy_lifecycle.set_global_enabled(true, None);
-        assert_eq!(state.proxy_lifecycle.mode(), ProxyMode::Recovering);
+        assert!(state.generic_proxy_lifecycle.is_supervised());
+        state.generic_proxy_lifecycle.set_global_enabled(true, None);
+        assert_eq!(state.generic_proxy_lifecycle.mode(), ProxyMode::Recovering);
 
         let st = state.clone();
         let waiter = tokio::spawn(async move {
@@ -1599,10 +1601,67 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert!(!waiter.is_finished(), "supervised recovering proxy must park launches");
-        state.proxy_lifecycle.mark_healthy();
+        state.generic_proxy_lifecycle.mark_healthy();
         let (settled_slot, settled_mode) = waiter.await.unwrap();
-        assert_eq!(settled_slot, ProxySlot::Legacy);
+        assert_eq!(settled_slot, ProxySlot::Generic);
         assert_eq!(settled_mode, ProxyMode::On);
+    }
+
+    #[tokio::test]
+    async fn daemon_boot_arms_generic_proxy_wait_before_supervisor_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.db_path = tmp.path().join("nexus.db").to_string_lossy().into_owned();
+        let store = Arc::new(Store::open(&cfg.db_path).await.unwrap());
+        store.migrate().await.unwrap();
+
+        let daemon_no_proxy =
+            AppState::wire_pty_for_daemon_boot(store.clone(), &cfg, None, None, false);
+        assert!(!daemon_no_proxy.generic_proxy_lifecycle.is_supervised());
+
+        // Reproduce immediate `launch --headless --detach --name sample agy` right after
+        // `daemon start`, before `spawn_proxy_supervisor` runs `mark_supervised()`.
+        let state = AppState::wire_pty_for_daemon_boot(store, &cfg, None, None, true);
+        assert!(state.proxy_lifecycle.is_supervised());
+        assert!(state.generic_proxy_lifecycle.is_supervised());
+        assert_eq!(state.generic_proxy_lifecycle.mode(), ProxyMode::Recovering);
+        assert!(
+            !state
+                .plugin_runtime
+                .is_proxy_routing_ready_for(ProxySlot::Generic)
+        );
+
+        let launch_state = state.clone();
+        let waiter = tokio::spawn(async move {
+            launch_state
+                .wait_for_agent_proxy_settled("agent_immediate_boot_launch")
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !waiter.is_finished(),
+            "immediate launch after daemon start must wait for generic proxy instead of failing unready"
+        );
+
+        // Publish endpoint before marking healthy, matching supervisor.rs:2820-2826.
+        state.plugin_runtime.set_proxy_routing_endpoint_for(
+            ProxySlot::Generic,
+            Some("http://127.0.0.1:43997".into()),
+        );
+        state.generic_proxy_lifecycle.mark_healthy();
+        state.mark_proxy_boot_settled();
+
+        let (slot, mode) = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("immediate launch must wake as soon as generic proxy becomes ready")
+            .unwrap();
+        assert_eq!(slot, ProxySlot::Generic);
+        assert_eq!(mode, ProxyMode::On);
+        assert!(
+            state
+                .plugin_runtime
+                .is_proxy_routing_ready_for(ProxySlot::Generic)
+        );
     }
 
     #[tokio::test]

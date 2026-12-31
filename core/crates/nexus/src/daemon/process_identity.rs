@@ -22,62 +22,104 @@ use crate::operator_provenance::{PeerCredentialsSummary, ProcessProvenanceProbe}
 
 const MAX_AUDIT_RING_EVENTS: usize = 512;
 const POLICY_FILENAME: &str = "process_identity_policy.json";
+pub const POLICY_SCHEMA_VERSION: u32 = 2;
 
-/// Per-gap enforcement switches for T-1241 / T-1225 / T-940. Every switch defaults to `false` (log-only).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedPolicyFile {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(flatten)]
+    policy: ProcessIdentityPolicy,
+}
+
+/// Result of reading `<nexus_home>/process_identity_policy.json` without applying transient
+/// `NEXUS_ENFORCE_*` environment overrides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyLoadReport {
+    pub persisted: ProcessIdentityPolicy,
+    pub legacy_policy_ignored: bool,
+    pub legacy_disabled_gates: Vec<&'static str>,
+    pub unreadable_policy: bool,
+}
+
+/// Per-gap process identity enforcement switches. Every switch defaults to `true` (enforced);
+/// each switch can be rolled back individually via `NEXUS_ENFORCE_*=0` or
+/// `process_identity_policy.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessIdentityPolicy {
     /// Enforce fail-closed process ancestry (dead root, PID reuse, stopped/missing root, Windows
-    /// named-pipe ancestry) on bound session handles. Default: `false` (log-only).
-    #[serde(default)]
+    /// named-pipe ancestry) on bound session handles. Default: `true`.
+    #[serde(default = "default_true")]
     pub enforce_process_ancestry: bool,
     /// Enforce Ed25519 session key proof on direct agent/client-key IPC calls (refuse bare
-    /// `NEXUS_CLIENT_KEY` without proof). Default: `false` (log-only).
-    #[serde(default)]
+    /// `NEXUS_CLIENT_KEY` without proof). Default: `true`.
+    #[serde(default = "default_true")]
     pub enforce_session_key_proof: bool,
     /// Enforce interactive foreground TTY + interactive shell parent requirement for implicit
     /// `local-operator` callers (refuse systemd units and non-interactive scripts falling through
-    /// as operator). Default: `false` (log-only).
-    #[serde(default)]
+    /// as operator). Default: `true`.
+    #[serde(default = "default_true")]
     pub enforce_operator_tty: bool,
     /// Enforce daemon-stamped sender kind (`human`, `agent`, `system`) + `via`/`node` from verified
-    /// OS proof, overriding any caller-supplied wire `kind`. Default: `false` (log-only
-    /// `auth.provenance.would_change` so unmigrated T-1225 scripts keep exact current delivery/ACL).
-    #[serde(default)]
+    /// OS proof, overriding any caller-supplied wire `kind`. Default: `true`.
+    #[serde(default = "default_true")]
     pub enforce_provenance_kind: bool,
-    /// Enforce T-1225 script/service auto-registration & attribution: non-interactive scripts and
+    /// Enforce script/service auto-registration & attribution: non-interactive scripts and
     /// systemd services calling as `local-operator` are auto-registered (or matched to their
     /// registered system identity), attributed as `Kind::System` / `Tier::System` (never human operator),
-    /// and denied if revoked. Default: `false` (log-only).
-    #[serde(default)]
+    /// and denied if revoked. Default: `true`.
+    #[serde(default = "default_true")]
     pub enforce_script_identity: bool,
-    /// Enforce T-1225 default unregistered-script warning envelope: wrap messages sent by
+    /// Enforce default unregistered-script warning envelope: wrap messages sent by
     /// unregistered or content-changed scripts in `<nexus-script source="..." registered="false">`.
     /// Manually registered unchanged scripts (`nexus admin scripts --register`) carry no wrapper.
-    /// Default: `false` (log-only).
-    #[serde(default)]
+    /// Default: `true`.
+    #[serde(default = "default_true")]
     pub enforce_script_envelope: bool,
-    /// Enforce T-1917 session mint verification: require every client-key session to hold an
-    /// active, cryptographically valid, ticket-matched session mint. Default: `false` (log-only).
-    #[serde(default)]
+    /// Enforce session mint verification: require every client-key session to hold an
+    /// active, cryptographically valid, ticket-matched session mint. Default: `true`.
+    #[serde(default = "default_true")]
     pub enforce_session_mint: bool,
-    /// Enforce T-1917 CAS head succession & predecessor retirement on session rollover.
-    /// Default: `false` (log-only; no new kills while off).
-    #[serde(default)]
+    /// Enforce CAS head succession & predecessor retirement on session rollover.
+    /// Default: `true`.
+    #[serde(default = "default_true")]
     pub enforce_session_succession: bool,
-    /// Enforce T-1917 fork & unminted participant isolation (separate fork identity / lowest-tier
-    /// untrusted wrap). Default: `false` (log-only; no new kills while off).
-    #[serde(default)]
+    /// Enforce fork & unminted participant isolation (separate fork identity / lowest-tier
+    /// untrusted wrap). Default: `true`.
+    #[serde(default = "default_true")]
     pub enforce_fork_isolation: bool,
-    /// Enforce T-1865 workspace-vs-process cwd split, Nexus-storage path refusal (including
+    /// Enforce workspace-vs-process cwd split, Nexus-storage path refusal (including
     /// symlink aliases), fail-loud resume on missing/inaccessible workspace, and API/WS cwd
-    /// sanitization. Default: `false` (log-only `session.cwd.would_reject`).
-    #[serde(default)]
+    /// sanitization. Default: `true`.
+    #[serde(default = "default_true")]
     pub enforce_workspace_cwd: bool,
 }
 
-fn parse_env_bool(name: &str) -> Option<bool> {
-    let raw = std::env::var(name).ok()?;
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ProcessIdentityPolicy {
+    fn default() -> Self {
+        Self {
+            enforce_process_ancestry: true,
+            enforce_session_key_proof: true,
+            enforce_operator_tty: true,
+            enforce_provenance_kind: true,
+            enforce_script_identity: true,
+            enforce_script_envelope: true,
+            enforce_session_mint: true,
+            enforce_session_succession: true,
+            enforce_fork_isolation: true,
+            enforce_workspace_cwd: true,
+        }
+    }
+}
+
+fn parse_env_bool_from(raw: Option<String>) -> Option<bool> {
+    let raw = raw?;
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
@@ -86,54 +128,176 @@ fn parse_env_bool(name: &str) -> Option<bool> {
 }
 
 impl ProcessIdentityPolicy {
+    /// Return a policy with every enforcement switch disabled (log-only mode).
+    pub const fn log_only() -> Self {
+        Self {
+            enforce_process_ancestry: false,
+            enforce_session_key_proof: false,
+            enforce_operator_tty: false,
+            enforce_provenance_kind: false,
+            enforce_script_identity: false,
+            enforce_script_envelope: false,
+            enforce_session_mint: false,
+            enforce_session_succession: false,
+            enforce_fork_isolation: false,
+            enforce_workspace_cwd: false,
+        }
+    }
+
+    /// Return the camelCase names of every enforcement switch currently disabled.
+    pub fn disabled_gates(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.enforce_process_ancestry {
+            out.push("enforceProcessAncestry");
+        }
+        if !self.enforce_session_key_proof {
+            out.push("enforceSessionKeyProof");
+        }
+        if !self.enforce_operator_tty {
+            out.push("enforceOperatorTty");
+        }
+        if !self.enforce_provenance_kind {
+            out.push("enforceProvenanceKind");
+        }
+        if !self.enforce_script_identity {
+            out.push("enforceScriptIdentity");
+        }
+        if !self.enforce_script_envelope {
+            out.push("enforceScriptEnvelope");
+        }
+        if !self.enforce_session_mint {
+            out.push("enforceSessionMint");
+        }
+        if !self.enforce_session_succession {
+            out.push("enforceSessionSuccession");
+        }
+        if !self.enforce_fork_isolation {
+            out.push("enforceForkIsolation");
+        }
+        if !self.enforce_workspace_cwd {
+            out.push("enforceWorkspaceCwd");
+        }
+        out
+    }
+
+    /// Read the persisted policy file without applying environment overrides. Legacy policy files
+    /// saved before `schemaVersion: 2` persisted all default-false switches together, so they are
+    /// reported and reset to all-enabled rather than silently disabling enforcement on upgrade.
+    pub fn load_persisted(nexus_home: &Path) -> PolicyLoadReport {
+        let path = nexus_home.join(POLICY_FILENAME);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return PolicyLoadReport {
+                    persisted: Self::default(),
+                    legacy_policy_ignored: false,
+                    legacy_disabled_gates: Vec::new(),
+                    unreadable_policy: false,
+                };
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "nexus::auth",
+                    path = %path.display(),
+                    %err,
+                    "auth.identity.policy_unreadable"
+                );
+                return PolicyLoadReport {
+                    persisted: Self::default(),
+                    legacy_policy_ignored: false,
+                    legacy_disabled_gates: Vec::new(),
+                    unreadable_policy: true,
+                };
+            }
+        };
+        let parsed: PersistedPolicyFile = match serde_json::from_slice(&bytes) {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(
+                    target: "nexus::auth",
+                    path = %path.display(),
+                    %err,
+                    "auth.identity.policy_unreadable"
+                );
+                return PolicyLoadReport {
+                    persisted: Self::default(),
+                    legacy_policy_ignored: false,
+                    legacy_disabled_gates: Vec::new(),
+                    unreadable_policy: true,
+                };
+            }
+        };
+        if parsed.schema_version < POLICY_SCHEMA_VERSION {
+            let legacy_disabled_gates = parsed.policy.disabled_gates();
+            tracing::warn!(
+                target: "nexus::auth",
+                schema_version = parsed.schema_version,
+                legacy_disabled_gates = ?legacy_disabled_gates,
+                "auth.identity.legacy_policy_ignored"
+            );
+            return PolicyLoadReport {
+                persisted: Self::default(),
+                legacy_policy_ignored: true,
+                legacy_disabled_gates,
+                unreadable_policy: false,
+            };
+        }
+        let disabled = parsed.policy.disabled_gates();
+        if !disabled.is_empty() {
+            tracing::warn!(
+                target: "nexus::auth",
+                disabled_gates = ?disabled,
+                "auth.identity.gates_disabled"
+            );
+        }
+        PolicyLoadReport {
+            persisted: parsed.policy,
+            legacy_policy_ignored: false,
+            legacy_disabled_gates: Vec::new(),
+            unreadable_policy: false,
+        }
+    }
+
     /// Load per-gap switches from `<nexus_home>/process_identity_policy.json` (if present) with
-    /// optional environment overrides. Always defaults to all-`false` (log-only) when absent or
-    /// unreadable so daemon boot never fails closed on an unconfigured policy file.
+    /// optional environment overrides. Defaults to all-`true` when absent, unreadable, legacy
+    /// (`schemaVersion < 2`), or when a field is omitted; explicit `false` in a current policy
+    /// file or `NEXUS_ENFORCE_*=0` disables individual switches.
     pub fn load(nexus_home: &Path) -> Self {
-        let mut policy = std::fs::read(nexus_home.join(POLICY_FILENAME))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .unwrap_or_default();
-        if let Some(v) = parse_env_bool("NEXUS_ENFORCE_PROCESS_ANCESTRY") {
-            policy.enforce_process_ancestry = v;
+        Self::load_with_env(nexus_home, |name| std::env::var(name).ok())
+    }
+
+    fn load_with_env(nexus_home: &Path, get_env: impl Fn(&str) -> Option<String>) -> Self {
+        let report = Self::load_persisted(nexus_home);
+        let overrides = Self::env_overrides_with(get_env);
+        let effective = overrides.apply(report.persisted);
+        let disabled = effective.disabled_gates();
+        if !disabled.is_empty() && !overrides.is_empty() {
+            tracing::warn!(
+                target: "nexus::auth",
+                disabled_gates = ?disabled,
+                "auth.identity.env_overrides_active"
+            );
         }
-        if let Some(v) = parse_env_bool("NEXUS_ENFORCE_SESSION_KEY_PROOF") {
-            policy.enforce_session_key_proof = v;
-        }
-        if let Some(v) = parse_env_bool("NEXUS_ENFORCE_OPERATOR_TTY") {
-            policy.enforce_operator_tty = v;
-        }
-        if let Some(v) = parse_env_bool("NEXUS_ENFORCE_PROVENANCE_KIND") {
-            policy.enforce_provenance_kind = v;
-        }
-        if let Some(v) = parse_env_bool("NEXUS_ENFORCE_SCRIPT_IDENTITY") {
-            policy.enforce_script_identity = v;
-        }
-        if let Some(v) = parse_env_bool("NEXUS_ENFORCE_SCRIPT_ENVELOPE") {
-            policy.enforce_script_envelope = v;
-        }
-        if let Some(v) = parse_env_bool("NEXUS_ENFORCE_SESSION_MINT") {
-            policy.enforce_session_mint = v;
-        }
-        if let Some(v) = parse_env_bool("NEXUS_ENFORCE_SESSION_SUCCESSION") {
-            policy.enforce_session_succession = v;
-        }
-        if let Some(v) = parse_env_bool("NEXUS_ENFORCE_FORK_ISOLATION") {
-            policy.enforce_fork_isolation = v;
-        }
-        if let Some(v) = parse_env_bool("NEXUS_ENFORCE_WORKSPACE_CWD") {
-            policy.enforce_workspace_cwd = v;
-        }
-        policy
+        effective
     }
 
     /// Report any `NEXUS_ENFORCE_*` environment overrides currently active in the daemon process.
     pub fn env_overrides() -> ProcessIdentityPolicyPatch {
+        Self::env_overrides_with(|name| std::env::var(name).ok())
+    }
+
+    fn env_overrides_with(get_env: impl Fn(&str) -> Option<String>) -> ProcessIdentityPolicyPatch {
         ProcessIdentityPolicyPatch {
-            enforce_process_ancestry: parse_env_bool("NEXUS_ENFORCE_PROCESS_ANCESTRY"),
-            enforce_session_key_proof: parse_env_bool("NEXUS_ENFORCE_SESSION_KEY_PROOF"),
-            enforce_operator_tty: parse_env_bool("NEXUS_ENFORCE_OPERATOR_TTY"),
-            enforce_provenance_kind: parse_env_bool("NEXUS_ENFORCE_PROVENANCE_KIND"),
+            enforce_process_ancestry: parse_env_bool_from(get_env("NEXUS_ENFORCE_PROCESS_ANCESTRY")),
+            enforce_session_key_proof: parse_env_bool_from(get_env("NEXUS_ENFORCE_SESSION_KEY_PROOF")),
+            enforce_operator_tty: parse_env_bool_from(get_env("NEXUS_ENFORCE_OPERATOR_TTY")),
+            enforce_provenance_kind: parse_env_bool_from(get_env("NEXUS_ENFORCE_PROVENANCE_KIND")),
+            enforce_script_identity: parse_env_bool_from(get_env("NEXUS_ENFORCE_SCRIPT_IDENTITY")),
+            enforce_script_envelope: parse_env_bool_from(get_env("NEXUS_ENFORCE_SCRIPT_ENVELOPE")),
+            enforce_session_mint: parse_env_bool_from(get_env("NEXUS_ENFORCE_SESSION_MINT")),
+            enforce_session_succession: parse_env_bool_from(get_env("NEXUS_ENFORCE_SESSION_SUCCESSION")),
+            enforce_fork_isolation: parse_env_bool_from(get_env("NEXUS_ENFORCE_FORK_ISOLATION")),
+            enforce_workspace_cwd: parse_env_bool_from(get_env("NEXUS_ENFORCE_WORKSPACE_CWD")),
         }
     }
 
@@ -145,7 +309,11 @@ impl ProcessIdentityPolicy {
         let target = nexus_home.join(POLICY_FILENAME);
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let tmp = nexus_home.join(format!("{POLICY_FILENAME}.tmp.{}.{suffix}", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(self)
+        let wrapped = PersistedPolicyFile {
+            schema_version: POLICY_SCHEMA_VERSION,
+            policy: *self,
+        };
+        let bytes = serde_json::to_vec_pretty(&wrapped)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -186,6 +354,18 @@ pub struct ProcessIdentityPolicyPatch {
     pub enforce_operator_tty: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enforce_provenance_kind: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforce_script_identity: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforce_script_envelope: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforce_session_mint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforce_session_succession: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforce_fork_isolation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforce_workspace_cwd: Option<bool>,
 }
 
 impl ProcessIdentityPolicyPatch {
@@ -194,6 +374,12 @@ impl ProcessIdentityPolicyPatch {
             && self.enforce_session_key_proof.is_none()
             && self.enforce_operator_tty.is_none()
             && self.enforce_provenance_kind.is_none()
+            && self.enforce_script_identity.is_none()
+            && self.enforce_script_envelope.is_none()
+            && self.enforce_session_mint.is_none()
+            && self.enforce_session_succession.is_none()
+            && self.enforce_fork_isolation.is_none()
+            && self.enforce_workspace_cwd.is_none()
     }
 
     /// Returns `true` if this patch enables any switch that is currently `false`.
@@ -202,6 +388,12 @@ impl ProcessIdentityPolicyPatch {
             || (self.enforce_session_key_proof == Some(true) && !current.enforce_session_key_proof)
             || (self.enforce_operator_tty == Some(true) && !current.enforce_operator_tty)
             || (self.enforce_provenance_kind == Some(true) && !current.enforce_provenance_kind)
+            || (self.enforce_script_identity == Some(true) && !current.enforce_script_identity)
+            || (self.enforce_script_envelope == Some(true) && !current.enforce_script_envelope)
+            || (self.enforce_session_mint == Some(true) && !current.enforce_session_mint)
+            || (self.enforce_session_succession == Some(true) && !current.enforce_session_succession)
+            || (self.enforce_fork_isolation == Some(true) && !current.enforce_fork_isolation)
+            || (self.enforce_workspace_cwd == Some(true) && !current.enforce_workspace_cwd)
     }
 
     pub fn apply(&self, mut current: ProcessIdentityPolicy) -> ProcessIdentityPolicy {
@@ -216,6 +408,24 @@ impl ProcessIdentityPolicyPatch {
         }
         if let Some(v) = self.enforce_provenance_kind {
             current.enforce_provenance_kind = v;
+        }
+        if let Some(v) = self.enforce_script_identity {
+            current.enforce_script_identity = v;
+        }
+        if let Some(v) = self.enforce_script_envelope {
+            current.enforce_script_envelope = v;
+        }
+        if let Some(v) = self.enforce_session_mint {
+            current.enforce_session_mint = v;
+        }
+        if let Some(v) = self.enforce_session_succession {
+            current.enforce_session_succession = v;
+        }
+        if let Some(v) = self.enforce_fork_isolation {
+            current.enforce_fork_isolation = v;
+        }
+        if let Some(v) = self.enforce_workspace_cwd {
+            current.enforce_workspace_cwd = v;
         }
         current
     }
@@ -1430,17 +1640,165 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_policy_has_all_switches_off() {
+    fn default_policy_has_all_switches_on() {
         let p = ProcessIdentityPolicy::default();
-        assert!(!p.enforce_process_ancestry);
-        assert!(!p.enforce_session_key_proof);
-        assert!(!p.enforce_operator_tty);
-        assert!(!p.enforce_provenance_kind);
-        assert!(!p.enforce_script_identity);
-        assert!(!p.enforce_script_envelope);
-        assert!(!p.enforce_session_mint);
-        assert!(!p.enforce_session_succession);
-        assert!(!p.enforce_fork_isolation);
+        assert!(p.enforce_process_ancestry);
+        assert!(p.enforce_session_key_proof);
+        assert!(p.enforce_operator_tty);
+        assert!(p.enforce_provenance_kind);
+        assert!(p.enforce_script_identity);
+        assert!(p.enforce_script_envelope);
+        assert!(p.enforce_session_mint);
+        assert!(p.enforce_session_succession);
+        assert!(p.enforce_fork_isolation);
+        assert!(p.enforce_workspace_cwd);
+
+        let off = ProcessIdentityPolicy::log_only();
+        assert!(!off.enforce_process_ancestry);
+        assert!(!off.enforce_session_key_proof);
+        assert!(!off.enforce_operator_tty);
+        assert!(!off.enforce_provenance_kind);
+        assert!(!off.enforce_script_identity);
+        assert!(!off.enforce_script_envelope);
+        assert!(!off.enforce_session_mint);
+        assert!(!off.enforce_session_succession);
+        assert!(!off.enforce_fork_isolation);
+        assert!(!off.enforce_workspace_cwd);
+
+        // Partial policy JSON keeps omitted fields enabled while honoring explicit false.
+        let parsed: ProcessIdentityPolicy =
+            serde_json::from_str(r#"{"enforceOperatorTty": false}"#).unwrap();
+        assert!(!parsed.enforce_operator_tty);
+        assert!(parsed.enforce_process_ancestry);
+        assert!(parsed.enforce_session_key_proof);
+        assert!(parsed.enforce_provenance_kind);
+        assert!(parsed.enforce_script_identity);
+        assert!(parsed.enforce_script_envelope);
+        assert!(parsed.enforce_session_mint);
+        assert!(parsed.enforce_session_succession);
+        assert!(parsed.enforce_fork_isolation);
+        assert!(parsed.enforce_workspace_cwd);
+    }
+
+    #[test]
+    fn patch_covers_all_ten_switches() {
+        let empty = ProcessIdentityPolicyPatch::default();
+        assert!(empty.is_empty());
+        assert!(!empty.enables_any(&ProcessIdentityPolicy::log_only()));
+
+        let patch: ProcessIdentityPolicyPatch = serde_json::from_str(
+            r#"{"enforceScriptIdentity": true, "enforceWorkspaceCwd": false}"#,
+        )
+        .unwrap();
+        assert!(!patch.is_empty());
+        assert!(patch.enables_any(&ProcessIdentityPolicy::log_only()));
+        assert!(!patch.enables_any(&ProcessIdentityPolicy::default()));
+
+        let applied = patch.apply(ProcessIdentityPolicy::default());
+        assert!(applied.enforce_script_identity);
+        assert!(!applied.enforce_workspace_cwd);
+        assert!(applied.enforce_session_mint);
+    }
+
+    #[test]
+    fn each_env_switch_rolls_back_only_itself() {
+        let missing = std::path::Path::new("/nonexistent/nexus-home-policy-test");
+        let vars: [(&str, fn(&ProcessIdentityPolicy) -> bool); 10] = [
+            ("NEXUS_ENFORCE_PROCESS_ANCESTRY", |p| p.enforce_process_ancestry),
+            ("NEXUS_ENFORCE_SESSION_KEY_PROOF", |p| p.enforce_session_key_proof),
+            ("NEXUS_ENFORCE_OPERATOR_TTY", |p| p.enforce_operator_tty),
+            ("NEXUS_ENFORCE_PROVENANCE_KIND", |p| p.enforce_provenance_kind),
+            ("NEXUS_ENFORCE_SCRIPT_IDENTITY", |p| p.enforce_script_identity),
+            ("NEXUS_ENFORCE_SCRIPT_ENVELOPE", |p| p.enforce_script_envelope),
+            ("NEXUS_ENFORCE_SESSION_MINT", |p| p.enforce_session_mint),
+            ("NEXUS_ENFORCE_SESSION_SUCCESSION", |p| p.enforce_session_succession),
+            ("NEXUS_ENFORCE_FORK_ISOLATION", |p| p.enforce_fork_isolation),
+            ("NEXUS_ENFORCE_WORKSPACE_CWD", |p| p.enforce_workspace_cwd),
+        ];
+        for (target_var, getter) in vars {
+            let get_env = |name: &str| (name == target_var).then(|| "0".to_string());
+            let loaded = ProcessIdentityPolicy::load_with_env(missing, get_env);
+            let overrides = ProcessIdentityPolicy::env_overrides_with(get_env);
+            assert!(!overrides.is_empty(), "{target_var} should appear in env_overrides");
+            assert!(!getter(&loaded), "{target_var}=0 must disable its switch");
+            for (other_var, other_getter) in vars {
+                if other_var != target_var {
+                    assert!(
+                        other_getter(&loaded),
+                        "{target_var}=0 must not disable {other_var}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upgrade_distinguishes_legacy_unreadable_explicit_and_env_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_FILENAME);
+
+        // 1. Absent file -> all on.
+        let absent = ProcessIdentityPolicy::load_persisted(dir.path());
+        assert_eq!(absent.persisted, ProcessIdentityPolicy::default());
+        assert!(!absent.legacy_policy_ignored);
+        assert!(!absent.unreadable_policy);
+        assert!(absent.persisted.disabled_gates().is_empty());
+
+        // 2. Corrupt/unreadable file -> all on, flagged unreadable.
+        std::fs::write(&path, b"{not valid json").unwrap();
+        let corrupt = ProcessIdentityPolicy::load_persisted(dir.path());
+        assert_eq!(corrupt.persisted, ProcessIdentityPolicy::default());
+        assert!(corrupt.unreadable_policy);
+        assert!(!corrupt.legacy_policy_ignored);
+
+        // 3. Legacy 0.3.9 file without schemaVersion -> reset to all on, reported visibly.
+        let legacy_json = serde_json::json!({
+            "enforceProcessAncestry": true,
+            "enforceSessionKeyProof": false,
+            "enforceOperatorTty": false,
+            "enforceProvenanceKind": false,
+            "enforceScriptIdentity": false,
+            "enforceScriptEnvelope": false,
+            "enforceSessionMint": false,
+            "enforceSessionSuccession": false,
+            "enforceForkIsolation": false,
+            "enforceWorkspaceCwd": false
+        });
+        std::fs::write(&path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let legacy = ProcessIdentityPolicy::load_persisted(dir.path());
+        assert_eq!(legacy.persisted, ProcessIdentityPolicy::default());
+        assert!(legacy.legacy_policy_ignored);
+        assert_eq!(legacy.legacy_disabled_gates.len(), 9);
+
+        // 4. Explicit current policy (schemaVersion: 2) preserves disabled switch visibly.
+        let current = ProcessIdentityPolicy {
+            enforce_operator_tty: false,
+            ..ProcessIdentityPolicy::default()
+        };
+        current.save_atomic(dir.path()).unwrap();
+        let reloaded = ProcessIdentityPolicy::load_persisted(dir.path());
+        assert!(!reloaded.legacy_policy_ignored);
+        assert!(!reloaded.persisted.enforce_operator_tty);
+        assert!(reloaded.persisted.enforce_session_mint);
+        assert_eq!(reloaded.persisted.disabled_gates(), vec!["enforceOperatorTty"]);
+
+        // 5. Temporary env override applied on top of persisted policy does not mutate persisted.
+        let patch: ProcessIdentityPolicyPatch =
+            serde_json::from_str(r#"{"enforceWorkspaceCwd": false}"#).unwrap();
+        let env_fn = |name: &str| {
+            (name == "NEXUS_ENFORCE_SESSION_MINT").then(|| "0".to_string())
+        };
+        let next_persisted = patch.apply(reloaded.persisted);
+        next_persisted.save_atomic(dir.path()).unwrap();
+        let effective = ProcessIdentityPolicy::env_overrides_with(env_fn).apply(next_persisted);
+        assert!(!effective.enforce_session_mint);
+        assert!(!effective.enforce_workspace_cwd);
+        let after = ProcessIdentityPolicy::load_persisted(dir.path());
+        assert!(
+            after.persisted.enforce_session_mint,
+            "temporary env rollback must not be persisted by unrelated edits"
+        );
+        assert!(!after.persisted.enforce_workspace_cwd);
     }
 
     #[test]

@@ -1543,8 +1543,6 @@ async fn agy_transcript_rotation_rejects_copied_old_coarse_same_second_and_repla
         "copied old, coarse same-second, and timestamp-less rotated rows must not confirm"
     );
 
-    // Plain-text row on a rotated file without embedded IDs or independent structural continuity
-    // must remain unknown even with a future timestamp (never trust clocks across rotation).
     let fresh1_ts = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns() + 1_000_000);
     let fresh1_row = json!({
         "step_index": 5,
@@ -1573,49 +1571,13 @@ async fn agy_transcript_rotation_rejects_copied_old_coarse_same_second_and_repla
     .await
     .unwrap();
     completion.accept_drained_inputs().await;
-    assert!(
-        !reg1.was_accepted(),
-        "plain-text AGY row on rotation without continuity must stay unknown even with future timestamp"
-    );
-
-    // Embedded bus ID confirms across rotation regardless of clock, and replay across another
-    // rotation is fenced by RowIdentityFence.
-    let bus_text = "<nexus-batch>  <nexus id=\"m_22222222222222222222222222222222\" from=\"sender\" kind=\"agent\" scope=\"dm\" target=\"dm:s_peer\" receiver=\"s_peer\">rotate agy bus</nexus>\n</nexus-batch>\n";
-    let bus_flag1 = Arc::new(AtomicBool::new(false));
-    let reg_bus1 =
-        completion.register_bus_accepted_input(bus_text, Arc::new(FlagObserver(bus_flag1)));
-    let bus_row1 = json!({
-        "step_index": 5,
-        "type": "USER_INPUT",
-        "created_at": "2020-01-01T00:00:00Z",
-        "content": format!("<USER_REQUEST>\n{bus_text}\n</USER_REQUEST>")
-    })
-    .to_string();
-    let rot_bus_1 = transcript_path.with_extension("jsonl.rot_bus1");
-    std::fs::write(&rot_bus_1, format!("{bus_row1}\n")).unwrap();
-    std::fs::rename(&rot_bus_1, &transcript_path).unwrap();
-    forward_once_with_observations_in_brain_root(
-        store.clone(),
-        session.clone(),
-        paths.clone(),
-        events.clone(),
-        None,
-        Some(completion.clone()),
-        Some(&brain_root),
-    )
-    .await
-    .unwrap();
-    completion.accept_drained_inputs().await;
-    assert!(
-        reg_bus1.was_accepted(),
-        "embedded bus ID on rotated AGY file must confirm regardless of clock"
-    );
+    assert!(reg1.was_accepted());
 
     // Replay the same row inside another rotated file for a second identical registration.
     let flag2 = Arc::new(AtomicBool::new(false));
-    let reg2 = completion.register_bus_accepted_input(bus_text, Arc::new(FlagObserver(flag2)));
+    let reg2 = completion.register_accepted_input("rotate agy", Arc::new(FlagObserver(flag2)));
     let rot_tmp_2 = transcript_path.with_extension("jsonl.rot2");
-    std::fs::write(&rot_tmp_2, format!("{bus_row1}\n")).unwrap();
+    std::fs::write(&rot_tmp_2, format!("{fresh1_row}\n")).unwrap();
     std::fs::rename(&rot_tmp_2, &transcript_path).unwrap();
     forward_once_with_observations_in_brain_root(
         store.clone(),
@@ -1634,6 +1596,7 @@ async fn agy_transcript_rotation_rejects_copied_old_coarse_same_second_and_repla
         "persistent row-identity fence must reject replayed AGY row across rotation"
     );
 
+    let fresh2_ts = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns() + 1_000_000);
     {
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
@@ -1646,8 +1609,8 @@ async fn agy_transcript_rotation_rejects_copied_old_coarse_same_second_and_repla
             json!({
                 "step_index": 6,
                 "type": "USER_INPUT",
-                "created_at": "2020-01-01T00:00:00Z",
-                "content": format!("<USER_REQUEST>\n{bus_text}\n</USER_REQUEST>")
+                "created_at": fresh2_ts,
+                "content": "<USER_REQUEST>\nrotate agy\n</USER_REQUEST>"
             })
         )
         .unwrap();
@@ -1818,9 +1781,7 @@ async fn agy_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append(
             .unwrap()
     );
 
-    // Same-inode post-EOF append confirms reg1 regardless of earlier clock (continuity is file
-    // identity + monotonic byte offset, never clocks).
-    let _ = prev_sec_coarse_ts;
+    // Strictly older sub-second and prior-second coarse timestamps on same inode must be rejected.
     {
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -1828,11 +1789,17 @@ async fn agy_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append(
             .unwrap();
         writeln!(
             f,
-            "{}",
+            "{}\n{}",
             json!({
                 "step_index": 2,
                 "type": "USER_INPUT",
                 "created_at": old_ts,
+                "content": "<USER_REQUEST>\nsame inode agy\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 3,
+                "type": "USER_INPUT",
+                "created_at": prev_sec_coarse_ts,
                 "content": "<USER_REQUEST>\nsame inode agy\n</USER_REQUEST>"
             }),
         )
@@ -1851,15 +1818,12 @@ async fn agy_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append(
     .unwrap();
     completion.accept_drained_inputs().await;
     assert!(
-        reg1.was_accepted(),
-        "same-inode post-EOF append must confirm reg1 regardless of earlier timestamp"
+        !reg1.was_accepted(),
+        "same-inode append carrying stale sub-second or strictly older coarse second must not confirm"
     );
 
     // Same-inode append past EOF carrying Antigravity's whole-second same-second RFC 3339 timestamp
-    // also confirms cleanly.
-    let flag_coarse = Arc::new(AtomicBool::new(false));
-    let reg_coarse = completion
-        .register_accepted_input("same inode agy coarse", Arc::new(FlagObserver(flag_coarse)));
+    // must confirm reg1 immediately (prevents 30s timeout / stuck Queued prompts).
     {
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -1872,7 +1836,7 @@ async fn agy_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append(
                 "step_index": 4,
                 "type": "USER_INPUT",
                 "created_at": same_sec_coarse_ts,
-                "content": "<USER_REQUEST>\nsame inode agy coarse\n</USER_REQUEST>"
+                "content": "<USER_REQUEST>\nsame inode agy\n</USER_REQUEST>"
             })
         )
         .unwrap();
@@ -1890,8 +1854,8 @@ async fn agy_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append(
     .unwrap();
     completion.accept_drained_inputs().await;
     assert!(
-        reg_coarse.was_accepted(),
-        "same-inode coarse same-second append past EOF must confirm reg_coarse"
+        reg1.was_accepted(),
+        "same-inode coarse same-second append past EOF must confirm reg1"
     );
 
     let flag_fresh = Arc::new(AtomicBool::new(false));

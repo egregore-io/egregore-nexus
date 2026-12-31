@@ -439,7 +439,10 @@ pub(super) async fn handle_query(
             DaemonIpcResponse::success(request_id, json!({ "clearedCount": cleared }))
         }
         "account_binding.get" | "local.accountBinding.get" => {
-            let is_accounts_plugin = plugin_control::authenticated_plugin_has_capability(
+            let is_accounts_plugin = caller.as_ref().is_some_and(|c| {
+                c.kind == Kind::System && c.tier == Tier::System
+                    && c.access.as_deref() == Some("system:plugin:accounts")
+            }) || plugin_control::authenticated_plugin_has_capability(
                 state,
                 &params,
                 caller.as_ref(),
@@ -478,7 +481,10 @@ pub(super) async fn handle_query(
             DaemonIpcResponse::success(request_id, json!({ "bindings": bindings }))
         }
         "account_binding.list" | "local.accountBinding.list" => {
-            let is_accounts_plugin = plugin_control::authenticated_plugin_has_capability(
+            let is_accounts_plugin = caller.as_ref().is_some_and(|c| {
+                c.kind == Kind::System && c.tier == Tier::System
+                    && c.access.as_deref() == Some("system:plugin:accounts")
+            }) || plugin_control::authenticated_plugin_has_capability(
                 state,
                 &params,
                 caller.as_ref(),

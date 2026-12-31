@@ -131,16 +131,17 @@ pub const AGENT_PROXY_ENABLED_METADATA_KEY: &str = "proxyEnabled";
 const AGENT_PROXY_ENABLED_SNAKE_KEY: &str = "proxy_enabled";
 
 /// Canonical agent-metadata key choosing which side-by-side proxy package routes one agent
-/// (`"legacy"` = built-in Node proxy, default; `"generic"` = pass-through native proxy).
+/// (`"generic"` = pass-through native proxy, default; `"legacy"` = built-in Node proxy rollback).
 /// Human-operator-only; takes effect on the agent's next start.
 pub const AGENT_PROXY_CHOICE_METADATA_KEY: &str = "proxyChoice";
 const AGENT_PROXY_CHOICE_SNAKE_KEY: &str = "proxy_choice";
 
 /// Normalize an explicit proxy choice string to its canonical token (`"legacy"` or `"generic"`).
+/// `"default"` and `"current"` resolve to `"generic"`, while `"legacy"` stays rollback-only.
 pub fn normalize_proxy_choice_token(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "legacy" | "default" | "current" => Some("legacy"),
-        "generic" | "native" | "new" | "passthrough" => Some("generic"),
+        "legacy" => Some("legacy"),
+        "generic" | "native" | "new" | "passthrough" | "default" | "current" => Some("generic"),
         _ => None,
     }
 }
@@ -158,9 +159,9 @@ pub fn parse_agent_proxy_choice(metadata_json: Option<&str>) -> Option<&'static 
         .and_then(normalize_proxy_choice_token)
 }
 
-/// Resolve the effective per-agent proxy choice (defaults to `"legacy"`).
+/// Resolve the effective per-agent proxy choice (defaults to `"generic"`).
 pub fn resolve_agent_proxy_choice(metadata_json: Option<&str>) -> &'static str {
-    parse_agent_proxy_choice(metadata_json).unwrap_or("legacy")
+    parse_agent_proxy_choice(metadata_json).unwrap_or("generic")
 }
 
 /// Parse an explicit `proxyEnabled` boolean from serialized agent `metadata_json`.

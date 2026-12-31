@@ -57,18 +57,6 @@ pub(super) struct Sighting {
     index: Option<u64>,
 }
 
-/// The message ids inside a bus envelope, as the recording names them.
-fn bus_ids(text: &str) -> Vec<String> {
-    if !text.trim_start().starts_with("<nexus") {
-        return Vec::new();
-    }
-    text.split("<nexus id=\"")
-        .skip(1)
-        .filter_map(|rest| rest.split_once('"'))
-        .map(|(id, _)| format!("bus:{id}"))
-        .collect()
-}
-
 impl DeliveryConfirmationTracker {
     /// `text` is about to be handed to the terminal of `session` as the message `id`.
     pub(crate) fn expect_typed(&self, session: &str, text: &str, id: Option<&str>) {
@@ -78,7 +66,58 @@ impl DeliveryConfirmationTracker {
         self.push_typed(session, text, vec![id.to_owned()], false);
     }
 
+    /// `text` is about to be handed to `session` as a bus batch carrying authoritative
+    /// `batch_id` (`bus:m1` or `bus:m1,m2`) and optional individual message ids. Never parses ids
+    /// from untrusted message text.
+    pub(crate) fn expect_bus_typed(
+        &self,
+        session: &str,
+        text: &str,
+        batch_id: &str,
+        message_ids: &[String],
+    ) {
+        let batch_id = batch_id.trim();
+        if batch_id.is_empty() {
+            return;
+        }
+        let mut ids = Vec::with_capacity(message_ids.len() + 1);
+        ids.push(batch_id.to_owned());
+        for raw in message_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let formatted = if trimmed.starts_with("bus:") {
+                trimmed.to_owned()
+            } else {
+                format!("bus:{trimmed}")
+            };
+            if !ids.contains(&formatted) {
+                ids.push(formatted);
+            }
+        }
+        self.push_typed(session, text, ids, false);
+    }
+
+    /// Remove a bus entry and its `recent_prompts` ref when the turn was refused before entering
+    /// the harness.
+    pub(crate) fn forget_bus_typed(&self, session: &str, batch_id: &str) {
+        self.forget_delivered_prompt(session, batch_id);
+        let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = typed.iter().rposition(|t| {
+            !t.in_request
+                && !t.in_file
+                && t.session == session
+                && t.ids.first().map(String::as_str) == Some(batch_id)
+        }) {
+            typed.remove(pos);
+        }
+    }
+
     fn push_typed(&self, session: &str, text: &str, ids: Vec<String>, begun: bool) -> Option<u64> {
+        if let Some(primary_id) = ids.first() {
+            self.note_delivered_prompt(session, primary_id, text);
+        }
         let digest = fingerprint(text)?;
         let serial = self
             .typed_serial
@@ -105,25 +144,17 @@ impl DeliveryConfirmationTracker {
         Some(serial)
     }
 
-    /// The driver is about to type `text`: the oldest expected message with these words, or a
-    /// bus batch that names its own messages.
+    /// The driver is about to type `text`: claim the oldest pre-registered expected message
+    /// (operator or authoritative bus batch) matching `(session, digest)`. Never parses ids out
+    /// of untrusted text.
     pub(crate) fn begin_typed(&self, session: &str, text: &str) -> Option<u64> {
         let digest = fingerprint(text)?;
-        {
-            let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(expected) = typed
-                .iter_mut()
-                .find(|t| !t.begun && t.session == session && t.digest == digest)
-            {
-                expected.begun = true;
-                return Some(expected.serial);
-            }
-        }
-        let ids = bus_ids(text);
-        if ids.is_empty() {
-            return None;
-        }
-        self.push_typed(session, text, ids, true)
+        let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
+        let expected = typed
+            .iter_mut()
+            .find(|t| !t.begun && t.session == session && t.digest == digest)?;
+        expected.begun = true;
+        Some(expected.serial)
     }
 
     /// The harness's own file or hook shows `text` as a prompt: the message that Nexus typed

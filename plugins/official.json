@@ -1,9 +1,9 @@
 [
-  { "name": "lens", "repo": "egregore-io/egregore-lens", "path": "plugins/nexus-lens", "package": "@egregore/nexus-lens", "distribution": "bundled", "commit": "05516f87314146026c58e0bccf8a6926bcbd8a2f" },
-  { "name": "pact-recorder", "repo": "egregore-io/egregore-lens", "path": "nexus-pact-recorder", "package": "@egregore/nexus-pact-recorder", "distribution": "optional", "commit": "a5f5afb9c9f27cd9b54ede72ea9b8fd10d2e6880" },
-  { "name": "accounts", "repo": "egregore-io/nexus-accounts", "package": "@egregore/nexus-accounts", "distribution": "optional", "commit": "a62ba539c23e855dd539bed80094af19f785c34b" },
-  { "name": "identities", "repo": "egregore-io/agent-identities", "package": "@egregore/nexus-identities", "distribution": "bundled", "commit": "8b33e0b4fbc403c7fa13a1434603547fc9ab24d0" },
+  { "name": "lens", "repo": "egregore-io/egregore-lens", "path": "plugins/nexus-lens", "package": "@egregore/nexus-lens", "distribution": "bundled", "commit": "7cfd5c1cca0fc5e767dd8a32f25092b00919f821" },
+  { "name": "pact-recorder", "repo": "egregore-io/egregore-lens", "path": "nexus-pact-recorder", "package": "@egregore/nexus-pact-recorder", "distribution": "optional", "commit": "24e1f6948c82dc8271f144960005f5f23b6770a6" },
+  { "name": "accounts", "repo": "egregore-io/nexus-accounts", "package": "@egregore/nexus-accounts", "distribution": "optional", "commit": "30d2e508039e340255bdfd243ed3d2cb32e14e80" },
+  { "name": "identities", "repo": "egregore-io/agent-identities", "package": "@egregore/nexus-identities", "distribution": "bundled", "commit": "ec4e1cd83c7836792960748730698d49284f0fa6" },
   { "name": "mcp-hub", "repo": "egregore-io/egregore-nexus", "path": "core/crates/nexus-mcp-hub", "package": "@egregore/nexus-mcp-hub", "distribution": "bundled", "commit": "same as this build" },
-  { "name": "proxy", "repo": "egregore-io/nexus-proxy", "package": "@egregore/nexus-proxy", "distribution": "bundled", "commit": "95b649f4a69bd6ab1e2cafb721b26314ea21a165" },
+  { "name": "proxy", "repo": "egregore-io/nexus-proxy", "package": "@egregore/nexus-proxy", "distribution": "bundled", "commit": "2b0cf7e7b4eb53c6022f6e0d8a22b686286b299e" },
   { "name": "pact-memory", "repo": "egregore-io/pact-vector-search", "package": "pact-memory-mcp", "distribution": "optional", "commit": null }
 ]

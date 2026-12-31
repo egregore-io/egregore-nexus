@@ -22,7 +22,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::plugin_registry::{load_registry, PluginState};
+use crate::cli::plugin_registry::{load_registry, sha256_file, PluginState};
 use crate::daemon::core_events::CoreEventHub;
 use crate::daemon::gateway_agent_hook::{resolve_verified_agent_binding, AgentHookBinding};
 use crate::daemon::pact_history::{
@@ -71,6 +71,108 @@ pub fn daemon_recorder_cutover_enabled() -> bool {
         ),
         Err(_) => true,
     }
+}
+
+/// Structured reason why the daemon-owned PACT writer is not configured or not running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PactRecorderNotConfiguredReason {
+    CutoverDisabled,
+    RecordingDisabledInConfig,
+    RecordingDisabledByEnv,
+    PluginNotRegistered,
+    PluginDisabled,
+}
+
+impl PactRecorderNotConfiguredReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CutoverDisabled => "cutover_disabled",
+            Self::RecordingDisabledInConfig => "recording_disabled_in_config",
+            Self::RecordingDisabledByEnv => "recording_disabled_by_env",
+            Self::PluginNotRegistered => "plugin_not_registered",
+            Self::PluginDisabled => "plugin_disabled",
+        }
+    }
+
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::CutoverDisabled => {
+                "daemon PACT recorder cutover is disabled via NEXUS_DAEMON_PACT_RECORDER"
+            }
+            Self::RecordingDisabledInConfig => {
+                "PACT recording is disabled in nexus.toml ([recording].enabled = false)"
+            }
+            Self::RecordingDisabledByEnv => {
+                "PACT recording is disabled via NEXUS_RECORDING_ENABLED=0"
+            }
+            Self::PluginNotRegistered => {
+                "no recording.pact plugin is registered in plugins/registry.json"
+            }
+            Self::PluginDisabled => {
+                "recording.pact plugin is installed but not enabled in plugins/registry.json"
+            }
+        }
+    }
+}
+
+/// Detailed result of resolving the daemon-owned PACT writer configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PactWriterResolution {
+    Ready(PactWriterConfig),
+    NotConfigured(PactRecorderNotConfiguredReason),
+}
+
+/// Warning entry recorded when a turn closed at the agent hook/transcript while the proxy
+/// `"seen"` turn in `chat_turn_owners` remained open (`finished IS NULL`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenProxyTurnWarning {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub session_id: String,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_spool_path: Option<String>,
+    pub detected_at_ms: i64,
+}
+
+/// Live health/status report for the daemon-owned PACT recorder, surfaced by
+/// `local.daemon.storeStatus`, `nexus daemon status`, and `nexus doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonPactRecorderStatus {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    pub acquired: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_proxy_turns: Vec<OpenProxyTurnWarning>,
+}
+
+impl Default for DaemonPactRecorderStatus {
+    fn default() -> Self {
+        Self {
+            state: "not_configured".to_string(),
+            reason: Some("not_initialized".to_string()),
+            message: Some("daemon PACT recorder has not been reconciled yet".to_string()),
+            root: None,
+            acquired: false,
+            open_proxy_turns: Vec::new(),
+        }
+    }
+}
+
+/// Fingerprint identifying the active writer configuration and verified binary contents so
+/// in-place plugin upgrades restart the supervised recorder onto the updated binary.
+pub(crate) fn pact_writer_fingerprint(cfg: &PactWriterConfig) -> (PactWriterConfig, Option<String>) {
+    (cfg.clone(), sha256_file(&cfg.binary).ok())
 }
 
 /// Verified configuration for launching the daemon-owned PACT writer.
@@ -133,6 +235,7 @@ pub enum RecorderWriteError {
     ProtocolInvalid(String),
     IdentityMismatch(String),
     BindingMismatch(String),
+    IdempotencyConflict(String),
 }
 
 impl std::fmt::Display for RecorderWriteError {
@@ -147,6 +250,9 @@ impl std::fmt::Display for RecorderWriteError {
             Self::ProtocolInvalid(m) => write!(f, "invalid recorder protocol reply: {m}"),
             Self::IdentityMismatch(m) => write!(f, "recorder generation/identity mismatch: {m}"),
             Self::BindingMismatch(m) => write!(f, "recorder batch binding mismatch: {m}"),
+            Self::IdempotencyConflict(m) => {
+                write!(f, "recorder idempotency conflict (different content for existing ID): {m}")
+            }
         }
     }
 }
@@ -329,11 +435,20 @@ fn ensure_private_dir(
 ///
 /// Returns `Ok(None)` when recording is explicitly disabled (`[recording].enabled = false` or
 /// `NEXUS_RECORDING_ENABLED=0` without an explicit binary) or when no `recording.pact` plugin is
-/// installed and no explicit recording root/binary is configured.
+/// installed/enabled and no explicit recording root/binary is configured.
 pub fn resolve_pact_writer_config(
     nexus_home: &Path,
 ) -> Result<Option<PactWriterConfig>, RecorderSupervisorError> {
-    resolve_pact_writer_config_with_explicit_binary(
+    match resolve_pact_writer_config_detailed(nexus_home)? {
+        PactWriterResolution::Ready(cfg) => Ok(Some(cfg)),
+        PactWriterResolution::NotConfigured(_) => Ok(None),
+    }
+}
+
+pub fn resolve_pact_writer_config_detailed(
+    nexus_home: &Path,
+) -> Result<PactWriterResolution, RecorderSupervisorError> {
+    resolve_pact_writer_config_detailed_with_explicit_binary(
         nexus_home,
         std::env::var_os("NEXUS_RECORDING_BINARY").map(PathBuf::from),
         std::env::var("NEXUS_RECORDING_ENABLED").ok().as_deref(),
@@ -345,26 +460,56 @@ pub fn resolve_pact_writer_config_with_explicit_binary(
     explicit_binary: Option<PathBuf>,
     recording_enabled_env: Option<&str>,
 ) -> Result<Option<PactWriterConfig>, RecorderSupervisorError> {
+    match resolve_pact_writer_config_detailed_with_explicit_binary(
+        nexus_home,
+        explicit_binary,
+        recording_enabled_env,
+    )? {
+        PactWriterResolution::Ready(cfg) => Ok(Some(cfg)),
+        PactWriterResolution::NotConfigured(_) => Ok(None),
+    }
+}
+
+pub fn resolve_pact_writer_config_detailed_with_explicit_binary(
+    nexus_home: &Path,
+    explicit_binary: Option<PathBuf>,
+    recording_enabled_env: Option<&str>,
+) -> Result<PactWriterResolution, RecorderSupervisorError> {
     let settings = read_recording_toml_settings(nexus_home)?;
     if !settings.enabled {
-        return Ok(None);
+        return Ok(PactWriterResolution::NotConfigured(
+            PactRecorderNotConfiguredReason::RecordingDisabledInConfig,
+        ));
     }
     if recording_enabled_env.is_some_and(|v| v.trim() == "0") && explicit_binary.is_none() {
-        return Ok(None);
+        return Ok(PactWriterResolution::NotConfigured(
+            PactRecorderNotConfiguredReason::RecordingDisabledByEnv,
+        ));
     }
 
     let registry = load_registry(nexus_home).map_err(|err| {
         RecorderSupervisorError::SettingsUnreadable(format!("plugin registry: {err}"))
     })?;
-    let installed = registry.plugins.values().any(|p| {
-        p.state == PluginState::Enabled
-            && p.manifest
-                .capabilities
-                .iter()
-                .any(|c| c == "recording.pact")
-    });
-    if !installed && settings.root.is_none() && explicit_binary.is_none() {
-        return Ok(None);
+    let mut any_pact_plugin = false;
+    let mut enabled_pact_plugin = false;
+    for p in registry.plugins.values() {
+        if p.manifest
+            .capabilities
+            .iter()
+            .any(|c| c == "recording.pact")
+        {
+            any_pact_plugin = true;
+            if p.state == PluginState::Enabled {
+                enabled_pact_plugin = true;
+            }
+        }
+    }
+    if !enabled_pact_plugin && settings.root.is_none() && explicit_binary.is_none() {
+        return Ok(PactWriterResolution::NotConfigured(if any_pact_plugin {
+            PactRecorderNotConfiguredReason::PluginDisabled
+        } else {
+            PactRecorderNotConfiguredReason::PluginNotRegistered
+        }));
     }
 
     let explicit_root = settings.root.is_some();
@@ -394,7 +539,7 @@ pub fn resolve_pact_writer_config_with_explicit_binary(
     };
 
     let gateway_origin = resolve_gateway_origin(&hooks_root);
-    Ok(Some(PactWriterConfig {
+    Ok(PactWriterResolution::Ready(PactWriterConfig {
         binary,
         nexus_home: nexus_home.to_path_buf(),
         root,
@@ -734,6 +879,211 @@ struct PendingRpcMap {
     closed_reason: Option<String>,
 }
 
+const READ_AUTH_PROTOCOL: &str = "nexus.recording.read_auth/v1";
+const READ_GRANT_DOMAIN: &[u8] = b"nexus.pact.read_grant.v1\0";
+const READ_GRANT_TTL_MS: u64 = 30_000;
+
+/// Off-disk HMAC-SHA256 issuer for single-use, expiring, per-request PACT read grants bound to
+/// `(generation, gateway, agentId, sessionId, op, requestId)`. The 32-byte secret is delivered
+/// exclusively over the private inherited stdin pipe to `hook-runner` and never written to disk.
+#[derive(Clone)]
+pub struct ReadGrantIssuer {
+    generation: String,
+    secret: Arc<[u8; 32]>,
+}
+
+impl std::fmt::Debug for ReadGrantIssuer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadGrantIssuer")
+            .field("generation", &self.generation)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
+impl ReadGrantIssuer {
+    pub fn new(generation: String, secret: [u8; 32]) -> Self {
+        Self {
+            generation,
+            secret: Arc::new(secret),
+        }
+    }
+
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    pub fn issue_grant(
+        &self,
+        gateway: &str,
+        agent_id: &str,
+        session_id: &str,
+        op: &str,
+        request_id: &str,
+    ) -> Value {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let exp_ms = now_ms.saturating_add(READ_GRANT_TTL_MS);
+        let nonce = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let exp_str = exp_ms.to_string();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&*self.secret)
+            .expect("HMAC-SHA256 accepts any 32-byte key");
+        mac.update(READ_GRANT_DOMAIN);
+        for field in [
+            self.generation.as_str(),
+            gateway,
+            agent_id,
+            session_id,
+            op,
+            request_id,
+            exp_str.as_str(),
+            nonce.as_str(),
+        ] {
+            mac.update(field.as_bytes());
+            mac.update(&[0u8]);
+        }
+        let mac_hex = hex::encode(mac.finalize().into_bytes());
+        json!({
+            "version": 1,
+            "generation": self.generation,
+            "gateway": gateway,
+            "agentId": agent_id,
+            "sessionId": session_id,
+            "op": op,
+            "requestId": request_id,
+            "expMs": exp_ms,
+            "nonce": nonce,
+            "mac": mac_hex,
+        })
+    }
+
+    /// Verify a grant payload against this issuer's secret, binding fields, expiry, and MAC,
+    /// returning the single-use `nonce` on success (used by recorder-protocol tests).
+    #[doc(hidden)]
+    pub fn verify_grant_for_request(
+        &self,
+        grant: &Value,
+        expected_gateway: &str,
+        expected_agent_id: &str,
+        expected_session_id: &str,
+        expected_op: &str,
+        expected_request_id: &str,
+    ) -> Result<String, &'static str> {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        if grant.get("version").and_then(Value::as_u64) != Some(1) {
+            return Err("invalid_grant_version");
+        }
+        let gen = grant
+            .get("generation")
+            .and_then(Value::as_str)
+            .ok_or("missing_generation")?;
+        if gen != self.generation {
+            return Err("generation_mismatch");
+        }
+        let gw = grant
+            .get("gateway")
+            .and_then(Value::as_str)
+            .ok_or("missing_gateway")?;
+        let aid = grant
+            .get("agentId")
+            .and_then(Value::as_str)
+            .ok_or("missing_agent_id")?;
+        let sid = grant
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or("missing_session_id")?;
+        let op = grant
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or("missing_op")?;
+        let req_id = grant
+            .get("requestId")
+            .and_then(Value::as_str)
+            .ok_or("missing_request_id")?;
+        let exp_ms = grant
+            .get("expMs")
+            .and_then(Value::as_u64)
+            .ok_or("missing_exp")?;
+        let nonce = grant
+            .get("nonce")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing_nonce")?;
+        let mac_hex = grant
+            .get("mac")
+            .and_then(Value::as_str)
+            .ok_or("missing_mac")?;
+
+        if gw != expected_gateway
+            || aid != expected_agent_id
+            || sid != expected_session_id
+            || op != expected_op
+            || req_id != expected_request_id
+        {
+            return Err("grant_binding_mismatch");
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if exp_ms < now_ms {
+            return Err("grant_expired");
+        }
+        let provided_mac = hex::decode(mac_hex).map_err(|_| "invalid_mac_hex")?;
+        let exp_str = exp_ms.to_string();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&*self.secret)
+            .expect("HMAC-SHA256 accepts any 32-byte key");
+        mac.update(READ_GRANT_DOMAIN);
+        for field in [gen, gw, aid, sid, op, req_id, exp_str.as_str(), nonce] {
+            mac.update(field.as_bytes());
+            mac.update(&[0u8]);
+        }
+        mac.verify_slice(&provided_mac)
+            .map_err(|_| "invalid_mac")?;
+        Ok(nonce.to_string())
+    }
+}
+
+// Concurrent receipts share this lock while checking the executable. Leave
+// room within the recorder's 500 ms reply timeout for the remaining checks.
+async fn lock_receipt_child(
+    slot: &AsyncMutex<Option<Child>>,
+    pid: u32,
+) -> Option<tokio::sync::MutexGuard<'_, Option<Child>>> {
+    let mut guard = tokio::time::timeout(Duration::from_millis(250), slot.lock()).await.ok()?;
+    let child = guard.as_mut()?;
+    if child.id() != Some(pid) || !matches!(child.try_wait(), Ok(None)) {
+        return None;
+    }
+    Some(guard)
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn concurrent_receipt_waits_for_the_same_live_child() {
+    let child = Command::new("cat").stdin(std::process::Stdio::piped())
+        .kill_on_drop(true).spawn().unwrap();
+    let pid = child.id().unwrap();
+    let slot = AsyncMutex::new(Some(child));
+    let busy = slot.lock().await;
+    let (verified, ()) = tokio::join!(biased; lock_receipt_child(&slot, pid), async { drop(busy) });
+    let mut verified = verified.expect("receipt should wait for previous verification");
+    verified.as_mut().unwrap().kill().await.unwrap();
+    drop(verified);
+    assert!(lock_receipt_child(&slot, pid).await.is_none());
+}
+
 /// Persistent `nexus-pact-recorder hook-runner` child process with strict stdout RPC correlation
 /// and out-of-band `compact.finished` demultiplexing.
 pub struct HookRunnerProcess {
@@ -745,6 +1095,7 @@ pub struct HookRunnerProcess {
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     child: Arc<AsyncMutex<Option<Child>>>,
     stdout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    read_grant_issuer: Mutex<Option<ReadGrantIssuer>>,
 }
 
 impl HookRunnerProcess {
@@ -854,7 +1205,64 @@ impl HookRunnerProcess {
             stderr_tail,
             child: Arc::new(AsyncMutex::new(Some(child))),
             stdout_task: Mutex::new(Some(stdout_task)),
+            read_grant_issuer: Mutex::new(None),
         })
+    }
+
+    /// Privately deliver an off-disk CSPRNG 32-byte HMAC secret over `hook-runner`'s inherited
+    /// stdin pipe so the child's read server verifies daemon-issued per-read grants without ever
+    /// writing a bearer secret to disk.
+    pub async fn init_read_auth(&self) {
+        let mut secret = [0u8; 32];
+        let u1 = uuid::Uuid::new_v4();
+        let u2 = uuid::Uuid::new_v4();
+        secret[..16].copy_from_slice(u1.as_bytes());
+        secret[16..].copy_from_slice(u2.as_bytes());
+
+        let req_id = format!("read-auth-{}", uuid::Uuid::new_v4().simple());
+        let payload = json!({
+            "protocol": READ_AUTH_PROTOCOL,
+            "requestId": req_id,
+            "generation": self.generation,
+            "secretHex": hex::encode(secret),
+        });
+        match self
+            .send_rpc(&req_id, &payload, Duration::from_secs(5))
+            .await
+        {
+            Ok(reply)
+                if validate_common_reply(&reply, READ_AUTH_PROTOCOL, &req_id, &self.generation)
+                    .is_ok()
+                    && reply["result"]["ok"] == true =>
+            {
+                let issuer = ReadGrantIssuer::new(self.generation.clone(), secret);
+                *self
+                    .read_grant_issuer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(issuer);
+            }
+            Ok(reply) => {
+                tracing::debug!(
+                    target: "nexus::pact_recorder",
+                    reply = %reply,
+                    "hook-runner did not enable persistent read auth; reads remain fail-closed"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(
+                    target: "nexus::pact_recorder",
+                    %err,
+                    "hook-runner read_auth init unavailable; reads remain fail-closed"
+                );
+            }
+        }
+    }
+
+    pub fn read_grant_issuer(&self) -> Option<ReadGrantIssuer> {
+        self.read_grant_issuer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn is_alive(&self) -> bool {
@@ -1282,8 +1690,98 @@ fn map_worker_error_code(code: &str) -> RecorderWriteError {
         "identity_mismatch" => RecorderWriteError::IdentityMismatch(code.to_string()),
         "binding_mismatch" => RecorderWriteError::BindingMismatch(code.to_string()),
         "invalid_request" => RecorderWriteError::InvalidRequest(code.to_string()),
+        "idempotency_conflict" => RecorderWriteError::IdempotencyConflict(code.to_string()),
         other => RecorderWriteError::Unavailable(other.to_string()),
     }
+}
+
+fn sha256_hex_parts(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            h.update([0u8]);
+        }
+        h.update(part.as_bytes());
+    }
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Derive a deterministic PACT `invocationId` for one piece — NEVER from a Core counter, wall
+/// clock, or arrival order:
+/// 1. When a model-native or prompt-native ID is shared by both proxy and harness hooks
+///    (`toolCallId` on `ToolCall`/`ToolResult`, `clientMessageId` on `UserInput`, or model
+///    `messageId` on `Text`/`Thinking`), derive directly from that shared ID so fallback hooks
+///    cannot double what the proxy already wrote.
+/// 2. Otherwise for proxy `"seen"` pieces, derive strictly from the proxy's immutable
+///    `(exchange_id, attempt, item_position, kind)` tuple so replaying the entire spool 3x or
+///    after 10,000 exchanges yields identical PACT `record_id`s.
+pub fn deterministic_piece_invocation_id(
+    source: RecorderPieceSource,
+    exchange_id: Option<&str>,
+    attempt: u32,
+    item_position: usize,
+    kind: AgentUpdateKind,
+    data: &Value,
+) -> String {
+    let kind_str = serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{kind:?}"));
+    match kind {
+        AgentUpdateKind::ToolCall => {
+            if let Some(tid) = extract_trimmed_str(data, &["toolCallId", "tool_call_id", "id"]) {
+                let phase = extract_trimmed_str(data, &["status"]).unwrap_or_else(|| "call".into());
+                return format!(
+                    "model_tool_call_{}",
+                    sha256_hex_parts(&["tool_call", &tid, &phase])
+                );
+            }
+        }
+        AgentUpdateKind::UserInput => {
+            if let Some(cid) =
+                extract_trimmed_str(data, &["clientMessageId", "client_message_id"])
+            {
+                return format!(
+                    "model_user_input_{}",
+                    sha256_hex_parts(&["user_input", &cid])
+                );
+            }
+        }
+        AgentUpdateKind::Text | AgentUpdateKind::Thinking => {
+            if let Some(mid) = extract_trimmed_str(data, &["messageId", "message_id"]) {
+                let block_idx = data
+                    .get("blockIndex")
+                    .or_else(|| data.get("index"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                return format!(
+                    "model_{}_{}",
+                    kind_str,
+                    sha256_hex_parts(&[&kind_str, &mid, &block_idx])
+                );
+            }
+        }
+        _ => {}
+    }
+    if source == RecorderPieceSource::Seen {
+        if let Some(ex) = exchange_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let att = attempt.to_string();
+            let pos = item_position.to_string();
+            return format!(
+                "proxy_{}",
+                sha256_hex_parts(&["proxy", ex, &att, &pos, &kind_str])
+            );
+        }
+    }
+    uuid::Uuid::new_v4().to_string()
 }
 
 fn parse_compact_finished(val: &Value, expected_generation: &str) -> Option<CompactFinishedEvent> {
@@ -1468,6 +1966,7 @@ impl PactRecorderSupervisor {
                 return Err(err);
             }
         };
+        runner.init_read_auth().await;
         let (compact_tx, _) = broadcast::channel(COMPACT_EVENT_CHANNEL_CAPACITY);
         let relay = spawn_compact_relay(&runner, compact_tx.clone());
         let compact_forwarder = Arc::new(Mutex::new(Some(relay)));
@@ -1517,6 +2016,14 @@ impl PactRecorderSupervisor {
         })
     }
 
+    pub fn read_grant_issuer(&self) -> Option<ReadGrantIssuer> {
+        self.runner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|r| r.read_grant_issuer())
+    }
+
     pub fn config(&self) -> &PactWriterConfig {
         &self.config
     }
@@ -1531,6 +2038,48 @@ impl PactRecorderSupervisor {
         } else {
             None
         }
+    }
+
+    /// The dedicated recorder is not a worker-pool plugin. Bind its receipts to
+    /// the live, unreaped hook-runner child, never the fence or a second copy.
+    pub(crate) async fn owns_receipt_peer(
+        &self,
+        pid: u32,
+        probe: &dyn crate::operator_provenance::ProcessProvenanceProbe,
+    ) -> bool {
+        let Some(runner) = self.runner.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        let Some(mut guard) = lock_receipt_child(&runner.child, pid).await else {
+            return false;
+        };
+        let Some(child) = guard.as_mut() else { return false };
+        let Some(start) = probe.process_start_ticks(pid).filter(|ticks| *ticks > 0) else {
+            return false;
+        };
+        let home = &self.config.nexus_home;
+        let Ok(registry) = load_registry(home) else { return false };
+        let Some(binary) = discover_plugin_recorder_binary(home, &registry) else { return false };
+        if self.config.binary.canonicalize().ok().as_ref() != Some(&binary)
+            || probe.process_exe(pid).and_then(|p| p.canonicalize().ok()).as_ref() != Some(&binary)
+        {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(image) = std::fs::metadata(format!("/proc/{pid}/exe")) else { return false };
+            let Ok(file) = std::fs::metadata(&binary) else { return false };
+            if (image.dev(), image.ino()) != (file.dev(), file.ino()) {
+                return false;
+            }
+        }
+        self.terminal_error().is_none() && runner.is_alive()
+            && probe.process_start_ticks(pid) == Some(start)
+            && matches!(child.try_wait(), Ok(None))
+            && self.runner.lock().is_ok_and(|slot| {
+                slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &runner))
+            })
     }
 
     pub fn is_healthy(&self) -> bool {
@@ -1595,6 +2144,7 @@ impl PactRecorderSupervisor {
             HookRunnerProcess::spawn(&self.config)
                 .map_err(|err| RecorderWriteError::Unavailable(err.to_string()))?,
         );
+        fresh.init_read_auth().await;
         if let Some(err) = self.terminal_error() {
             fresh.force_shutdown().await;
             return Err(err);
@@ -1971,6 +2521,22 @@ impl PactRecorderFeeder {
             && self.spool.accepts_new_turns()
     }
 
+    pub fn read_grant_issuer(&self) -> Option<ReadGrantIssuer> {
+        self.supervisor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|sup| sup.read_grant_issuer())
+    }
+
+    pub fn active_hooks_root(&self) -> PathBuf {
+        self.config.hooks_root.clone()
+    }
+
+    pub(crate) fn wake_recovered_turn(&self) {
+        self.wake.notify_one();
+    }
+
     pub fn spool(&self) -> &PactWaystationSpool {
         &self.spool
     }
@@ -2050,34 +2616,41 @@ impl PactRecorderFeeder {
         kind: AgentUpdateKind,
         data: &Value,
     ) {
-        self.observe_with_source(
-            store,
-            session_id,
-            kind,
-            data,
-            RecorderPieceSource::Reported,
-            None,
-            None,
-        )
-        .await;
+        let _ = self
+            .observe_with_source(
+                store,
+                session_id,
+                kind,
+                data,
+                RecorderPieceSource::Reported,
+                None,
+                1,
+                0,
+                None,
+                None,
+            )
+            .await;
     }
 
-    /// Observe one normalized proxy-originated piece (`source = "seen"`, carrying `exchange_id`
-    /// and optional `step_number`) through the exact same durable way-station spool and certifying
-    /// receipt path as reported pieces. One source owns each turn; duplicates are ignored.
-    ///
-    /// Pre-wired production intake seam for the upcoming Core proxy-feed adapter (`harness/core::wire`
-    /// + per-program `ModelExchangeAdapter`), which consumes the proxy's disk-spooled feed and
-    /// feeds normalized `"seen"` pieces here while hooks stay the `"reported"` fallback.
-    pub async fn observe_seen(
+    /// Observe one normalized proxy-originated piece (`source = "seen"`, carrying `exchange_id`,
+    /// `attempt`, `item_position`, optional `step_number`, and deterministic `created_at_ms`)
+    /// through the exact same durable way-station spool and certifying receipt path as reported
+    /// pieces. Returns `Ok(true)` once durably persisted (or cleanly ignored as a duplicate /
+    /// secondary-source piece) and `Err(reason)` if durable persistence failed so the proxy feed
+    /// client withholds `{ "ack": spoolSeq }`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn observe_seen_durable(
         &self,
         store: &Store,
         session_id: &SessionId,
         kind: AgentUpdateKind,
         data: &Value,
         exchange_id: &str,
+        attempt: u32,
+        item_position: usize,
         step_number: Option<u64>,
-    ) {
+        created_at_ms: Option<i64>,
+    ) -> Result<bool, &'static str> {
         let trimmed = exchange_id.trim();
         let exchange_id = if trimmed.is_empty() {
             None
@@ -2091,9 +2664,39 @@ impl PactRecorderFeeder {
             data,
             RecorderPieceSource::Seen,
             exchange_id,
+            attempt.max(1),
+            item_position,
             step_number,
+            created_at_ms,
         )
-        .await;
+        .await
+    }
+
+    pub async fn observe_seen(
+        &self,
+        store: &Store,
+        session_id: &SessionId,
+        kind: AgentUpdateKind,
+        data: &Value,
+        exchange_id: &str,
+        step_number: Option<u64>,
+    ) {
+        let item_position = extract_positive_u64(data, &["pieceSeq", "piece_seq"])
+            .map(|n| n.saturating_sub(1) as usize)
+            .unwrap_or(0);
+        let _ = self
+            .observe_seen_durable(
+                store,
+                session_id,
+                kind,
+                data,
+                exchange_id,
+                1,
+                item_position,
+                step_number,
+                None,
+            )
+            .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2105,8 +2708,11 @@ impl PactRecorderFeeder {
         data: &Value,
         source: RecorderPieceSource,
         exchange_id: Option<String>,
+        attempt: u32,
+        item_position: usize,
         step_number: Option<u64>,
-    ) {
+        created_at_ms: Option<i64>,
+    ) -> Result<bool, &'static str> {
         let turn_id = extract_trimmed_str(data, &["turnId", "turn_id"]);
         let helper_id = extract_trimmed_str(data, &["helperId", "helper_id"]);
         let client_message_id =
@@ -2125,10 +2731,10 @@ impl PactRecorderFeeder {
                 turn_id,
                 "feeder_shutting_down",
             );
-            return;
+            return Err("feeder_shutting_down");
         }
 
-        let binding = match resolve_verified_agent_binding(store, session_id).await {
+        let mut binding = match resolve_verified_agent_binding(store, session_id).await {
             Ok(binding) => binding,
             Err(reason) => {
                 self.notify_turn_dropped(
@@ -2138,18 +2744,25 @@ impl PactRecorderFeeder {
                     turn_id,
                     reason,
                 );
-                return;
+                return Err(reason);
             }
         };
+        if source == RecorderPieceSource::Seen {
+            // Keep proxy-originated event envelopes independent of daemon boot runtimeId so
+            // replaying the spool across restarts produces byte-identical PACT payloads.
+            binding.runtime_id = "proxy-seen".to_string();
+        }
         let agent_id = binding.agent_id.clone();
         let approx_bytes = data.to_string().len().saturating_add(512);
         if approx_bytes > MAX_SINGLE_EVENT_BYTES {
-            if let Some(ref tid) = turn_id {
-                let _ = self
-                    .spool
+            let durable_drop_recorded = if let Some(ref tid) = turn_id {
+                self.spool
                     .mark_turn_dropped(&session_id.0, helper_id.as_deref(), tid, "frame_too_large")
-                    .await;
-            }
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
             self.notify_turn_dropped(
                 Some(agent_id),
                 &session_id.0,
@@ -2162,16 +2775,29 @@ impl PactRecorderFeeder {
                 session = %session_id,
                 approx_bytes,
                 limit = MAX_SINGLE_EVENT_BYTES,
+                durable_drop_recorded,
                 "daemon PACT feeder rejected oversized event exceeding singleton frame limit"
             );
-            return;
+            return if durable_drop_recorded {
+                Ok(true)
+            } else {
+                Err("frame_too_large_drop_not_persisted")
+            };
         }
 
+        let invocation_id = deterministic_piece_invocation_id(
+            source,
+            exchange_id.as_deref(),
+            attempt,
+            item_position,
+            kind,
+            data,
+        );
         let piece = SpoolPieceInput {
             source,
             exchange_id,
             step_number: step_number.or_else(|| extract_positive_u64(data, &["stepNumber", "step_number"])),
-            invocation_id: uuid::Uuid::new_v4().to_string(),
+            invocation_id,
             binding,
             helper_id: helper_id.clone(),
             turn_id: turn_id.clone(),
@@ -2181,12 +2807,13 @@ impl PactRecorderFeeder {
             late_after_end,
             kind,
             data: data.clone(),
-            created_at: nexus_common::now(),
+            created_at: created_at_ms.unwrap_or_else(nexus_common::now),
         };
 
         match self.spool.enqueue(piece).await {
             Ok(SpoolEnqueueOutcome::Enqueued { .. }) => {
                 self.wake.notify_one();
+                Ok(true)
             }
             Ok(SpoolEnqueueOutcome::DuplicateSourceRejected { existing_source }) => {
                 tracing::debug!(
@@ -2197,6 +2824,7 @@ impl PactRecorderFeeder {
                     owner = existing_source.as_str(),
                     "ignoring piece from secondary source; turn is already owned by another source"
                 );
+                Ok(true)
             }
             Ok(SpoolEnqueueOutcome::DuplicatePieceRejected) => {
                 tracing::debug!(
@@ -2206,6 +2834,7 @@ impl PactRecorderFeeder {
                     piece_seq = ?piece_seq,
                     "ignoring duplicate piece already persisted in PACT way-station spool"
                 );
+                Ok(true)
             }
             Err(err) => {
                 let reason = match &err {
@@ -2260,6 +2889,7 @@ impl PactRecorderFeeder {
                         "daemon PACT feeder could not spool finished piece"
                     );
                 }
+                Err(reason)
             }
         }
     }
@@ -2314,12 +2944,12 @@ impl PactRecorderFeeder {
             }
         }
         self.shutdown_token.cancel();
-        if let Some(relay) = self
+        let relay = self
             .compact_relay
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(relay) = relay {
             relay.abort();
             let _ = relay.await;
         }
@@ -2821,22 +3451,35 @@ async fn run_feeder_loop(
                 retry_delay = (retry_delay * 2).min(FEEDER_RETRY_MAX_DELAY);
             }
             Err(err) => {
+                let is_conflict = matches!(err, RecorderWriteError::IdempotencyConflict(_));
+                let drop_reason = if is_conflict {
+                    "idempotency_conflict"
+                } else {
+                    "recorder_write_failed"
+                };
                 tracing::warn!(
                     target: "nexus::pact_recorder",
                     request_id = %batch.request_id,
                     error = %err,
+                    drop_reason,
                     batch_len = batch.events.len(),
                     "daemon PACT batch write terminal rejection; discarding poisoned batch"
                 );
-                let _ = spool
-                    .discard_poisoned_batch(&batch, "recorder_write_failed")
-                    .await;
+                let _ = spool.discard_poisoned_batch(&batch, drop_reason).await;
                 let hub = core_events
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 let now_ms = nexus_common::now();
                 if let Some(hub) = hub.as_ref() {
+                    if is_conflict {
+                        hub.publish_recording_fallback_notice(
+                            &batch.binding.session_id,
+                            "idempotency_conflict",
+                            "PACT recorder refused a conflicting overwrite for an existing record ID; original record was preserved untouched.",
+                            now_ms,
+                        );
+                    }
                     for item in &batch.turn_meta {
                         if let Some(ref turn_id) = item.turn_id {
                             hub.mark_turn_dropped(
@@ -2844,7 +3487,7 @@ async fn run_feeder_loop(
                                 &item.session_id,
                                 item.helper_id.clone(),
                                 turn_id.clone(),
-                                "recorder_write_failed",
+                                drop_reason,
                                 now_ms,
                             );
                         }

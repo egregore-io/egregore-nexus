@@ -45,7 +45,15 @@ const PROXY_LEASE_FILENAME: &str = "proxy-pid.json";
 fn is_expected_package_name_for_slot(name: &str, slot: ProxySlot) -> bool {
     match slot {
         ProxySlot::Legacy => name == PACKAGE_NAME,
-        ProxySlot::Generic => name == GENERIC_PACKAGE_NAME,
+        ProxySlot::Generic => name == GENERIC_PACKAGE_NAME || name == PACKAGE_NAME,
+    }
+}
+
+fn native_proxy_bin_rel() -> &'static str {
+    if cfg!(windows) {
+        "bin/nexus-proxy.exe"
+    } else {
+        "bin/nexus-proxy"
     }
 }
 
@@ -726,23 +734,58 @@ pub fn discover_proxy_package_dir(nexus_home: &Path) -> Option<PathBuf> {
 /// Discovery order for `Legacy`:
 /// 1. `NEXUS_PROXY_PACKAGE_DIR`
 /// 2. `<nexus_home>/plugins/egregore.proxy/package`
-/// 3. `<current_exe_dir>/../nexus-proxy`
-/// 4. `<current_exe_dir>/../share/nexus-proxy`
-/// 5. `<current_exe_dir>/share/nexus-proxy`
+/// 3. `<current_exe_dir>/../plugins/proxy`
+/// 4. `<current_exe_dir>/../nexus-proxy`
+/// 5. `<current_exe_dir>/../share/nexus-proxy`
+/// 6. `<current_exe_dir>/share/nexus-proxy`
 ///
 /// Discovery order for `Generic`:
 /// 1. `NEXUS_GENERIC_PROXY_PACKAGE_DIR`
 /// 2. `<nexus_home>/plugins/egregore.proxy.generic/package`
-/// 3. `<current_exe_dir>/../nexus-proxy-generic`
-/// 4. `<current_exe_dir>/../share/nexus-proxy-generic`
-/// 5. `<current_exe_dir>/share/nexus-proxy-generic`
+/// 3. `<current_exe_dir>/../plugins/proxy-generic`
+/// 4. `<current_exe_dir>/../nexus-proxy-generic`
+/// 5. `<current_exe_dir>/../share/nexus-proxy-generic`
+/// 6. `<current_exe_dir>/share/nexus-proxy-generic`
+/// 7. Unified `@egregore/nexus-proxy` package locations (only when a native binary exists):
+///    `<nexus_home>/plugins/egregore.proxy/package`, `<current_exe_dir>/../plugins/proxy`,
+///    `<current_exe_dir>/../nexus-proxy`, `<current_exe_dir>/../share/nexus-proxy`,
+///    `<current_exe_dir>/share/nexus-proxy`.
 pub fn discover_proxy_package_dir_for(nexus_home: &Path, slot: ProxySlot) -> Option<PathBuf> {
+    discover_proxy_package_dir_with_report(nexus_home, slot).0
+}
+
+/// Same single discovery path as [`discover_proxy_package_dir_for`], returning both the
+/// winning package directory (if any) and every candidate path checked with the exact reason
+/// it was skipped so absence/misconfiguration logs are actionable.
+pub fn discover_proxy_package_dir_with_report(
+    nexus_home: &Path,
+    slot: ProxySlot,
+) -> (Option<PathBuf>, Vec<(PathBuf, String)>) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let impl_override = std::env::var("NEXUS_PROXY_IMPL").ok();
+    discover_proxy_package_dir_from_exe_with_report(
+        nexus_home,
+        exe_dir.as_deref(),
+        slot,
+        impl_override.as_deref(),
+    )
+}
+
+fn discover_proxy_package_dir_from_exe_with_report(
+    nexus_home: &Path,
+    exe_dir: Option<&Path>,
+    slot: ProxySlot,
+    impl_override: Option<&str>,
+) -> (Option<PathBuf>, Vec<(PathBuf, String)>) {
     let mut candidates = Vec::new();
-    let (env_var, plugin_parts, rel_dir_parts): (&str, &[&str], [&[&str]; 3]) = match slot {
+    let (env_var, plugin_parts, rel_dir_parts): (&str, &[&str], Vec<&[&str]>) = match slot {
         ProxySlot::Legacy => (
             "NEXUS_PROXY_PACKAGE_DIR",
             &["plugins", "egregore.proxy", "package"],
-            [
+            vec![
+                &["..", "plugins", "proxy"],
                 &["..", "nexus-proxy"],
                 &["..", "share", "nexus-proxy"],
                 &["share", "nexus-proxy"],
@@ -751,10 +794,15 @@ pub fn discover_proxy_package_dir_for(nexus_home: &Path, slot: ProxySlot) -> Opt
         ProxySlot::Generic => (
             "NEXUS_GENERIC_PROXY_PACKAGE_DIR",
             &["plugins", "egregore.proxy.generic", "package"],
-            [
+            vec![
+                &["..", "plugins", "proxy-generic"],
                 &["..", "nexus-proxy-generic"],
                 &["..", "share", "nexus-proxy-generic"],
                 &["share", "nexus-proxy-generic"],
+                &["..", "plugins", "proxy"],
+                &["..", "nexus-proxy"],
+                &["..", "share", "nexus-proxy"],
+                &["share", "nexus-proxy"],
             ],
         ),
     };
@@ -769,54 +817,87 @@ pub fn discover_proxy_package_dir_for(nexus_home: &Path, slot: ProxySlot) -> Opt
             .iter()
             .fold(nexus_home.to_path_buf(), |acc, part| acc.join(part)),
     );
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
-            for parts in rel_dir_parts {
-                candidates.push(
-                    parts
-                        .iter()
-                        .fold(bin_dir.to_path_buf(), |acc, part| acc.join(part)),
-                );
-            }
+    if slot == ProxySlot::Generic {
+        candidates.push(
+            nexus_home
+                .join("plugins")
+                .join("egregore.proxy")
+                .join("package"),
+        );
+    }
+    if let Some(bin_dir) = exe_dir {
+        for parts in rel_dir_parts {
+            candidates.push(
+                parts
+                    .iter()
+                    .fold(bin_dir.to_path_buf(), |acc, part| acc.join(part)),
+            );
         }
     }
+    let mut searched = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        if is_valid_source_package_dir(&candidate, slot) {
-            return Some(candidate);
+        match validate_source_package_dir_with_impl(&candidate, slot, impl_override) {
+            Ok(()) => return (Some(candidate), searched),
+            Err(reason) => searched.push((candidate, reason)),
         }
     }
-    None
+    (None, searched)
 }
 
-fn is_valid_source_package_dir(dir: &Path, slot: ProxySlot) -> bool {
+fn format_searched_proxy_candidates(searched: &[(PathBuf, String)]) -> String {
+    searched
+        .iter()
+        .map(|(path, reason)| format!("{} ({reason})", path.display()))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn validate_source_package_dir_with_impl(
+    dir: &Path,
+    slot: ProxySlot,
+    impl_override: Option<&str>,
+) -> Result<(), String> {
+    if !dir.exists() {
+        return Err("directory absent".to_string());
+    }
     let pkg_json_path = dir.join("package.json");
-    let Ok(bytes) = std::fs::read(&pkg_json_path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    if !val
+    let bytes = std::fs::read(&pkg_json_path).map_err(|e| format!("missing package.json: {e}"))?;
+    let val = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .map_err(|e| format!("invalid package.json: {e}"))?;
+    let pkg_name = val
         .get("name")
         .and_then(|v| v.as_str())
-        .is_some_and(|n| is_expected_package_name_for_slot(n, slot))
-    {
-        return false;
+        .ok_or_else(|| "missing package.json name".to_string())?;
+    if !is_expected_package_name_for_slot(pkg_name, slot) {
+        return Err(format!("unexpected package name '{pkg_name}'"));
     }
-    let Some(version) = val.get("version").and_then(|v| v.as_str()) else {
-        return false;
-    };
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing package.json version".to_string())?;
     if version.len() > 128 || semver::Version::parse(version).is_err() {
-        return false;
+        return Err(format!("invalid package.json version '{version}'"));
     }
-    let Some(bin_rel) = val
+    let bin_rel = val
         .get("bin")
         .and_then(|b| b.get("nexus-proxy"))
         .and_then(|v| v.as_str())
-    else {
-        return false;
-    };
-    join_proxy_package_rel_path(dir, bin_rel).is_ok_and(|p| p.is_file())
+        .ok_or_else(|| "missing package.json bin.nexus-proxy".to_string())?;
+    if slot == ProxySlot::Generic && pkg_name == PACKAGE_NAME {
+        select_proxy_bin_entry_for_slot(dir, bin_rel, slot, impl_override).map(|_| ())
+    } else {
+        let bin_path = join_proxy_package_rel_path(dir, bin_rel).map_err(|e| e.to_string())?;
+        if bin_path.is_file() {
+            Ok(())
+        } else {
+            Err(format!("missing executable '{bin_rel}'"))
+        }
+    }
+}
+
+#[cfg(test)]
+fn is_valid_source_package_dir(dir: &Path, slot: ProxySlot) -> bool {
+    validate_source_package_dir_with_impl(dir, slot, None).is_ok()
 }
 
 fn read_package_meta(dir: &Path, slot: ProxySlot) -> Result<(String, String, String), String> {
@@ -840,12 +921,49 @@ fn read_package_meta(dir: &Path, slot: ProxySlot) -> Result<(String, String, Str
         .and_then(|b| b.get("nexus-proxy"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| "missing bin.nexus-proxy".to_string())?;
-    let bin_rel = select_proxy_bin_entry(
+    let bin_rel = select_proxy_bin_entry_for_slot(
         dir,
         bin_rel_raw,
+        slot,
         std::env::var("NEXUS_PROXY_IMPL").ok().as_deref(),
     )?;
     Ok((pkg_name, version, bin_rel))
+}
+
+fn select_proxy_bin_entry_for_slot(
+    dir: &Path,
+    default_bin_raw: &str,
+    slot: ProxySlot,
+    impl_override: Option<&str>,
+) -> Result<String, String> {
+    if impl_override.is_some_and(|v| v.trim().eq_ignore_ascii_case("js")) {
+        return select_proxy_bin_entry(dir, default_bin_raw, impl_override);
+    }
+    match slot {
+        ProxySlot::Legacy => {
+            let js_entry = "bin/nexus-proxy.mjs";
+            if join_proxy_package_rel_path(dir, js_entry).is_ok_and(|p| p.is_file()) {
+                return Ok(js_entry.to_string());
+            }
+            select_proxy_bin_entry(dir, default_bin_raw, impl_override)
+        }
+        ProxySlot::Generic => {
+            if let Ok(normalized) = normalize_proxy_package_rel_str(default_bin_raw) {
+                if !normalized.ends_with(".mjs")
+                    && join_proxy_package_rel_path(dir, &normalized).is_ok_and(|p| p.is_file())
+                {
+                    return Ok(normalized);
+                }
+            }
+            let native_rel = native_proxy_bin_rel();
+            if join_proxy_package_rel_path(dir, native_rel).is_ok_and(|p| p.is_file()) {
+                return Ok(native_rel.to_string());
+            }
+            Err(format!(
+                "generic proxy slot requires native binary '{native_rel}'"
+            ))
+        }
+    }
 }
 
 fn select_proxy_bin_entry(
@@ -1354,6 +1472,78 @@ fn load_configured_proxy_rate_limit(
     sanitize_proxy_rate_limit_value(existing_rate_limit)
 }
 
+fn provision_generic_recorder_feed(
+    nexus_home: &Path,
+    runtime_dir: &Path,
+    sup_dir: &Path,
+) -> Result<serde_json::Value, String> {
+    use super::recorder_feed::{RecorderFeedEndpoint, RECORDER_FEED_ENDPOINT_FILENAME};
+
+    ensure_dir_mode(runtime_dir, 0o700)?;
+    ensure_dir_mode(sup_dir, 0o700)?;
+    let token_path = sup_dir.join("recorder-feed.token");
+    let reuse_existing_token = std::fs::symlink_metadata(&token_path)
+        .ok()
+        .is_some_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() >= 32 && m.len() <= 256);
+    if !reuse_existing_token {
+        let mut raw = [0u8; 32];
+        crate::daemon::daemon_ipc::fill_csprng_bytes(&mut raw);
+        let token_hex = hex::encode(raw);
+        raw.fill(0);
+        write_file_atomic_mode(&token_path, token_hex.as_bytes(), 0o600)?;
+    }
+
+    #[cfg(unix)]
+    let (transport, address) = (
+        "unix".to_string(),
+        runtime_dir
+            .join("proxy-recorder-feed.sock")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    #[cfg(windows)]
+    let (transport, address) = {
+        let home_hash = sha256_hex(nexus_home.to_string_lossy().as_bytes());
+        (
+            "pipe".to_string(),
+            format!(r"\\.\pipe\nexus-proxy-recorder-feed-{}", &home_hash[..16]),
+        )
+    };
+    #[cfg(not(windows))]
+    let _ = nexus_home;
+
+    let endpoint = RecorderFeedEndpoint {
+        version: 1,
+        transport: transport.clone(),
+        address: address.clone(),
+        token_path: token_path.to_string_lossy().into_owned(),
+    };
+    let ep_bytes = serde_json::to_vec_pretty(&endpoint)
+        .map_err(|e| format!("serialize recorder feed endpoint: {e}"))?;
+    write_file_atomic_mode(
+        &runtime_dir.join(RECORDER_FEED_ENDPOINT_FILENAME),
+        &ep_bytes,
+        0o600,
+    )?;
+
+    let mut cfg = json!({
+        "transport": transport,
+        "address": address,
+        "tokenPath": token_path.to_string_lossy(),
+    });
+    if let Some(max_spool) = std::env::var("NEXUS_PROXY_RECORDER_SPOOL_MAX_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("maxSpoolBytes".to_string(), json!(max_spool));
+        }
+    }
+    Ok(cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_proxy_config_json(
     proxy_config_path: &Path,
     grant_id: &str,
@@ -1364,6 +1554,7 @@ fn write_proxy_config_json(
     daemon_endpoint_path: &Path,
     package_dir: &Path,
     rate_limit: Option<&serde_json::Value>,
+    recorder_feed: Option<&serde_json::Value>,
 ) -> Result<(), String> {
     let mut payload = json!({
         "pluginInterface": 1,
@@ -1378,6 +1569,11 @@ fn write_proxy_config_json(
     if let Some(rl) = rate_limit {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("rateLimit".to_string(), rl.clone());
+        }
+    }
+    if let Some(feed) = recorder_feed {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("recorderFeed".to_string(), feed.clone());
         }
     }
     let bytes = serde_json::to_vec_pretty(&payload)
@@ -1406,14 +1602,28 @@ pub async fn ensure_managed_proxy_provisioned_for(
         return Ok(None);
     }
     let nexus_home_raw = state.nexus_home_path().to_path_buf();
-    let Some(source_pkg) = discover_proxy_package_dir_for(&nexus_home_raw, slot) else {
-        tracing::info!(
-            target: "nexus::proxy",
-            event = "proxy.supervisor.package_absent",
-            proxy_slot = slot.as_str(),
-            plugin_id,
-            "no proxy package discovered for slot; skipping zero-config proxy startup"
-        );
+    let (discovered, searched) = discover_proxy_package_dir_with_report(&nexus_home_raw, slot);
+    let Some(source_pkg) = discovered else {
+        let searched_summary = format_searched_proxy_candidates(&searched);
+        if slot == ProxySlot::Generic {
+            tracing::warn!(
+                target: "nexus::proxy",
+                event = "proxy.supervisor.package_absent",
+                proxy_slot = slot.as_str(),
+                plugin_id,
+                searched = %searched_summary,
+                "no native proxy package discovered for slot 'generic'; never falling back silently to legacy (to use the JS proxy temporarily, restart with NEXUS_PROXY_IMPL=js or set the agent's proxy choice to legacy)"
+            );
+        } else {
+            tracing::info!(
+                target: "nexus::proxy",
+                event = "proxy.supervisor.package_absent",
+                proxy_slot = slot.as_str(),
+                plugin_id,
+                searched = %searched_summary,
+                "no proxy package discovered for slot; skipping zero-config proxy startup"
+            );
+        }
         return Ok(None);
     };
 
@@ -1517,7 +1727,16 @@ pub async fn ensure_managed_proxy_provisioned_for(
         {
             let grant_state_dir = resolve_grant_state_dir(&state_dir, &active.grant_id, true);
             ensure_dir_mode(&grant_state_dir, 0o700)?;
-            // Refresh daemonEndpointPath inside proxy.json in case nexus_home changed layout.
+            let recorder_feed_cfg = if slot == ProxySlot::Generic {
+                Some(provision_generic_recorder_feed(
+                    &nexus_home,
+                    &runtime_dir,
+                    &sup_dir,
+                )?)
+            } else {
+                None
+            };
+            // Refresh daemonEndpointPath and recorderFeed inside proxy.json in case layout changed.
             write_proxy_config_json(
                 &proxy_config_path,
                 &active.grant_id,
@@ -1528,6 +1747,7 @@ pub async fn ensure_managed_proxy_provisioned_for(
                 &daemon_endpoint_path,
                 Path::new(&marker.staged_package_root),
                 configured_rate_limit.as_ref(),
+                recorder_feed_cfg.as_ref(),
             )?;
             let bin_entry =
                 join_proxy_package_rel_path(Path::new(&marker.staged_package_root), &bin_rel)
@@ -1656,6 +1876,15 @@ pub async fn ensure_managed_proxy_provisioned_for(
                         let grant_state_dir =
                             resolve_grant_state_dir(&state_dir, &active.grant_id, true);
                         ensure_dir_mode(&grant_state_dir, 0o700)?;
+                        let recorder_feed_cfg = if slot == ProxySlot::Generic {
+                            Some(provision_generic_recorder_feed(
+                                &nexus_home,
+                                &runtime_dir,
+                                &sup_dir,
+                            )?)
+                        } else {
+                            None
+                        };
                         write_proxy_config_json(
                             &proxy_config_path,
                             &active.grant_id,
@@ -1666,6 +1895,7 @@ pub async fn ensure_managed_proxy_provisioned_for(
                             &daemon_endpoint_path,
                             &stage_dir,
                             configured_rate_limit.as_ref(),
+                            recorder_feed_cfg.as_ref(),
                         )?;
                         let updated_marker = ManagedProxyMarker {
                             schema_version: 1,
@@ -1738,6 +1968,15 @@ pub async fn ensure_managed_proxy_provisioned_for(
 
     let grant_state_dir = resolve_grant_state_dir(&state_dir, &grant_id, false);
     ensure_dir_mode(&grant_state_dir, 0o700)?;
+    let recorder_feed_cfg = if slot == ProxySlot::Generic {
+        Some(provision_generic_recorder_feed(
+            &nexus_home,
+            &runtime_dir,
+            &sup_dir,
+        )?)
+    } else {
+        None
+    };
     write_proxy_config_json(
         &proxy_config_path,
         &grant_id,
@@ -1748,6 +1987,7 @@ pub async fn ensure_managed_proxy_provisioned_for(
         &daemon_endpoint_path,
         &stage_dir,
         configured_rate_limit.as_ref(),
+        recorder_feed_cfg.as_ref(),
     )?;
 
     let replace_id = active_grant.as_ref().map(|g| g.grant_id.as_str());
@@ -1938,23 +2178,46 @@ pub async fn spawn_proxy_supervisor(
                         lifecycle.mark_healthy();
                     }
                 } else if lifecycle.is_global_enabled() {
-                    lifecycle.set_global_enabled(false, Some("managed_proxy_unavailable".into()));
+                    let reason = if slot == ProxySlot::Generic {
+                        let (_, searched) =
+                            discover_proxy_package_dir_with_report(state.nexus_home_path(), slot);
+                        let searched_summary = format_searched_proxy_candidates(&searched);
+                        format!(
+                            "managed_proxy_unavailable: no native proxy package found for slot 'generic' (searched: {searched_summary}); never falling back silently to legacy — restart with NEXUS_PROXY_IMPL=js or set proxyChoice to legacy to proceed"
+                        )
+                    } else {
+                        "managed_proxy_unavailable".into()
+                    };
+                    lifecycle.set_global_enabled(false, Some(reason));
                 }
             }
             Err(error) => {
+                // Signal and join every slot task already spawned (e.g. Legacy) before
+                // returning so no task detaches or spins on a closed watch channel.
+                let _ = shutdown_tx.send(true);
+                for task in tasks {
+                    let _ = task.await;
+                }
                 if slot == ProxySlot::Legacy {
                     return Err(error);
                 }
-                tracing::warn!(
+                tracing::error!(
                     target: "nexus::proxy",
                     event = "proxy.supervisor.generic_provision_failed",
+                    proxy_slot = slot.as_str(),
                     %error,
-                    "failed to provision side-by-side generic proxy; continuing with legacy proxy"
+                    "failed to provision generic proxy slot; refusing silent fallback to legacy proxy slot (agents pinned to generic will fail closed or report unavailable until restarted)"
                 );
                 let lifecycle = state.proxy_lifecycle_for(slot);
                 if lifecycle.is_global_enabled() {
-                    lifecycle.set_global_enabled(false, Some("managed_proxy_unavailable".into()));
+                    lifecycle.set_global_enabled(
+                        false,
+                        Some(format!("proxy_provision_failed: {error}")),
+                    );
                 }
+                return Err(format!(
+                    "generic proxy slot unavailable (no silent fallback to legacy proxy slot): {error}"
+                ));
             }
         }
     }
@@ -2022,8 +2285,8 @@ async fn run_deferred_supervisor_loop(
                     }
                     continue;
                 }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         return;
                     }
                     continue;
@@ -2203,8 +2466,8 @@ async fn run_supervisor_loop(
                     }
                     continue;
                 }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         return;
                     }
                     continue;
@@ -2333,8 +2596,8 @@ async fn run_supervisor_loop(
                 tokio::select! {
                     _ = proxy_token_rx.changed() => {}
                     _ = boot_migrations_rx.changed() => {}
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
                             return;
                         }
                     }
@@ -2347,14 +2610,26 @@ async fn run_supervisor_loop(
             }
             continue;
         }
-        if spawned_plugin_token.is_none() {
-            tracing::warn!(
-                target: "nexus::proxy",
-                event = "proxy.supervisor.missing_plugin_token",
-                proxy_slot = slot.as_str(),
-                is_restart,
-                "spawning proxy without NEXUS_PLUGIN_DB_TOKEN (no active proxy.routing plugin DB credential)"
-            );
+        // A failed storage migration settles the barrier without a token.
+        // Never launch the registered routing plugin as an operator fallback.
+        if spawned_plugin_token.is_none()
+            && state.plugin_manager.plugin_has_capability("proxy", "proxy.routing")
+        {
+            if !logged_waiting_for_token {
+                tracing::warn!(
+                    target: "nexus::proxy",
+                    event = "proxy.supervisor.waiting_plugin_token",
+                    proxy_slot = slot.as_str(),
+                    "proxy routing credential unavailable after migration; waiting for activation"
+                );
+                logged_waiting_for_token = true;
+            }
+            if !sleep_or_shutdown_or_disabled(
+                &mut shutdown_rx, &mut global_enabled_rx, preflight_recheck_duration(),
+            ).await {
+                return;
+            }
+            continue;
         }
 
         let started_at = Instant::now();
@@ -2435,6 +2710,18 @@ async fn run_supervisor_loop(
         };
 
         let child_pid = child.id();
+        // The supervisor launches a staged copy. Pin its bytes to the registered
+        // native program, never to a hash supplied by the child or its directory.
+        let _program = child_pid.and_then(|pid| {
+            let manager = &state.plugin_manager;
+            let relative = if crate::gateway_lifecycle::is_js_script_path(&provisioned.bin_entry) {
+                "bin/nexus-proxy.mjs"
+            } else {
+                native_proxy_bin_rel()
+            };
+            let digest = manager.registered_proxy_digest(relative)?;
+            Some(manager.worker_pool().track_pinned(pid, "proxy", &provisioned.bin_entry, digest))
+        });
         // Hold the write end of stdin open for the child's entire lifetime so an ungraceful
         // daemon crash (`kill -9` / Windows crash) immediately delivers EOF to the proxy child,
         // and so the supervisor can signal `open_model_listener` once active routes are rebound.
@@ -2599,6 +2886,46 @@ async fn run_supervisor_loop(
             drop(child_stdin);
             terminate_child_gracefully(&mut child, Duration::from_secs(2)).await;
             clear_managed_proxy_lease_if_pid(state.nexus_home_path(), slot, child_pid);
+            // Compatibility fallback: older generic proxy builds (both JS and pre-feed Rust
+            // binaries that report only a generic startup error such as `UNAVAILABLE`) reject
+            // unknown `"recorderFeed"` config keys on startup. Whenever initial startup with
+            // `"recorderFeed"` in `proxy.json` fails, strip `"recorderFeed"` and remove the stale
+            // feed endpoint descriptor once so the proxy starts cleanly and native `"reported"`
+            // hooks remain the single PACT owner until a feed-capable proxy is installed.
+            if slot == ProxySlot::Generic {
+                if let Ok(raw) = std::fs::read_to_string(&provisioned.proxy_config_path) {
+                    if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(obj) = doc.as_object_mut() {
+                            if obj.remove("recorderFeed").is_some() {
+                                if let Ok(updated) = serde_json::to_vec_pretty(&doc) {
+                                    let _ = std::fs::write(&provisioned.proxy_config_path, updated);
+                                }
+                                let _ = std::fs::remove_file(
+                                    state
+                                        .nexus_home_path()
+                                        .join("runtime")
+                                        .join(super::recorder_feed::RECORDER_FEED_ENDPOINT_FILENAME),
+                                );
+                                tracing::warn!(
+                                    target: "nexus::proxy",
+                                    event = "proxy.supervisor.recorder_feed_unsupported",
+                                    proxy_slot = slot.as_str(),
+                                    startup_error = %detail,
+                                    "installed generic proxy failed startup with recorderFeed config; retrying without recorderFeed so native hooks stay authoritative"
+                                );
+                                state.core_events.publish_recording_fallback_notice(
+                                    "system",
+                                    "proxy_recorder_feed_unsupported",
+                                    "Installed proxy does not support the recorder feed; recording continues from harness hooks (\"reported\").",
+                                    nexus_common::now(),
+                                );
+                                is_restart = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(tx) = initial_ready_tx.take() {
                 // SAFE-IGNORE: caller may have dropped wait_initial_ready receiver after timeout.
                 let _ = tx.send(Err(detail));
@@ -2772,8 +3099,8 @@ async fn run_supervisor_loop(
                     }
                     pending_token_recycle = false;
                 }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         state
                             .plugin_runtime
                             .set_proxy_routing_endpoint_for(slot, None);
@@ -2831,7 +3158,7 @@ async fn sleep_or_shutdown_or_disabled(
 ) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(delay) => !*shutdown_rx.borrow(),
-        _ = shutdown_rx.changed() => !*shutdown_rx.borrow(),
+        changed = shutdown_rx.changed() => changed.is_ok() && !*shutdown_rx.borrow(),
         changed = global_enabled_rx.changed() => {
             if changed.is_err() {
                 false
@@ -3027,7 +3354,7 @@ pub async fn rebind_active_routes_after_proxy_restart_with_control(
     let Some(supervisor) = state.pty_supervisor() else {
         return 0;
     };
-    let owns = |sid: &SessionId| state.session_proxy_slot(sid).unwrap_or(ProxySlot::Legacy) == slot;
+    let owns = |sid: &SessionId| state.session_proxy_slot(sid).unwrap_or(ProxySlot::Generic) == slot;
     let mut set: JoinSet<bool> = JoinSet::new();
 
     for sid in supervisor.active_claude_proxy_sessions() {
@@ -3430,6 +3757,7 @@ mod proxy_supervisor_tests {
             &endpoint_path,
             &pkg_dir,
             Some(&preserved),
+            None,
         )
         .expect("write_proxy_config_json");
         let written: serde_json::Value =
@@ -4410,5 +4738,226 @@ mod proxy_supervisor_tests {
         );
 
         handle.shutdown_with_budget(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn generic_provision_failure_shuts_down_legacy_slot_without_fallback() {
+        let temp_home = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                temp_home.path(),
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
+        let generic_pkg = temp_home
+            .path()
+            .join("plugins/egregore.proxy.generic/package");
+        std::fs::create_dir_all(generic_pkg.join("bin")).unwrap();
+        std::fs::write(
+            generic_pkg.join("package.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": GENERIC_PACKAGE_NAME,
+                "version": "0.2.0",
+                "bin": { "nexus-proxy": "bin/nexus-proxy" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            generic_pkg.join("bin/nexus-proxy"),
+            b"\x7fELF native proxy stub",
+        )
+        .unwrap();
+        // Trigger a deterministic post-discovery provisioning error (`depth > 8`).
+        let mut nested = generic_pkg.join("bin");
+        for i in 0..10 {
+            nested = nested.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let store = std::sync::Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store, &nexus_common::Config::default())
+            .with_nexus_home(temp_home.path().to_string_lossy().to_string());
+        // Legacy slot enters the deferred supervisor loop before Generic fails provisioning.
+        state
+            .proxy_lifecycle_for(ProxySlot::Legacy)
+            .set_global_enabled(false, Some("test_deferred_legacy".into()));
+
+        let err = tokio::time::timeout(Duration::from_secs(5), spawn_proxy_supervisor(state.clone()))
+            .await
+            .expect("spawn_proxy_supervisor must stop and join Legacy instead of hanging")
+            .err()
+            .expect("Generic provision failure must return Err loudly");
+        assert!(
+            err.contains("generic proxy slot unavailable")
+                && err.contains("no silent fallback to legacy proxy slot")
+                && err.contains("proxy package directory nesting exceeds limit"),
+            "unexpected error wording: {err}"
+        );
+        let generic_lc = state.proxy_lifecycle_for(ProxySlot::Generic);
+        assert!(!generic_lc.is_global_enabled());
+        assert!(
+            generic_lc
+                .last_reason()
+                .as_deref()
+                .is_some_and(|r| r.contains("proxy_provision_failed:")
+                    && r.contains("proxy package directory nesting exceeds limit")),
+            "expected proxy_provision_failed nesting reason, got {:?}",
+            generic_lc.last_reason()
+        );
+    }
+
+    #[test]
+    fn stage_layout_discovers_plugins_proxy_over_stale_js_only_and_reports_absent_paths() {
+        let stage_root = tempfile::tempdir().unwrap();
+        let nexus_home = tempfile::tempdir().unwrap();
+        let bin_dir = stage_root.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Stale JS-only `<stage>/nexus-proxy` must NOT satisfy Generic; it must fall through to
+        // `<stage>/plugins/proxy` when that unified bundle carries the native binary.
+        let stale_js_dir = stage_root.path().join("nexus-proxy");
+        std::fs::create_dir_all(stale_js_dir.join("bin")).unwrap();
+        std::fs::write(
+            stale_js_dir.join("package.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": PACKAGE_NAME,
+                "version": "0.1.0",
+                "bin": { "nexus-proxy": "bin/nexus-proxy.mjs" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(stale_js_dir.join("bin/nexus-proxy.mjs"), b"// js only\n").unwrap();
+
+        let plugins_proxy_dir = stage_root.path().join("plugins/proxy");
+        std::fs::create_dir_all(plugins_proxy_dir.join("bin")).unwrap();
+        std::fs::write(
+            plugins_proxy_dir.join("package.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": PACKAGE_NAME,
+                "version": "0.1.0",
+                "bin": { "nexus-proxy": "bin/nexus-proxy" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_proxy_dir
+                .join("bin")
+                .join(Path::new(native_proxy_bin_rel()).file_name().unwrap()),
+            b"\x7fELF native proxy stub",
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_proxy_dir.join("bin/nexus-proxy.mjs"),
+            b"// rollback js\n",
+        )
+        .unwrap();
+
+        let expected_plugins_proxy = bin_dir.join("..").join("plugins").join("proxy");
+        let expected_stale_js = bin_dir.join("..").join("nexus-proxy");
+
+        let (found_generic, searched_generic) = discover_proxy_package_dir_from_exe_with_report(
+            nexus_home.path(),
+            Some(&bin_dir),
+            ProxySlot::Generic,
+            None,
+        );
+        assert_eq!(found_generic.as_deref(), Some(expected_plugins_proxy.as_path()));
+        assert!(
+            searched_generic
+                .iter()
+                .all(|(p, _)| p != &expected_stale_js),
+            "plugins/proxy should be checked before stale nexus-proxy: {searched_generic:?}"
+        );
+
+        // Removing the native package causes Generic discovery to fail with default mode
+        // while listing both stage paths, and succeed explicitly with NEXUS_PROXY_IMPL=js.
+        std::fs::remove_dir_all(&plugins_proxy_dir).unwrap();
+        let (absent_generic, absent_searched) = discover_proxy_package_dir_from_exe_with_report(
+            nexus_home.path(),
+            Some(&bin_dir),
+            ProxySlot::Generic,
+            None,
+        );
+        assert!(absent_generic.is_none());
+        assert!(
+            absent_searched.iter().any(|(p, _)| p == &expected_plugins_proxy),
+            "expected plugins/proxy candidate in absence report: {absent_searched:?}"
+        );
+        assert!(
+            absent_searched.iter().any(|(p, _)| p == &expected_stale_js),
+            "expected nexus-proxy candidate in absence report: {absent_searched:?}"
+        );
+
+        let (js_override_found, _) = discover_proxy_package_dir_from_exe_with_report(
+            nexus_home.path(),
+            Some(&bin_dir),
+            ProxySlot::Generic,
+            Some("js"),
+        );
+        assert_eq!(
+            js_override_found.as_deref(),
+            Some(expected_stale_js.as_path()),
+            "NEXUS_PROXY_IMPL=js must allow Generic discovery to accept a JS-only unified package"
+        );
+    }
+
+    #[test]
+    fn unified_staged_proxy_package_routes_generic_to_native_and_legacy_to_js() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg_dir = temp.path().join("plugins").join("egregore.proxy").join("package");
+        let bin_dir = pkg_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let native_rel = native_proxy_bin_rel();
+        let native_name = Path::new(native_rel).file_name().unwrap();
+        std::fs::write(bin_dir.join("nexus-proxy.mjs"), "#!/usr/bin/env node\n").unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            serde_json::to_vec(&json!({
+                "name": PACKAGE_NAME,
+                "version": "0.3.10",
+                "bin": { "nexus-proxy": native_rel }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // JS-only package (native binary missing) must be rejected by Generic and accepted by Legacy.
+        assert!(!is_valid_source_package_dir(&pkg_dir, ProxySlot::Generic));
+        let js_only_pkg = pkg_dir.join("package.json");
+        std::fs::write(
+            &js_only_pkg,
+            serde_json::to_vec(&json!({
+                "name": PACKAGE_NAME,
+                "version": "0.3.10",
+                "bin": { "nexus-proxy": "bin/nexus-proxy.mjs" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(is_valid_source_package_dir(&pkg_dir, ProxySlot::Legacy));
+        assert!(!is_valid_source_package_dir(&pkg_dir, ProxySlot::Generic));
+
+        // Adding the native binary makes the same @egregore/nexus-proxy bundle valid for both slots.
+        std::fs::write(bin_dir.join(native_name), b"native-stub").unwrap();
+        assert!(is_valid_source_package_dir(&pkg_dir, ProxySlot::Generic));
+        assert!(is_valid_source_package_dir(&pkg_dir, ProxySlot::Legacy));
+        assert_eq!(
+            discover_proxy_package_dir_for(temp.path(), ProxySlot::Generic).as_deref(),
+            Some(pkg_dir.as_path())
+        );
+        assert_eq!(
+            discover_proxy_package_dir_for(temp.path(), ProxySlot::Legacy).as_deref(),
+            Some(pkg_dir.as_path())
+        );
+        let (_, _, gen_bin) = read_package_meta(&pkg_dir, ProxySlot::Generic).unwrap();
+        let (_, _, leg_bin) = read_package_meta(&pkg_dir, ProxySlot::Legacy).unwrap();
+        assert_eq!(gen_bin, native_rel);
+        assert_eq!(leg_bin, "bin/nexus-proxy.mjs");
     }
 }

@@ -185,6 +185,8 @@ pub struct SessionBindingRow {
     pub tier_signature: Option<String>,
     pub scopes: Vec<String>,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_hub_reset_version: Option<i64>,
 }
 
 impl SessionBindingRow {
@@ -394,8 +396,10 @@ impl<'a> SessionBindings<'a> {
             .query(
                 "SELECT agent_id, active_session_id, status, key_id, public_key, \
                         revoked_key_ids_json, tier, tier_version, tier_updated_at, \
-                        tier_signed_by, tier_signature, scopes_json, updated_at \
-                 FROM session_bindings WHERE agent_id = ?1",
+                        tier_signed_by, tier_signature, scopes_json, updated_at, \
+                        pending_hub_reset_version \
+                 FROM session_bindings WHERE agent_id = ?1 OR core_agent_id = ?1 \
+                 ORDER BY (status = 'archived') DESC, (core_agent_id = ?1) DESC LIMIT 1",
                 params![agent_id],
             )
             .await
@@ -417,7 +421,8 @@ impl<'a> SessionBindings<'a> {
             .query(
                 "SELECT agent_id, active_session_id, status, key_id, public_key, \
                         revoked_key_ids_json, tier, tier_version, tier_updated_at, \
-                        tier_signed_by, tier_signature, scopes_json, updated_at \
+                        tier_signed_by, tier_signature, scopes_json, updated_at, \
+                        pending_hub_reset_version \
                  FROM session_bindings WHERE active_session_id = ?1 LIMIT 1",
                 params![session_id],
             )
@@ -437,7 +442,8 @@ impl<'a> SessionBindings<'a> {
             .query(
                 "SELECT agent_id, active_session_id, status, key_id, public_key, \
                         revoked_key_ids_json, tier, tier_version, tier_updated_at, \
-                        tier_signed_by, tier_signature, scopes_json, updated_at \
+                        tier_signed_by, tier_signature, scopes_json, updated_at, \
+                        pending_hub_reset_version \
                  FROM session_bindings ORDER BY agent_id",
                 (),
             )
@@ -648,12 +654,94 @@ impl<'a> SessionBindings<'a> {
             .await
     }
 
+    /// The immutable runtime id attached by the operator on adoption. Never resolve by name.
+    pub async fn core_id(&self, agent_id: &str) -> Result<Option<String>, NexusError> {
+        let mut rows = self.store.identity_conn().query(
+            "SELECT core_agent_id FROM session_bindings WHERE agent_id = ?1",
+            params![agent_id],
+        ).await.map_err(store_err)?;
+        match rows.next().await.map_err(store_err)? {
+            Some(row) => get_opt_text(&row, 0),
+            None => Ok(None),
+        }
+    }
+
+    async fn link_core(tx: &crate::state::WriteTxn, id: &str, core: Option<&str>) -> Result<(), NexusError> {
+        let Some(core) = core.filter(|core| *core != id) else { return Ok(()) };
+        if !id.starts_with("agt_") || !core.starts_with("a_") || validate_binding_agent_id(core)? != core {
+            return Err(NexusError::Invalid("invalid adopted identity link".into()));
+        }
+        let count = tx.execute(
+            "UPDATE session_bindings SET core_agent_id = ?2 WHERE agent_id = ?1 \
+             AND (core_agent_id IS NULL OR core_agent_id = ?2) \
+             AND NOT EXISTS (SELECT 1 FROM session_bindings WHERE agent_id = ?2 AND tier_version > 0)",
+            params![id, core],
+        ).await?;
+        if count != 1 {
+            return Err(NexusError::Invalid("conflicting adopted identity link".into()));
+        }
+        Ok(())
+    }
+
+    /// Restore an `archived` identity back to `offline`, preserving its tier, active key, and
+    /// monotonically revoked key list so a new session can be bound and launched again.
+    pub async fn unarchive(
+        &self,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<SessionBindingRow, NexusError> {
+        self.unarchive_core(agent_id, None, now_ms).await
+    }
+
+    pub async fn unarchive_core(
+        &self, agent_id: &str, core: Option<&str>, now_ms: i64,
+    ) -> Result<SessionBindingRow, NexusError> {
+        let agent_id = validate_binding_agent_id(agent_id)?;
+        let tx = self
+            .store
+            .begin_identity_write_txn("session_binding_unarchive")
+            .await?;
+        let result: Result<SessionBindingRow, NexusError> = async {
+            Self::link_core(&tx, &agent_id, core).await?;
+            let existing = query_binding_tx(&tx, &agent_id)
+                .await?
+                .ok_or_else(|| NexusError::NotFound(format!("session binding '{agent_id}'")))?;
+            if existing.status == SessionBindingStatus::Archived {
+                tx.execute(
+                    "UPDATE session_bindings \
+                     SET status = 'offline', active_session_id = NULL, updated_at = ?2 \
+                     WHERE agent_id = ?1 AND status = 'archived'",
+                    params![agent_id.clone(), now_ms],
+                )
+                .await?;
+            }
+            query_binding_tx(&tx, &agent_id)
+                .await?
+                .ok_or_else(|| NexusError::Store("session_binding vanished after unarchive".into()))
+        }
+        .await;
+        match result {
+            Ok(row) => {
+                tx.commit().await?;
+                Ok(row)
+            }
+            Err(error) => match tx.rollback(&error).await {
+                Ok(()) => Err(error),
+                Err(rollback_err) => Err(rollback_err),
+            },
+        }
+    }
+
     /// Permanently mark `agent_id` `archived` and clear any active session binding.
     pub async fn archive(
         &self,
         agent_id: &str,
         now_ms: i64,
     ) -> Result<SessionBindingRow, NexusError> {
+        self.archive_core(agent_id, None, now_ms).await
+    }
+
+    pub async fn archive_core(&self, agent_id: &str, core: Option<&str>, now_ms: i64) -> Result<SessionBindingRow, NexusError> {
         let agent_id = validate_binding_agent_id(agent_id)?;
         let tx = self
             .store
@@ -674,6 +762,7 @@ impl<'a> SessionBindings<'a> {
                 params![agent_id.clone(), default_scopes, now_ms],
             )
             .await?;
+            Self::link_core(&tx, &agent_id, core).await?;
             query_binding_tx(&tx, &agent_id)
                 .await?
                 .ok_or_else(|| NexusError::Store("session_binding vanished after archive".into()))
@@ -699,6 +788,22 @@ impl<'a> SessionBindings<'a> {
         req: &UpdateSessionBindingAuth,
         operator_pub: &[u8; 32],
         now_ms: i64,
+    ) -> Result<UpdateAuthOutcome, NexusError> {
+        self.update_auth_for_core(req, operator_pub, now_ms, None)
+            .await
+    }
+
+    pub async fn update_auth_for_core(&self, req: &UpdateSessionBindingAuth, operator_pub: &[u8; 32], now_ms: i64, core: Option<&str>) -> Result<UpdateAuthOutcome, NexusError> {
+        self.update_auth_with_commit(req, operator_pub, now_ms, core, false).await
+    }
+
+    async fn update_auth_with_commit(
+        &self,
+        req: &UpdateSessionBindingAuth,
+        operator_pub: &[u8; 32],
+        now_ms: i64,
+        core: Option<&str>,
+        #[cfg_attr(not(test), allow(unused_variables))] fail_commit_for_test: bool,
     ) -> Result<UpdateAuthOutcome, NexusError> {
         let agent_id = validate_binding_agent_id(&req.agent_id)?;
         let verified_level = verify_signed_tier(&agent_id, &req.signed_tier, operator_pub)?;
@@ -731,7 +836,7 @@ impl<'a> SessionBindings<'a> {
             .store
             .begin_identity_write_txn("session_binding_update_auth")
             .await?;
-        let result: Result<UpdateAuthOutcome, NexusError> = async {
+        let result: Result<(UpdateAuthOutcome, Option<&'static str>), NexusError> = async {
             let existing = query_binding_tx(&tx, &agent_id).await?;
             let previous_tier = existing.as_ref().map(|r| r.tier);
 
@@ -798,11 +903,20 @@ impl<'a> SessionBindings<'a> {
             let scopes_json =
                 serde_json::to_string(&scopes).map_err(|e| NexusError::Store(e.to_string()))?;
 
+            let tier_downgraded = previous_tier.is_some_and(|prev| verified_level < prev);
+            let next_pending_hub_reset_version = if tier_downgraded {
+                Some(req.signed_tier.version)
+            } else {
+                existing.as_ref().and_then(|r| r.pending_hub_reset_version)
+            };
+            let must_restrict_first = tier_downgraded || !newly_revoked_keys.is_empty();
+
             tx.execute(
                 "INSERT INTO session_bindings \
                    (agent_id, active_session_id, status, key_id, public_key, revoked_key_ids_json, \
-                    tier, tier_version, tier_updated_at, tier_signed_by, tier_signature, scopes_json, updated_at) \
-                 VALUES (?1, NULL, 'offline', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                    tier, tier_version, tier_updated_at, tier_signed_by, tier_signature, scopes_json, \
+                    updated_at, pending_hub_reset_version) \
+                 VALUES (?1, NULL, 'offline', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
                  ON CONFLICT(agent_id) DO UPDATE SET \
                    key_id = excluded.key_id, \
                    public_key = excluded.public_key, \
@@ -813,7 +927,8 @@ impl<'a> SessionBindings<'a> {
                    tier_signed_by = excluded.tier_signed_by, \
                    tier_signature = excluded.tier_signature, \
                    scopes_json = excluded.scopes_json, \
-                   updated_at = excluded.updated_at",
+                   updated_at = excluded.updated_at, \
+                   pending_hub_reset_version = excluded.pending_hub_reset_version",
                 params![
                     agent_id.clone(),
                     effective_key_id,
@@ -826,25 +941,78 @@ impl<'a> SessionBindings<'a> {
                     req.signed_tier.signature.trim(),
                     scopes_json,
                     now_ms,
+                    next_pending_hub_reset_version,
                 ],
             )
             .await?;
 
+            Self::link_core(&tx, &agent_id, core).await?;
             let binding = query_binding_tx(&tx, &agent_id)
                 .await?
                 .ok_or_else(|| NexusError::Store("session_binding vanished after update_auth".into()))?;
-            let tier_downgraded = previous_tier.is_some_and(|prev| verified_level < prev);
-            Ok(UpdateAuthOutcome {
-                binding,
-                previous_tier,
-                tier_downgraded,
-                newly_revoked_keys,
-            })
+            let effective_tier = match binding.effective_tier() {
+                Tier::Admin => "admin",
+                Tier::System => "system",
+                Tier::Agent => "agent",
+            };
+            // Unified mode: both tables share `tx`, so the update is strictly atomic.
+            // Split-authority mode: order by direction so a failed commit never grants an
+            // unapproved rank — downgrades/revocations update `sessions` before commit, while
+            // upgrades commit `session_bindings` first and update `sessions` after.
+            let deferred_split_session_tier = if !self.store.has_split_authority() {
+                tx.execute(
+                    "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
+                    params![effective_tier, core.unwrap_or(&agent_id)],
+                )
+                .await?;
+                None
+            } else if must_restrict_first {
+                self.store
+                    .conn
+                    .execute(
+                        "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
+                        params![effective_tier, core.unwrap_or(&agent_id)],
+                    )
+                    .await
+                    .map_err(|e| NexusError::Store(format!("update live session tier: {e}")))?;
+                None
+            } else {
+                Some(effective_tier)
+            };
+            Ok((
+                UpdateAuthOutcome {
+                    binding,
+                    previous_tier,
+                    tier_downgraded,
+                    newly_revoked_keys,
+                },
+                deferred_split_session_tier,
+            ))
         }
         .await;
         match result {
-            Ok(outcome) => {
+            Ok((outcome, deferred_split_session_tier)) => {
+                #[cfg(test)]
+                if fail_commit_for_test {
+                    let injected = NexusError::Store("injected binding commit failure".into());
+                    let _ = tx.rollback(&injected).await;
+                    return Err(injected);
+                }
                 tx.commit().await?;
+                if let Some(effective_tier) = deferred_split_session_tier {
+                    self.store
+                        .conn
+                        .execute(
+                            "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
+                            params![effective_tier, core.unwrap_or(&agent_id)],
+                        )
+                        .await
+                        .map_err(|e| {
+                            NexusError::Store(format!(
+                                "session binding committed, but failed to update live session tier: {e}"
+                            ))
+                        })?;
+                }
                 Ok(outcome)
             }
             Err(error) => match tx.rollback(&error).await {
@@ -852,6 +1020,52 @@ impl<'a> SessionBindings<'a> {
                 Err(rollback_err) => Err(rollback_err),
             },
         }
+    }
+    /// Clear `pending_hub_reset_version` only if it still equals `confirmed_version`, ensuring a
+    /// slower confirmation for an older downgrade can never wipe out a newer downgrade's marker.
+    /// Returns `true` if a row was cleared.
+    pub async fn clear_pending_hub_reset_if_version(
+        &self,
+        agent_id: &str,
+        confirmed_version: i64,
+    ) -> Result<bool, NexusError> {
+        let agent_id = validate_binding_agent_id(agent_id)?;
+        let changed = self
+            .store
+            .execute_identity_parameterized_write(
+                "session_binding_clear_pending_hub_reset",
+                "UPDATE session_bindings \
+                 SET pending_hub_reset_version = NULL \
+                 WHERE agent_id = ?1 AND pending_hub_reset_version = ?2",
+                params![agent_id, confirmed_version],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    /// Delete a brand-new unattached binding row if initial creation failed Hub auth sync before
+    /// any session ever attached, so a failed `create` leaves no stale row in `session_bindings`.
+    /// Guards on exact `status`, `tier_version`, and `updated_at` so a concurrently updated or
+    /// attached row is never deleted.
+    pub async fn delete_unattached_at_version(
+        &self,
+        agent_id: &str,
+        status: &str,
+        tier_version: i64,
+        updated_at: i64,
+    ) -> Result<bool, NexusError> {
+        let agent_id = validate_binding_agent_id(agent_id)?;
+        let changed = self
+            .store
+            .execute_identity_parameterized_write(
+                "session_binding_delete_unattached_at_version",
+                "DELETE FROM session_bindings \
+                 WHERE agent_id = ?1 AND active_session_id IS NULL \
+                   AND status = ?2 AND tier_version = ?3 AND updated_at = ?4",
+                params![agent_id, status, tier_version, updated_at],
+            )
+            .await?;
+        Ok(changed > 0)
     }
 }
 
@@ -863,7 +1077,8 @@ async fn query_binding_tx(
         .query(
             "SELECT agent_id, active_session_id, status, key_id, public_key, \
                     revoked_key_ids_json, tier, tier_version, tier_updated_at, \
-                    tier_signed_by, tier_signature, scopes_json, updated_at \
+                    tier_signed_by, tier_signature, scopes_json, updated_at, \
+                    pending_hub_reset_version \
              FROM session_bindings WHERE agent_id = ?1",
             params![agent_id],
         )
@@ -892,6 +1107,7 @@ fn row_to_binding(row: &libsql::Row) -> Result<SessionBindingRow, NexusError> {
     let scopes: Vec<String> = serde_json::from_str(&scopes_raw)
         .map_err(|e| NexusError::Store(format!("corrupt session_bindings.scopes_json: {e}")))?;
     let updated_at = get_opt_int(row, 12)?.unwrap_or(0);
+    let pending_hub_reset_version = get_opt_int(row, 13)?;
     Ok(SessionBindingRow {
         agent_id,
         active_session_id,
@@ -906,6 +1122,7 @@ fn row_to_binding(row: &libsql::Row) -> Result<SessionBindingRow, NexusError> {
         tier_signature,
         scopes,
         updated_at,
+        pending_hub_reset_version,
     })
 }
 
@@ -1028,5 +1245,291 @@ mod tests {
         assert_eq!(arch.status, SessionBindingStatus::Archived);
         assert_eq!(arch.active_session_id, None);
         assert!(repo.set(agent_id, "s_2", 1009).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn update_auth_rolls_back_binding_when_sessions_update_fails() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        let repo = SessionBindings::new(&store);
+        let (op_sk, op_pk) = test_operator_key(11);
+        let (_, agent_pk) = test_operator_key(12);
+        let agent_id = "agt_txn_rollback";
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO sessions (session_id, name, agent, kind, tier, agent_id, presence, paused, created_at, project) \
+                 VALUES ('s_txn', 'txn-agent', 'test-agent', 'agent', 'admin', ?1, 'online', 0, 1000, 'default')",
+                params![agent_id],
+            )
+            .await
+            .unwrap();
+
+        let initial = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "privileged", 1, "2026-12-14T10:00:00Z"),
+        };
+        repo.update_auth(&initial, &op_pk, 1001).await.unwrap();
+
+        // Inject a write failure on `sessions` tier sync.
+        store
+            .conn
+            .execute(
+                "CREATE TRIGGER fail_session_tier_update BEFORE UPDATE ON sessions \
+                 BEGIN SELECT RAISE(ABORT, 'injected session update failure'); END",
+                (),
+            )
+            .await
+            .unwrap();
+
+        let downgrade = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "agent", 2, "2026-12-14T10:01:00Z"),
+        };
+        assert!(
+            repo.update_auth(&downgrade, &op_pk, 1002).await.is_err(),
+            "update_auth must fail when live session tier update fails"
+        );
+
+        let after = repo.get(agent_id).await.unwrap().unwrap();
+        assert_eq!(after.tier, IdentityTierLevel::Privileged);
+        assert_eq!(after.tier_version, 1);
+    }
+
+    #[tokio::test]
+    async fn split_authority_upgrade_keeps_old_session_tier_when_commit_fails() {
+        let transport = Store::open(":memory:").await.unwrap();
+        transport.migrate().await.unwrap();
+        let identity = std::sync::Arc::new(Store::open(":memory:").await.unwrap());
+        identity.migrate().await.unwrap();
+        let split = Store::with_identity_authority(&transport, identity);
+        let repo = SessionBindings::new(&split);
+        let (op_sk, op_pk) = test_operator_key(21);
+        let (_, agent_pk) = test_operator_key(22);
+        let agent_id = "agt_split_upgrade";
+
+        transport
+            .conn
+            .execute(
+                "INSERT INTO sessions (session_id, name, agent, kind, tier, agent_id, presence, paused, created_at, project) \
+                 VALUES ('s_split', 'split-agent', 'test-agent', 'agent', 'agent', ?1, 'online', 0, 1000, 'default')",
+                params![agent_id],
+            )
+            .await
+            .unwrap();
+
+        let initial = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "agent", 1, "2026-12-14T10:00:00Z"),
+        };
+        repo.update_auth(&initial, &op_pk, 1001).await.unwrap();
+
+        let upgrade = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "privileged", 2, "2026-12-14T10:01:00Z"),
+        };
+        assert!(
+            repo.update_auth_with_commit(&upgrade, &op_pk, 1002, None, true)
+                .await
+                .is_err(),
+            "failed commit must report error"
+        );
+
+        // Neither the binding nor the live session row may advance to admin/privileged.
+        let binding_after = repo.get(agent_id).await.unwrap().unwrap();
+        assert_eq!(binding_after.tier, IdentityTierLevel::Agent);
+        assert_eq!(binding_after.tier_version, 1);
+
+        let mut rows = transport
+            .conn
+            .query(
+                "SELECT tier FROM sessions WHERE session_id = 's_split'",
+                (),
+            )
+            .await
+            .unwrap();
+        let tier: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(
+            tier, "agent",
+            "live session must not gain admin tier when binding commit fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_hub_reset_commits_atomically_survives_restart_and_clears_by_version() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "nexus-sb-reset-{}-{unique}.db",
+            std::process::id()
+        ));
+        let db_str = db_path.to_str().unwrap();
+        let (op_sk, op_pk) = test_operator_key(31);
+        let (_, agent_pk) = test_operator_key(32);
+        let agent_id = "agt_reset_replay";
+
+        // 1. First boot: privileged v1 -> downgrade to agent v2 records pending_hub_reset_version=2
+        //    atomically inside the same transaction.
+        let first_downgrade_request = {
+            let store = Store::open(db_str).await.unwrap();
+            store.migrate().await.unwrap();
+            let repo = SessionBindings::new(&store);
+            let initial_privileged = UpdateSessionBindingAuth {
+                agent_id: agent_id.into(),
+                key_id: Some("key_1".into()),
+                public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+                revoked_key_ids: vec![],
+                signed_tier: sign_tier(&op_sk, agent_id, "privileged", 1, "2026-12-14T10:00:00Z"),
+            };
+            let out1 = repo.update_auth(&initial_privileged, &op_pk, 1001).await.unwrap();
+            assert_eq!(out1.binding.pending_hub_reset_version, None);
+
+            let downgrade_to_agent = UpdateSessionBindingAuth {
+                agent_id: agent_id.into(),
+                key_id: Some("key_1".into()),
+                public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+                revoked_key_ids: vec![],
+                signed_tier: sign_tier(&op_sk, agent_id, "agent", 2, "2026-12-14T10:01:00Z"),
+            };
+            let out2 = repo.update_auth(&downgrade_to_agent, &op_pk, 1002).await.unwrap();
+            assert!(out2.tier_downgraded);
+            assert_eq!(out2.binding.pending_hub_reset_version, Some(2));
+            downgrade_to_agent
+        };
+
+        // 2. Simulated daemon restart: reopen Store from disk. Marker is still present, survives
+        //    an idempotent retry of v2, AND survives a subsequent upgrade to v3.
+        let store = Store::open(db_str).await.unwrap();
+        store.migrate().await.unwrap();
+        let repo = SessionBindings::new(&store);
+        let reloaded = repo.get(agent_id).await.unwrap().unwrap();
+        assert_eq!(reloaded.pending_hub_reset_version, Some(2));
+
+        let replay = repo.update_auth(&first_downgrade_request, &op_pk, 1003).await.unwrap();
+        assert!(!replay.tier_downgraded);
+        assert_eq!(replay.binding.pending_hub_reset_version, Some(2));
+
+        let subsequent_upgrade_request = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "privileged", 3, "2026-12-14T10:02:00Z"),
+        };
+        let out3 = repo.update_auth(&subsequent_upgrade_request, &op_pk, 1004).await.unwrap();
+        assert!(!out3.tier_downgraded);
+        assert_eq!(out3.binding.pending_hub_reset_version, Some(2));
+
+        // 3. A second downgrade (v4) supersedes pending_hub_reset_version=2 -> 4. A late
+        //    confirmation for v2 MUST NOT clear v4.
+        let second_downgrade_request = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "restricted", 4, "2026-12-14T10:03:00Z"),
+        };
+        let out4 = repo.update_auth(&second_downgrade_request, &op_pk, 1005).await.unwrap();
+        assert_eq!(out4.binding.pending_hub_reset_version, Some(4));
+
+        assert!(!repo.clear_pending_hub_reset_if_version(agent_id, 2).await.unwrap());
+        assert_eq!(
+            repo.get(agent_id).await.unwrap().unwrap().pending_hub_reset_version,
+            Some(4)
+        );
+
+        assert!(repo.clear_pending_hub_reset_if_version(agent_id, 4).await.unwrap());
+        assert_eq!(
+            repo.get(agent_id).await.unwrap().unwrap().pending_hub_reset_version,
+            None
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{db_str}-wal"));
+        let _ = std::fs::remove_file(format!("{db_str}-shm"));
+    }
+
+    #[tokio::test]
+    async fn delete_unattached_at_version_matches_exact_offline_row_only() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        let repo = SessionBindings::new(&store);
+        let (op_sk, op_pk) = test_operator_key(41);
+        let (_, agent_pk) = test_operator_key(42);
+        let agent_id = "agt_offline_rollback";
+
+        let initial = UpdateSessionBindingAuth {
+            agent_id: agent_id.into(),
+            key_id: Some("key_1".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id, "agent", 1, "2026-12-14T10:00:00Z"),
+        };
+        let out = repo.update_auth(&initial, &op_pk, 2001).await.unwrap();
+        assert_eq!(out.binding.status, SessionBindingStatus::Offline);
+        assert_eq!(out.binding.active_session_id, None);
+        assert_eq!(out.binding.updated_at, 2001);
+
+        // Wrong status, version, or updated_at must NOT delete the newly inserted row.
+        assert!(!repo
+            .delete_unattached_at_version(agent_id, "active", 1, 2001)
+            .await
+            .unwrap());
+        assert!(!repo
+            .delete_unattached_at_version(agent_id, "offline", 2, 2001)
+            .await
+            .unwrap());
+        assert!(!repo
+            .delete_unattached_at_version(agent_id, "offline", 1, 2002)
+            .await
+            .unwrap());
+        assert!(repo.get(agent_id).await.unwrap().is_some());
+
+        // Attached row must NOT be deleted even with matching metadata.
+        repo.set(agent_id, "s_attached", 2001).await.unwrap();
+        assert!(!repo
+            .delete_unattached_at_version(agent_id, "active", 1, 2001)
+            .await
+            .unwrap());
+        assert!(!repo
+            .delete_unattached_at_version(agent_id, "offline", 1, 2001)
+            .await
+            .unwrap());
+
+        // Fresh unattached offline row deletes cleanly on exact match.
+        let agent_id_2 = "agt_offline_rollback_2";
+        let initial_2 = UpdateSessionBindingAuth {
+            agent_id: agent_id_2.into(),
+            key_id: Some("key_2".into()),
+            public_key: Some(URL_SAFE_NO_PAD.encode(agent_pk)),
+            revoked_key_ids: vec![],
+            signed_tier: sign_tier(&op_sk, agent_id_2, "agent", 1, "2026-12-14T10:00:00Z"),
+        };
+        let out_2 = repo.update_auth(&initial_2, &op_pk, 3001).await.unwrap();
+        assert!(repo
+            .delete_unattached_at_version(
+                &out_2.binding.agent_id,
+                out_2.binding.status.as_str(),
+                out_2.binding.tier_version,
+                out_2.binding.updated_at,
+            )
+            .await
+            .unwrap());
+        assert!(repo.get(agent_id_2).await.unwrap().is_none());
     }
 }

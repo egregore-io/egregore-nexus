@@ -543,6 +543,30 @@ impl PluginManager {
             .is_some_and(|list| !list.is_empty())
     }
 
+    fn hook_registration(&self, manifest: &PluginManifest) -> Option<HookRegistration> {
+        Some((self.worker_pool.clone(), manifest.id.clone(), manifest.files.get(&manifest.binary)?.clone()))
+    }
+
+    pub(crate) fn active_program(&self, id: &str) -> Option<(PathBuf, String)> {
+        let snapshot = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
+        let active = snapshot.active.get(id)?;
+        let digest = active.manifest.files.get(&active.manifest.binary)?;
+        Some((active.binary_path.clone(), digest.clone()))
+    }
+
+    /// A proxy can launch before the boot migration barrier publishes the snapshot.
+    pub(crate) fn registered_proxy_digest(&self, relative: &str) -> Option<String> {
+        if let Some(active) = self.snapshot.read().unwrap_or_else(|p| p.into_inner()).active.get("proxy") {
+            return active.manifest.files.get(relative).cloned();
+        }
+        let registry = load_registry(&self.nexus_home).ok()?;
+        let record = registry.plugins.get("proxy")?;
+        if record.state != PluginState::Enabled {
+            return None;
+        }
+        record.manifest.files.get(relative).cloned()
+    }
+
     pub fn is_enabled(&self, plugin_id: &str) -> bool {
         let snap = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
         snap.active.contains_key(plugin_id)
@@ -1124,6 +1148,7 @@ impl PluginManager {
                             let pid_owned = rec.id.clone();
                             let prefix_owned = storage.prefix.clone();
                             let tok_owned = tok.clone();
+                            let registration = self.hook_registration(&rec.manifest);
                             let hook_res = tokio::task::spawn_blocking(move || {
                                 let extra_args: Vec<&str> = vec!["--yes"];
                                 let env_pairs: Vec<(&str, &str)> = vec![
@@ -1133,6 +1158,7 @@ impl PluginManager {
                                     ("NEXUS_PLUGIN_PREFIX", prefix_owned.as_str()),
                                 ];
                                 call_lifecycle_hook(
+                                    registration,
                                     &hook_bin,
                                     &hook_args,
                                     &home,
@@ -1402,6 +1428,7 @@ impl PluginManager {
                             let pid_owned = plugin_id.to_string();
                             let prefix_owned = storage.prefix.clone();
                             let _ = engine.set_migration_mode(plugin_id, true);
+                            let registration = self.hook_registration(&record.manifest);
                             let hook_res = tokio::task::spawn_blocking(move || {
                                 let extra_args: Vec<&str> =
                                     if yes { vec!["--yes"] } else { Vec::new() };
@@ -1412,6 +1439,7 @@ impl PluginManager {
                                     ("NEXUS_PLUGIN_PREFIX", prefix_owned.as_str()),
                                 ];
                                 call_lifecycle_hook(
+                                    registration,
                                     &hook_bin,
                                     &hook_args,
                                     &home,
@@ -1558,6 +1586,7 @@ impl PluginManager {
             let tok_owned = minted_token.clone().unwrap_or_default();
 
             let hook_phase = if is_retry_of_enabled { "retry" } else { "enable" };
+            let registration = self.hook_registration(&record.manifest);
             let hook_res = tokio::task::spawn_blocking(move || {
                 let extra_args: Vec<&str> = if yes { vec!["--yes"] } else { Vec::new() };
                 let mut env_pairs: Vec<(&str, &str)> = vec![
@@ -1571,6 +1600,7 @@ impl PluginManager {
                     env_pairs.push(("NEXUS_PLUGIN_DB_TOKEN", tok_owned.as_str()));
                 }
                 call_lifecycle_hook(
+                    registration,
                     &hook_bin,
                     &hook_args,
                     &home,
@@ -1827,7 +1857,7 @@ impl PluginManager {
                     if !tok_owned.is_empty() {
                         env_pairs.push(("NEXUS_PLUGIN_DB_TOKEN", tok_owned.as_str()));
                     }
-                    call_lifecycle_hook(&bin_path, &hook_args, &home, &nbin, &[], &env_pairs)
+                    call_lifecycle_hook(None, &bin_path, &hook_args, &home, &nbin, &[], &env_pairs)
                 })
                 .await;
             }
@@ -2056,6 +2086,7 @@ impl PluginManager {
                     let old_ver = old_record.manifest.version.clone();
                     let new_ver = new_manifest.version.clone();
                     let tok_owned = active_token.clone().unwrap_or_default();
+                    let registration = self.hook_registration(&new_manifest);
                     let hook_res = tokio::task::spawn_blocking(move || {
                         let mut extra_args: Vec<&str> =
                             vec!["--from", old_ver.as_str(), "--to", new_ver.as_str()];
@@ -2072,6 +2103,7 @@ impl PluginManager {
                             env_pairs.push(("NEXUS_PLUGIN_DB_TOKEN", tok_owned.as_str()));
                         }
                         call_lifecycle_hook(
+                            registration,
                             &hook_bin,
                             &hook_args,
                             &home,
@@ -2317,6 +2349,7 @@ impl PluginManager {
                 let pid_owned = plugin_id.to_string();
                 let _ = tokio::task::spawn_blocking(move || {
                     call_lifecycle_hook(
+                        None,
                         &staged_bin,
                         &hook_args,
                         &home,
@@ -2848,7 +2881,10 @@ fn check_dependencies_satisfied(
 }
 
 /// Runs a program of the plugin at a point of its own life, with a line in the log.
+type HookRegistration = (Arc<PluginWorkerPool>, String, String);
+
 fn call_lifecycle_hook(
+    registration: Option<HookRegistration>,
     binary: &Path,
     hook_args: &[String],
     nexus_home: &Path,
@@ -2867,6 +2903,7 @@ fn call_lifecycle_hook(
     let call = PluginCall::new(env("NEXUS_PLUGIN_ID"), env("NEXUS_PLUGIN_PHASE"), &rpc);
     let result = run_lifecycle_hook_with_env(
         binary, hook_args, nexus_home, nexus_bin, extra_args, extra_env,
+        |pid| registration.map(|(pool, id, digest)| pool.track_pinned(pid, &id, binary, digest)),
     );
     match &result {
         Ok(()) => call.ended(Ended::Done, "ok"),

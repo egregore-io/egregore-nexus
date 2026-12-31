@@ -254,6 +254,10 @@ pub async fn dispatch_live_hub_ipc(
         "tokens.revoke" => {
             let req: RevokeTokenRequest = serde_json::from_value(params)
                 .map_err(|err| HubError::InvalidArguments(format!("invalid token revoke params: {err}")))?;
+            let _change = match req.agent_id.as_deref() {
+                Some(id) => Some(hub.dispatch.gate(id).write_owned().await),
+                None => None,
+            };
             let mut revoked = Vec::new();
             if let Some(ref raw) = req.token {
                 if let Some(caller) = hub.tokens().revoke_token(raw)? {
@@ -281,6 +285,7 @@ pub async fn dispatch_live_hub_ipc(
         "tokens.update_tier" => {
             let req: UpdateTokenTierParams = serde_json::from_value(params)
                 .map_err(|err| HubError::InvalidArguments(format!("invalid tier update params: {err}")))?;
+            let _change = hub.dispatch.gate(&req.agent_id).write_owned().await;
             let tier = req.tier.trim().to_ascii_lowercase();
             if !matches!(tier.as_str(), "privileged" | "agent" | "restricted" | "system") {
                 return Err(HubError::InvalidArguments(format!(
@@ -293,18 +298,14 @@ pub async fn dispatch_live_hub_ipc(
                 .update_agent_tier(&req.agent_id, &tier, req.tier_version)?;
             let mut grants_reset = false;
             if req.revoke_excess_grants {
-                if hub
-                    .grants()
+                hub.grants()
                     .reset_grants(ResetGrantsRequest {
                         agent_id: req.agent_id.clone(),
                         target: None,
                         actor: "daemon:tier-downgrade".to_string(),
                         expected_revision: None,
-                    })
-                    .is_ok()
-                {
-                    grants_reset = true;
-                }
+                    })?;
+                grants_reset = true;
             }
             let notified = if updated > 0 || grants_reset {
                 hub.sessions().notify_tools_list_changed_for_agent(&req.agent_id)
