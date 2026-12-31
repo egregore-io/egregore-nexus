@@ -144,9 +144,6 @@ def run_hook_runner(args):
     root = Path(args[args.index("--root") + 1])
     generation = args[args.index("--generation") + 1]
     log_event("runner_started")
-    if (root / ".block-stdin-reader").exists():
-        time.sleep(60)
-        sys.exit(0)
     for raw in sys.stdin:
         raw = raw.strip()
         if not raw:
@@ -154,6 +151,9 @@ def run_hook_runner(args):
         req = json.loads(raw)
         proto = req.get("protocol")
         req_id = req.get("requestId")
+        if proto != "nexus.recording.read_auth/v1" and (root / ".block-stdin-reader").exists():
+            time.sleep(60)
+            sys.exit(0)
         if proto == "nexus.processing.batch/v1":
             events = req.get("events", [])
             if (root / ".fail-all-writes").exists():
