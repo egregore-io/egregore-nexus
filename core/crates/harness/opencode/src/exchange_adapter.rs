@@ -35,6 +35,7 @@ struct CommonRequestSummary {
     last_user_text: Option<String>,
     last_user_sha256: Option<String>,
     last_message_is_tool_result: bool,
+    trailing_prompt_blocks: Vec<String>,
     trailing_tool_results: Vec<CommonToolResult>,
 }
 
@@ -87,6 +88,7 @@ fn summarize_request(format: WireFormat, body: &[u8]) -> Option<CommonRequestSum
                 last_user_text: s.last_user_text,
                 last_user_sha256: s.last_user_sha256,
                 last_message_is_tool_result: s.last_message_is_tool_result,
+                trailing_prompt_blocks: s.trailing_prompt_blocks,
                 trailing_tool_results: s
                     .trailing_tool_results
                     .into_iter()
@@ -106,6 +108,7 @@ fn summarize_request(format: WireFormat, body: &[u8]) -> Option<CommonRequestSum
                 last_user_text: s.last_user_text,
                 last_user_sha256: s.last_user_sha256,
                 last_message_is_tool_result: s.last_message_is_tool_result,
+                trailing_prompt_blocks: s.trailing_prompt_blocks,
                 trailing_tool_results: s
                     .trailing_tool_results
                     .into_iter()
@@ -251,6 +254,7 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
 
         let mut events = Vec::new();
         let mut recorder_pieces = Vec::new();
+        let mut continuation_ids = Vec::new();
         let mut is_tool_continuation = false;
         let mut matching_pending_ids = Vec::new();
 
@@ -266,6 +270,13 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
                 state.active_turn_id.is_some() && !state.pending_tool_call_ids.is_empty();
             let exact_pending_continuation =
                 state.active_turn_id.is_some() && !matching_pending_ids.is_empty();
+            let repeated_results = format == WireFormat::OpenAiResponses
+                && !exact_pending_continuation
+                && state.last_observed_user_count > 0
+                && req_summary.as_ref().is_some_and(|s| {
+                    !s.trailing_tool_results.is_empty()
+                        && !state.has_new_user_prompt_occurrence(&s.user_message_digests)
+                });
             let unmatched_tool_while_pending = has_pending
                 && !exact_pending_continuation
                 && req_summary
@@ -277,7 +288,7 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
                 && req_summary
                     .as_ref()
                     .is_some_and(|s| s.last_message_is_tool_result);
-            if unmatched_tool_while_pending || unmatched_tool_idle {
+            if repeated_results || unmatched_tool_while_pending || unmatched_tool_idle {
                 let reason = if unmatched_tool_while_pending {
                     "unrelated_tool_result_while_pending"
                 } else {
@@ -374,12 +385,22 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
                             data: Value::Object(obj),
                         });
                     }
-                } else if let Some(ref user_text) = summary.last_user_text {
+                }
+                let inputs = nexus_harness_core::wire::request_inputs(
+                    summary.last_user_text.as_deref(),
+                    matched_prompt.as_ref(),
+                    is_tool_continuation,
+                    &summary.trailing_prompt_blocks,
+                    &summary.user_message_digests,
+                    exchange,
+                    state,
+                );
+                for (user_text, origin) in inputs {
                     let num = state.next_number();
                     events.push(stamp_event(
                         NormalizedEvent::Message {
                             role: "user".to_string(),
-                            text: user_text.clone(),
+                            text: user_text.to_owned(),
                             id: None,
                             model: Some(caller.model.clone()),
                         },
@@ -392,8 +413,13 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
                     let mut obj = Map::new();
                     attach_exchange_fields(&mut obj, tid, exchange);
                     obj.insert("text".into(), json!(user_text));
-                    if let Some(ref cid) = state.active_turn_client_message_id {
-                        obj.insert("clientMessageId".into(), json!(cid));
+                    if let Some(origin) = origin {
+                        origin.attach_to_input(&mut obj);
+                        if is_tool_continuation {
+                            continuation_ids.push(origin.client_message_id.clone());
+                        }
+                    } else if format == WireFormat::OpenAiResponses {
+                        obj.insert("turnOrigin".into(), json!("unknown"));
                     }
                     recorder_pieces.push(SeenRecorderPiece {
                         kind: AgentUpdateKind::UserInput,
@@ -604,6 +630,11 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
                 || (is_tool_continuation && !state.pending_tool_call_ids.is_empty()));
 
         if classification_kind == RequestKind::Chat {
+            if !http_error && !saw_error_event {
+                for cid in continuation_ids {
+                    state.consume_client_message_id(&cid);
+                }
+            }
             if awaiting_tool_result {
                 for piece in &mut recorder_pieces {
                     if let Some(obj) = piece.data.as_object_mut() {
@@ -664,7 +695,12 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
             request_kind: classification_kind,
             classification_reason: classification_reason.to_string(),
             caller,
-            matched_prompt,
+            matched_prompt: matched_prompt.filter(|origin| {
+                !is_tool_continuation || recorder_pieces.iter().any(|piece| {
+                    piece.kind == AgentUpdateKind::UserInput
+                        && piece.data["clientMessageId"] == origin.client_message_id
+                })
+            }),
             stop_reason: parsed.stop_reason,
             awaiting_tool_result,
             incomplete,
@@ -687,6 +723,90 @@ mod tests {
             model: "unknown".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn responses_custom_call_keeps_the_input_on_its_tool_turn() {
+        let output = json!({"type":"response.output_item.done","item":{
+            "type":"custom_tool_call","name":"apply_patch","input":"patch","call_id":"call_test"
+        }});
+        let end = json!({"type":"response.completed","response":{"status":"completed"}});
+        let tool = format!("data: {output}\n\ndata: {end}\n\n");
+        let second = json!({"input":[
+            {"role":"user","content":"LOOP_FIRST"},
+            {"type":"custom_tool_call","call_id":"call_test","name":"apply_patch","input":"patch"},
+            {"type":"custom_tool_call_output","call_id":"call_test","output":"done"},
+            {"role":"user","content":"LOOP_SECOND"}
+        ]});
+        replay_mixed_request(
+            "/v1/responses",
+            br#"{"input":[{"role":"user","content":"LOOP_FIRST"}]}"#,
+            tool.as_bytes(),
+            second.to_string().as_bytes(),
+        );
+    }
+
+    #[test]
+    fn interrupted_mixed_request_keeps_the_tool_and_new_input() {
+        replay_mixed_request(
+            "/v1/messages",
+            include_bytes!("../tests/fixtures/mixed/first.json"),
+            include_bytes!("../tests/fixtures/mixed/tool.sse"),
+            include_bytes!("../tests/fixtures/mixed/second.json"),
+        );
+        replay_mixed_request(
+            "/v1/chat/completions",
+            include_bytes!("../tests/fixtures/mixed/chat-first.json"),
+            include_bytes!("../tests/fixtures/mixed/chat-tool.sse"),
+            include_bytes!("../tests/fixtures/mixed/chat-second.json"),
+        );
+    }
+
+    fn replay_mixed_request(path: &str, first: &[u8], tool: &[u8], second: &[u8]) {
+        use nexus_harness_core::wire::{prompt_text_sha256, PromptOriginRef};
+
+        let adapter = OpenCodeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let mut request = RawProxyExchange {
+            exchange_id: "start".into(),
+            method: "POST".into(),
+            path: path.into(),
+            attempt: 1,
+            status: Some(200),
+            caller: opencode_caller(),
+            request_body: first.to_vec(),
+            response_chunks: vec![tool.to_vec()],
+            ..Default::default()
+        };
+        let reference = |id: &str, text: &str| PromptOriginRef {
+            client_message_id: id.into(),
+            text_sha256: prompt_text_sha256(text),
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+        request.prompt_refs.push(reference("one", "LOOP_FIRST"));
+        let start = adapter.translate_exchange(&request, &mut state);
+        assert!(start.awaiting_tool_result);
+        assert_eq!(start.recorder_pieces[0].data["clientMessageId"], "one");
+
+        request.exchange_id = "interrupted".into();
+        request.prompt_refs.push(reference("two", "LOOP_SECOND"));
+        request.request_body = second.to_vec();
+        request.response_chunks.clear();
+        request.truncated = true;
+        let next = adapter.translate_exchange(&request, &mut state);
+        assert_eq!(next.turn_id, start.turn_id);
+        assert!(next.incomplete);
+        let pieces = next.recorder_pieces;
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces[0].kind, AgentUpdateKind::ToolCall);
+        assert_eq!(pieces[1].kind, AgentUpdateKind::UserInput);
+        assert_eq!(pieces[1].data["clientMessageId"], "two");
+        assert_eq!(pieces[1].data["text"], "LOOP_SECOND");
+        assert_eq!(pieces[2].kind, AgentUpdateKind::TurnEnd);
+        assert_eq!(pieces[2].data["clientMessageId"], "one");
+        assert!(state.is_client_message_consumed("two"));
     }
 
     #[test]

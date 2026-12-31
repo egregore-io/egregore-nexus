@@ -491,6 +491,7 @@ class DaemonPushConnection {
           t: "hello",
           version: 1,
           token: this.#manifest.token,
+          logSettings: true,
           ...(this.#rawEventQueueRequested ? { rawEventQueue: true } : {}),
           // Older daemons reject unknown lane enums in hello. Optional wake lanes are
           // subscribed only after this socket explicitly advertises support in ready.
@@ -529,6 +530,14 @@ class DaemonPushConnection {
             frame.queueEvents === true || frame.queue_events === true;
           this.#rawEventQueueSupported =
             frame.rawEventQueue === true || frame.raw_event_queue === true;
+          const readyLogMode = frame.logMode ?? frame.log_mode;
+          if (readyLogMode === "errors" || readyLogMode === "everything") {
+            gatewayPushEvents.notifyLogSettingsChanged({
+              mode: readyLogMode,
+              source: "ready",
+              channel: "release",
+            });
+          }
           if (this.#turnObservationSupported && !hadTurnObservation) {
             for (const entry of this.#subscriptions.values()) {
               if (entry.subscription.lane === "turn_observation") {
@@ -763,6 +772,16 @@ class DaemonPushConnection {
         gatewayPushEvents.notifyPluginChanged({
           plugin: frame.plugin,
           active: frame.active,
+        });
+      }
+      return;
+    }
+    if (frame.t === "logs.settings.changed") {
+      if (frame.mode === "errors" || frame.mode === "everything") {
+        gatewayPushEvents.notifyLogSettingsChanged({
+          mode: frame.mode,
+          source: typeof frame.source === "string" ? frame.source : "saved",
+          channel: typeof frame.channel === "string" ? frame.channel : "release",
         });
       }
       return;

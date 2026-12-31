@@ -850,10 +850,19 @@ async fn exec_bounded_json_rpc(
             if let Some(value) = std::env::var_os(key) { cmd.env(key,value); }
         }
     }
+    #[cfg(windows)]
+    let prepared = write
+        .map(|record| provider_write::Prepared::pin(binary, record))
+        .transpose()?;
     let mut child = cmd.spawn().map_err(|err| {
         AccountsBridgeError::unavailable(format!("failed to spawn plugin binary: {err}"))
     })?;
     let child_pid = child.id();
+    #[cfg(windows)]
+    let lease = prepared
+        .map(|image| image.register(&mut child, stdin_payload.unwrap_or_default()))
+        .transpose()?;
+    #[cfg(not(windows))]
     let lease = write
         .map(|record| provider_write::register(child_pid, record, stdin_payload.unwrap_or_default()))
         .transpose()?;

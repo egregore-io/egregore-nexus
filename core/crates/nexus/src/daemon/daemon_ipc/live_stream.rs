@@ -20,9 +20,9 @@ use super::{
 use crate::cli::plugin_registry::ExtensionPointKind;
 use crate::daemon::core_events::{
     CoreEventFilter, SubscriberDelivery, EVENT_LIVE_ACCOUNTS, EVENT_LIVE_AGENT_HEALTH,
-    EVENT_LIVE_AGENT_STATUS, EVENT_LIVE_JOBS, EVENT_LIVE_MESSAGE, EVENT_LIVE_PIECE,
-    EVENT_LIVE_QUESTION, EVENT_LIVE_QUEUE, EVENT_LIVE_SETTLED, EVENT_LIVE_THREAD,
-    EVENT_LIVE_UNREAD, MAX_LIVE_SNAPSHOT_WIRE_BYTES,
+    EVENT_LIVE_AGENT_STATUS, EVENT_LIVE_JOBS, EVENT_LIVE_LOG_SETTINGS, EVENT_LIVE_MESSAGE,
+    EVENT_LIVE_PIECE, EVENT_LIVE_QUESTION, EVENT_LIVE_QUEUE, EVENT_LIVE_SETTLED,
+    EVENT_LIVE_THREAD, EVENT_LIVE_UNREAD, MAX_LIVE_SNAPSHOT_WIRE_BYTES,
 };
 use crate::daemon::AppState;
 
@@ -70,6 +70,7 @@ fn default_live_events(include_accounts: bool) -> Vec<String> {
         EVENT_LIVE_QUESTION.to_string(),
         EVENT_LIVE_SETTLED.to_string(),
         EVENT_LIVE_JOBS.to_string(),
+        EVENT_LIVE_LOG_SETTINGS.to_string(),
     ];
     if include_accounts {
         events.push(EVENT_LIVE_ACCOUNTS.to_string());
@@ -112,6 +113,7 @@ fn is_supported_live_event(event: &str) -> bool {
             | "command.done" | "command.refused"
             | EVENT_LIVE_UNREAD
             | EVENT_LIVE_ACCOUNTS
+            | EVENT_LIVE_LOG_SETTINGS
             | EVENT_LIVE_JOBS
     )
 }
@@ -361,4 +363,35 @@ fn log(subscriber: &str, ended: &'static str, about: &str) {
         about,
         "a program listens to the live stream"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::core_events::CoreEventHub;
+
+    #[tokio::test]
+    async fn logs_settings_changed_is_supported_default_and_delivered_to_subscriber() {
+        assert!(is_supported_live_event(EVENT_LIVE_LOG_SETTINGS));
+        assert!(default_live_events(false).contains(&EVENT_LIVE_LOG_SETTINGS.to_string()));
+        assert!(default_live_events(true).contains(&EVENT_LIVE_LOG_SETTINGS.to_string()));
+
+        let hub = std::sync::Arc::new(CoreEventHub::new());
+        let filter = CoreEventFilter {
+            events: [EVENT_LIVE_LOG_SETTINGS.to_string()].into_iter().collect(),
+            sessions: None,
+            agents: None,
+        };
+        let (sub, _snapshot) = hub.subscribe(filter);
+        hub.publish_log_settings_changed("errors", "saved", "nightly", 12345);
+        match sub.next().await {
+            SubscriberDelivery::Frame { frame, .. } => {
+                assert_eq!(frame.event, EVENT_LIVE_LOG_SETTINGS);
+                assert_eq!(frame.data["mode"], "errors");
+                assert_eq!(frame.data["source"], "saved");
+                assert_eq!(frame.data["channel"], "nightly");
+            }
+            other => panic!("expected logs.settings.changed frame, got {other:?}"),
+        }
+    }
 }

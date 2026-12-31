@@ -560,7 +560,7 @@ function execBoundedJsonRpc(
         const fallbackLine =
           (stderrText || stdoutText).split("\n")[0]?.trim().slice(0, 200) || `exit status ${code}`;
         emitGatewayLog({
-          level: "warn",
+          level: "error",
           event: "plugin.http.error",
           summary: `plugin subprocess exited with code=${code ?? "null"} signal=${signal ?? "none"}`,
           outcome: "fail",

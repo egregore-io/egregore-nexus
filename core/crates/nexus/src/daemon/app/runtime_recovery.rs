@@ -200,7 +200,7 @@ impl AppState {
             .attest_runtime_native_absence(&row.session_id.0, aid, revision, binding_epoch, now())
             .await
         {
-            tracing::warn!(target: "nexus::revive", session=%row.session_id, %error, "could not retain confirmed native cleanup evidence");
+            tracing::error!(target: "nexus::revive", session=%row.session_id, %error, "could not retain confirmed native cleanup evidence");
         }
     }
 

@@ -461,17 +461,24 @@ impl PluginWorkerPool {
         let exe = probe.process_exe(pid).ok_or("missing plugin executable")?;
         let js = crate::gateway_lifecycle::is_js_script_path(&path);
         let expected = if js {
-            #[cfg(not(windows))]
-            let snapshot = probe.inspect_process(pid).map_err(|_| "missing plugin command")?;
-            // Windows reports only the executable name. The script is pinned by
-            // the daemon at spawn, never inferred from a caller-supplied argument.
-            #[cfg(not(windows))]
-            if snapshot.cmdline.get(1).map(Path::new) != Some(path.as_path()) {
+            let script = probe.launcher_script(pid).ok_or("missing plugin command")?;
+            if !launcher_script_matches(&script, &path) {
                 return Err("unexpected plugin script");
             }
             crate::gateway_lifecycle::resolve_node_for_launcher(&path).map_err(|_| "missing plugin launcher")?
         } else {
             path.clone()
+        };
+        #[cfg(target_os = "linux")]
+        let expected = if js && program.id == "gateway" && (expected.ends_with("resources/nexus/node-runtime/node")
+            || exe.file_name().is_some_and(|n| n == "egregore-lens")) {
+            let daemon = std::env::current_exe().and_then(std::fs::canonicalize)
+                .map_err(|_| "missing daemon image")?;
+            let runtime = daemon.parent().and_then(Path::parent).ok_or("missing daemon runtime")?;
+            super::handle_binding::gateway_node::packaged_image(runtime, &expected, &exe, pid)
+                .ok_or("unverified packaged Gateway launcher")?
+        } else {
+            expected
         };
         #[cfg(target_os = "linux")]
         {
@@ -3712,6 +3719,37 @@ impl PluginRuntime {
             .await?;
         Ok(ctx.start_pointer_line)
     }
+}
+
+fn launcher_script_matches(script: &Path, pinned: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        // Accept ordinary and extended spellings, without granting aliases or relative paths.
+        script.is_absolute()
+            && pinned.is_absolute()
+            && nexus_common::strip_windows_verbatim_path(script)
+                == nexus_common::strip_windows_verbatim_path(pinned)
+            && matches!((script.canonicalize(), pinned.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
+    #[cfg(not(windows))]
+    {
+        script == pinned
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_script_pin_accepts_extended_path_but_rejects_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("worker script.mjs");
+    let copy = dir.path().join("other.mjs");
+    std::fs::write(&script, b"// worker").unwrap();
+    std::fs::copy(&script, &copy).unwrap();
+    let pinned = script.canonicalize().unwrap();
+    let ordinary = nexus_common::strip_windows_verbatim_path(&pinned);
+    assert!(launcher_script_matches(&ordinary, &pinned));
+    assert!(!launcher_script_matches(&copy, &pinned));
+    assert!(!launcher_script_matches(Path::new("worker script.mjs"), &pinned));
 }
 
 #[cfg(all(test, unix))]

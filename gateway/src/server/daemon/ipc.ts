@@ -636,7 +636,7 @@ async function callDaemon<T>(
   } catch (err) {
     emitGatewayLog(
       {
-        level: "warn",
+        level: "error",
         event: "gateway.ipc.call",
         summary: `daemon IPC ${call.mode}:${operation} failed`,
         outcome: "fail",

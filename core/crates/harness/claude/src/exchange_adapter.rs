@@ -484,13 +484,32 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
         }
 
         let req_json = serde_json::from_slice::<Value>(&exchange.request_body).ok();
-        let req_summary = if format == WireFormat::Anthropic {
+        let mut req_summary = if format == WireFormat::Anthropic {
             req_json.as_ref().and_then(summarize_anthropic_request)
         } else {
             None
         };
         if let Some(ref s) = req_summary {
             caller = caller.with_resolved_model(s.model.as_deref());
+        }
+
+        if let Some(summary) = &mut req_summary {
+            let mut queued = Vec::new();
+            for result in &summary.trailing_tool_results {
+                if state.pending_tool_call_ids.contains(&result.tool_use_id) {
+                    queued.extend(nexus_harness_core::wire::anthropic::queued_messages(
+                        &result.content,
+                    ).map(str::to_owned));
+                }
+            }
+            if !queued.is_empty() {
+                queued.append(&mut summary.trailing_prompt_blocks);
+                let text = queued.join("\n");
+                let digest = nexus_harness_core::wire::prompt_text_sha256(&text);
+                summary.last_user_sha256 = Some(digest);
+                summary.last_user_text = Some(text);
+                summary.trailing_prompt_blocks = queued;
+            }
         }
 
         let matched_prompt = nexus_harness_core::wire::match_prompt_origin_ref(
@@ -523,6 +542,7 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
         let mut recorder_pieces = Vec::new();
 
         // Determine turn attachment for primary Chat exchanges.
+        let mut continuation_ids = Vec::new();
         let mut is_tool_continuation = false;
         let mut matching_pending_ids = Vec::new();
         let turn_id = if classification.kind == RequestKind::Chat {
@@ -610,6 +630,20 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
         // Request-side events & recorder pieces for primary Chat exchanges.
         if classification.kind == RequestKind::Chat {
             if let (Some(ref tid), Some(ref summary)) = (&turn_id, &req_summary) {
+                let inputs = nexus_harness_core::wire::request_inputs(
+                    summary.last_user_text.as_deref(),
+                    matched_prompt.as_ref(),
+                    is_tool_continuation,
+                    &summary.trailing_prompt_blocks,
+                    &summary.user_message_digests,
+                    exchange,
+                    state,
+                );
+                // Queued envelopes precede sibling blocks in the input list.
+                // Spend each admitted occurrence once, across all tool results.
+                // request_inputs borrows either the joined message or the
+                // exact block. Equal text in a sibling is not attribution.
+                let mut blocks = summary.trailing_prompt_blocks.iter();
                 if is_tool_continuation {
                     for tr in &summary.trailing_tool_results {
                         if !matching_pending_ids.is_empty() {
@@ -619,11 +653,36 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
                         } else {
                             state.pending_tool_call_ids.remove(&tr.tool_use_id);
                         }
+                        let mut embedded = Vec::new();
+                        let content = nexus_harness_core::wire::anthropic::separate_queued_messages(
+                            &tr.content,
+                            |text, offset, length| {
+                                let Some(block) = blocks.next() else { return false };
+                                if block != text {
+                                    return false;
+                                }
+                                let Some(origin) = inputs.iter().find_map(|(input, origin)| {
+                                    let joined = summary.last_user_text.as_deref()
+                                        .is_some_and(|whole| std::ptr::eq(*input, whole));
+                                    if joined || std::ptr::eq(*input, block.as_str()) {
+                                        *origin
+                                    } else {
+                                        None
+                                    }
+                                }) else { return false };
+                                embedded.push(json!({
+                                    "clientMessageId": origin.client_message_id,
+                                    "byteOffset": offset,
+                                    "byteLength": length,
+                                }));
+                                true
+                            },
+                        );
                         let num = state.next_number();
                         events.push(stamp_event(
                             NormalizedEvent::ToolResult {
                                 id: tr.tool_use_id.clone(),
-                                content: tr.content.clone(),
+                                content: content.clone(),
                                 is_error: tr.is_error,
                             },
                             &caller,
@@ -639,19 +698,23 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
                             "status".into(),
                             json!(if tr.is_error { "failed" } else { "completed" }),
                         );
-                        obj.insert("result".into(), json!(tr.content));
+                        obj.insert("result".into(), json!(content));
+                        if !embedded.is_empty() {
+                            obj.insert("embeddedInputs".into(), Value::Array(embedded));
+                        }
                         obj.insert("isError".into(), json!(tr.is_error));
                         recorder_pieces.push(SeenRecorderPiece {
                             kind: AgentUpdateKind::ToolCall,
                             data: Value::Object(obj),
                         });
                     }
-                } else if let Some(ref user_text) = summary.last_user_text {
+                }
+                for (user_text, origin) in inputs {
                     let num = state.next_number();
                     events.push(stamp_event(
                         NormalizedEvent::Message {
                             role: "user".to_string(),
-                            text: user_text.clone(),
+                            text: user_text.to_owned(),
                             id: None,
                             model: Some(caller.model.clone()),
                         },
@@ -664,17 +727,11 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
                     let mut obj = Map::new();
                     attach_exchange_fields(&mut obj, tid, exchange);
                     obj.insert("text".into(), json!(user_text));
-                    if let Some(ref cid) = state.active_turn_client_message_id {
-                        obj.insert("clientMessageId".into(), json!(cid));
-                    }
-                    if let Some(ref origin) = state.active_turn_origin {
-                        obj.insert("turnOrigin".into(), json!(origin));
-                    }
-                    if state.active_turn_is_meta {
-                        obj.insert("isMeta".into(), json!(true));
-                    }
-                    if let Some(ref wakeup) = state.active_turn_wakeup_source {
-                        obj.insert("wakeupSource".into(), json!(wakeup));
+                    if let Some(origin) = origin {
+                        origin.attach_to_input(&mut obj);
+                        if is_tool_continuation {
+                            continuation_ids.push(origin.client_message_id.clone());
+                        }
                     }
                     recorder_pieces.push(SeenRecorderPiece {
                         kind: AgentUpdateKind::UserInput,
@@ -899,6 +956,11 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
                     }
                 }
 
+                if !http_error && !saw_error_event {
+                    for cid in continuation_ids {
+                        state.consume_client_message_id(&cid);
+                    }
+                }
                 if awaiting_tool_result {
                     for piece in &mut recorder_pieces {
                         if let Some(obj) = piece.data.as_object_mut() {
@@ -976,7 +1038,12 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
             request_kind: classification.kind,
             classification_reason: classification.reason.to_string(),
             caller,
-            matched_prompt,
+            matched_prompt: matched_prompt.filter(|origin| {
+                !is_tool_continuation || recorder_pieces.iter().any(|piece| {
+                    piece.kind == AgentUpdateKind::UserInput
+                        && piece.data["clientMessageId"] == origin.client_message_id
+                })
+            }),
             stop_reason: parsed.stop_reason,
             awaiting_tool_result,
             incomplete,
@@ -1018,6 +1085,215 @@ mod tests {
             "messages": messages,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn interrupted_mixed_request_keeps_the_tool_and_new_input() {
+        use nexus_harness_core::wire::{prompt_text_sha256, PromptOriginRef};
+
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let mut request = RawProxyExchange {
+            exchange_id: "start".into(),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            attempt: 1,
+            status: Some(200),
+            caller: claude_caller(),
+            request_body: include_bytes!("../tests/fixtures/mixed/first.json").to_vec(),
+            response_chunks: vec![include_bytes!("../tests/fixtures/mixed/tool.sse").to_vec()],
+            ..Default::default()
+        };
+        let reference = |id: &str, text: &str| PromptOriginRef {
+            client_message_id: id.into(),
+            text_sha256: prompt_text_sha256(text),
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+        request.prompt_refs.push(reference("one", "LOOP_FIRST"));
+        let start = adapter.translate_exchange(&request, &mut state);
+        assert!(start.awaiting_tool_result);
+        assert_eq!(start.recorder_pieces[0].data["clientMessageId"], "one");
+
+        request.exchange_id = "interrupted".into();
+        request.prompt_refs.push(reference("two", "LOOP_SECOND"));
+        request.request_body = include_bytes!("../tests/fixtures/mixed/second.json").to_vec();
+        request.response_chunks.clear();
+        request.truncated = true;
+        let mut unlinked = request.clone();
+        unlinked.prompt_refs.pop();
+        let kept = adapter.translate_exchange(&unlinked, &mut state.clone());
+        let body: Value = serde_json::from_slice(&request.request_body).unwrap();
+        let original = body["messages"][2]["content"][0]["content"].as_str().unwrap();
+        assert_eq!(kept.recorder_pieces[0].data["result"], original);
+        assert!(kept.recorder_pieces[0].data.get("embeddedInputs").is_none());
+        assert!(!kept.recorder_pieces.iter().any(|p| p.kind == AgentUpdateKind::UserInput));
+        // Two equal envelopes, one waiting ID. The second envelope and a
+        // similar ordinary reminder must remain byte-for-byte intact.
+        let mut repeated = request.clone();
+        let mut repeated_body = body.clone();
+        let prefix = "π <system-reminder>LOOP_SECOND</system-reminder>";
+        repeated_body["messages"][2]["content"][0]["content"] =
+            json!(format!("{prefix}{original}{original}"));
+        repeated.request_body = repeated_body.to_string().into_bytes();
+        let pair = adapter.translate_exchange(&repeated, &mut state.clone());
+        let pair_result = &pair.recorder_pieces[0].data;
+        assert_eq!(pair_result["embeddedInputs"].as_array().unwrap().len(), 1);
+        assert_eq!(pair_result["embeddedInputs"][0]["byteOffset"],
+            prefix.len() + original.find("<system-reminder>").unwrap());
+        let remaining = pair_result["result"].as_str().unwrap();
+        assert!(remaining.starts_with(prefix) && remaining.ends_with(original));
+        assert_eq!(pair.recorder_pieces.iter().filter(|p| p.kind == AgentUpdateKind::UserInput).count(), 1);
+        let next = adapter.translate_exchange(&request, &mut state);
+        assert_eq!(next.turn_id, start.turn_id);
+        assert!(next.incomplete);
+        let output = next.recorder_pieces[0].data["result"].as_str().unwrap();
+        let offset = original.find("<system-reminder>").unwrap();
+        let end = original.find("</system-reminder>").unwrap() + "</system-reminder>".len();
+        assert_eq!(next.recorder_pieces[0].data["embeddedInputs"], json!([{
+            "clientMessageId":"two", "byteOffset":offset, "byteLength":end-offset
+        }]));
+        assert_eq!(output, format!("{}{}", &original[..offset], &original[end..]));
+        assert!(output.starts_with("(Bash completed with no output)"));
+        assert!(output.contains("<total_tokens>14999980 tokens left</total_tokens>"));
+        assert!(!output.contains("LOOP_SECOND"));
+        assert!(next.events.iter().any(|event| matches!(
+            &event.event, NormalizedEvent::ToolResult { content, .. } if content == output
+        )));
+        let pieces = next.recorder_pieces;
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces[0].kind, AgentUpdateKind::ToolCall);
+        assert_eq!(pieces[1].kind, AgentUpdateKind::UserInput);
+        assert_eq!(pieces[1].data["clientMessageId"], "two");
+        assert_eq!(pieces[1].data["text"], "LOOP_SECOND");
+        assert_eq!(pieces[2].kind, AgentUpdateKind::TurnEnd);
+        assert_eq!(pieces[2].data["clientMessageId"], "one");
+        assert!(state.is_client_message_consumed("two"));
+    }
+
+    #[test]
+    fn repeated_queued_messages_count_once_per_tool_boundary() {
+        let mut body: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/mixed/second.json"
+        )).unwrap();
+        let first = summarize_anthropic_request(&body).unwrap();
+        assert_eq!(first.user_message_digests.len(), 2);
+        let mut lane = AdapterLaneState::default();
+        lane.record_observed_user_digests(&first.user_message_digests);
+        let mut result = body["messages"][2].clone();
+        result["content"][0]["tool_use_id"] = json!("next");
+        body["messages"].as_array_mut().unwrap().push(result);
+        let second = summarize_anthropic_request(&body).unwrap();
+        assert!(lane.has_new_user_prompt_occurrence(&second.user_message_digests));
+        assert_eq!(second.user_message_digests.len(), 3);
+        assert_eq!(second.user_message_digests[2], prompt_text_sha256("LOOP_SECOND"));
+
+        body["messages"][3]["content"][0]["content"] =
+            json!("<system-reminder>LOOP_SECOND</system-reminder>");
+        let notice = summarize_anthropic_request(&body).unwrap();
+        assert!(!lane.has_new_user_prompt_occurrence(&notice.user_message_digests));
+    }
+
+    #[test]
+    fn tool_continuation_records_only_fresh_prompts_before_interrupted_end() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let reference = |id: &str, text: &str| PromptOriginRef {
+            client_message_id: id.into(),
+            text_sha256: prompt_text_sha256(text),
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+        for count in [1, 2] {
+            let mut state = AdapterLaneState::default();
+            state.active_turn_id = Some("seen-turn-first".into());
+            state.active_turn_client_message_id = Some("initial".into());
+            state.active_turn_piece_seq = 2;
+            state.main_awaiting_tool_result = true;
+            state.pending_tool_call_ids.insert("t".into());
+            state.record_observed_user_digests(&[prompt_text_sha256("first")]);
+            state.consume_client_message_id("initial");
+            let mut content = vec![json!({"type":"tool_result","tool_use_id":"t","content":"ok"})];
+            let mut refs = vec![reference("initial", "first")];
+            for i in 0..count {
+                content.push(json!({"type":"text","text":"again"}));
+                refs.push(reference(&format!("next-{i}"), "again"));
+            }
+            let exchange = RawProxyExchange {
+                exchange_id: "continued".into(),
+                attempt: 1,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                truncated: true,
+                request_body: make_messages_req(
+                    "You are Claude Code.",
+                    json!([
+                        {"role":"user","content":"first"},
+                        {"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]},
+                        {"role":"user","content":content}
+                    ]),
+                    json!([{"name":"Bash","input_schema":{}}]),
+                    4096,
+                    true,
+                ),
+                prompt_refs: refs,
+                caller: claude_caller(),
+                ..Default::default()
+            };
+            for label in ["clientMessageId", "client_message_id"] {
+                for id in ["unknown", "consumed", "wrong-text"] {
+                    let mut explicit = exchange.clone();
+                    explicit.caller.labels.insert(label.into(), id.into());
+                    explicit.prompt_refs.push(reference("consumed", "again"));
+                    explicit.prompt_refs.push(reference("wrong-text", "different"));
+                    let mut lane = state.clone();
+                    lane.consume_client_message_id("consumed");
+                    let result = adapter.translate_exchange(&explicit, &mut lane);
+                    assert!(result.recorder_pieces.iter().all(|p| p.kind != AgentUpdateKind::UserInput));
+                    assert!(result.matched_prompt.is_none());
+                    assert!(!lane.is_client_message_consumed("next-0"));
+                }
+            }
+            let mut unlinked = exchange.clone();
+            unlinked.prompt_refs.truncate(1);
+            let unlinked = adapter.translate_exchange(&unlinked, &mut state.clone());
+            assert!(unlinked.recorder_pieces.iter().all(|p| p.kind != AgentUpdateKind::UserInput));
+
+            let mut retry = state.clone();
+            let mut failed = exchange.clone();
+            failed.status = Some(500);
+            adapter.translate_exchange(&failed, &mut retry);
+            assert!(!retry.is_client_message_consumed("next-0"));
+
+            let mut replay = state.clone();
+            let out = adapter.translate_exchange(&exchange, &mut state);
+            // Repeating an old prefix must not claim a later, equal prompt.
+            replay.record_observed_user_digests(&[
+                prompt_text_sha256("first"),
+                prompt_text_sha256(&vec!["again"; count].join("\n")),
+            ]);
+            let repeated = adapter.translate_exchange(&exchange, &mut replay);
+            assert!(repeated.recorder_pieces.iter().all(|p| p.kind != AgentUpdateKind::UserInput));
+
+            assert_eq!(out.turn_id.as_deref(), Some("seen-turn-first"));
+            let pieces = &out.recorder_pieces;
+            assert_eq!(pieces[0].kind, AgentUpdateKind::ToolCall);
+            assert_eq!(pieces.iter().filter(|p| p.kind == AgentUpdateKind::UserInput).count(), count);
+            for i in 0..count {
+                let piece = &pieces[i + 1];
+                assert_eq!(piece.kind, AgentUpdateKind::UserInput);
+                assert_eq!(piece.data["clientMessageId"], format!("next-{i}"));
+                assert_eq!(piece.data["text"], "again");
+                assert_eq!(piece.data["pieceSeq"], i + 4);
+                assert!(state.is_client_message_consumed(&format!("next-{i}")));
+            }
+            let end = pieces.last().unwrap();
+            assert_eq!(end.kind, AgentUpdateKind::TurnEnd);
+            assert_eq!(end.data["clientMessageId"], "initial");
+            assert_eq!(end.data["incomplete"], true);
+        }
     }
 
     #[test]
@@ -2009,7 +2285,8 @@ mod tests {
             .iter()
             .any(|p| p.kind == AgentUpdateKind::TurnEnd));
 
-        // Same zero-tool request with prompt_refs linked -> Chat turn with clientMessageId.
+        // Exercise the linked case on a fresh lane. Reusing the committed
+        // history above would be a replay, which must never claim a pending ID.
         let linked = adapter.translate_exchange(
             &RawProxyExchange {
                 exchange_id: "ex-tl-linked".into(),
@@ -2031,7 +2308,7 @@ mod tests {
                 occurred_at_ms: 1_798_641_001_000,
                 ..Default::default()
             },
-            &mut state,
+            &mut AdapterLaneState::default(),
         );
         assert_eq!(linked.request_kind, RequestKind::Chat);
         assert_eq!(linked.classification_reason, "matched_nexus_prompt");

@@ -4,8 +4,10 @@ use super::*;
 use std::sync::Mutex;
 
 struct Grant {
-    start: u64,
-    image: (u64, u64),
+    #[cfg(not(windows))]
+    identity: (u64, (u64, u64)),
+    #[cfg(windows)]
+    identity: windows::Provider,
     request: Value,
     consumed: bool,
     callbacks: HashSet<String>,
@@ -26,7 +28,7 @@ fn live(pid: u32) -> Option<(u64, (u64, u64))> {
     let m = fs::metadata(format!("/proc/{pid}/exe")).ok()?;
     Some((p.start_time_ticks?, (m.dev(), m.ino())))
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn live(_: u32) -> Option<(u64, (u64, u64))> {
     None
 }
@@ -47,13 +49,21 @@ impl Drop for Lease {
     }
 }
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::Prepared;
+
+fn denied() -> AccountsBridgeError {
+    AccountsBridgeError::unavailable("cannot bind account write to verified provider")
+}
+
+#[cfg(not(windows))]
 pub(super) fn register(
     pid: Option<u32>,
     record: &PluginRecord,
     payload: &[u8],
 ) -> Result<Lease, AccountsBridgeError> {
-    let denied =
-        || AccountsBridgeError::unavailable("cannot bind account write to verified provider");
     let pid = pid.ok_or_else(denied)?;
     let (start, image) = live(pid).ok_or_else(denied)?;
     let pinned = record
@@ -66,6 +76,15 @@ pub(super) fn register(
     {
         return Err(denied());
     }
+    insert(pid, (start, image), payload)
+}
+
+fn insert(
+    pid: u32,
+    #[cfg(not(windows))] identity: (u64, (u64, u64)),
+    #[cfg(windows)] identity: windows::Provider,
+    payload: &[u8],
+) -> Result<Lease, AccountsBridgeError> {
     let request = serde_json::from_slice(payload).map_err(|_| denied())?;
     let mut table = grants().lock().map_err(|_| denied())?;
     if table.contains_key(&pid) {
@@ -74,8 +93,7 @@ pub(super) fn register(
     table.insert(
         pid,
         Grant {
-            start,
-            image,
+            identity,
             request,
             consumed: false,
             callbacks: HashSet::new(),
@@ -91,7 +109,11 @@ pub(in crate::daemon) fn authorize(pid: u32, method: &str, params: &Value) -> bo
     let Some(g) = table.get_mut(&pid) else {
         return false;
     };
-    if live(pid) != Some((g.start, g.image)) {
+    #[cfg(not(windows))]
+    let live_provider = live(pid) == Some(g.identity);
+    #[cfg(windows)]
+    let live_provider = g.identity.matches(pid);
+    if !live_provider {
         return false;
     }
     if method == "local.accounts.consumeWrite" {

@@ -31,6 +31,7 @@ pub const EVENT_LIVE_MESSAGE: &str = "live.message";
 pub const EVENT_LIVE_THREAD: &str = "live.thread";
 pub const EVENT_LIVE_UNREAD: &str = "live.unread";
 pub const EVENT_LIVE_ACCOUNTS: &str = "live.accounts";
+pub const EVENT_LIVE_LOG_SETTINGS: &str = "logs.settings.changed";
 pub const EVENT_LIVE_JOBS: &str = "jobs.updated";
 pub const EVENT_LIVE_SNAPSHOT: &str = "live.snapshot";
 pub const EVENT_LIVE_GAP: &str = "live.gap";
@@ -107,6 +108,7 @@ impl CoreEventFilter {
             || self.events.contains("command.refused")
             || self.events.contains(EVENT_LIVE_UNREAD)
             || self.events.contains(EVENT_LIVE_ACCOUNTS)
+            || self.events.contains(EVENT_LIVE_LOG_SETTINGS)
             || self.events.contains(EVENT_LIVE_JOBS)
     }
 
@@ -995,6 +997,7 @@ impl SubscriberQueue {
                 | EVENT_LIVE_THREAD
                 | EVENT_LIVE_UNREAD
                 | EVENT_LIVE_ACCOUNTS
+                | EVENT_LIVE_LOG_SETTINGS
         ) {
             return true;
         }
@@ -2505,6 +2508,25 @@ impl CoreEventHub {
     /// Publish a channel/thread lifecycle, membership, or metadata change onto `live.subscribe`.
     pub fn publish_thread_event(&self, data: Value, occurred_at: i64) {
         self.publish_global(EVENT_LIVE_THREAD, data, occurred_at)
+    }
+
+    /// Publish a live log verbosity change onto `live.subscribe` so Lens updates with Gateway off.
+    pub fn publish_log_settings_changed(
+        &self,
+        mode: &str,
+        source: &str,
+        channel: &str,
+        occurred_at: i64,
+    ) {
+        self.publish_global(
+            EVENT_LIVE_LOG_SETTINGS,
+            json!({
+                "mode": mode,
+                "source": source,
+                "channel": channel,
+            }),
+            occurred_at,
+        )
     }
 
     pub(super) fn publish_global(&self, event: &'static str, data: Value, occurred_at: i64) {

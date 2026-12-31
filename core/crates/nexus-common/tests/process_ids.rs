@@ -70,7 +70,10 @@ fn linux_proc_stat_identity_separates_zombie_liveness_from_group_ownership() {
             }
         );
         assert_eq!(ident.start_time_ticks, Some(987654321));
-        assert!(!ident.is_live, "state {dead_state} must report is_live=false");
+        assert!(
+            !ident.is_live,
+            "state {dead_state} must report is_live=false"
+        );
     }
 
     for live_state in ["S", "R"] {
@@ -102,7 +105,7 @@ fn probe_process_identity_distinguishes_found_not_found_and_unavailable() {
         ProcessIdentityProbe::Unavailable(_)
     ));
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         match probe_process_identity(std::process::id()) {
             ProcessIdentityProbe::Found(ident) => {
@@ -110,7 +113,7 @@ fn probe_process_identity_distinguishes_found_not_found_and_unavailable() {
                 assert!(ident.is_live);
                 assert!(ident.start_time_ticks.is_some());
             }
-            other => panic!("expected Found for current Linux pid, got {other:?}"),
+            other => panic!("expected Found for current pid, got {other:?}"),
         }
 
         let mut exited = std::process::Command::new("true").spawn().unwrap();
@@ -122,11 +125,36 @@ fn probe_process_identity_distinguishes_found_not_found_and_unavailable() {
         );
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let pid = std::process::id();
+        let identity = process_identity_for_pid(pid).expect("native process identity");
+        assert_eq!(Some(identity.ids), runtime_process_ids_for_pid(pid));
+        assert!(
+            matches!(probe_process_identity(pid), ProcessIdentityProbe::Found(found) if found == identity)
+        );
+    }
+
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         assert!(matches!(
             probe_process_identity(std::process::id()),
             ProcessIdentityProbe::Unavailable(_)
         ));
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn exited_process_is_not_live_even_if_exit_code_equals_still_active() {
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "exit 259"])
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert_eq!(child.wait().unwrap().code(), Some(259));
+    // The Child handle keeps the exited process object around for this query.
+    assert!(!process_identity_for_pid(pid).is_some_and(|identity| identity.is_live));
+    assert!(runtime_process_ids_for_pid(pid).is_none());
+    assert!(!nexus_common::process_ids::is_pid_alive(pid));
 }

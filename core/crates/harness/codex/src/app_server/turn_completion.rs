@@ -72,6 +72,42 @@ pub(super) struct RolloutUserMessageRow {
 }
 
 impl RolloutUserMessageRow {
+    fn fresh_for_input(
+        &self,
+        file_id: Option<&str>,
+        offset: u64,
+        registered_ns: i128,
+        kind: &InputReceiptKind,
+    ) -> bool {
+        if row_is_fresh_for_pending(
+            file_id,
+            offset,
+            registered_ns,
+            self.file_id.as_deref(),
+            self.end_offset,
+            self.timestamp,
+        ) {
+            return true;
+        }
+        // A native append stamped .123Z can follow registration at .123875Z.
+        // Compare at the written precision only for an identified append. The
+        // tracker checks the thread and binds the explicit turn before credit.
+        matches!(kind, InputReceiptKind::ExactPrompt)
+            && file_id.is_some()
+            && file_id == self.file_id.as_deref()
+            && self.end_offset > offset
+            && self.thread_id.is_some()
+            && self.turn_id.is_some()
+            && self.raw_timestamp.as_deref().is_some_and(|raw| {
+                raw.split_once('.').is_some_and(|(_, fraction)| {
+                    fraction.bytes().take_while(u8::is_ascii_digit).count() == 3
+                })
+            })
+            && self.timestamp.is_some_and(|ts| {
+                ts.unix_ns.div_euclid(1_000_000) == registered_ns.div_euclid(1_000_000)
+            })
+    }
+
     fn row_identity(&self) -> String {
         if self.id.is_some() || self.raw_timestamp.is_some() {
             sha256_hex_parts(&[
@@ -1944,13 +1980,11 @@ impl CodexTurnTracker {
                 let matches = !queue[idx].rollout_confirmed
                     && !blocked_by_fence
                     && turn_matches
-                    && row_is_fresh_for_pending(
+                    && row.fresh_for_input(
                         queue[idx].rollout_file_id.as_deref(),
                         queue[idx].rollout_after_offset,
                         queue[idx].registered_at_ns,
-                        row.file_id.as_deref(),
-                        row.end_offset,
-                        row.timestamp,
+                        &queue[idx].receipt_kind,
                     )
                     && matches_input_with_kind(
                         &queue[idx].receipt_kind,
@@ -1991,13 +2025,11 @@ impl CodexTurnTracker {
                 };
                 let matches = !pending.rollout_confirmed
                     && !blocked_by_fence
-                    && row_is_fresh_for_pending(
+                    && row.fresh_for_input(
                         pending.rollout_file_id.as_deref(),
                         pending.rollout_after_offset,
                         pending.registered_at_ns,
-                        row.file_id.as_deref(),
-                        row.end_offset,
-                        row.timestamp,
+                        &pending.receipt_kind,
                     )
                     && matches_input_with_kind(&pending.receipt_kind, &pending.text, &row.text);
                 if matches {

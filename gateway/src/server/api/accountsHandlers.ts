@@ -404,7 +404,7 @@ export const removeAccount: Handler = async (ctx) => {
     return ok(result);
   } catch (err) {
     emitGatewayLog({
-      level: "warn",
+      level: "error",
       component: "gateway",
       event: "account.remove",
       summary: `failed to remove account ${id}`,
@@ -561,7 +561,7 @@ export const attachIdentityAccount: Handler = async (ctx) => {
       return ok({ attachments, own: true, harness });
     } catch (err) {
       emitGatewayLog({
-        level: "warn",
+        level: "error",
         component: "gateway",
         event: "account.own_login",
         summary: `failed to select host login for ${harness} on ${agentId}`,
@@ -623,7 +623,7 @@ export const attachIdentityAccount: Handler = async (ctx) => {
     return ok({ attachments });
   } catch (err) {
     emitGatewayLog({
-      level: "warn",
+      level: "error",
       component: "gateway",
       event: eventName,
       summary: `failed to ${body.data.replace ? "switch" : "attach"} account ${body.data.accountId} on ${agentId}`,
@@ -680,7 +680,7 @@ export const detachIdentityAccount: Handler = async (ctx) => {
     return ok({ attachments });
   } catch (err) {
     emitGatewayLog({
-      level: "warn",
+      level: "error",
       component: "gateway",
       event: "account.detach",
       summary: `failed to detach ${canonicalHarness} account from ${agentId}`,

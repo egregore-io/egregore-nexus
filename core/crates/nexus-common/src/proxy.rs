@@ -95,7 +95,7 @@ pub fn join_proxy_package_rel_path(base: &Path, raw_rel: &str) -> Result<PathBuf
 /// Strip Windows verbatim (`\\?\` / `\\?\UNC\`) path prefixes returned by `std::fs::canonicalize`
 /// so persisted config and boundary checks use ordinary Windows paths (`C:\...`, `\\server\share`).
 pub fn strip_windows_verbatim_str(raw: &str) -> String {
-    if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if raw.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\")) {
         return format!(r"\\{}", &raw[8..]);
     }
     if let Some(rest) = raw.strip_prefix(r"\\?\") {

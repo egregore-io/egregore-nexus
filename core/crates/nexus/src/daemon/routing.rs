@@ -5627,7 +5627,7 @@ impl PromptDeliveryEvents {
             .confirm_prompt_delivered(&self.pending.command_id, self.pending.attempt, &result_json)
             .await
         {
-            tracing::warn!(
+            tracing::error!(
                 %error,
                 command_id = %self.pending.command_id,
                 session = %self.pending.session,
@@ -5675,7 +5675,7 @@ impl PromptDeliveryEvents {
                 }
             })
             .map_err(|error| {
-                tracing::warn!(
+                tracing::error!(
                     %error,
                     command_id = %self.pending.command_id,
                     session = %self.pending.session,
@@ -5722,7 +5722,7 @@ impl PromptDeliveryEvents {
 
     async fn clear_pending(&self) {
         if let Err(error) = self.pending.clear(&self.store).await {
-            tracing::warn!(%error, session = %self.pending.session, message_id = %self.pending.message_id,
+            tracing::error!(%error, session = %self.pending.session, message_id = %self.pending.message_id,
                 "could not close native input receipt");
         }
     }

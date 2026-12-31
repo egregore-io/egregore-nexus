@@ -119,6 +119,7 @@ impl ModelExchangeAdapter for CodexExchangeAdapter {
         let mut events = Vec::new();
         let mut recorder_pieces = Vec::new();
 
+        let mut continuation_ids = Vec::new();
         let mut is_tool_continuation = false;
         let mut matching_pending_ids = Vec::new();
         let turn_id = if classification_kind == RequestKind::Chat {
@@ -131,13 +132,20 @@ impl ModelExchangeAdapter for CodexExchangeAdapter {
             }
             let exact_pending_continuation =
                 state.active_turn_id.is_some() && !matching_pending_ids.is_empty();
+            let repeated_results = format == WireFormat::OpenAiResponses
+                && !exact_pending_continuation
+                && state.last_observed_user_count > 0
+                && req_summary.as_ref().is_some_and(|s| {
+                    !s.trailing_tool_results.is_empty()
+                        && !state.has_new_user_prompt_occurrence(&s.user_message_digests)
+                });
             let unrelated_tool_only_while_pending = state.active_turn_id.is_some()
                 && !state.pending_tool_call_ids.is_empty()
                 && matching_pending_ids.is_empty()
                 && req_summary
                     .as_ref()
                     .is_some_and(|s| s.last_message_is_tool_result);
-            if unrelated_tool_only_while_pending {
+            if repeated_results || unrelated_tool_only_while_pending {
                 return NormalizedExchange {
                     exchange_id: exchange.exchange_id.clone(),
                     attempt: exchange.attempt,
@@ -145,7 +153,11 @@ impl ModelExchangeAdapter for CodexExchangeAdapter {
                     wire_format: format,
                     turn_id: None,
                     request_kind: RequestKind::Unknown,
-                    classification_reason: "unrelated_tool_result_while_pending".to_string(),
+                    classification_reason: if repeated_results {
+                        "repeated_tool_results"
+                    } else {
+                        "unrelated_tool_result_while_pending"
+                    }.to_string(),
                     caller,
                     matched_prompt: None,
                     stop_reason: parsed.finish_reason,
@@ -226,12 +238,22 @@ impl ModelExchangeAdapter for CodexExchangeAdapter {
                             data: Value::Object(obj),
                         });
                     }
-                } else if let Some(ref user_text) = summary.last_user_text {
+                }
+                let inputs = nexus_harness_core::wire::request_inputs(
+                    summary.last_user_text.as_deref(),
+                    matched_prompt.as_ref(),
+                    is_tool_continuation,
+                    &summary.trailing_prompt_blocks,
+                    &summary.user_message_digests,
+                    exchange,
+                    state,
+                );
+                for (user_text, origin) in inputs {
                     let num = state.next_number();
                     events.push(stamp_event(
                         NormalizedEvent::Message {
                             role: "user".to_string(),
-                            text: user_text.clone(),
+                            text: user_text.to_owned(),
                             id: None,
                             model: Some(caller.model.clone()),
                         },
@@ -244,8 +266,13 @@ impl ModelExchangeAdapter for CodexExchangeAdapter {
                     let mut obj = Map::new();
                     attach_exchange_fields(&mut obj, tid, exchange);
                     obj.insert("text".into(), json!(user_text));
-                    if let Some(ref cid) = state.active_turn_client_message_id {
-                        obj.insert("clientMessageId".into(), json!(cid));
+                    if let Some(origin) = origin {
+                        origin.attach_to_input(&mut obj);
+                        if is_tool_continuation {
+                            continuation_ids.push(origin.client_message_id.clone());
+                        }
+                    } else if format == WireFormat::OpenAiResponses {
+                        obj.insert("turnOrigin".into(), json!("unknown"));
                     }
                     recorder_pieces.push(SeenRecorderPiece {
                         kind: AgentUpdateKind::UserInput,
@@ -456,6 +483,11 @@ impl ModelExchangeAdapter for CodexExchangeAdapter {
                 || (is_tool_continuation && !state.pending_tool_call_ids.is_empty()));
 
         if classification_kind == RequestKind::Chat {
+            if !http_error && !saw_error_event {
+                for cid in continuation_ids {
+                    state.consume_client_message_id(&cid);
+                }
+            }
             if awaiting_tool_result {
                 for piece in &mut recorder_pieces {
                     if let Some(obj) = piece.data.as_object_mut() {
@@ -516,7 +548,12 @@ impl ModelExchangeAdapter for CodexExchangeAdapter {
             request_kind: classification_kind,
             classification_reason: classification_reason.to_string(),
             caller,
-            matched_prompt,
+            matched_prompt: matched_prompt.filter(|origin| {
+                !is_tool_continuation || recorder_pieces.iter().any(|piece| {
+                    piece.kind == AgentUpdateKind::UserInput
+                        && piece.data["clientMessageId"] == origin.client_message_id
+                })
+            }),
             stop_reason: parsed.finish_reason,
             awaiting_tool_result,
             incomplete,
@@ -539,6 +576,202 @@ mod tests {
             model: "unknown".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn interleaved_outputs_keep_new_inputs_and_never_replay_an_old_one() {
+        for order in 0..3 {
+            let mut lane = AdapterLaneState::default();
+            lane.active_turn_id = Some("original".into());
+            lane.active_turn_client_message_id = Some("one".into());
+            lane.pending_tool_call_ids
+                .extend(["a".to_owned(), "b".to_owned()]);
+            lane.record_observed_user_digests(&[prompt_text_sha256("start")]);
+            let adapter = CodexExchangeAdapter::new();
+            let output =
+                json!([{"stdout":"hi","stderr":"","outcome":{"type":"exit","exit_code":0}}]);
+            let mut tail = vec![
+                json!({"type":"shell_call_output","call_id":"a","output":output}),
+                json!({"type":"custom_tool_call_output","call_id":"b","output":"saved"}),
+            ];
+            tail.insert(order, json!({"role":"user","content":"next"}));
+            tail.insert(order + 1, json!({"role":"user","content":"unmatched"}));
+            let mut input = vec![
+                json!({"role":"user","content":"start"}),
+                json!({"type":"custom_tool_call","call_id":"b","name":"apply_patch"}),
+            ];
+            input.extend(tail);
+            let mut request = RawProxyExchange {
+                exchange_id: "interleave".into(),
+                method: "POST".into(),
+                path: "/v1/responses".into(),
+                status: Some(200),
+                caller: codex_caller(),
+                request_body: json!({"input":input}).to_string().into_bytes(),
+                prompt_refs: vec![PromptOriginRef {
+                    client_message_id: "two".into(),
+                    text_sha256: prompt_text_sha256("next"),
+                    turn_origin: None,
+                    is_meta: false,
+                    wakeup_source: None,
+                }],
+                response_chunks: vec![
+                    b"data: {\"type\":\"response.completed\",\"response\":{}}\n\n".to_vec(),
+                ],
+                ..Default::default()
+            };
+            let result = adapter.translate_exchange(&request, &mut lane);
+            let pieces = result.recorder_pieces;
+            assert_eq!(pieces.len(), 5);
+            assert!(pieces.iter().all(|p| p.data["turnId"] == "original"));
+            assert_eq!(pieces[0].data["id"], "a");
+            assert_eq!(pieces[0].data["result"], output.to_string());
+            assert_eq!(pieces[1].data["id"], "b");
+            assert_eq!(pieces[2].data["clientMessageId"], "two");
+            assert_eq!(pieces[3].data["text"], "unmatched");
+            assert_eq!(pieces[3].data["turnOrigin"], "unknown");
+            assert!(pieces[3].data.get("clientMessageId").is_none());
+            assert_eq!(pieces[4].data["clientMessageId"], "one");
+            request.exchange_id = "retry".into();
+            assert!(adapter
+                .translate_exchange(&request, &mut lane)
+                .recorder_pieces
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn twenty_tool_steps_keep_both_inputs_once_on_the_same_turn() {
+        let adapter = CodexExchangeAdapter::new();
+        let mut lane = AdapterLaneState::default();
+        let mut history = vec![json!({"type":"message","role":"user","content":"first"})];
+        let mut request = RawProxyExchange {
+            path: "/v1/responses".into(),
+            method: "POST".into(),
+            attempt: 1,
+            status: Some(200),
+            caller: codex_caller(),
+            ..Default::default()
+        };
+        let mut pieces = Vec::new();
+        for step in 0..=20 {
+            if step < 2 {
+                let text = ["first", "second"][step];
+                request.prompt_refs.push(PromptOriginRef {
+                    client_message_id: format!("sent-{step}"),
+                    text_sha256: prompt_text_sha256(text),
+                    turn_origin: Some("operator".into()),
+                    is_meta: false,
+                    wakeup_source: None,
+                });
+                if step == 1 {
+                    history.push(json!({"type":"message","role":"user","content":text}));
+                }
+            }
+            request.exchange_id = format!("step-{step}");
+            request.request_body = json!({"input":history,"stream":true})
+                .to_string()
+                .into_bytes();
+            let mut output = Vec::new();
+            let mut sse = String::new();
+            if step < 20 {
+                let id = format!("tool-{step}");
+                let item = if step % 2 == 0 {
+                    json!({"type":"function_call","call_id":id,"name":"exec_command","arguments":"{}"})
+                } else {
+                    json!({"type":"custom_tool_call","call_id":id,"name":"apply_patch","input":"patch"})
+                };
+                sse.push_str(&format!(
+                    "data: {}\n\n",
+                    json!({"type":"response.output_item.done","item":item})
+                ));
+                let kind = format!("{}_output", item["type"].as_str().unwrap());
+                output.push(item.clone());
+                history.push(item);
+                history.push(json!({"type":kind,"call_id":id,"output":format!("result-{step}")}));
+            }
+            sse.push_str(&format!(
+                "data: {}\n\n",
+                json!({"type":"response.completed","response":{"output":output}})
+            ));
+            request.response_chunks = vec![sse.into_bytes()];
+            let result = adapter.translate_exchange(&request, &mut lane);
+            pieces.extend(result.recorder_pieces);
+        }
+        let inputs: Vec<_> = pieces
+            .iter()
+            .filter(|p| p.kind == AgentUpdateKind::UserInput)
+            .map(|p| (&p.data["clientMessageId"], &p.data["text"]))
+            .collect();
+        let calls = pieces
+            .iter()
+            .filter(|p| p.kind == AgentUpdateKind::ToolCall)
+            .collect::<Vec<_>>();
+        let ends = pieces
+            .iter()
+            .filter(|p| p.kind == AgentUpdateKind::TurnEnd)
+            .count();
+        assert_eq!((inputs.len(), calls.len(), ends), (2, 40, 1));
+        assert!(pieces
+            .iter()
+            .all(|p| p.data["turnId"] == "seen-turn-step-0"));
+        for (i, text) in ["first", "second"].iter().enumerate() {
+            assert_eq!(inputs[i].0, &json!(format!("sent-{i}")));
+            assert_eq!(inputs[i].1, &json!(text));
+        }
+        for (i, pair) in calls.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0].data["id"], format!("tool-{i}"));
+            assert_eq!(pair[1].data["id"], pair[0].data["id"]);
+            assert_eq!(pair[1].data["result"], format!("result-{i}"));
+        }
+    }
+
+    #[test]
+    fn interrupted_mixed_request_keeps_the_tool_and_new_input() {
+        use nexus_harness_core::wire::{prompt_text_sha256, PromptOriginRef};
+
+        let adapter = CodexExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let mut request = RawProxyExchange {
+            exchange_id: "start".into(),
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            attempt: 1,
+            status: Some(200),
+            caller: codex_caller(),
+            request_body: include_bytes!("../tests/fixtures/mixed/first.json").to_vec(),
+            response_chunks: vec![include_bytes!("../tests/fixtures/mixed/tool.sse").to_vec()],
+            ..Default::default()
+        };
+        let reference = |id: &str, text: &str| PromptOriginRef {
+            client_message_id: id.into(),
+            text_sha256: prompt_text_sha256(text),
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+        request.prompt_refs.push(reference("one", "LOOP_FIRST"));
+        let start = adapter.translate_exchange(&request, &mut state);
+        assert!(start.awaiting_tool_result);
+        assert_eq!(start.recorder_pieces[0].data["clientMessageId"], "one");
+
+        request.exchange_id = "interrupted".into();
+        request.prompt_refs.push(reference("two", "LOOP_SECOND"));
+        request.request_body = include_bytes!("../tests/fixtures/mixed/second.json").to_vec();
+        request.response_chunks.clear();
+        request.truncated = true;
+        let next = adapter.translate_exchange(&request, &mut state);
+        assert_eq!(next.turn_id, start.turn_id);
+        assert!(next.incomplete);
+        let pieces = next.recorder_pieces;
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces[0].kind, AgentUpdateKind::ToolCall);
+        assert_eq!(pieces[1].kind, AgentUpdateKind::UserInput);
+        assert_eq!(pieces[1].data["clientMessageId"], "two");
+        assert_eq!(pieces[1].data["text"], "LOOP_SECOND");
+        assert_eq!(pieces[2].kind, AgentUpdateKind::TurnEnd);
+        assert_eq!(pieces[2].data["clientMessageId"], "one");
+        assert!(state.is_client_message_consumed("two"));
     }
 
     #[test]

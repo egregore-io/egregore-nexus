@@ -87,9 +87,193 @@ pub struct LogsArgs {
     /// Retention window in days when running `--archive-now` (default 30).
     #[arg(long, default_value_t = DEFAULT_LOG_ARCHIVE_DAYS)]
     pub retention_days: u64,
+
+    /// Get or set the unified Nexus + Lens log verbosity (`errors` | `everything` | `default`).
+    #[command(subcommand)]
+    pub command: Option<LogsSubcommand>,
+}
+
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum LogsSubcommand {
+    /// Show or update the unified log verbosity setting (`errors` | `everything` | `default`).
+    Level {
+        /// New mode: `errors`, `everything`, or `default` (clears override back to channel default).
+        mode: Option<String>,
+    },
+}
+
+enum LogsIpcError {
+    /// Daemon IPC endpoint is absent or refusing connections (genuinely offline).
+    Offline(String),
+    /// Daemon answered with an error/refusal, or caller/protocol validation failed.
+    Remote(String),
+}
+
+async fn call_logs_settings_ipc(
+    nexus_home: &std::path::Path,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, LogsIpcError> {
+    let caller = crate::cli::read_client::ambient_daemon_ipc_caller()
+        .map_err(|err| LogsIpcError::Remote(err.message))?;
+    let req = nexus_contracts::DaemonIpcRequest {
+        version: nexus_contracts::DAEMON_IPC_PROTOCOL_VERSION,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        token: String::new(),
+        caller: Some(caller),
+        call: nexus_contracts::DaemonIpcCall::Query {
+            method: method.to_string(),
+            params,
+        },
+    };
+    let resp = crate::daemon::daemon_ipc::call_daemon_ipc(
+        nexus_home,
+        req,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .map_err(|err| {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ) {
+            LogsIpcError::Offline(err.to_string())
+        } else {
+            LogsIpcError::Remote(err.to_string())
+        }
+    })?;
+    if let Some(err) = resp.error {
+        return Err(LogsIpcError::Remote(err.message));
+    }
+    resp.result
+        .ok_or_else(|| LogsIpcError::Remote(format!("empty daemon IPC response for '{method}'")))
+}
+
+async fn run_level(mode: Option<String>, json_output: bool) -> ExitCode {
+    let nexus_home = resolve_nexus_home();
+    if let Some(raw) = mode {
+        let lower = raw.trim().to_ascii_lowercase();
+        let norm = if matches!(lower.as_str(), "default" | "reset" | "channel") {
+            "default".to_string()
+        } else if let Some(parsed) = nexus_common::LogMode::parse(&lower) {
+            parsed.as_str().to_string()
+        } else {
+            eprintln!("nexus logs level: invalid mode '{raw}' (expected errors|everything|default)");
+            return ExitCode::from(2);
+        };
+        let (payload, offline_pending) = match call_logs_settings_ipc(
+            &nexus_home,
+            "local.logs.settings.set",
+            serde_json::json!({ "mode": norm }),
+        )
+        .await
+        {
+            Ok(val) => (val, false),
+            Err(LogsIpcError::Remote(msg)) => {
+                eprintln!("nexus logs level: daemon refused change: {msg}");
+                return ExitCode::FAILURE;
+            }
+            Err(LogsIpcError::Offline(_)) => {
+                let override_mode = if norm == "default" {
+                    None
+                } else {
+                    nexus_common::LogMode::parse(&norm)
+                };
+                if let Err(err) = nexus_common::persist_log_mode(&nexus_home, override_mode) {
+                    eprintln!("nexus logs level: failed to persist setting: {err}");
+                    return ExitCode::FAILURE;
+                }
+                let (effective, source, channel) =
+                    nexus_common::resolve_effective_log_mode(&nexus_home);
+                (
+                    serde_json::json!({
+                        "mode": effective.as_str(),
+                        "source": source,
+                        "channel": channel,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "liveApplied": false,
+                        "pendingRestart": true,
+                    }),
+                    true,
+                )
+            }
+        };
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+            );
+        } else if offline_pending {
+            println!(
+                "log level: {} (source: {}, channel: {}, daemon offline; pending next start)",
+                payload["mode"].as_str().unwrap_or("unknown"),
+                payload["source"].as_str().unwrap_or("unknown"),
+                payload["channel"].as_str().unwrap_or("unknown"),
+            );
+        } else {
+            println!(
+                "log level: {} (source: {}, channel: {})",
+                payload["mode"].as_str().unwrap_or("unknown"),
+                payload["source"].as_str().unwrap_or("unknown"),
+                payload["channel"].as_str().unwrap_or("unknown"),
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+    let (payload, offline) = match call_logs_settings_ipc(
+        &nexus_home,
+        "local.logs.settings.get",
+        serde_json::json!({}),
+    )
+    .await
+    {
+        Ok(val) => (val, false),
+        Err(LogsIpcError::Remote(msg)) => {
+            eprintln!("nexus logs level: daemon refused query: {msg}");
+            return ExitCode::FAILURE;
+        }
+        Err(LogsIpcError::Offline(_)) => {
+            let (effective, source, channel) =
+                nexus_common::resolve_effective_log_mode(&nexus_home);
+            (
+                serde_json::json!({
+                    "mode": effective.as_str(),
+                    "source": source,
+                    "channel": channel,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "daemonOffline": true,
+                }),
+                true,
+            )
+        }
+    };
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+    } else if offline {
+        println!(
+            "log level: {} (source: {}, channel: {}, daemon offline)",
+            payload["mode"].as_str().unwrap_or("unknown"),
+            payload["source"].as_str().unwrap_or("unknown"),
+            payload["channel"].as_str().unwrap_or("unknown"),
+        );
+    } else {
+        println!(
+            "log level: {} (source: {}, channel: {})",
+            payload["mode"].as_str().unwrap_or("unknown"),
+            payload["source"].as_str().unwrap_or("unknown"),
+            payload["channel"].as_str().unwrap_or("unknown"),
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 pub async fn run(args: LogsArgs, json_output: bool) -> ExitCode {
+    if let Some(LogsSubcommand::Level { mode }) = args.command {
+        return run_level(mode, json_output).await;
+    }
     if args.catalog {
         if json_output {
             println!(

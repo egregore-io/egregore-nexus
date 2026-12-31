@@ -37,6 +37,7 @@ pub struct GoogleRequestSummary {
     pub last_user_text: Option<String>,
     pub last_user_sha256: Option<String>,
     pub last_message_is_tool_result: bool,
+    pub trailing_prompt_blocks: Vec<String>,
     pub trailing_tool_results: Vec<GoogleToolResult>,
 }
 
@@ -155,6 +156,14 @@ pub fn summarize_google_request(body: &Value, path: Option<&str>) -> Option<Goog
             } else if let Some(t) = pobj.get("text").and_then(Value::as_str) {
                 if !t.trim().is_empty() {
                     has_nonblank_text = true;
+                    if rev_idx == 0 && cobj.get("role").and_then(Value::as_str) == Some("user") {
+                        let items = unwrap_enclosing_google_user_requests(t);
+                        if items.is_empty() {
+                            summary.trailing_prompt_blocks.push(t.to_owned());
+                        } else {
+                            summary.trailing_prompt_blocks.extend(items.into_iter().map(str::to_owned));
+                        }
+                    }
                 }
             }
         }

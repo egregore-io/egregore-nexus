@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { resolveNexusHome } from "../peer/nodeIdentity";
+import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 
 export const LOG_SCHEMA_VERSION = 1 as const;
 export const MAX_STDERR_TAIL_BYTES = 4096;
@@ -112,8 +113,8 @@ export const EVENT_CATALOG: readonly EventCatalogEntry[] = [
   { event: "delivery.inject.done", default_level: "info", component: "daemon", description: "Harness turn injection completed with duration_ms." },
   { event: "delivery.confirm.tier", default_level: "info", component: "daemon", description: "Tiered delivery confirmation latency (proxy, transcript, or pact)." },
   { event: "delivery.proxy.input_seen", default_level: "info", component: "proxy", description: "Proxy observed model input for an active session." },
-  { event: "delivery.proxy.error", default_level: "warn", component: "proxy", description: "Proxy reported upstream or routing error." },
-  { event: "delivery.proxy.ipc_error", default_level: "warn", component: "proxy", description: "Proxy failed to deliver event to daemon IPC." },
+  { event: "delivery.proxy.error", default_level: "error", component: "proxy", description: "Proxy reported upstream or routing error." },
+  { event: "delivery.proxy.ipc_error", default_level: "error", component: "proxy", description: "Proxy failed to deliver event to daemon IPC." },
   { event: "proxy.usage.observed", default_level: "info", component: "proxy", description: "Proxy observed body-free token usage for a model response." },
   { event: "proxy.quota.observed", default_level: "info", component: "proxy", description: "Proxy observed passive upstream rate-limit or quota windows." },
   { event: "proxy.route.fallback_direct", default_level: "warn", component: "daemon", description: "Agent launch fell back to direct upstream because the local proxy was unavailable." },
@@ -137,9 +138,9 @@ export const EVENT_CATALOG: readonly EventCatalogEntry[] = [
   { event: "plugin.disable", default_level: "info", component: "cli", description: "Plugin disabled." },
   { event: "plugin.remove", default_level: "info", component: "cli", description: "Plugin removed." },
   { event: "plugin.http.request", default_level: "info", component: "gateway", description: "Gateway dispatched plugin subprocess call." },
-  { event: "plugin.http.error", default_level: "warn", component: "gateway", description: "Gateway plugin subprocess failed." },
-  { event: "gateway.http.error", default_level: "warn", component: "gateway", description: "Gateway HTTP API returned 5xx or unexpected error." },
-  { event: "gateway.relay.error", default_level: "warn", component: "gateway", description: "Gateway push relay consumer or framing error." },
+  { event: "plugin.http.error", default_level: "error", component: "gateway", description: "Gateway plugin subprocess failed." },
+  { event: "gateway.http.error", default_level: "error", component: "gateway", description: "Gateway HTTP API returned 5xx or unexpected error." },
+  { event: "gateway.relay.error", default_level: "error", component: "gateway", description: "Gateway push relay consumer or framing error." },
   { event: "install.step.start", default_level: "info", component: "installer", description: "Install or update step started." },
   { event: "install.step.ok", default_level: "info", component: "installer", description: "Install or update step completed." },
   { event: "install.step.fail", default_level: "error", component: "installer", description: "Install or update step failed." },
@@ -147,9 +148,9 @@ export const EVENT_CATALOG: readonly EventCatalogEntry[] = [
   { event: "lens.bridge.invoke_timeout", default_level: "error", component: "lens", description: "Lens Python bridge command timed out." },
   { event: "lens.bridge.queue_full", default_level: "error", component: "lens", description: "Lens invoke queue saturated." },
   { event: "lens.delivery.transition", default_level: "info", component: "lens", description: "Lens outgoing message delivery state transition." },
-  { event: "log.dropped", default_level: "warn", component: "daemon", description: "Low-priority log events dropped under writer backpressure." },
+  { event: "log.dropped", default_level: "error", component: "daemon", description: "Low-priority log events dropped under writer backpressure." },
   { event: "log.retention.run", default_level: "info", component: "daemon", description: "Automatic tiered log retention pass completed (3d debug/info, 30d warn/error) with incremental vacuum." },
-  { event: "agent.crash.detected", default_level: "warn", component: "daemon", description: "Dead harness process detected; runtime moved to stopped/offline." },
+  { event: "agent.crash.detected", default_level: "error", component: "daemon", description: "Dead harness process detected; runtime moved to stopped/offline." },
   { event: "agent.crash.auto_resume.ok", default_level: "info", component: "daemon", description: "Crashed agent session auto-resumed cleanly." },
   { event: "agent.crash.auto_resume.retry", default_level: "warn", component: "daemon", description: "Crashed agent session auto-resume attempt failed; retrying with backoff." },
   { event: "agent.crash.auto_resume.exhausted", default_level: "error", component: "daemon", description: "Crashed agent session auto-resume retries exhausted." },
@@ -488,10 +489,87 @@ function notifyLogListeners(record: StructuredLogRecord): void {
   }
 }
 
+export type LogVerbosityMode = "errors" | "everything";
+
+function parseLogVerbosityMode(raw: string | null | undefined): LogVerbosityMode | null {
+  const s = (raw ?? "").trim().toLowerCase();
+  if (s === "errors" || s === "errors_only" || s === "errors-only" || s === "error") return "errors";
+  if (s === "everything" || s === "all" || s === "info") return "everything";
+  return null;
+}
+
+/**
+ * Seed runtime log mode from persisted `$NEXUS_HOME/log-mode` or explicit packaging
+ * `RELEASE-CHANNEL` stamp (only `released`/`release`/`stable` defaults to `errors`).
+ * Called at boot so Gateway honors saved/channel defaults even before the first push frame.
+ */
+export function seedRuntimeLogModeFromDisk(
+  nexusHome = resolveNexusHome(),
+  channelStampPath?: string,
+): LogVerbosityMode {
+  try {
+    const raw = fs.readFileSync(path.join(nexusHome, "log-mode"), "utf8");
+    const parsed = parseLogVerbosityMode(raw);
+    if (parsed) {
+      runtimeLogMode = parsed;
+      return parsed;
+    }
+  } catch {
+    // Absent override -> fall through to explicit packaging channel stamp.
+  }
+  const candidates = channelStampPath
+    ? [channelStampPath]
+    : [
+        path.resolve(path.dirname(process.argv[1] || "."), "..", "..", "RELEASE-CHANNEL"),
+        path.resolve(path.dirname(process.argv[1] || "."), "..", "RELEASE-CHANNEL"),
+      ];
+  for (const candidate of candidates) {
+    try {
+      const ch = fs.readFileSync(candidate, "utf8").trim().toLowerCase();
+      if (ch === "released" || ch === "release" || ch === "stable") {
+        runtimeLogMode = "errors";
+        return "errors";
+      }
+      if (ch) {
+        runtimeLogMode = "everything";
+        return "everything";
+      }
+    } catch {
+      // Unstamped build -> everything.
+    }
+  }
+  runtimeLogMode = "everything";
+  return "everything";
+}
+
+let runtimeLogMode: LogVerbosityMode | "unset" = "unset";
+seedRuntimeLogModeFromDisk();
+
+export function setRuntimeLogMode(mode: LogVerbosityMode | "unset"): void {
+  runtimeLogMode = mode;
+}
+
+export function getRuntimeLogMode(): LogVerbosityMode | "unset" {
+  return runtimeLogMode;
+}
+
+export function isErrorsOnlyMode(): boolean {
+  return runtimeLogMode === "errors";
+}
+
+gatewayPushEvents.registerLogSettingsChangedHandler((payload) => {
+  if (payload?.mode === "errors" || payload?.mode === "everything") {
+    runtimeLogMode = payload.mode;
+  }
+});
+
 export function emitGatewayLog(
   input: EmitLogInput,
   options?: { dbPath?: string; nexusHome?: string },
-): StructuredLogRecord {
+): StructuredLogRecord | null {
+  if (runtimeLogMode === "errors" && input.level !== "error") {
+    return null;
+  }
   const logsDir = resolveLogsDir(options);
   const record = buildGatewayLogRecord(input);
   record.id = allocateLogId(logsDir);
@@ -504,9 +582,13 @@ export function emitGatewayLogBatch(
   inputs: EmitLogInput[],
   options?: { dbPath?: string; nexusHome?: string },
 ): StructuredLogRecord[] {
-  if (inputs.length === 0) return [];
+  const filtered =
+    runtimeLogMode === "errors"
+      ? inputs.filter((input) => input.level === "error")
+      : inputs;
+  if (filtered.length === 0) return [];
   const logsDir = resolveLogsDir(options);
-  const records = inputs.map((input) => {
+  const records = filtered.map((input) => {
     const rec = buildGatewayLogRecord(input);
     rec.id = allocateLogId(logsDir);
     return rec;

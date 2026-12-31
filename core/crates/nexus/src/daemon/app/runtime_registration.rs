@@ -627,7 +627,7 @@ impl AppState {
                         .enqueue(&nexus_contracts::MessageId(mid.to_string()), &registered.session)
                         .await
                     {
-                        tracing::warn!(target: "nexus::delivery", event="delivery.inbox.enqueue_failed", %error);
+                        tracing::error!(target: "nexus::delivery", event="delivery.inbox.enqueue_failed", %error);
                     }
                 }
             }

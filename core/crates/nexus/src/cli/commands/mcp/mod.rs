@@ -181,7 +181,7 @@ async fn resolve_mcp_identity(args: &McpArgs) -> RegisterRequest {
         }
     };
     if let Some(error) = response.error {
-        tracing::warn!(code = error.code, message = %error.message, "daemon rejected legacy MCP identity resolution");
+        tracing::error!(code = error.code, message = %error.message, "daemon rejected legacy MCP identity resolution");
         return fallback();
     }
     match serde_json::from_value(response.result.unwrap_or(Value::Null)) {

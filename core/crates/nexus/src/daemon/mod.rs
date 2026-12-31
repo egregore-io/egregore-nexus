@@ -112,6 +112,8 @@ pub mod transcript_archive;
 mod unsubmitted_paste;
 pub mod win_pipe_security;
 #[cfg(windows)]
+pub(crate) mod windows_desktop_peer;
+#[cfg(windows)]
 mod windows_shutdown;
 
 pub use app::{AppState, WsSink};

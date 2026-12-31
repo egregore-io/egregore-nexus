@@ -136,6 +136,8 @@ fn proxy_package_relative_paths_normalize_windows_and_unix_separators() {
 
 #[test]
 fn windows_verbatim_prefix_stripping_and_canonical_matching() {
+    let unicode = r"C:\toolΔ\worker.mjs";
+    assert_eq!(nexus_common::strip_windows_verbatim_str(unicode), unicode);
     assert_eq!(
         nexus_common::strip_windows_verbatim_str(r"\\?\C:\Users\operator\.nexus"),
         r"C:\Users\operator\.nexus"

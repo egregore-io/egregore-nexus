@@ -1,0 +1,1 @@
+{"request":{"contents":[{"role":"user","parts":[{"text":"LOOP_FIRST"}]},{"role":"model","parts":[{"functionCall":{"id":"call_test","name":"run_command","args":{"cmd":"sleep 5"}}}]},{"role":"user","parts":[{"functionResponse":{"id":"call_test","name":"run_command","response":{"output":"sample"}}},{"text":"LOOP_SECOND"}]}]}}

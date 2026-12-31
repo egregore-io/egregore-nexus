@@ -77,9 +77,16 @@ pub use launch_config::{
     remove_launch_config_snapshot, save_launch_config_snapshot, take_spawn_launch_config_read,
 };
 pub use log::{
-    clear_structured_log_sink, emit_structured_log, init_tracing, register_structured_log_sink,
-    structured_log_identity, take_stderr_dropped_count, StructuredLogSink, DEFAULT_NEXUS_RUST_LOG,
-    DELIVERY_TARGET, PROXY_TARGET, STRUCTURED_EVENT_TARGET,
+    clear_structured_log_sink, default_log_mode, default_log_mode_for_channel, emit_structured_log,
+    filter_spec_for_mode, init_tracing, init_tracing_with_mode, is_errors_only, log_mode_path,
+    persist_log_archive_last_run, persist_log_archive_settings, persist_log_mode,
+    read_log_archive_last_run, read_log_archive_settings, read_log_mode,
+    read_packaged_release_channel, register_structured_log_sink, regular_dir_bytes,
+    release_channel_for_stamp, resolve_effective_log_mode, runtime_log_mode, set_runtime_log_mode,
+    structured_log_identity, take_stderr_dropped_count, LogArchiveLastRun, LogArchiveSettings,
+    LogMode, StructuredLogSink, DEFAULT_LOG_ARCHIVE_MAX_BYTES, DEFAULT_LOG_ARCHIVE_RETENTION_DAYS,
+    DEFAULT_NEXUS_RUST_LOG, DELIVERY_TARGET, LOG_ARCHIVE_SETTINGS_FILE, LOG_ARCHIVE_STATUS_FILE,
+    LOG_MODE_FILE, PROXY_TARGET, STRUCTURED_EVENT_TARGET,
 };
 pub use mcp_hub::{
     is_loopback_http_url, mcp_hub_allow_stub_from_env, mcp_hub_required_from_env,

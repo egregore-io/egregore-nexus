@@ -1,0 +1,47 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "LOOP_FIRST"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_test",
+          "name": "bash",
+          "input": {}
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_test",
+          "content": "sample"
+        },
+        {
+          "type": "text",
+          "text": "LOOP_SECOND"
+        }
+      ]
+    }
+  ],
+  "model": "sample",
+  "max_tokens": 4096,
+  "stream": true,
+  "tools": [
+    {
+      "name": "bash",
+      "input_schema": {}
+    }
+  ]
+}

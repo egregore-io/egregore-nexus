@@ -304,7 +304,7 @@ async fn run_daemon(
     match nexus_common::derive_node_id() {
         Ok(node_id) => tracing::info!(%node_id, "nexus daemon node identity derived"),
         Err(error) => {
-            tracing::warn!(%error, "nexus daemon node identity unavailable (peer linking disabled)")
+            tracing::error!(%error, "nexus daemon node identity unavailable (peer linking disabled)")
         }
     }
     if let Some(attribution) = nexus::daemon::lifecycle::read_shutdown_attribution(&lifecycle_paths)

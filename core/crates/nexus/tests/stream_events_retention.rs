@@ -140,6 +140,7 @@ async fn gateway_stream_catchup_after_pruning_handles_fresh_window_and_gap_curso
             catchup_boundary: true,
             turn_observation: true,
             queue_events: true,
+            log_mode: None,
         }
     );
     fn strip_and_check_created_at(mut frame: GatewayStreamFrame) -> GatewayStreamFrame {

@@ -233,6 +233,23 @@ class ProgramIdentityTests(unittest.TestCase):
                 self.assertEqual(state["tokens"], 1)
                 self.assertNotIn(t1.token, repr(t1))
 
+                checks = []
+
+                def read_status(endpoint, timeout_ms):
+                    checks.append((endpoint["daemonBootId"], timeout_ms))
+                    return {"unlocked": state["unlocked"], "operatorLoginEpoch": state["epoch"],
+                            "enforceOperatorLoginProof": False}
+
+                before = len(daemon.requests)
+                desktop = asyncio.run(connect_program("sample", nexus_home=tmp, timeout_ms=500,
+                                                      status_reader=read_status))
+                token = asyncio.run(desktop.gateway_token(t1.origin, timeout_ms=501, status_reader=read_status))
+                self.assertEqual(token.token, t1.token)
+                self.assertEqual(checks, [("boot-1", 500), ("boot-1", 501)])
+                with self.assertRaises(ProgramIdentityError):
+                    desktop.gateway_token_sync(t1.origin, status_reader=lambda *_: {})
+                self.assertEqual(len(daemon.requests), before)
+
                 # Invalid origin rejected before IPC.
                 with self.assertRaises(ProgramIdentityError):
                     ident.gateway_token_sync(origin="http://127.0.0.1:4100/path")

@@ -1,0 +1,12 @@
+{
+  "messages": [
+    {
+      "role": "system",
+      "content": "sample"
+    },
+    {
+      "role": "user",
+      "content": "LOOP_FIRST"
+    }
+  ]
+}

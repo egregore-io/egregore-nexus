@@ -252,11 +252,8 @@ fn daemon_install_enables_and_starts_the_systemd_user_service() {
         "install-time PATH missing from unit: {unit}"
     );
     assert!(
-        unit.contains(&format!(
-            "Environment=\"RUST_LOG={}\"",
-            nexus_common::DEFAULT_NEXUS_RUST_LOG
-        )),
-        "nexus-daemon.service must set RUST_LOG to DEFAULT_NEXUS_RUST_LOG: {unit}"
+        !unit.contains("Environment=\"RUST_LOG="),
+        "nexus-daemon.service must not hardcode RUST_LOG (log mode comes from saved setting or release channel): {unit}"
     );
 }
 

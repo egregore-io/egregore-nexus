@@ -9,15 +9,93 @@ use std::path::Path;
 
 type Binding = (u32, u64, Option<(u32, u64)>);
 
+const MANIFEST_LIMIT: u64 = 64 * 1024;
+
+pub(in crate::daemon) fn packaged_entry(exe: &Path) -> Option<()> {
+    let resources = exe.parent()?.join("resources");
+    if !exe.is_absolute() || !resources.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let archive = resources.join("app.asar");
+    // Electron searches the archive first. Never fall back past a bad archive.
+    let bytes = match archive.symlink_metadata() {
+        Ok(meta) if meta.is_file() => archive_manifest(&archive)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let app = resources.join("app");
+            let electron = app.join("electron");
+            if !app.symlink_metadata().ok()?.is_dir()
+                || !electron.symlink_metadata().ok()?.is_dir()
+                || !electron.join("main.cjs").symlink_metadata().ok()?.is_file()
+            {
+                return None;
+            }
+            crate::cli::plugin_registry::read_regular_file_bounded(
+                &app.join("package.json"),
+                MANIFEST_LIMIT,
+            )
+            .ok()?
+        }
+        _ => return None,
+    };
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    (manifest["name"] == "egregore-lens-electron-prealpha"
+        && manifest["main"] == "electron/main.cjs")
+        .then_some(())
+}
+
+// ASAR uses two little-endian Chromium Pickles (header size, JSON string).
+// Read only the index and manifest. Both entries must reside inside the archive.
+fn archive_manifest(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    let mut prefix = [0; 16];
+    file.read_exact(&mut prefix).ok()?;
+    let word = |i: usize| u32::from_le_bytes(prefix[i..i + 4].try_into().unwrap()) as usize;
+    let header = word(4);
+    let len = word(12);
+    if !meta.is_file()
+        || word(0) != 4
+        || !(8..=1024 * 1024).contains(&header)
+        || word(8) != header - 4
+        || len > header - 8
+        || ((len + 3) & !3) != header - 8
+    {
+        return None;
+    }
+    let mut json = vec![0; len];
+    file.read_exact(&mut json).ok()?;
+    let tree: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    let entry = |item: &serde_json::Value| {
+        let offset = item.get("offset")?.as_str()?.parse::<u64>().ok()?;
+        let start = (8 + header as u64).checked_add(offset)?;
+        let size = item.get("size")?.as_u64()?;
+        (size > 0 && start.checked_add(size)? <= meta.len()
+            && item.get("link").is_none() && item.get("unpacked").is_none())
+            .then_some((start, size))
+    };
+    let files = &tree["files"];
+    entry(&files["electron"]["files"]["main.cjs"])?;
+    let (start, size) = entry(&files["package.json"])?;
+    if size > MANIFEST_LIMIT {
+        return None;
+    }
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = vec![0; size as usize];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 // This checks the shape of an Electron main process, not an approved deployment.
 // A trusted application launch record belongs here when one is available.
 fn desktop_entry(process: &ProcessSnapshot, probe: &dyn ProcessProvenanceProbe) -> Option<()> {
     let exe = probe.process_exe(process.pid)?;
-    if exe.file_name()? != "electron" {
-        return None;
-    }
-    let mut args = process.cmdline.iter().skip(1);
-    let entry = args.find(|arg| !arg.starts_with('-'))?;
     if process.cmdline.iter().skip(1).any(|arg| {
         matches!(arg.as_str(), "-e" | "-p" | "--eval" | "--print" | "--type")
             || arg.starts_with("--type=")
@@ -26,6 +104,12 @@ fn desktop_entry(process: &ProcessSnapshot, probe: &dyn ProcessProvenanceProbe) 
     }) {
         return None;
     }
+    match exe.file_name()?.to_str()? {
+        "egregore-lens" => return packaged_entry(&exe),
+        "electron" => {}
+        _ => return None,
+    }
+    let entry = process.cmdline.iter().skip(1).find(|arg| !arg.starts_with('-'))?;
     let entry = Path::new(entry);
     let path = if entry.is_absolute() {
         entry.to_owned()
@@ -170,6 +254,7 @@ mod tests {
         fn process_exe(&self, pid: u32) -> Option<PathBuf> {
             Some(match (pid, self.case) {
                 (21, _) => "/usr/bin/python3.12".into(),
+                (20, "deb" | "appimage" | "renderer") => self.root.join("egregore-lens"),
                 (20, "script") => "/usr/bin/node".into(),
                 (20, "agent") => "/tmp/copy/electron".into(),
                 (20, _) => "/runtime/electron/electron".into(),
@@ -184,6 +269,9 @@ mod tests {
                 (21, "wrong-parent") => (19, vec!["python", "-m", "lens.electron_bridge"]),
                 (21, "other-module") => (20, vec!["python", "-m", "other"]),
                 (21, _) => (20, vec!["python", "-m", "lens.electron_bridge"]),
+                (20, "deb") => (19, vec!["egregore-lens"]),
+                (20, "appimage") => (19, vec!["egregore-lens", "--no-sandbox"]),
+                (20, "renderer") => (19, vec!["egregore-lens", "--type=renderer"]),
                 (20, "helper") => (19, vec!["electron", "--type=renderer", "."]),
                 (20, "no-entry") => (19, vec!["electron"]),
                 (20, "service") => (
@@ -235,7 +323,14 @@ mod tests {
             case: "driver",
             generation: AtomicU64::new(20),
         };
-        for case in ["driver", "service"] {
+        let app = root.join("resources/app");
+        std::fs::create_dir_all(app.join("electron")).unwrap();
+        let manifest = br#"{"name":"egregore-lens-electron-prealpha","main":"electron/main.cjs"}"#;
+        std::fs::write(app.join("package.json"), manifest).unwrap();
+        probe.case = "deb";
+        assert!(verify(&state, &peer(20), &probe).await.is_err());
+        std::fs::write(app.join("electron/main.cjs"), b"main").unwrap();
+        for case in ["driver", "service", "deb", "appimage"] {
             probe.case = case;
             assert_eq!(
                 verify(&state, &peer(20), &probe).await.unwrap(),
@@ -293,7 +388,7 @@ mod tests {
         .await
         .is_err());
         for case in [
-            "script", "agent", "scope", "helper", "no-entry", "missing", "replaced",
+            "renderer", "script", "agent", "scope", "helper", "no-entry", "missing", "replaced",
         ] {
             probe.case = case;
             for pid in [20, 21] {
@@ -307,6 +402,28 @@ mod tests {
             probe.case = case;
             assert!(verify(&state, &peer(21), &probe).await.is_err(), "{case}");
         }
+        probe.case = "deb";
+        std::fs::write(app.join("package.json"), b"{}").unwrap();
+        assert!(verify(&state, &peer(20), &probe).await.is_err());
+
+        let archive = root.join("resources/app.asar");
+        let index = json!({"files": {
+            "package.json": {"offset":"0","size":manifest.len()},
+            "electron": {"files":{"main.cjs":{"offset":manifest.len().to_string(),"size":4}}}
+        }}).to_string();
+        let len = index.len() as u32;
+        let header = 8 + ((len + 3) & !3);
+        let mut bytes: Vec<u8> = [4, header, header - 4, len].into_iter()
+            .flat_map(u32::to_le_bytes).collect();
+        bytes.extend_from_slice(index.as_bytes());
+        bytes.resize(8 + header as usize, 0);
+        bytes.extend_from_slice(manifest);
+        bytes.extend_from_slice(b"main");
+        std::fs::write(&archive, &bytes).unwrap();
+        assert!(verify(&state, &peer(21), &probe).await.is_ok());
+        bytes.pop();
+        std::fs::write(&archive, &bytes).unwrap();
+        assert!(verify(&state, &peer(21), &probe).await.is_err());
         probe.case = "driver";
         let _worker =
             state
