@@ -1833,7 +1833,7 @@ export async function runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReco
         { env: { ...process.env, NEXUS_HOME: nexusHome }, stdio: ['pipe', 'pipe', 'pipe'] },
       );
       try {
-        openClient.stdin.write(`${shellQuote(nexusBin())} attach ${shellQuote(member.sessionId)}\n`);
+        openClient.stdin.write(`${shellQuote(nexusBin())} attach ${shellQuote(member.sessionId)}; exit $?\n`);
       } catch {}
       openClient.stdout.on('data', (chunk) => { openClientOut += chunk.toString('utf8'); });
       openClient.stderr.on('data', (chunk) => { openClientOut += chunk.toString('utf8'); });
@@ -1915,7 +1915,7 @@ export async function runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReco
         { env: { ...process.env, NEXUS_HOME: nexusHome }, stdio: ['pipe', 'pipe', 'pipe'] },
       );
       try {
-        freshClient.stdin.write(`${shellQuote(nexusBin())} attach ${shellQuote(member.sessionId)}\n`);
+        freshClient.stdin.write(`${shellQuote(nexusBin())} attach ${shellQuote(member.sessionId)}; exit $?\n`);
       } catch {}
       freshClient.stdout.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
       freshClient.stderr.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
