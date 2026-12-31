@@ -1678,6 +1678,9 @@ async fn agy_busy_bus_returns_at_the_queue_row_and_settles_on_its_later_receipt(
     rig.fake.drain_one(2).await;
     rig.fake.drain_one(3).await;
     assert_eq!(observer.count.load(Ordering::SeqCst), 2);
+    // Paint frames reach the screen model asynchronously; wait for the drained
+    // rows to disappear before asserting the tray snapshot is clear.
+    wait_until(|| rig.completion.observe_native_queue("s_agy_bus").tray_count == 0).await;
     assert_eq!(rig.completion.observe_native_queue("s_agy_bus").tray_count, 0);
     assert!(!rig.completion.native_queue_is_full());
 }
