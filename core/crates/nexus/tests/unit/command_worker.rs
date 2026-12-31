@@ -3080,7 +3080,8 @@ async fn idle_native_queue_session_claims_operator_prompt_despite_older_pending_
         native_session: native_session.clone(),
         prompted: Mutex::new(Vec::new()),
     });
-    let state = AppState::wire_with_turn_exec(store.clone(), &Config::default(), exec.clone());
+    let mut state = AppState::wire_with_turn_exec(store.clone(), &Config::default(), exec.clone());
+    state.session_mints = Arc::new(crate::daemon::session_mint::SessionMintService::in_memory());
 
     let operator = state
         .identity

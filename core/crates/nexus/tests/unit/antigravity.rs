@@ -924,7 +924,8 @@ async fn daemon_resume_preserves_headless_acp_agy_session_id_mode_backend_and_cw
 
     let mut config = Config::default();
     config.revive_on_startup = false;
-    let state = AppState::wire_pty_with_registry(store.clone(), &config, registry);
+    let mut state = AppState::wire_pty_with_registry(store.clone(), &config, registry);
+    state.session_mints = Arc::new(crate::daemon::session_mint::SessionMintService::in_memory());
     let readiness_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let readiness_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let readiness_ready_hook = readiness_ready.clone();

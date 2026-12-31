@@ -2,7 +2,13 @@
 
 import net from 'node:net';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+
+const RPC_MODULE_PATH = fileURLToPath(import.meta.url);
 
 export const DEFAULT_NEXUS_HOME = process.env.NEXUS_HOME || '/work/h';
 
@@ -286,3 +292,162 @@ export function hubRpc(
 }
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function shellQuote(arg) {
+  return `'${String(arg).replace(/'/g, `'\\''`)}'`;
+}
+
+function buildPtyCommandScript(cmdLine, outFile, errFile, rcFile) {
+  return `${cmdLine} >${shellQuote(outFile)} 2>${shellQuote(errFile)}\nprintf '%s' "$?" >${shellQuote(rcFile)}\nexit\n`;
+}
+
+function readPtyResult(tmpDir, outFile, errFile, rcFile, fallbackStatus, signal, started, rawCombined = '') {
+  let stdout = '';
+  let stderr = '';
+  let status = fallbackStatus ?? (signal ? 128 : 1);
+  try {
+    if (fs.existsSync(outFile)) stdout = fs.readFileSync(outFile, 'utf8');
+  } catch {}
+  try {
+    if (fs.existsSync(errFile)) stderr = fs.readFileSync(errFile, 'utf8');
+  } catch {}
+  try {
+    if (fs.existsSync(rcFile)) {
+      const parsed = Number(fs.readFileSync(rcFile, 'utf8').trim());
+      if (Number.isInteger(parsed)) status = parsed;
+    }
+  } catch {}
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } catch {}
+  return {
+    status,
+    signal: signal ?? null,
+    stdout,
+    stderr,
+    combined: rawCombined,
+    elapsedMs: Date.now() - started,
+  };
+}
+
+export function runInOperatorPty(cmdLine, env = {}, timeoutMs = 35_000, cwd = '/work') {
+  const started = Date.now();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-op-pty-'));
+  const outFile = path.join(tmpDir, 'out');
+  const errFile = path.join(tmpDir, 'err');
+  const rcFile = path.join(tmpDir, 'rc');
+  const res = spawnSync('script', ['-q', '-e', '-c', 'bash -i', '/dev/null'], {
+    input: buildPtyCommandScript(cmdLine, outFile, errFile, rcFile),
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    env: { ...process.env, ...env },
+    cwd,
+  });
+  const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+  return readPtyResult(tmpDir, outFile, errFile, rcFile, res.status, res.signal, started, combined);
+}
+
+export function runInOperatorPtyAsync(cmdLine, env = {}, timeoutMs = 35_000, cwd = '/work') {
+  const started = Date.now();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-op-pty-'));
+  const outFile = path.join(tmpDir, 'out');
+  const errFile = path.join(tmpDir, 'err');
+  const rcFile = path.join(tmpDir, 'rc');
+  return new Promise((resolve) => {
+    let settled = false;
+    let combined = '';
+    const child = spawn('script', ['-q', '-e', '-c', 'bash -i', '/dev/null'], {
+      env: { ...process.env, ...env },
+      cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const finish = (status, signal = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(readPtyResult(tmpDir, outFile, errFile, rcFile, status, signal, started, combined));
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+      finish(124, 'SIGKILL');
+    }, timeoutMs);
+    child.stdout?.on('data', (chunk) => {
+      combined += String(chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      combined += String(chunk);
+    });
+    child.on('error', (err) => {
+      combined += String(err?.message || err);
+      finish(1, null);
+    });
+    child.on('close', (code, signal) => finish(code, signal));
+    try {
+      child.stdin.end(buildPtyCommandScript(cmdLine, outFile, errFile, rcFile));
+    } catch (err) {
+      combined += String(err?.message || err);
+      finish(1, null);
+    }
+  });
+}
+
+export function runCmdInOperatorPty(cmd, args = [], opts = {}) {
+  const cmdLine = [shellQuote(cmd), ...args.map(shellQuote)].join(' ');
+  return runInOperatorPty(cmdLine, opts.env || {}, opts.timeoutMs ?? 35_000, opts.cwd || '/work');
+}
+
+export function runCmdInOperatorPtyAsync(cmd, args = [], opts = {}) {
+  const cmdLine = [shellQuote(cmd), ...args.map(shellQuote)].join(' ');
+  return runInOperatorPtyAsync(cmdLine, opts.env || {}, opts.timeoutMs ?? 35_000, opts.cwd || '/work');
+}
+
+function buildRpcPtyScript(callObj, { nexusHome = DEFAULT_NEXUS_HOME, timeoutMs = 30_000, caller } = {}) {
+  const opts = { nexusHome, timeoutMs: Math.max(1_000, timeoutMs - 3_000) };
+  if (caller !== undefined) opts.caller = caller;
+  return `import { rpc } from ${JSON.stringify(RPC_MODULE_PATH)};\nconst r = await rpc(${JSON.stringify(callObj)}, ${JSON.stringify(opts)});\nprocess.stdout.write(JSON.stringify(r));\n`;
+}
+
+function parseRpcPtyResult(r) {
+  const trimmed = String(r.stdout || '').trim();
+  if (trimmed) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {}
+  }
+  const detail = String(r.stderr || r.combined || '').trim().slice(-260);
+  return { error: { code: -1, message: `pty rpc failed (rc=${r.status}): ${detail}` } };
+}
+
+export function rpcInOperatorPty(callObj, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const env = { NEXUS_HOME: opts.nexusHome || DEFAULT_NEXUS_HOME, ...(opts.env || {}) };
+  const scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-op-rpc-'));
+  const scriptFile = path.join(scriptDir, 'call.mjs');
+  fs.writeFileSync(scriptFile, buildRpcPtyScript(callObj, opts));
+  try {
+    const r = runInOperatorPty(`node ${shellQuote(scriptFile)}`, env, timeoutMs);
+    return parseRpcPtyResult(r);
+  } finally {
+    try {
+      fs.rmSync(scriptDir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+export async function rpcInOperatorPtyAsync(callObj, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const env = { NEXUS_HOME: opts.nexusHome || DEFAULT_NEXUS_HOME, ...(opts.env || {}) };
+  const scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-op-rpc-'));
+  const scriptFile = path.join(scriptDir, 'call.mjs');
+  fs.writeFileSync(scriptFile, buildRpcPtyScript(callObj, opts));
+  try {
+    const r = await runInOperatorPtyAsync(`node ${shellQuote(scriptFile)}`, env, timeoutMs);
+    return parseRpcPtyResult(r);
+  } finally {
+    try {
+      fs.rmSync(scriptDir, { recursive: true, force: true });
+    } catch {}
+  }
+}

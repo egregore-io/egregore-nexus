@@ -86,15 +86,187 @@ scan_deps() {
 }
 
 # names: concrete harness names in core production sources outside the harness
-# tree. Test sources live in tests/ directories per the core test layout gate
-# and are exempt.
+# tree. Test sources in tests/ directories, #[cfg(test)] / #[cfg(all(test, ...))]
+# items, and comments are exempt.
 scan_names() {
-  rg --color never --count-matches --ignore-case \
-    -e '\b(claude|codex|opencode|hermes|agy|antigravity)\b' \
-    --glob '*.rs' \
-    --glob '!core/crates/harness/**' \
-    --glob '!**/tests/**' \
-    core/crates 2>/dev/null || true
+  python3 - <<'PY'
+import os, re
+
+PAT = re.compile(r"\b(claude|codex|opencode|hermes|agy|antigravity)\b", re.I)
+
+def skip_literal(src: str, idx: int) -> int:
+    c = src[idx]
+    if (c == "r" or (c == "b" and idx + 1 < len(src) and src[idx + 1] == "r")) and idx + 1 < len(src):
+        j = idx + (2 if c == "b" else 1)
+        hashes = 0
+        while j < len(src) and src[j] == "#":
+            hashes += 1
+            j += 1
+        if j < len(src) and src[j] == '"':
+            k = src.find('"' + "#" * hashes, j + 1)
+            return len(src) if k == -1 else k + 1 + hashes
+    if c == '"':
+        j = idx + 1
+        while j < len(src):
+            if src[j] == "\\":
+                j += 2
+                continue
+            if src[j] == '"':
+                return j + 1
+            j += 1
+        return len(src)
+    if c == "'" and idx + 2 < len(src):
+        if src[idx + 1] == "\\":
+            k = src.find("'", idx + 2)
+            if k != -1 and k - idx <= 10:
+                return k + 1
+        elif src[idx + 2] == "'":
+            return idx + 3
+    return idx
+
+def strip_comments(src: str) -> str:
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        nl = skip_literal(src, i)
+        if nl > i:
+            out.append(src[i:nl])
+            i = nl
+            continue
+        if src[i : i + 2] == "//":
+            k = src.find("\n", i)
+            if k == -1:
+                break
+            out.append("\n")
+            i = k + 1
+            continue
+        if src[i : i + 2] == "/*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if src[j : j + 2] == "/*":
+                    depth += 1
+                    j += 2
+                elif src[j : j + 2] == "*/":
+                    depth -= 1
+                    j += 2
+                else:
+                    if src[j] == "\n":
+                        out.append("\n")
+                    j += 1
+            i = j
+            continue
+        out.append(src[i])
+        i += 1
+    return "".join(out)
+
+def is_test_only_cfg(attr: str) -> bool:
+    m = re.match(r"^#\s*\[\s*cfg\s*\((.*)\)\s*\]$", attr, re.S)
+    if not m:
+        return False
+    inner = m.group(1).strip()
+    if inner == "test":
+        return True
+    am = re.match(r"^all\s*\((.*)\)$", inner, re.S)
+    if not am:
+        return False
+    # Split top-level comma arguments inside cfg(all(...)).
+    parts, buf, depth = [], [], 0
+    for ch in am.group(1):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+            continue
+        buf.append(ch)
+    parts.append("".join(buf).strip())
+    return any(p == "test" for p in parts)
+
+def strip_cfg_test(src: str) -> str:
+    s = strip_comments(src)
+    res = []
+    i = 0
+    n = len(s)
+    skip_item = False
+    in_brace = False
+    depth = 0
+    while i < n:
+        if skip_item:
+            if s[i] == "\n":
+                res.append("\n")
+                i += 1
+                continue
+            nl = skip_literal(s, i)
+            if nl > i:
+                res.append("\n" * s[i:nl].count("\n"))
+                i = nl
+                continue
+            if s[i] == "{":
+                depth += 1
+                in_brace = True
+            elif s[i] == "}" and in_brace:
+                depth -= 1
+                if depth == 0:
+                    skip_item = False
+                    in_brace = False
+            elif s[i] == ";" and not in_brace:
+                skip_item = False
+            i += 1
+            continue
+        if s[i] == "#":
+            j = i + 1
+            while j < n and s[j] in " \t\n":
+                j += 1
+            if j < n and s[j] == "[":
+                bd = 1
+                k = j + 1
+                while k < n and bd > 0:
+                    nl = skip_literal(s, k)
+                    if nl > k:
+                        k = nl
+                        continue
+                    if s[k] == "[":
+                        bd += 1
+                    elif s[k] == "]":
+                        bd -= 1
+                    k += 1
+                attr = s[i:k]
+                if is_test_only_cfg(attr):
+                    res.append("\n" * attr.count("\n"))
+                    skip_item = True
+                    in_brace = False
+                    depth = 0
+                    i = k
+                    continue
+        nl = skip_literal(s, i)
+        if nl > i:
+            res.append(s[i:nl])
+            i = nl
+            continue
+        res.append(s[i])
+        i += 1
+    return "".join(res)
+
+base = "core/crates"
+for dp, dn, fns in os.walk(base):
+    dn[:] = sorted(
+        d for d in dn
+        if not (dp == base and d == "harness") and d != "tests"
+    )
+    for fn in sorted(fns):
+        if not fn.endswith(".rs"):
+            continue
+        path = os.path.join(dp, fn)
+        with open(path, encoding="utf-8") as fh:
+            prod = strip_cfg_test(fh.read())
+        count = sum(len(PAT.findall(line)) for line in prod.splitlines())
+        if count:
+            print(f"{path}:{count}")
+PY
 }
 
 check_counts dep 'harness manifest reference(s)' < <(scan_deps)

@@ -90,7 +90,8 @@ name core/crates/nexus/src/daemon/app/harness_models.rs|72
 name core/crates/nexus/src/daemon/app/launch_orchestration.rs|98
 name core/crates/nexus/src/daemon/app/presence_lifecycle.rs|41
 name core/crates/nexus/src/daemon/app/revive.rs|79
-name core/crates/nexus/src/daemon/app/revive_headed.rs|63
+# Raised 63->70 for dedicated socket server survival checks (production-only count; comments and cfg(test) excluded).
+name core/crates/nexus/src/daemon/app/revive_headed.rs|70
 name core/crates/nexus/src/daemon/app/runtime_registration.rs|10
 name core/crates/nexus/src/daemon/app/runtime_supervision.rs|2
 name core/crates/nexus/src/daemon/app/startup_revive.rs|28
