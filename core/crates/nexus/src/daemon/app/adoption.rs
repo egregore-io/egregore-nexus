@@ -833,6 +833,9 @@ impl AppState {
             let cancel = lease.arm_attempt_cancel();
             drop(lease);
 
+            let needs_route = crate::daemon::proxy_control::codex_route::has_persisted_codex_proxy_route(
+                self.nexus_home(), &session.0,
+            );
             if !self
                 .adopted_headed_proxy_route_is_live("codex", meta.agent_id(), &session)
                 .await
@@ -841,9 +844,11 @@ impl AppState {
                     target: "nexus::revive",
                     session = %session,
                     name = %row.display_name(),
-                    "active codex-appserver runtime has dead or mismatched proxy route; skipping boot adoption for clean respawn"
+                    "active Codex server has a dead or mismatched proxy route; holding adoption"
                 );
-                self.retire_dead_port_headed_mux("codex", &session).await;
+                if nexus_harness_codex::is_shared_app_server_socket(&codex_sock) {
+                    self.retire_dead_port_headed_mux("codex", &session).await;
+                }
                 continue;
             }
 
@@ -855,6 +860,12 @@ impl AppState {
                     &session,
                 )
                 .await;
+
+            if needs_route && !codex_proxy_attached {
+                tracing::warn!(target: "nexus::revive", session = %session,
+                    "Codex proxy restoration failed; holding server adoption");
+                continue;
+            }
 
             let open_res = tokio::select! {
                 biased;

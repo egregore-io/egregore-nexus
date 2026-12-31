@@ -1322,7 +1322,7 @@ fn boot_codex_adoption_fences_stop_competing_binding_and_shutdown_races() {
 #[test]
 fn surviving_server_keeps_its_ticket_when_the_viewer_is_replaced() {
     let Some(root) = std::env::var_os("NEXUS_CODEX_OWNER_TEST_ROOT").map(PathBuf::from) else {
-        for case in ["server", "revoked", "stale"] {
+        for case in ["server", "revoked", "stale", "dead_route"] {
             spawn_child_case("surviving_server_keeps_its_ticket_when_the_viewer_is_replaced", case);
         }
         return;
@@ -1371,9 +1371,20 @@ fn surviving_server_keeps_its_ticket_when_the_viewer_is_replaced() {
             record["start_time_ticks"] = serde_json::json!(1);
             std::fs::write(path, record.to_string()).unwrap();
         }
+        let route = root.join("nexus-home/runtime/codex-proxy-routes")
+            .join(format!("{}.json", nexus_common::sha256_hex(sid.0.as_bytes())));
+        if case == "dead_route" {
+            std::fs::create_dir_all(route.parent().unwrap()).unwrap();
+            std::fs::write(&route, "{}").unwrap();
+        }
         let result = state.ensure_codex_appserver_live(AGENT_NAME, PROJECT).await;
         if case != "server" {
             assert!(result.is_err(), "unexpected adoption for {case}");
+            if case == "dead_route" {
+                assert!(route.is_file() && server.try_is_alive());
+                assert!(state.ensure_codex_appserver_live(AGENT_NAME, PROJECT).await.is_err());
+                assert!(sessions.find_by_client_key_any_project(&key).await.unwrap().is_some());
+            }
             assert!(!state.pty_supervisor().unwrap().codex_transport().is_bound(&sid));
             let row = sessions.find_by_session_id(&sid).await.unwrap().unwrap();
             assert_eq!(row.client_key.is_none(), case == "revoked");

@@ -1899,6 +1899,15 @@ impl AppState {
                         .adopted_headed_proxy_route_is_live("codex", codex_agent_id, sid)
                         .await
                     {
+                        // Killing the viewer does not change a surviving server's
+                        // proxy URL. Preserve the route record for the next retry.
+                        if verified_upstream_sock.as_deref().is_some_and(|socket| {
+                            !nexus_harness_codex::is_shared_app_server_socket(socket)
+                        }) {
+                            return Err(PlanRejection::Ineligible(pty_err(
+                                "proxy_unavailable: cannot restore surviving Codex server route",
+                            )));
+                        }
                         self.retire_dead_port_headed_mux("codex", sid).await;
                         adopt_existing_mux = false;
                         adopt_server_dir = None;
@@ -2636,7 +2645,11 @@ impl AppState {
                             supervisor.attach_codex_proxy_route(m.row.session_id.clone(), route);
                             codex_proxy_attached = true;
                         }
-                        Ok(None) => {}
+                        // Auto mode may fall back to direct for a fresh launch.
+                        // A running server cannot change its inherited endpoint.
+                        Ok(None) => return Err(SpawnRuntimeError::Other(pty_err(
+                            "proxy_unavailable: cannot restore surviving Codex server route",
+                        ))),
                         Err(error) => {
                             m.revoke_mcp_hub_now().await;
                             return Err(SpawnRuntimeError::Other(error));
