@@ -2554,12 +2554,26 @@ mod proxy_access_control_tests {
             tokio::process::Command::new(binary)
                 .arg("300").kill_on_drop(true).spawn().unwrap()
         };
-        let child = launch(&path);
+        let mut child = launch(&path);
         let peer = |pid| PeerProvenance::UnixSocket {
             pid: Some(pid),
             uid: OsProcessProvenanceProbe.current_euid(),
         };
         let pid = child.id().unwrap();
+        // Let the spawned executable settle before the identity probe reads /proc/<pid>/exe.
+        {
+            use crate::operator_provenance::ProcessProvenanceProbe as _;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while OsProcessProvenanceProbe.process_exe(pid).as_deref() != Some(path.as_path()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker executable never became visible (status={:?})",
+                    child.try_wait()
+                );
+                assert_eq!(child.try_wait().unwrap(), None, "worker exited before identity checks");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         let check = |pid, method: &str| {
             let mut req = DaemonIpcRequest {
                 version: DAEMON_IPC_PROTOCOL_VERSION,
