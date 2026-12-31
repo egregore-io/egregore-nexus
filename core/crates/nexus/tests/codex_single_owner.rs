@@ -286,7 +286,10 @@ async fn seed_codex_runtime(
         codex_thread_id: Some(THREAD_ID.into()),
         codex_home: codex_home.to_path_buf(),
         app_server_sock: codex_sock.to_path_buf(),
-        app_server_pid: None,
+        app_server_pid: match CodexAppServer::recorded_process_status(codex_sock) {
+            nexus_harness_codex::RecordedProcessStatus::Alive(ids) => Some(ids.os_pid),
+            _ => None,
+        },
         mcp_sidecar_pids_json: None,
         app_server_adopted: false,
     })
@@ -364,7 +367,7 @@ fn codex_legacy_live_viewer_with_live_upstream_adopts_both_without_spawning_seco
     const ENV_ROOT: &str = "NEXUS_CODEX_OWNER_TEST_ROOT";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         spawn_child_case(
-            "codex_v1_live_viewer_with_live_upstream_adopts_both_without_spawning_second_host",
+            "codex_legacy_live_viewer_with_live_upstream_adopts_both_without_spawning_second_host",
             "adopt_both",
         );
         return;
@@ -495,7 +498,7 @@ fn codex_legacy_live_viewer_with_missing_upstream_holds_explicit_and_startup_rev
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         for case in ["explicit", "startup_revive"] {
             spawn_child_case(
-                "codex_v1_live_viewer_with_missing_upstream_holds_explicit_and_startup_revive_without_fork_or_ready",
+                "codex_legacy_live_viewer_with_missing_upstream_holds_explicit_and_startup_revive_without_fork_or_ready",
                 case,
             );
         }
@@ -1351,15 +1354,6 @@ fn surviving_server_keeps_its_ticket_when_the_viewer_is_replaced() {
         let daemon = DaemonStore::open(root.join("nexus.db").to_str().unwrap()).await.unwrap();
         let store = Arc::new(daemon.compatibility_store());
         seed_codex_runtime(&store, &sid, &work, &home, server.socket(), false).await;
-        CodexRuntimeStateRepo::new(&store).upsert_launch(CodexRuntimeLaunch {
-            runtime_id: sid.clone(),
-            codex_thread_id: Some(THREAD_ID.into()),
-            codex_home: home,
-            app_server_sock: server.socket().to_owned(),
-            app_server_pid: Some(pid),
-            mcp_sidecar_pids_json: None,
-            app_server_adopted: false,
-        }).await.unwrap();
         let sessions = Sessions::new(&store);
         let key = format!("ck_{}", sid.0);
         let state = AppState::wire_pty(store.clone(), &fast_config(false));
@@ -1394,6 +1388,10 @@ fn surviving_server_keeps_its_ticket_when_the_viewer_is_replaced() {
         assert_eq!(result.unwrap(), sid);
         let sup = state.pty_supervisor().unwrap();
         assert_eq!(sup.codex_bridge_for_test().process_ledger(&sid).unwrap().os_pid, pid);
+        assert!(matches!(
+            nexus::daemon::session_mint::verify_caller_ticket(&store, &sid.0, &key).await.unwrap(),
+            nexus::daemon::session_mint::MintTicketStatus::Valid { .. }
+        ));
         assert!(nexus_store::repos::SessionMints::new(&store)
             .list_ticket_rotations(&sid.0).await.unwrap().is_empty());
         sup.kill_all();
