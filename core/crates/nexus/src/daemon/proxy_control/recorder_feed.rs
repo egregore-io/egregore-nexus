@@ -923,10 +923,9 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
         let mut loss_notice = None;
         let mut synthesized_turn_id = None;
         // A recognized command check deliberately emits no chat pieces, even
-        // if interrupted. A malformed request still takes the loss path. Match
-        // the adapter's classification reason instead of the program name.
-        let verdict_check = normalized.request_kind == nexus_harness_core::wire::RequestKind::Check
-            && normalized.classification_reason == "agy_command_verdict";
+        // if interrupted. A malformed request still takes the loss path; the
+        // adapter owns which checks are deliberate.
+        let verdict_check = adapter.deliberate_silent_check(&normalized);
         if !verdict_check && pieces.is_empty()
             && (truncated || !exchange.ok || exchange.end_reason.is_some())
         {

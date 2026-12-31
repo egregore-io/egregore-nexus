@@ -579,6 +579,12 @@ pub trait ModelExchangeAdapter: Send + Sync {
         exchange: &RawProxyExchange,
         state: &mut AdapterLaneState,
     ) -> NormalizedExchange;
+
+    /// Whether a zero-piece translation is a deliberate check whose interruption
+    /// must not synthesize a lost-turn notice. Defaults to false.
+    fn deliberate_silent_check(&self, _normalized: &NormalizedExchange) -> bool {
+        false
+    }
 }
 
 /// Case-insensitive HTTP header lookup returning the last non-empty value for `name`.
