@@ -190,16 +190,75 @@ pub fn summarize_google_request(body: &Value, path: Option<&str>) -> Option<Goog
         }
         if !texts.is_empty() {
             let joined = texts.join("\n");
-            if !joined.trim().is_empty() {
+            let match_items = unwrap_enclosing_google_user_requests(&joined);
+            if match_items.is_empty() {
                 let digest = prompt_text_sha256(&joined);
                 summary.user_message_digests.push(digest.clone());
                 summary.last_user_sha256 = Some(digest);
-                summary.last_user_text = Some(joined);
+            } else {
+                for item in match_items {
+                    let digest = prompt_text_sha256(item);
+                    summary.user_message_digests.push(digest.clone());
+                    summary.last_user_sha256 = Some(digest);
+                }
             }
+            summary.last_user_text = Some(joined);
         }
     }
 
     Some(summary)
+}
+
+fn strip_optional_google_metadata_block(rest: &str) -> Option<&str> {
+    for (open, close) in [
+        ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+        ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
+    ] {
+        if let Some(after) = rest.strip_prefix(open) {
+            let end = after.find(close)?;
+            return Some(&after[end + close.len()..]);
+        }
+    }
+    None
+}
+
+/// Extract inner `<USER_REQUEST>` slices for prompt-hash comparison ONLY when the wrapper
+/// encloses the entire trimmed text (one or more `<USER_REQUEST>...</USER_REQUEST>` blocks with
+/// optional trailing `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` blocks and nothing else).
+/// Never shortens what is stored in `last_user_text`.
+fn unwrap_enclosing_google_user_requests(raw: &str) -> Vec<&str> {
+    const START: &str = "<USER_REQUEST>";
+    const END: &str = "</USER_REQUEST>";
+    let mut rest = raw.trim();
+    if !rest.starts_with(START) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let Some(after) = rest.strip_prefix(START) else {
+            return Vec::new();
+        };
+        let Some(e_idx) = after.find(END) else {
+            return Vec::new();
+        };
+        let inner = &after[..e_idx];
+        let inner = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
+        let inner = inner
+            .strip_suffix("\r\n")
+            .or_else(|| inner.strip_suffix('\n'))
+            .unwrap_or(inner);
+        if !inner.trim().is_empty() {
+            out.push(inner);
+        }
+        rest = after[e_idx + END.len()..].trim_start();
+        while let Some(next) = strip_optional_google_metadata_block(rest) {
+            rest = next.trim_start();
+        }
+    }
+    out
 }
 
 /// Parsed Google response summary alongside ordered normalized events and originals.
@@ -693,5 +752,38 @@ mod tests {
         ]);
         assert!(ambig.had_ambiguous_candidates);
         assert!(!ambig.has_primary_stop());
+    }
+
+    #[test]
+    fn google_user_request_wrapper_unwraps_only_when_enclosing_and_preserves_stored_text() {
+        let wrapped = "<USER_REQUEST>\nReply with exact text: AGY_OK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 12:00.\n</ADDITIONAL_METADATA>";
+        let summary = summarize_google_request(
+            &json!({ "contents": [{ "role": "user", "parts": [{ "text": wrapped }] }] }),
+            None,
+        )
+        .expect("enclosing wrapper");
+        assert_eq!(
+            summary.last_user_sha256.as_deref(),
+            Some(prompt_text_sha256("Reply with exact text: AGY_OK").as_str()),
+            "enclosing <USER_REQUEST> wrapper must hash inner request for comparison"
+        );
+        assert_eq!(
+            summary.last_user_text.as_deref(),
+            Some(wrapped),
+            "stored last_user_text must preserve the full verbatim text as sent"
+        );
+
+        let embedded = "Please inspect this example:\n<USER_REQUEST>\ninner only\n</USER_REQUEST>\nthanks";
+        let embedded_summary = summarize_google_request(
+            &json!({ "contents": [{ "role": "user", "parts": [{ "text": embedded }] }] }),
+            None,
+        )
+        .expect("embedded tag");
+        assert_eq!(
+            embedded_summary.last_user_sha256.as_deref(),
+            Some(prompt_text_sha256(embedded).as_str()),
+            "embedded <USER_REQUEST> must not unwrap when it does not enclose the whole text"
+        );
+        assert_eq!(embedded_summary.last_user_text.as_deref(), Some(embedded));
     }
 }

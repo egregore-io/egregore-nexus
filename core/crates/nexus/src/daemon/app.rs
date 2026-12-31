@@ -2790,6 +2790,7 @@ impl AppState {
         );
         let codex_setup_hook_slot = routing_turn_exec.codex_setup_hook_slot();
         let sign_in_hook_slot = routing_turn_exec.sign_in_hook_slot();
+        let turn_exec_delivery_confirmation = routing_turn_exec.delivery_confirmation_slot();
         let turn_exec: Arc<dyn AgentTurnExecutionPort> = routing_turn_exec;
         // Live protocol attachment follows the same existing headed ownership, independently of
         // legacy text delivery. Bound-but-unsupported never starts a hidden headless backend.
@@ -2835,6 +2836,7 @@ impl AppState {
         }
 
         supervisor.attach_delivery_confirmation(state.delivery_confirmation.clone());
+        let _ = turn_exec_delivery_confirmation.set(state.delivery_confirmation.clone());
         supervisor.transport().set_paste_recovery(Arc::new(
             crate::daemon::bus_paste_recovery::PasteRecoveryReporter::new(
                 state.store.clone(),

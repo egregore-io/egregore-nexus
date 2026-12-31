@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use nexus_common::render_identified_input_for;
+use nexus_common::{render_identified_input_for, render_injected_turn_for};
 use nexus_contracts::ids::{AgentId, SessionId};
 use nexus_contracts::ports::{
     AgentTurnExecutionPort, ContractError, EventSink, IdentityPort, InjectError, InjectResult,
@@ -24,6 +24,7 @@ use nexus_contracts::{
 use nexus_harness_codex::CodexAppServerTransport;
 
 use crate::daemon::acp_turn_dispatch;
+use crate::daemon::delivery_confirmation::DeliveryConfirmationTracker;
 use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
 use crate::daemon::headed_acp::{HeadedAcpPolicy, HeadedRequestPort};
 use crate::daemon::pty_supervisor::PtySupervisor;
@@ -60,6 +61,7 @@ pub struct RoutingTurnExec {
     acp_sessions: Option<Arc<dyn AcpSessionPort>>,
     identity: Option<Arc<dyn IdentityPort>>,
     supervisor: Option<Arc<PtySupervisor>>,
+    delivery_confirmation: Arc<std::sync::OnceLock<Arc<DeliveryConfirmationTracker>>>,
     codex_setup_hook: Arc<std::sync::OnceLock<Arc<dyn CodexSetupStateHook>>>,
     sign_in_hook: Arc<std::sync::OnceLock<Arc<dyn TurnSignInHook>>>,
 }
@@ -77,8 +79,144 @@ impl RoutingTurnExec {
             acp_sessions: None,
             identity: None,
             supervisor: None,
+            delivery_confirmation: Arc::new(std::sync::OnceLock::new()),
             codex_setup_hook: Arc::new(std::sync::OnceLock::new()),
             sign_in_hook: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    pub fn with_delivery_confirmation(
+        self,
+        tracker: Arc<DeliveryConfirmationTracker>,
+    ) -> Self {
+        let _ = self.delivery_confirmation.set(tracker);
+        self
+    }
+
+    pub(crate) fn delivery_confirmation_slot(
+        &self,
+    ) -> Arc<std::sync::OnceLock<Arc<DeliveryConfirmationTracker>>> {
+        self.delivery_confirmation.clone()
+    }
+
+    fn bus_batch_ids(
+        batch: &NexusBatch,
+        accepted_event: Option<&WsEvent>,
+    ) -> (String, Vec<String>) {
+        let individual: Vec<String> = if !batch.message_ids.is_empty() {
+            batch.message_ids.iter().map(|id| id.0.clone()).collect()
+        } else if let Some(WsEvent::AgentUpdate { data, .. }) = accepted_event {
+            data.get("messageIds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if let Some(WsEvent::AgentUpdate { data, .. }) = accepted_event {
+            if let Some(cid) = data
+                .get("clientMessageId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return (cid.to_owned(), individual);
+            }
+        }
+        let batch_id = if individual.is_empty() {
+            "bus:empty".to_string()
+        } else {
+            format!("bus:{}", individual.join(","))
+        };
+        (batch_id, individual)
+    }
+
+    fn bus_event_ids(accepted_event: &WsEvent) -> Option<(String, Vec<String>)> {
+        let WsEvent::AgentUpdate {
+            kind: nexus_contracts::AgentUpdateKind::UserInput,
+            data,
+            ..
+        } = accepted_event
+        else {
+            return None;
+        };
+        let cid = data
+            .get("clientMessageId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| s.starts_with("bus:"))
+            .map(ToOwned::to_owned)?;
+        let individual: Vec<String> = data
+            .get("messageIds")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((cid, individual))
+    }
+
+    fn rendered_bus_batch_text(&self, recipient: &SessionId, batch: &NexusBatch) -> String {
+        if self.bound_acp_port(recipient).is_some()
+            || self.codex.is_bound(recipient)
+            || self.pty.is_bound(recipient)
+        {
+            render_identified_input_for(batch, &recipient.0)
+        } else {
+            render_injected_turn_for(batch, &recipient.0)
+        }
+    }
+
+    fn register_bus_prompt_ref(
+        &self,
+        recipient: &SessionId,
+        client_message_id: &str,
+        individual_ids: &[String],
+        text: &str,
+    ) {
+        let Some(tracker) = self.delivery_confirmation.get() else {
+            return;
+        };
+        if self.bound_acp_port(recipient).is_some() || self.pty.is_bound(recipient) {
+            tracker.expect_bus_typed(&recipient.0, text, client_message_id, individual_ids);
+        } else {
+            tracker.note_delivered_prompt(&recipient.0, client_message_id, text);
+        }
+    }
+
+    fn forget_bus_prompt_ref(&self, session_id: &str, client_message_id: &str) {
+        if let Some(tracker) = self.delivery_confirmation.get() {
+            tracker.forget_bus_typed(session_id, client_message_id);
+        }
+    }
+
+    fn contract_never_entered_harness(err: &ContractError) -> bool {
+        if err.code == nexus_contracts::codes::DELIVERY_UNCERTAIN
+            || err.message.starts_with("headed_delivery_uncertain:")
+        {
+            return false;
+        }
+        let lower = err.message.to_ascii_lowercase();
+        !lower.contains("outcome unknown") && !lower.contains("uncertain")
+    }
+
+    fn inject_error_never_entered_harness(err: &InjectError) -> bool {
+        match err {
+            InjectError::Deferred { .. }
+            | InjectError::OperatorAction(_)
+            | InjectError::OperatorActionHold { .. } => true,
+            InjectError::Contract(contract) => Self::contract_never_entered_harness(contract),
+            InjectError::ProviderLimit(_)
+            | InjectError::ProviderError(_)
+            | InjectError::CompletionTimeout { .. } => false,
         }
     }
 
@@ -345,6 +483,9 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 });
             }
         }
+        let (bus_cid, bus_individual) = Self::bus_batch_ids(batch, None);
+        let bus_text = self.rendered_bus_batch_text(recipient, batch);
+        self.register_bus_prompt_ref(recipient, &bus_cid, &bus_individual, &bus_text);
         let result = if let Some(port) = self.bound_acp_port(recipient) {
             let agent_id = self.resolve_agent_id(recipient).await;
             let text = render_identified_input_for(batch, &recipient.0);
@@ -368,6 +509,11 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 .inject_turn(recipient, batch)
                 .await
         };
+        if let Err(err) = &result {
+            if Self::contract_never_entered_harness(err) {
+                self.forget_bus_prompt_ref(&recipient.0, &bus_cid);
+            }
+        }
         if let Some(binding) = &codex_binding {
             if binding.is_current() {
                 if let Some(hook) = self.codex_setup_hook.get() {
@@ -412,6 +558,9 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 });
             }
         }
+        let (bus_cid, bus_individual) = Self::bus_batch_ids(batch, Some(&accepted_event));
+        let bus_text = self.rendered_bus_batch_text(recipient, batch);
+        self.register_bus_prompt_ref(recipient, &bus_cid, &bus_individual, &bus_text);
         let result = if let Some(port) = self.bound_acp_port(recipient) {
             let agent_id = self.resolve_agent_id(recipient).await;
             let text = render_identified_input_for(batch, &recipient.0);
@@ -434,6 +583,11 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 .inject_turn_observed(recipient, batch, events, accepted_event)
                 .await
         };
+        if let Err(err) = &result {
+            if Self::inject_error_never_entered_harness(err) {
+                self.forget_bus_prompt_ref(&recipient.0, &bus_cid);
+            }
+        }
         if let Some(binding) = &codex_binding {
             if binding.is_current() {
                 if let Some(hook) = self.codex_setup_hook.get() {
@@ -525,6 +679,10 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 });
             }
         }
+        let bus_ids = Self::bus_event_ids(&accepted_event);
+        if let Some((cid, individual)) = bus_ids.as_ref() {
+            self.register_bus_prompt_ref(recipient, cid, individual, &text);
+        }
         let result = if let Some(port) = self.bound_acp_port(recipient) {
             let agent_id = self.resolve_agent_id(recipient).await;
             acp_turn_dispatch::dispatch_prompt(
@@ -542,6 +700,11 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 .prompt_observed(recipient, text, events, accepted_event)
                 .await
         };
+        if let (Some((cid, _)), Err(err)) = (bus_ids.as_ref(), &result) {
+            if Self::contract_never_entered_harness(err) {
+                self.forget_bus_prompt_ref(&recipient.0, cid);
+            }
+        }
         if let Some(binding) = &codex_binding {
             if binding.is_current() {
                 if let Some(hook) = self.codex_setup_hook.get() {
@@ -579,6 +742,10 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 });
             }
         }
+        let bus_ids = Self::bus_event_ids(&accepted_event);
+        if let Some((cid, individual)) = bus_ids.as_ref() {
+            self.register_bus_prompt_ref(recipient, cid, individual, &text);
+        }
         let result = if let Some(port) = self.bound_acp_port(recipient) {
             let agent_id = self.resolve_agent_id(recipient).await;
             acp_turn_dispatch::queue_prompt_observed(
@@ -595,6 +762,11 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 .queue_prompt_observed(recipient, text, events, accepted_event)
                 .await
         };
+        if let (Some((cid, _)), Err(err)) = (bus_ids.as_ref(), &result) {
+            if Self::contract_never_entered_harness(err) {
+                self.forget_bus_prompt_ref(&recipient.0, cid);
+            }
+        }
         if let Some(binding) = &codex_binding {
             if binding.is_current() {
                 if let Some(hook) = self.codex_setup_hook.get() {
@@ -632,6 +804,10 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 });
             }
         }
+        let bus_ids = Self::bus_event_ids(&accepted_event);
+        if let Some((cid, individual)) = bus_ids.as_ref() {
+            self.register_bus_prompt_ref(recipient, cid, individual, &text);
+        }
         let result = if let Some(port) = self.bound_acp_port(recipient) {
             let agent_id = self.resolve_agent_id(recipient).await;
             acp_turn_dispatch::admit_operator_prompt(
@@ -648,6 +824,11 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 .admit_operator_prompt(recipient, text, events, accepted_event)
                 .await
         };
+        if let (Some((cid, _)), Err(err)) = (bus_ids.as_ref(), &result) {
+            if Self::contract_never_entered_harness(err) {
+                self.forget_bus_prompt_ref(&recipient.0, cid);
+            }
+        }
         if let Some(binding) = &codex_binding {
             if binding.is_current() {
                 if let Some(hook) = self.codex_setup_hook.get() {
@@ -671,9 +852,13 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         events: Arc<dyn EventSink>,
         accepted_event: WsEvent,
     ) -> PortResult<SteerResponse> {
-        if let Some(port) = self.bound_acp_port(recipient) {
+        let bus_ids = Self::bus_event_ids(&accepted_event);
+        if let Some((cid, individual)) = bus_ids.as_ref() {
+            self.register_bus_prompt_ref(recipient, cid, individual, &text);
+        }
+        let result = if let Some(port) = self.bound_acp_port(recipient) {
             let agent_id = self.resolve_agent_id(recipient).await;
-            return acp_turn_dispatch::steer_observed(
+            acp_turn_dispatch::steer_observed(
                 port.as_ref(),
                 recipient,
                 agent_id,
@@ -681,11 +866,18 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 events,
                 accepted_event,
             )
-            .await;
-        }
-        self.turn_backend(recipient)
-            .steer_observed(recipient, text, events, accepted_event)
             .await
+        } else {
+            self.turn_backend(recipient)
+                .steer_observed(recipient, text, events, accepted_event)
+                .await
+        };
+        if let (Some((cid, _)), Err(err)) = (bus_ids.as_ref(), &result) {
+            if Self::contract_never_entered_harness(err) {
+                self.forget_bus_prompt_ref(&recipient.0, cid);
+            }
+        }
+        result
     }
 
     fn steer_capability(&self, recipient: &SessionId) -> SteerCapability {
@@ -1063,6 +1255,7 @@ mod tests {
         interrupt_sessions: Vec<SessionId>,
         idle_sessions: Vec<SessionId>,
         liveness: Option<bool>,
+        fail_next_inject: std::collections::VecDeque<InjectError>,
     }
 
     impl FakeAcp {
@@ -1070,6 +1263,9 @@ mod tests {
             let fake = FakeAcp::default();
             fake.inner.lock().unwrap().liveness = alive;
             fake
+        }
+        fn fail_next_inject(&self, err: InjectError) {
+            self.inner.lock().unwrap().fail_next_inject.push_back(err);
         }
         fn mark_idle(&self, sid: SessionId) {
             self.inner.lock().unwrap().idle_sessions.push(sid);
@@ -1093,6 +1289,21 @@ mod tests {
                 .unwrap()
                 .inject_sessions
                 .push(recipient.clone());
+            Ok(())
+        }
+
+        async fn inject_turn_observed(
+            &self,
+            recipient: &SessionId,
+            _batch: &NexusBatch,
+            _events: Arc<dyn EventSink>,
+            _accepted_event: WsEvent,
+        ) -> InjectResult<()> {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(err) = state.fail_next_inject.pop_front() {
+                return Err(err);
+            }
+            state.inject_sessions.push(recipient.clone());
             Ok(())
         }
 
@@ -1742,6 +1953,291 @@ mod tests {
         assert_eq!(
             router.check_prompt_readiness(&sid),
             PromptReadiness::NotReady("acp_session_not_registered".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn bus_dispatch_registers_prompt_refs_for_single_multi_and_queued_turns() {
+        use nexus_contracts::batch::BatchMessage;
+        use nexus_contracts::{AgentUpdateKind, Kind, MessageId, Scope};
+        use nexus_harness_core::wire::prompt_text_sha256;
+
+        struct NoopSink;
+        #[async_trait]
+        impl EventSink for NoopSink {
+            async fn emit(&self, _event: WsEvent) {}
+        }
+
+        let tracker = Arc::new(DeliveryConfirmationTracker::new());
+        let fake_acp = FakeAcp::with_liveness(Some(true));
+        let router = RoutingTurnExec::new(
+            CodexAppServerTransport::new(),
+            PtyTransport::default(),
+            Arc::new(fake_acp),
+        )
+        .with_delivery_confirmation(tracker.clone());
+
+        let sid = SessionId("s_bus_refs_acp".into());
+        let single_batch = NexusBatch {
+            counts: BatchCounts {
+                dms: 1,
+                thread: 0,
+                total: 1,
+            },
+            dms: vec![BatchMessage {
+                id: MessageId("m_single_dm".into()),
+                from: "operator".into(),
+                kind: Kind::Human,
+                scope: Scope::Dm,
+                thread: None,
+                topic: None,
+                body: "Reply with exact text: SINGLE_OK".into(),
+                truncated: false,
+                auto_reply: false,
+                relay: None,
+                via: None,
+                node: None,
+            }],
+            threads: vec![],
+            dm_message_ids: vec![MessageId("m_single_dm".into())],
+            thread_message_ids: vec![],
+            message_ids: vec![MessageId("m_single_dm".into())],
+        };
+        let single_accepted = WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({
+                "text": "Reply with exact text: SINGLE_OK",
+                "source": "bus",
+                "clientMessageId": "bus:m_single_dm",
+            }),
+        };
+        router
+            .inject_turn_observed(&sid, &single_batch, Arc::new(NoopSink), single_accepted)
+            .await
+            .expect("single bus inject");
+
+        let refs = tracker.recent_prompt_refs(&sid.0);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].client_message_id, "bus:m_single_dm");
+        assert_eq!(
+            refs[0].text_sha256,
+            prompt_text_sha256("Reply with exact text: SINGLE_OK")
+        );
+
+        let multi_batch = NexusBatch {
+            counts: BatchCounts {
+                dms: 2,
+                thread: 0,
+                total: 2,
+            },
+            dms: vec![
+                BatchMessage {
+                    id: MessageId("m_multi_a".into()),
+                    from: "peer".into(),
+                    kind: Kind::Agent,
+                    scope: Scope::Dm,
+                    thread: None,
+                    topic: None,
+                    body: "First message".into(),
+                    truncated: false,
+                    auto_reply: false,
+                    relay: None,
+                    via: None,
+                    node: None,
+                },
+                BatchMessage {
+                    id: MessageId("m_multi_b".into()),
+                    from: "peer".into(),
+                    kind: Kind::Agent,
+                    scope: Scope::Dm,
+                    thread: None,
+                    topic: None,
+                    body: "Second message".into(),
+                    truncated: false,
+                    auto_reply: false,
+                    relay: None,
+                    via: None,
+                    node: None,
+                },
+            ],
+            threads: vec![],
+            dm_message_ids: vec![
+                MessageId("m_multi_a".into()),
+                MessageId("m_multi_b".into()),
+            ],
+            thread_message_ids: vec![],
+            message_ids: vec![
+                MessageId("m_multi_a".into()),
+                MessageId("m_multi_b".into()),
+            ],
+        };
+        let multi_rendered = render_injected_turn_for(&multi_batch, &sid.0);
+        let multi_accepted = WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({
+                "text": multi_rendered,
+                "source": "bus",
+                "clientMessageId": "bus:m_multi_a,m_multi_b",
+            }),
+        };
+        router
+            .inject_turn_observed(&sid, &multi_batch, Arc::new(NoopSink), multi_accepted)
+            .await
+            .expect("multi bus inject");
+
+        let queued_text = render_identified_input_for(&multi_batch, &sid.0);
+        let queued_accepted = WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({
+                "text": queued_text,
+                "source": "bus",
+                "clientMessageId": "bus:m_queued_a,m_queued_b",
+            }),
+        };
+        router
+            .queue_prompt_observed(
+                &sid,
+                queued_text.clone(),
+                Arc::new(NoopSink),
+                queued_accepted,
+            )
+            .await
+            .expect("queued bus dispatch");
+
+        let refs = tracker.recent_prompt_refs(&sid.0);
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[1].client_message_id, "bus:m_multi_a,m_multi_b");
+        assert_eq!(refs[1].text_sha256, prompt_text_sha256(&multi_rendered));
+        assert_eq!(refs[2].client_message_id, "bus:m_queued_a,m_queued_b");
+        assert_eq!(refs[2].text_sha256, prompt_text_sha256(&queued_text));
+    }
+
+    #[tokio::test]
+    async fn refused_pre_entry_bus_dm_does_not_steal_later_identical_dm() {
+        use nexus_contracts::batch::BatchMessage;
+        use nexus_contracts::{AgentUpdateKind, Kind, MessageId, Scope};
+        use nexus_harness_core::wire::{
+            match_prompt_origin_ref, prompt_text_sha256, AdapterLaneState, ExchangeCaller,
+            PromptOriginRef,
+        };
+
+        struct NoopSink;
+        #[async_trait]
+        impl EventSink for NoopSink {
+            async fn emit(&self, _event: WsEvent) {}
+        }
+
+        let tracker = Arc::new(DeliveryConfirmationTracker::new());
+        let fake_acp = FakeAcp::with_liveness(Some(true));
+        fake_acp.fail_next_inject(InjectError::Contract(ContractError {
+            code: -32004,
+            message: "no adapter ready for session".into(),
+        }));
+        let router = RoutingTurnExec::new(
+            CodexAppServerTransport::new(),
+            PtyTransport::default(),
+            Arc::new(fake_acp),
+        )
+        .with_delivery_confirmation(tracker.clone());
+
+        let sid = SessionId("s_refused_then_identical".into());
+        let body = "Reply with exact text: IDENTICAL_DM_OK";
+        let make_dm = |id: &str| NexusBatch {
+            counts: BatchCounts {
+                dms: 1,
+                thread: 0,
+                total: 1,
+            },
+            dms: vec![BatchMessage {
+                id: MessageId(id.into()),
+                from: "operator".into(),
+                kind: Kind::Human,
+                scope: Scope::Dm,
+                thread: None,
+                topic: None,
+                body: body.into(),
+                truncated: false,
+                auto_reply: false,
+                relay: None,
+                via: None,
+                node: None,
+            }],
+            threads: vec![],
+            dm_message_ids: vec![MessageId(id.into())],
+            thread_message_ids: vec![],
+            message_ids: vec![MessageId(id.into())],
+        };
+
+        let dm_a = make_dm("m_refused_a");
+        let ev_a = WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({
+                "text": body,
+                "source": "bus",
+                "clientMessageId": "bus:m_refused_a",
+            }),
+        };
+        let err = router
+            .inject_turn_observed(&sid, &dm_a, Arc::new(NoopSink), ev_a)
+            .await
+            .expect_err("first DM must fail pre-entry with InjectError::Contract");
+        assert!(matches!(err, InjectError::Contract(_)));
+        assert!(
+            tracker.recent_prompt_refs(&sid.0).is_empty(),
+            "refused pre-entry turn must clear its prompt ref immediately"
+        );
+
+        let dm_b = make_dm("m_delivered_b");
+        let ev_b = WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({
+                "text": body,
+                "source": "bus",
+                "clientMessageId": "bus:m_delivered_b",
+            }),
+        };
+        router
+            .inject_turn_observed(&sid, &dm_b, Arc::new(NoopSink), ev_b)
+            .await
+            .expect("second identical DM must succeed");
+
+        let refs = tracker.recent_prompt_refs(&sid.0);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].client_message_id, "bus:m_delivered_b");
+
+        let prompt_refs: Vec<PromptOriginRef> = refs
+            .into_iter()
+            .map(|r| PromptOriginRef {
+                client_message_id: r.client_message_id,
+                text_sha256: r.text_sha256,
+                turn_origin: Some("bus".into()),
+                is_meta: false,
+                wakeup_source: None,
+            })
+            .collect();
+        let digest = prompt_text_sha256(body);
+        let matched = match_prompt_origin_ref(
+            &prompt_refs,
+            std::slice::from_ref(&digest),
+            Some(&digest),
+            &ExchangeCaller {
+                program: "claude".into(),
+                session: sid.0.clone(),
+                agent: "agent-1".into(),
+                model: "claude-sonnet-4-6".into(),
+                ..Default::default()
+            },
+            &AdapterLaneState::default(),
+        )
+        .expect("delivered DM B must match");
+        assert_eq!(
+            matched.client_message_id, "bus:m_delivered_b",
+            "identical DM B must be attributed to B, never to refused DM A"
         );
     }
 }

@@ -295,6 +295,13 @@ def run_hook_runner(args):
                 "generation": generation,
                 "result": {{"action": "continue", "count": len(events)}},
             }}), flush=True)
+        elif proto == "nexus.recording.read_auth/v1":
+            print(json.dumps({{
+                "protocol": proto,
+                "requestId": req_id,
+                "generation": generation,
+                "result": {{"ok": True}},
+            }}), flush=True)
         elif proto == "nexus.recording.compact/v1":
             agent_id = req["binding"]["agentId"]
             print(json.dumps({{
@@ -6918,6 +6925,756 @@ else:
             1,
             "concurrent native vs proxy claim must write strictly one PACT turn, got {distinct_race_turns:?}"
         );
+        feeder.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bus_turns_correlate_claude_codex_and_antigravity_seen_turns_without_backup_duplicates() {
+        use std::collections::{BTreeSet, VecDeque};
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use nexus::daemon::delivery_confirmation::DeliveryConfirmationTracker;
+        use nexus::daemon::proxy_control::recorder_feed::{
+            AdapterRegistryExchangeHandler, CapturedProxyExchange, ProxyRecorderExchangeHandler,
+        };
+        use nexus::daemon::pty_transport::PtyTransport;
+        use nexus::daemon::routing_turn_exec::RoutingTurnExec;
+        use nexus_contracts::batch::{BatchCounts, BatchMessage, NexusBatch};
+        use nexus_contracts::{
+            AgentTurnExecutionPort, ContractError, EventSink, InjectError, InjectResult, Kind,
+            MessageId, PortResult, RemoveRequest, RemoveResponse, Scope, SpawnRequest,
+            SpawnResponse, WsEvent,
+        };
+        use nexus_harness_codex::app_server::{CodexAppServerClient, CodexAppServerTransport};
+        use nexus_pty::render_identified_input_for;
+        use nexus_pty::render_injected_turn_for;
+
+        #[derive(Clone, Default)]
+        struct TestAcp {
+            fail_next: Arc<Mutex<VecDeque<InjectError>>>,
+        }
+        #[async_trait]
+        impl AgentTurnExecutionPort for TestAcp {
+            async fn inject_turn(&self, _r: &SessionId, _b: &NexusBatch) -> PortResult<()> {
+                Ok(())
+            }
+            async fn inject_turn_observed(
+                &self,
+                _r: &SessionId,
+                _b: &NexusBatch,
+                _events: Arc<dyn EventSink>,
+                _accepted: WsEvent,
+            ) -> InjectResult<()> {
+                if let Some(err) = self.fail_next.lock().unwrap().pop_front() {
+                    return Err(err);
+                }
+                Ok(())
+            }
+            async fn launch(&self, _req: SpawnRequest) -> PortResult<SpawnResponse> {
+                unimplemented!()
+            }
+            async fn remove(&self, _req: RemoveRequest) -> PortResult<RemoveResponse> {
+                unimplemented!()
+            }
+            async fn prompt(&self, _r: &SessionId, _text: String) -> PortResult<()> {
+                Ok(())
+            }
+        }
+
+        struct NoopSink;
+        #[async_trait]
+        impl EventSink for NoopSink {
+            async fn emit(&self, _event: WsEvent) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let nexus_home = dir.path().join("nexus-home");
+        make_private_dir(&nexus_home);
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        let log_path = dir.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
+        let cfg = resolve_pact_writer_config_with_explicit_binary(&nexus_home, Some(fake_bin), None)
+            .unwrap()
+            .unwrap();
+        let db = nexus_store::DaemonStore::open_with_transport(
+            &nexus_home.join("nexus.db").to_string_lossy(),
+            &nexus_home.join("transport.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let store = Arc::new(db.compatibility_store());
+        let hub = Arc::new(CoreEventHub::new());
+        let feeder = PactRecorderFeeder::start_with_sinks(
+            cfg.clone(),
+            Some(store.clone()),
+            Some(hub.clone()),
+        )
+        .await
+        .unwrap();
+        let gw = GatewayStreamPublisher::new(64);
+        gw.attach_core_events(hub.clone());
+        gw.attach_daemon_pact_recorder(feeder.clone());
+        let ws_sink = nexus::daemon::services::ws_sink::WsSink::new(64, Some(store.clone()))
+            .with_gateway_stream(gw);
+        ws_sink.attach_core_events(hub.clone());
+
+        let sid_claude = SessionId("s_bus_claude".into());
+        let sid_codex = SessionId("s_bus_codex".into());
+        let sid_agy = SessionId("s_bus_agy".into());
+        seed_agent_session(&store, "a_bus_claude", &sid_claude, "bus-claude").await;
+        seed_agent_session(&store, "a_bus_codex", &sid_codex, "bus-codex").await;
+        seed_agent_session(&store, "a_bus_agy", &sid_agy, "bus-agy").await;
+
+        // Bind Codex session to a minimal fake app-server socket so RoutingTurnExec routes
+        // Codex via CodexAppServerTransport (using render_identified_input_for).
+        let codex_sock = dir.path().join("codex-app-server.sock");
+        let codex_listener = tokio::net::UnixListener::bind(&codex_sock).unwrap();
+        let codex_server = tokio::spawn(async move {
+            use futures::{SinkExt, StreamExt};
+            use tokio_tungstenite::accept_async;
+            use tokio_tungstenite::tungstenite::Message;
+            if let Ok((stream, _)) = codex_listener.accept().await {
+                if let Ok(mut ws) = accept_async(stream).await {
+                    while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            let Some(id) = v.get("id").cloned() else {
+                                continue;
+                            };
+                            let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                            let result = if method == "initialize" {
+                                json!({
+                                    "protocolVersion": "0.1.0",
+                                    "serverInfo": {"name": "fake-codex", "version": "0.1.0"},
+                                    "capabilities": {}
+                                })
+                            } else {
+                                serde_json::Value::Null
+                            };
+                            let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let codex_transport = CodexAppServerTransport::new();
+        let codex_client = Arc::new(
+            CodexAppServerClient::connect(&codex_sock, "nexus-bus-test")
+                .await
+                .unwrap(),
+        );
+        codex_transport.bind(sid_codex.clone(), codex_client, "thread-bus-1".into());
+
+        let tracker = Arc::new(DeliveryConfirmationTracker::new());
+        let acp = TestAcp::default();
+        let router = RoutingTurnExec::new(
+            codex_transport,
+            PtyTransport::default(),
+            Arc::new(acp.clone()),
+        )
+        .with_delivery_confirmation(tracker.clone());
+
+        let handler = AdapterRegistryExchangeHandler::new(
+            nexus::harness_registry::builtin_model_exchange_adapters(),
+        );
+
+        let make_msg = |id: &str, kind: Kind, body: &str| BatchMessage {
+            id: MessageId(id.into()),
+            from: if kind == Kind::Human { "operator" } else { "peer" }.into(),
+            kind,
+            scope: Scope::Dm,
+            thread: None,
+            topic: None,
+            body: body.into(),
+            truncated: false,
+            auto_reply: false,
+            relay: None,
+            via: None,
+            node: None,
+        };
+        let make_batch = |msgs: Vec<BatchMessage>| {
+            let ids: Vec<MessageId> = msgs.iter().map(|m| m.id.clone()).collect();
+            let count = msgs.len();
+            NexusBatch {
+                counts: BatchCounts {
+                    dms: count,
+                    thread: 0,
+                    total: count,
+                },
+                dms: msgs,
+                threads: vec![],
+                dm_message_ids: ids.clone(),
+                thread_message_ids: vec![],
+                message_ids: ids,
+            }
+        };
+        let prompt_refs_json = |sid: &SessionId| -> serde_json::Value {
+            json!(tracker
+                .recent_prompt_refs(&sid.0)
+                .into_iter()
+                .map(|r| json!({
+                    "clientMessageId": r.client_message_id,
+                    "textSha256": r.text_sha256,
+                }))
+                .collect::<Vec<_>>())
+        };
+
+        let run_seen_and_backup = |sid: SessionId,
+                                   aid: &'static str,
+                                   program: &'static str,
+                                   ex_id: &'static str,
+                                   path: &'static str,
+                                   req_body: Vec<u8>,
+                                   sse: &'static str,
+                                   expected_cid: &'static str,
+                                   backup_text: String,
+                                   backup_reply: &'static str,
+                                   ts_ms: i64| {
+            let handler = &handler;
+            let store = &store;
+            let feeder = &feeder;
+            let ws_sink = &ws_sink;
+            let p_refs = prompt_refs_json(&sid);
+            async move {
+                let plan = handler.plan_exchange(&CapturedProxyExchange {
+                    first_seq: 1,
+                    last_seq: 5,
+                    exchange_id: ex_id.into(),
+                    binding_id: format!("b-{aid}"),
+                    binding: json!({
+                        "sessionId": sid.0,
+                        "agentId": aid,
+                        "program": program,
+                    }),
+                    attempt: 1,
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    request_headers: vec![("content-type".into(), "application/json".into())],
+                    request_body: req_body,
+                    step: None,
+                    prompt_refs: p_refs,
+                    hook_changes: Vec::new(),
+                    before_headers: None,
+                    before_body: None,
+                    failed_attempts: Vec::new(),
+                    status: Some(200),
+                    response_headers: vec![("content-type".into(), "text/event-stream".into())],
+                    response_chunks: vec![sse.as_bytes().to_vec()],
+                    response_hook_outcomes: Vec::new(),
+                    ok: true,
+                    end_reason: None,
+                    stopped_by_hook: false,
+                    truncated: false,
+                    ts_ms,
+                });
+                let user_piece = plan
+                    .pieces
+                    .iter()
+                    .find(|p| p.kind == AgentUpdateKind::UserInput)
+                    .expect("seen UserInput piece");
+                assert_eq!(
+                    user_piece.data["clientMessageId"].as_str(),
+                    Some(expected_cid),
+                    "{ex_id}: seen UserInput must carry {expected_cid}"
+                );
+                for (idx, piece) in plan.pieces.iter().enumerate() {
+                    let dest = nexus::daemon::chat_history::record(
+                        store,
+                        &sid,
+                        piece.kind,
+                        &piece.data,
+                        ts_ms + idx as i64,
+                        true,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(dest, nexus::daemon::chat_history::Destination::Pact);
+                    feeder
+                        .observe_seen_durable(
+                            store,
+                            &sid,
+                            piece.kind,
+                            &piece.data,
+                            ex_id,
+                            1,
+                            idx as u64,
+                            None,
+                            Some(ts_ms + idx as i64),
+                        )
+                        .await
+                        .unwrap();
+                }
+
+                // Now emit the reported/backup native turn with the same clientMessageId;
+                // chat_turn_owners must suppress it so zero backup duplicate lands in PACT.
+                let backup_tid = format!("backup-{ex_id}");
+                ws_sink
+                    .emit(WsEvent::AgentUpdate {
+                        session_id: sid.clone(),
+                        kind: AgentUpdateKind::UserInput,
+                        data: json!({
+                            "turnId": backup_tid,
+                            "pieceSeq": 1,
+                            "clientMessageId": expected_cid,
+                            "text": backup_text,
+                        }),
+                    })
+                    .await;
+                ws_sink
+                    .emit(WsEvent::AgentUpdate {
+                        session_id: sid.clone(),
+                        kind: AgentUpdateKind::Text,
+                        data: json!({
+                            "turnId": backup_tid,
+                            "pieceSeq": 2,
+                            "clientMessageId": expected_cid,
+                            "text": backup_reply,
+                        }),
+                    })
+                    .await;
+                ws_sink
+                    .emit(WsEvent::AgentUpdate {
+                        session_id: sid,
+                        kind: AgentUpdateKind::TurnEnd,
+                        data: json!({
+                            "turnId": backup_tid,
+                            "pieceSeq": 3,
+                            "pieceCount": 3,
+                            "clientMessageId": expected_cid,
+                        }),
+                    })
+                    .await;
+            }
+        };
+
+        // 1. Claude: 1-message plain DM -> 1 turn, zero backup duplicate.
+        let claude_single_batch = make_batch(vec![make_msg(
+            "m_claude_single",
+            Kind::Human,
+            "Reply with exact text: CLAUDE_ONE_OK",
+        )]);
+        let claude_single_event = WsEvent::AgentUpdate {
+            session_id: sid_claude.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({
+                "text": "Reply with exact text: CLAUDE_ONE_OK",
+                "source": "bus",
+                "clientMessageId": "bus:m_claude_single",
+            }),
+        };
+        router
+            .inject_turn_observed(
+                &sid_claude,
+                &claude_single_batch,
+                Arc::new(NoopSink),
+                claude_single_event,
+            )
+            .await
+            .unwrap();
+        let claude_single_req = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "stream": true,
+            "tools": [{ "name": "Bash", "input_schema": {} }],
+            "messages": [{ "role": "user", "content": "Reply with exact text: CLAUDE_ONE_OK" }]
+        }))
+        .unwrap();
+        let claude_single_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c1\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"CLAUDE_ONE_OK\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        run_seen_and_backup(
+            sid_claude.clone(),
+            "a_bus_claude",
+            "claude",
+            "ex-claude-1",
+            "/v1/messages",
+            claude_single_req,
+            claude_single_sse,
+            "bus:m_claude_single",
+            "Reply with exact text: CLAUDE_ONE_OK".into(),
+            "CLAUDE_ONE_OK",
+            100_000,
+        )
+        .await;
+
+        // 2. Claude: 2 messages at once -> 1 turn (bus:m_claude_b1,m_claude_b2).
+        let claude_multi_batch = make_batch(vec![
+            make_msg("m_claude_b1", Kind::Agent, "First part"),
+            make_msg("m_claude_b2", Kind::Agent, "Second part"),
+        ]);
+        let claude_multi_text = render_injected_turn_for(&claude_multi_batch, &sid_claude.0);
+        let claude_batch_ev = WsEvent::AgentUpdate {
+            session_id: sid_claude.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({
+                "text": claude_multi_text,
+                "source": "bus",
+                "clientMessageId": "bus:m_claude_b1,m_claude_b2",
+            }),
+        };
+        router
+            .inject_turn_observed(
+                &sid_claude,
+                &claude_multi_batch,
+                Arc::new(NoopSink),
+                claude_batch_ev,
+            )
+            .await
+            .unwrap();
+        let claude_multi_req = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "stream": true,
+            "tools": [{ "name": "Bash", "input_schema": {} }],
+            "messages": [
+                { "role": "user", "content": "Reply with exact text: CLAUDE_ONE_OK" },
+                { "role": "assistant", "content": "CLAUDE_ONE_OK" },
+                { "role": "user", "content": claude_multi_text }
+            ]
+        }))
+        .unwrap();
+        let claude_multi_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c2\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"CLAUDE_BATCH_OK\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        run_seen_and_backup(
+            sid_claude.clone(),
+            "a_bus_claude",
+            "claude",
+            "ex-claude-2",
+            "/v1/messages",
+            claude_multi_req,
+            claude_multi_sse,
+            "bus:m_claude_b1,m_claude_b2",
+            claude_multi_text.clone(),
+            "CLAUDE_BATCH_OK",
+            101_000,
+        )
+        .await;
+
+        // 3. Claude: refused plain DM A (InjectError::Contract) then identical plain DM B ->
+        //    stored as bus:m_claude_b, never bus:m_claude_a.
+        acp.fail_next
+            .lock()
+            .unwrap()
+            .push_back(InjectError::Contract(ContractError {
+                code: -32004,
+                message: "no adapter ready for session".into(),
+            }));
+        let dup_body = "Reply with exact text: SAME_BODY_OK";
+        let dm_refused = make_batch(vec![make_msg("m_claude_a", Kind::Human, dup_body)]);
+        let ev_refused = WsEvent::AgentUpdate {
+            session_id: sid_claude.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({
+                "text": dup_body,
+                "source": "bus",
+                "clientMessageId": "bus:m_claude_a",
+            }),
+        };
+        assert!(router
+            .inject_turn_observed(&sid_claude, &dm_refused, Arc::new(NoopSink), ev_refused)
+            .await
+            .is_err());
+
+        let dm_delivered = make_batch(vec![make_msg("m_claude_b", Kind::Human, dup_body)]);
+        let ev_delivered = WsEvent::AgentUpdate {
+            session_id: sid_claude.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({
+                "text": dup_body,
+                "source": "bus",
+                "clientMessageId": "bus:m_claude_b",
+            }),
+        };
+        router
+            .inject_turn_observed(&sid_claude, &dm_delivered, Arc::new(NoopSink), ev_delivered)
+            .await
+            .unwrap();
+        let claude_retry_req = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "stream": true,
+            "tools": [{ "name": "Bash", "input_schema": {} }],
+            "messages": [
+                { "role": "user", "content": "Reply with exact text: CLAUDE_ONE_OK" },
+                { "role": "assistant", "content": "CLAUDE_ONE_OK" },
+                { "role": "user", "content": claude_multi_text },
+                { "role": "assistant", "content": "CLAUDE_BATCH_OK" },
+                { "role": "user", "content": dup_body }
+            ]
+        }))
+        .unwrap();
+        let claude_retry_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c3\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"SAME_BODY_OK\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        run_seen_and_backup(
+            sid_claude.clone(),
+            "a_bus_claude",
+            "claude",
+            "ex-claude-3",
+            "/v1/messages",
+            claude_retry_req,
+            claude_retry_sse,
+            "bus:m_claude_b",
+            dup_body.into(),
+            "SAME_BODY_OK",
+            102_000,
+        )
+        .await;
+
+        // 4. Codex app-server: 1-message DM and 2-message batch -> 1 turn each, zero backup duplicates.
+        let codex_single_batch = make_batch(vec![make_msg(
+            "m_codex_single",
+            Kind::Human,
+            "Reply with exact text: CODEX_ONE_OK",
+        )]);
+        let codex_single_text = render_identified_input_for(&codex_single_batch, &sid_codex.0);
+        let codex_single_event = WsEvent::AgentUpdate {
+            session_id: sid_codex.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({
+                "text": codex_single_text,
+                "source": "bus",
+                "clientMessageId": "bus:m_codex_single",
+            }),
+        };
+        router
+            .inject_turn_observed(
+                &sid_codex,
+                &codex_single_batch,
+                Arc::new(NoopSink),
+                codex_single_event,
+            )
+            .await
+            .unwrap();
+        let codex_single_req = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "input": [{ "role": "user", "content": codex_single_text }],
+            "tools": [{ "type": "function", "name": "shell" }]
+        }))
+        .unwrap();
+        let codex_single_sse = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cx1\",\"model\":\"gpt-5.4\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"CODEX_ONE_OK\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n",
+        );
+        run_seen_and_backup(
+            sid_codex.clone(),
+            "a_bus_codex",
+            "codex",
+            "ex-codex-1",
+            "/backend-api/codex/responses",
+            codex_single_req,
+            codex_single_sse,
+            "bus:m_codex_single",
+            codex_single_text.clone(),
+            "CODEX_ONE_OK",
+            103_000,
+        )
+        .await;
+
+        let codex_multi_batch = make_batch(vec![
+            make_msg("m_codex_b1", Kind::Agent, "Codex first"),
+            make_msg("m_codex_b2", Kind::Agent, "Codex second"),
+        ]);
+        let codex_multi_text = render_identified_input_for(&codex_multi_batch, &sid_codex.0);
+        let codex_batch_ev = WsEvent::AgentUpdate {
+            session_id: sid_codex.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({
+                "text": codex_multi_text,
+                "source": "bus",
+                "clientMessageId": "bus:m_codex_b1,m_codex_b2",
+            }),
+        };
+        router
+            .inject_turn_observed(
+                &sid_codex,
+                &codex_multi_batch,
+                Arc::new(NoopSink),
+                codex_batch_ev,
+            )
+            .await
+            .unwrap();
+        let codex_multi_req = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "input": [
+                { "role": "user", "content": codex_single_text },
+                { "role": "assistant", "content": "CODEX_ONE_OK" },
+                { "role": "user", "content": codex_multi_text }
+            ],
+            "tools": [{ "type": "function", "name": "shell" }]
+        }))
+        .unwrap();
+        let codex_multi_sse = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cx2\",\"model\":\"gpt-5.4\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"CODEX_BATCH_OK\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":14,\"output_tokens\":4}}}\n\n",
+        );
+        run_seen_and_backup(
+            sid_codex.clone(),
+            "a_bus_codex",
+            "codex",
+            "ex-codex-2",
+            "/backend-api/codex/responses",
+            codex_multi_req,
+            codex_multi_sse,
+            "bus:m_codex_b1,m_codex_b2",
+            codex_multi_text,
+            "CODEX_BATCH_OK",
+            104_000,
+        )
+        .await;
+
+        // 5. Antigravity: enclosing <USER_REQUEST> wrapper matches bus ref AND preserves full
+        //    sent text in PACT, zero backup duplicate.
+        let agy_dm = make_batch(vec![make_msg(
+            "m_agy_single",
+            Kind::Human,
+            "Reply with exact text: AGY_ONE_OK",
+        )]);
+        let agy_ev = WsEvent::AgentUpdate {
+            session_id: sid_agy.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({
+                "text": "Reply with exact text: AGY_ONE_OK",
+                "source": "bus",
+                "clientMessageId": "bus:m_agy_single",
+            }),
+        };
+        router
+            .inject_turn_observed(&sid_agy, &agy_dm, Arc::new(NoopSink), agy_ev)
+            .await
+            .unwrap();
+        let agy_wire_text = "<USER_REQUEST>\nReply with exact text: AGY_ONE_OK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 12:00.\n</ADDITIONAL_METADATA>";
+        let agy_req = serde_json::to_vec(&json!({
+            "model": "gemini-2.5-pro",
+            "contents": [{ "role": "user", "parts": [{ "text": agy_wire_text }] }]
+        }))
+        .unwrap();
+        let agy_sse = concat!(
+            "data: {\"response\":{\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"AGY_ONE_OK\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
+        );
+        run_seen_and_backup(
+            sid_agy.clone(),
+            "a_bus_agy",
+            "agy",
+            "ex-agy-1",
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            agy_req,
+            agy_sse,
+            "bus:m_agy_single",
+            "Reply with exact text: AGY_ONE_OK".into(),
+            "AGY_ONE_OK",
+            105_000,
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stats = feeder.spool().stats().await.unwrap();
+                if stats.pending_pieces == 0 && stats.pending_batches == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("spool drain");
+
+        let pact_records_path = cfg.hooks_root.join("pact_records.jsonl");
+        let all_records: Vec<serde_json::Value> = fs::read_to_string(&pact_records_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let turns_for = |sid: &SessionId| -> BTreeSet<String> {
+            let needle = format!("|{}|", sid.0);
+            all_records
+                .iter()
+                .filter_map(|r| {
+                    if !r["recordId"].as_str()?.contains(&needle) {
+                        return None;
+                    }
+                    let doc: serde_json::Value =
+                        serde_json::from_str(r["canonicalDoc"].as_str()?).ok()?;
+                    doc["data"]["turnId"].as_str().map(ToOwned::to_owned)
+                })
+                .collect()
+        };
+        assert_eq!(
+            turns_for(&sid_claude),
+            BTreeSet::from([
+                "seen-turn-ex-claude-1".to_string(),
+                "seen-turn-ex-claude-2".to_string(),
+                "seen-turn-ex-claude-3".to_string(),
+            ]),
+            "Claude must have strictly 3 seen turns and zero backup duplicates"
+        );
+        assert_eq!(
+            turns_for(&sid_codex),
+            BTreeSet::from([
+                "seen-turn-ex-codex-1".to_string(),
+                "seen-turn-ex-codex-2".to_string(),
+            ]),
+            "Codex must have strictly 2 seen turns and zero backup duplicates"
+        );
+        assert_eq!(
+            turns_for(&sid_agy),
+            BTreeSet::from(["seen-turn-ex-agy-1".to_string()]),
+            "Antigravity must have strictly 1 seen turn and zero backup duplicates"
+        );
+        let agy_needle = format!("|{}|", sid_agy.0);
+        let agy_user_text = all_records
+            .iter()
+            .find_map(|r| {
+                if !r["recordId"].as_str()?.contains(&agy_needle) {
+                    return None;
+                }
+                let doc: serde_json::Value =
+                    serde_json::from_str(r["canonicalDoc"].as_str()?).ok()?;
+                if doc["kind"].as_str() == Some("user_input") {
+                    doc["data"]["text"].as_str().map(ToOwned::to_owned)
+                } else {
+                    None
+                }
+            })
+            .expect("Antigravity UserInput record in PACT");
+        assert_eq!(
+            agy_user_text, agy_wire_text,
+            "Antigravity PACT UserInput must preserve full verbatim text as sent"
+        );
+
+        codex_server.abort();
         feeder.shutdown().await;
     }
 }
