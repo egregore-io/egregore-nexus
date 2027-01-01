@@ -669,7 +669,13 @@ impl PactWaystationSpool {
             .await
             .map_err(|e| self.map_write_err("begin spool enqueue", e))?;
 
-        if let Some(turn_id) = piece.turn_id.as_deref() {
+        // A native-only input scoped to a proxy owner is not a numbered
+        // piece. Do not claim or replace the source of the adapter's stream.
+        let supplement = pending_link && piece.kind == AgentUpdateKind::UserInput
+            && piece.source == RecorderPieceSource::Reported && piece.piece_seq.is_none()
+            && piece.data["scopedAfterEnd"] == true
+            && piece.turn_id.as_deref().is_some_and(|id| id.starts_with("seen-turn-"));
+        if let Some(turn_id) = piece.turn_id.as_deref().filter(|_| !supplement) {
             let mut src_rows = tx
                 .query(
                     "SELECT source, sealed FROM pact_spool_turn_source
@@ -1307,6 +1313,14 @@ impl PactWaystationSpool {
                 )
                 .await
                 .map_err(|e| classify_libsql_err("seal turn source", e))?;
+
+                if turn_id.starts_with("seen-turn-") {
+                    tx.execute(
+                        "DELETE FROM pact_spool_pending_inputs
+                         WHERE session_id=? AND helper_id=? AND turn_id=? AND piece_seq IS NULL",
+                        params![item.session_id.as_str(), helper, turn_id],
+                    ).await.map_err(|e| classify_libsql_err("settle scoped inputs", e))?;
+                }
 
                 let expected_pieces = item.piece_count.or(item.piece_seq);
                 let missing_pieces: Vec<u64> = match expected_pieces {

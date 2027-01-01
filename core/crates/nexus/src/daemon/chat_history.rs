@@ -353,7 +353,7 @@ pub async fn record(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let is_proxy_seen = i64::from(turn.starts_with("seen-turn-"));
-    if proposed.is_some() || (seq > 1 && kind == AgentUpdateKind::UserInput && is_proxy_seen == 1) {
+    if proposed.is_some() || (seq > 1 && kind == AgentUpdateKind::UserInput) {
         if let Some(cid) = client_id {
             let peer = txn
                 .query(

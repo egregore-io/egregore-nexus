@@ -514,6 +514,51 @@ fn classify_claude_exchange(
     }
 }
 
+// Claude replays compacted history as a user block. The native transcript
+// owns its compaction record. Remove only that block before matching prompts,
+// since an actual instruction may follow it in the same Messages request.
+fn separate_continuation(
+    summary: &mut AnthropicRequestSummary,
+    recent: bool,
+    prompts: &[PromptOriginRef],
+) {
+    const ARTIFACT: &str = "<artifact-content-authored-by-others/>";
+    const PREAMBLE: &str = "This session is being continued from a previous conversation that ran out of context.";
+    let Some(whole) = summary.last_user_text.as_deref() else { return };
+    // The parser has removed system reminders. The artifact marker may
+    // occupy a separate block or share the summary block.
+    let blocks = &mut summary.trailing_prompt_blocks;
+    let marker = blocks.first().is_some_and(|b| b.trim() == ARTIFACT);
+    let index = usize::from(marker);
+    if marker && blocks.len() == 1 {
+        return;
+    }
+    let block = blocks.get(index).map_or(whole, String::as_str).trim_start();
+    let artifact = block.strip_prefix(ARTIFACT);
+    let Some(rest) = artifact.unwrap_or(block).trim_start().strip_prefix(PREAMBLE) else {
+        return;
+    };
+    if !recent && !marker && artifact.is_none() && !rest.trim_start().starts_with("The summary below covers") {
+        return;
+    }
+    if prompts.iter().any(|p| summary.last_user_sha256.as_ref() == Some(&p.text_sha256)) {
+        return;
+    }
+
+    // Keep the full history digests for matching the next request, but
+    // attribute this input only to the remaining instruction.
+    if !blocks.is_empty() {
+        let prefix = blocks[..=index].join("\n");
+        let Some(tail) = whole.strip_prefix(&prefix) else { return };
+        summary.last_user_text = tail.strip_prefix('\n').map(str::to_owned);
+        blocks.drain(..=index);
+    } else {
+        summary.last_user_text = None;
+    }
+    summary.last_user_sha256 = summary.last_user_text.as_deref()
+        .map(nexus_harness_core::wire::prompt_text_sha256);
+}
+
 fn attach_exchange_fields(
     obj: &mut Map<String, Value>,
     turn_id: &str,
@@ -579,6 +624,7 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
         }
 
         if let Some(summary) = &mut req_summary {
+            separate_continuation(summary, state.saw_recent_compaction, &exchange.prompt_refs);
             let mut queued = Vec::new();
             for result in &summary.trailing_tool_results {
                 if state.pending_tool_call_ids.contains(&result.tool_use_id) {
@@ -1183,6 +1229,68 @@ mod tests {
             "messages": messages,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn continuation_summary_does_not_speak_for_the_user() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let mut state = AdapterLaneState::default();
+        let mut request = RawProxyExchange {
+            exchange_id: "resume".into(),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            attempt: 1,
+            status: Some(200),
+            caller: claude_caller(),
+            response_chunks: vec![br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"answer"}],"stop_reason":"end_turn"}"#.to_vec()],
+            ..Default::default()
+        };
+        let summary = "This session is being continued from a previous conversation that ran out of context. Summary: previous work";
+        let content = json!([
+            {"type":"text","text":"<system-reminder>context</system-reminder>"},
+            {"type":"text","text":"<artifact-content-authored-by-others/>"},
+            {"type":"text","text":summary}
+        ]);
+        state.saw_recent_compaction = true;
+        request.request_body = make_messages_req(
+            "Test", json!([{"role":"user","content":content}]), json!([]), 1024, false,
+        );
+        let out = adapter.translate_exchange(&request, &mut state);
+        assert_eq!(out.request_kind, RequestKind::Chat);
+        assert!(!out.recorder_pieces.iter().any(|p| p.kind == AgentUpdateKind::UserInput));
+        assert!(!out.events.iter().any(|e| matches!(
+            &e.event, NormalizedEvent::Message { role, .. } if role == "user"
+        )));
+        assert!(out.recorder_pieces.iter().any(|p| p.kind == AgentUpdateKind::Text && p.data["text"] == "answer"));
+
+        let ordinary = "This session is being continued from a previous conversation about invoices. Find the total.";
+        let mut combined = content.clone();
+        combined.as_array_mut().unwrap().push(json!({"type":"text","text":"Find the total."}));
+        for (body, recent, expected) in [
+            (json!(ordinary), false, ordinary),
+            (combined, true, "Find the total."),
+        ] {
+            let mut lane = AdapterLaneState::default();
+            lane.saw_recent_compaction = recent;
+            request.request_body = make_messages_req(
+                "Test", json!([{"role":"user","content":body}]), json!([]), 1024, false,
+            );
+            let result = adapter.translate_exchange(&request, &mut lane);
+            let inputs: Vec<_> = result.recorder_pieces.iter()
+                .filter(|p| p.kind == AgentUpdateKind::UserInput)
+                .map(|p| p.data["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(inputs, [expected]);
+        }
+
+        request.exchange_id = "followup".into();
+        request.request_body = make_messages_req(
+            "Test", json!([{"role":"user","content":content},
+                {"role":"assistant","content":"answer"},
+                {"role":"user","content":"Please continue"}]), json!([]), 1024, false,
+        );
+        let next = adapter.translate_exchange(&request, &mut state);
+        assert!(next.recorder_pieces.iter().any(|p| p.kind == AgentUpdateKind::UserInput && p.data["text"] == "Please continue"));
     }
 
     #[test]

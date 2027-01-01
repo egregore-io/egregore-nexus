@@ -957,11 +957,9 @@ pub struct WsSink {
     /// Per-`(sessionId, helperId)` async mutex serializing turn admission, piece numbering,
     /// recorder observation, stream append, and live fanout before presence effects.
     lane_locks: Arc<Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>>,
-    /// Per-turn single-owner decision (`turn_id -> true` when delegated to live proxy `"seen"`
-    /// feed, `false` when owned by native `"reported"` hooks), locked on `pieceSeq == 1` and
-    /// retired on `TurnEnd` so mid-turn feed reconnects/disconnects never split a turn across
-    /// two owners.
-    proxy_turn_decisions: Arc<Mutex<HashMap<String, bool>>>,
+    /// Cached until TurnEnd. None means native ownership. A proxy owner
+    /// supplies the exact turn for native-only inputs, even after its end.
+    proxy_turn_decisions: Arc<Mutex<HashMap<String, Option<String>>>>,
     /// Per-turn remembered `clientMessageId` captured from earlier pieces of a delegated turn
     /// so `TurnEnd` without `clientMessageId` still resolves the exact proxy turn.
     proxy_turn_client_ids: Arc<Mutex<HashMap<String, String>>>,
@@ -1145,12 +1143,22 @@ impl WsSink {
         sid: &nexus_contracts::SessionId, helper: &str, owner: &str, input: &serde_json::Value,
         created: i64,
     ) -> Result<(), ()> {
+        let lock = self.lane_mutex(&sid.0, helper);
+        let _guard = lock.lock().await;
+        self.record_peer_input_locked(store, feeder, sid, helper, owner, input, created).await
+    }
+
+    // A steer can arrive on either side of the owning turn. Under a proxy
+    // owner it is unnumbered, leaving the adapter's sequence untouched.
+    async fn record_peer_input_locked(
+        &self, store: &Store, feeder: &crate::daemon::pact_recorder::PactRecorderFeeder,
+        sid: &nexus_contracts::SessionId, helper: &str, owner: &str, input: &serde_json::Value,
+        created: i64,
+    ) -> Result<(), ()> {
         use crate::daemon::chat_history;
         let Some(cid) = first_non_empty_str(input, &["clientMessageId", "client_message_id"]) else {
             return Ok(());
         };
-        let lock = self.lane_mutex(&sid.0, helper);
-        let _guard = lock.lock().await;
         let spool = feeder.spool();
         let pending = spool.pending_input(&sid.0, helper, &cid).await.map_err(|_| ())?;
         if pending.as_ref().is_some_and(|(turn, _)| turn != owner) {
@@ -1158,7 +1166,7 @@ impl WsSink {
         }
         if let Some(linked) = chat_history::owner_turn_for_client_message(store, &sid.0, helper, &cid)
             .await.map_err(|_| ())? {
-            if pending.is_some() {
+            if pending.is_some() && !owner.starts_with("seen-turn-") {
                 if linked != owner { return Err(()); }
                 spool.settle_input(&sid.0, helper, &cid, owner).await.map_err(|_| ())?;
             }
@@ -1183,8 +1191,9 @@ impl WsSink {
         } else {
             data["scopedAfterEnd"] = true.into();
         }
-        let pact = chat_history::seen_turn_completion_state(store, &sid.0, helper, owner)
-            .await.map_err(|_| ())? != chat_history::TurnCompletionState::Missing;
+        let state = chat_history::seen_turn_completion_state(store, &sid.0, helper, owner)
+            .await.map_err(|_| ())?;
+        let pact = state != chat_history::TurnCompletionState::Missing;
         let advance = || {
             if let Some(active) = self.turn_registry.lock().unwrap().lanes.get_mut(&key)
                 .and_then(|lane| lane.active.as_mut()).filter(|a| a.turn_id == owner) {
@@ -1206,6 +1215,11 @@ impl WsSink {
         }
         chat_history::record(store, sid, nexus_contracts::AgentUpdateKind::UserInput,
             &data, created, true, true).await.map_err(|_| ())?;
+        // Keep the unnumbered claim until the proxy seals its turn. A later
+        // exchange can still contain this exact client ID.
+        if owner.starts_with("seen-turn-") && state == chat_history::TurnCompletionState::Open {
+            return Ok(());
+        }
         if pact {
             spool.settle_input(&sid.0, helper, &cid, owner).await.map_err(|_| ())?;
         } else {
@@ -1214,12 +1228,33 @@ impl WsSink {
         Ok(())
     }
 
+    async fn proxy_owner(
+        store: &Store, sid: &str, helper: &str, kind: nexus_contracts::AgentUpdateKind,
+        data: &serde_json::Value,
+    ) -> Option<String> {
+        use crate::daemon::chat_history;
+        if !store.has_split_authority() { return None; }
+        if let Some(cid) = first_non_empty_str(data, &["clientMessageId", "client_message_id"]) {
+            if let Ok(Some(owner)) = chat_history::owner_turn_for_client_message(store, sid, helper, &cid).await {
+                if owner.starts_with("seen-turn-") && data["turnId"] != owner {
+                    return Some(owner);
+                }
+            }
+        }
+        if kind == nexus_contracts::AgentUpdateKind::ToolCall {
+            let tool = chat_history::tool_id(data)?;
+            return chat_history::owner_turn_for_tool_call(store, sid, helper, tool)
+                .await.ok().flatten().filter(|id| id.starts_with("seen-turn-") && data["turnId"] != id.as_str());
+        }
+        None
+    }
+
     async fn record_chat(
         &self,
         store: &Store,
         sid: &nexus_contracts::SessionId,
         kind: nexus_contracts::AgentUpdateKind,
-        data: &serde_json::Value,
+        data: &mut serde_json::Value,
         created: i64,
     ) -> Destination {
         let helper_id = data["helperId"]
@@ -1239,62 +1274,12 @@ impl WsSink {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(k)
-                    .copied()
+                    .cloned()
             });
             let delegated_to_proxy = match existing_decision {
                 Some(decided) => decided,
                 None => {
-                    // A configured route and a connected feed do not prove that a
-                    // request traversed the proxy. Until a matching exchange owns
-                    // this turn, stream native pieces through the normal PACT FIFO.
-                    let mut decided = false;
-                    if store.has_split_authority() {
-                        let client_id = data
-                            .get("clientMessageId")
-                            .or_else(|| data.get("client_message_id"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let native_turn_id = data
-                            .get("turnId")
-                            .or_else(|| data.get("turn_id"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        if let Some(cid) = client_id {
-                            if let Ok(Some(existing_turn_id)) =
-                                crate::daemon::chat_history::owner_turn_for_client_message(
-                                    store, &sid.0, helper_id, cid,
-                                )
-                                .await
-                            {
-                                if existing_turn_id.starts_with("seen-turn-") && native_turn_id != Some(existing_turn_id.as_str()) {
-                                    decided = true;
-                                }
-                            }
-                        }
-                        if !decided && kind == nexus_contracts::AgentUpdateKind::ToolCall {
-                            let tool_id = data
-                                .get("toolCallId")
-                                .or_else(|| data.get("tool_call_id"))
-                                .or_else(|| data.get("id"))
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty());
-                            if let Some(tid) = tool_id {
-                                if let Ok(Some(existing_turn_id)) =
-                                    crate::daemon::chat_history::owner_turn_for_tool_call(
-                                        store, &sid.0, helper_id, tid,
-                                    )
-                                    .await
-                                {
-                                    if existing_turn_id.starts_with("seen-turn-") && native_turn_id != Some(existing_turn_id.as_str()) {
-                                        decided = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let decided = Self::proxy_owner(store, &sid.0, helper_id, kind, data).await;
                     if let Some(ref k) = turn_key {
                         let mut map = self
                             .proxy_turn_decisions
@@ -1303,7 +1288,7 @@ impl WsSink {
                         if map.len() >= 1_024 && !map.contains_key(k) {
                             map.clear();
                         }
-                        map.insert(k.clone(), decided);
+                        map.insert(k.clone(), decided.clone());
                     }
                     decided
                 }
@@ -1316,7 +1301,15 @@ impl WsSink {
                         .remove(k);
                 }
             }
-            if delegated_to_proxy {
+            if let Some(owner) = delegated_to_proxy {
+                if kind == nexus_contracts::AgentUpdateKind::UserInput && data["pieceSeq"].as_u64().is_some_and(|n| n > 1) {
+                    if let Some(feeder) = gateway.daemon_pact_feeder() {
+                        if self.record_peer_input_locked(store, &feeder, sid, helper_id, &owner, data, created).await.is_err() {
+                            tracing::error!(session = %sid.0, %owner, "could not persist native input under proxy owner");
+                            feeder.native_health.report(&sid.0, data["agentId"].as_str(), true);
+                        }
+                    }
+                }
                 let captured_client_id =
                     self.remember_or_capture_client_message_id(sid, kind, data);
                 let backup_spool_path =
@@ -1404,6 +1397,28 @@ impl WsSink {
             };
         }
         if destination == Destination::AlreadyOwnedByPeer {
+            // Once the opener is ours, a shared tool or input only owns its own
+            // piece. Keep the live update, but do not leave a hole in native
+            // history. Both callers hold the lane lock through this write.
+            if let Some(seq) = data["pieceSeq"].as_u64().filter(|n| *n > 1) {
+                let key = (sid.0.clone(), helper_id.to_owned());
+                {
+                    let mut registry = self.turn_registry.lock().expect("turn registry poisoned");
+                    if let Some(active) = registry.lanes.get_mut(&key)
+                        .and_then(|lane| lane.active.as_mut())
+                        .filter(|a| data["turnId"] == a.turn_id && a.next_piece_seq == seq + 1)
+                    {
+                        active.next_piece_seq = seq;
+                    }
+                }
+                if let Some(obj) = data.as_object_mut() {
+                    obj.remove("pieceSeq");
+                }
+                if let Some(gateway) = &self.gateway_stream {
+                    gateway.observe_agent_output_tools_only(store, sid, kind, data).await;
+                }
+                return Destination::Pact;
+            }
             // Atomic cross-path claim lost to peer writer (e.g. proxy vs native race): pin this
             // native turnId as delegated so remaining pieces of the duplicate turn are skipped too,
             // and never forward a duplicate copy to PACT or emit a second receipt.
@@ -1415,6 +1430,7 @@ impl WsSink {
                 .filter(|s| !s.is_empty())
             {
                 let k = format!("{}\0{}\0{}", sid.0, helper_id, turn_id);
+                let owner = Self::proxy_owner(store, &sid.0, helper_id, kind, data).await;
                 let mut map = self
                     .proxy_turn_decisions
                     .lock()
@@ -1425,7 +1441,7 @@ impl WsSink {
                     if map.len() >= 1_024 && !map.contains_key(&k) {
                         map.clear();
                     }
-                    map.insert(k, true);
+                    map.insert(k, owner);
                 }
             }
             if let Some(gateway) = &self.gateway_stream {
@@ -1692,7 +1708,7 @@ impl WsSink {
         });
     }
 
-    fn lane_mutex(&self, session_id: &str, helper_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn lane_mutex(&self, session_id: &str, helper_key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let key = (session_id.to_string(), helper_key.to_string());
         let mut map = self.lane_locks.lock().expect("lane locks poisoned");
         if map.len() >= MAX_TURN_LANES && !map.contains_key(&key) {
@@ -3182,13 +3198,12 @@ impl EventSink for WsSink {
                 )
                 .await;
             }
-            *data = stamped_data.clone();
-
             // 3. Observe the ALREADY-STAMPED piece on the Gateway recorder hook so `turnId`,
             //    `pieceSeq`, and `turn_end.pieceCount` match live stream & openTurns verbatim.
             let destination = self
-                .record_chat(store, session_id, *kind, &stamped_data, event_created_at)
+                .record_chat(store, session_id, *kind, &mut stamped_data, event_created_at)
                 .await;
+            *data = stamped_data.clone();
 
             // 4. Volatile stream append + CoreEventHub live fanout + Gateway live stream.
             //    Mark standalone settlements in stream_events only so a deferred foreground fold
