@@ -204,10 +204,48 @@ fn binding(chain: &[Peer]) -> Option<DesktopBinding> {
     Some((client.pid(), client.start_ticks(), parent))
 }
 
+fn tray_binding(chain: &[Peer], home: &Path) -> Option<()> {
+    use crate::daemon::windows_desktop_peer::scheduled_supervisor;
+    use std::sync::Mutex;
+    static VERIFIED: Mutex<Option<(PinnedImage, PinnedImage)>> = Mutex::new(None);
+
+    let tray = chain.last()?;
+    let main = match chain {
+        [main, _] => main,
+        [bridge, main, _] if bridge.image().file_name()?.eq_ignore_ascii_case("python.exe") => main,
+        _ => return None,
+    };
+    let daemon = std::env::current_exe().ok()?;
+    let root = local_app_data()?.join("Programs").join("Egregore Lens");
+    let active = daemon.with_file_name("nexus-tray.exe");
+    let bundled = root.join("resources/nexus/bin/nexus-tray.exe");
+    if main.image() != root.join("egregore-lens.exe")
+        || tray.image() != active
+        || tray.argv().len() != 3
+        || tray.argv()[1] != "--nexus-home"
+        || Path::new(&tray.argv()[2]) != home
+    {
+        return None;
+    }
+    // The ordinary binding already established the exact packaged main and
+    // daemon. Require the sibling tray from that same active release.
+    scheduled_supervisor(tray)?;
+    let mut running = PinnedImage::open(&active)?;
+    let mut packaged = PinnedImage::open(&bundled)?;
+    let mut cached = VERIFIED.lock().ok()?;
+    if !cached.as_ref().is_some_and(|(a, b)| a.id == running.id && b.id == packaged.id) {
+        if running.digest()? != packaged.digest()? {
+            return None;
+        }
+        *cached = Some((running, packaged));
+    }
+    Some(())
+}
+
 fn capture_chain(mut pid: u32, shell: u32) -> Option<Vec<Peer>> {
     let mut chain: Vec<Peer> = Vec::new();
-    // Windows has no Unix init ancestry. Stop only at the desktop's actual
-    // shell, whose own launcher may already have exited.
+    // A tray is only a candidate boundary. verify_live requires tray_binding
+    // for every chain that did not end at the interactive shell.
     while chain.len() < 64 && pid != 0 && !chain.iter().any(|p| p.pid() == pid) {
         let peer = Peer::capture(pid).ok()?;
         let name = peer.image().file_name()?.to_str()?;
@@ -221,9 +259,10 @@ fn capture_chain(mut pid: u32, shell: u32) -> Option<Vec<Peer>> {
         {
             return None;
         }
+        let tray = name.eq_ignore_ascii_case("nexus-tray.exe");
         let parent = peer.parent_pid();
         chain.push(peer);
-        if pid == shell {
+        if pid == shell || tray {
             return Some(chain);
         }
         pid = parent;
@@ -251,8 +290,14 @@ pub(super) async fn verify_live(
 ) -> Result<DesktopBinding, String> {
     let shell = shell_pid().ok_or("interactive desktop shell unavailable")?;
     let peers = capture_chain(pid, shell).ok_or("desktop ancestry unavailable")?;
+    let home = std::path::PathBuf::from(state.nexus_home());
     let (peers, identity) = tokio::task::spawn_blocking(move || {
-        let identity = binding(&peers);
+        let identity = binding(&peers).and_then(|id| {
+            if peers.last()?.pid() != shell {
+                tray_binding(&peers, &home)?;
+            }
+            Some(id)
+        });
         (peers, identity)
     })
     .await

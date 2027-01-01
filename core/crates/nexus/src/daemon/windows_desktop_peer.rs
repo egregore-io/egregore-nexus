@@ -279,3 +279,58 @@ impl PinnedImage {
         (count != 0).then(|| hex::encode(hash.finalize()))
     }
 }
+
+// The task definition alone cannot establish which process launched this tray.
+// Ask the local SCM for the live Schedule service and reject a recycled PID.
+fn schedule_pid() -> Option<u32> {
+    use windows_sys::Win32::System::Services::*;
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0;
+    // SAFETY: local read-only SCM handles, closed once below. The output buffer
+    // is the documented structure for SC_STATUS_PROCESS_INFO.
+    unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return None;
+        }
+        let service = OpenServiceW(manager, windows_sys::w!("Schedule"), SERVICE_QUERY_STATUS);
+        CloseServiceHandle(manager);
+        if service.is_null() {
+            return None;
+        }
+        let ok = QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            (&raw mut status).cast(),
+            size_of_val(&status) as u32,
+            &mut needed,
+        );
+        CloseServiceHandle(service);
+        (ok != 0 && status.dwCurrentState == SERVICE_RUNNING && status.dwProcessId != 0)
+            .then_some(status.dwProcessId)
+    }
+}
+
+pub(super) fn scheduled_supervisor(tray: &WindowsDesktopPeer) -> Option<()> {
+    let daemon = WindowsDesktopPeer::capture(std::process::id()).ok()?;
+    if daemon.parent_pid() != tray.pid() || daemon.start_ticks() <= tray.start_ticks() {
+        return None;
+    }
+    let pid = schedule_pid()?;
+    if tray.parent_pid() != pid {
+        return None;
+    }
+    // SAFETY: process metadata only. A successful open transfers ownership.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    let _handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let [mut created, mut exit, mut kernel, mut cpu] = [FILETIME::default(); 4];
+    // SAFETY: held process handle and four writable, independent FILETIMEs.
+    if unsafe { GetProcessTimes(raw, &mut created, &mut exit, &mut kernel, &mut cpu) } == 0 {
+        return None;
+    }
+    let birth = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    (birth != 0 && birth < tray.start_ticks() && schedule_pid() == Some(pid)).then_some(())
+}

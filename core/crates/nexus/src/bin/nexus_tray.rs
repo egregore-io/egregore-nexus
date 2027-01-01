@@ -34,7 +34,7 @@ use nexus::tray_model::{
 };
 #[cfg(target_os = "windows")]
 use nexus::tray_model::{
-    build_menu, tray_mutex_name, tray_restart_event_name, tray_stop_event_name, LensOpenTarget,
+    build_menu, tray_mutex_name, tray_restart_event_name, tray_stop_event_name,
     TrayAction, TrayIconState, TrayMenuItem,
 };
 use nexus_contracts::{DaemonIpcCall, DaemonIpcRequest, DAEMON_IPC_PROTOCOL_VERSION};
@@ -68,7 +68,6 @@ struct TrayConfig {
     mode: TrayMode,
     nexus_home: PathBuf,
     daemon_bin: PathBuf,
-    lens_bin: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,7 +382,6 @@ where
     let mut mode = TrayMode::Run;
     let mut nexus_home: Option<PathBuf> = None;
     let mut daemon_bin: Option<PathBuf> = None;
-    let mut lens_bin: Option<PathBuf> = None;
 
     let mut iter = args.into_iter().map(Into::into);
     while let Some(arg) = iter.next() {
@@ -401,12 +399,6 @@ where
                     .ok_or_else(|| "--daemon-bin requires a path".to_string())?;
                 daemon_bin = Some(PathBuf::from(value));
             }
-            "--lens-bin" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "--lens-bin requires a path".to_string())?;
-                lens_bin = Some(PathBuf::from(value));
-            }
             "--stop" => {
                 mode = TrayMode::SignalStop;
             }
@@ -423,7 +415,6 @@ where
         mode,
         nexus_home: nexus_home.unwrap_or_else(default_nexus_home),
         daemon_bin: daemon_bin.unwrap_or_else(|| sibling_daemon_binary(current_exe)),
-        lens_bin,
     })
 }
 
@@ -459,59 +450,48 @@ fn open_daemon_log(nexus_home: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_lens_executable(config: &TrayConfig) -> Option<PathBuf> {
-    if let Some(explicit) = config.lens_bin.as_ref() {
-        if explicit.is_file() {
-            return Some(explicit.clone());
+fn installed_lens() -> Option<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, fs::MetadataExt};
+    use windows_sys::Win32::{
+        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+        UI::Shell::{SHGetFolderPathW, CSIDL_LOCAL_APPDATA},
+    };
+    let mut local = [0u16; 260];
+    // SAFETY: current user, MAX_PATH output buffer, no directory creation.
+    if unsafe {
+        SHGetFolderPathW(std::ptr::null_mut(), CSIDL_LOCAL_APPDATA as i32,
+            std::ptr::null_mut(), 0, local.as_mut_ptr())
+    } != 0 {
+        return None;
+    }
+    let end = local.iter().position(|&c| c == 0)?;
+    let mut path = PathBuf::from(std::ffi::OsString::from_wide(&local[..end]));
+    if !path.is_absolute() {
+        return None;
+    }
+    for component in ["Programs", "Egregore Lens", "egregore-lens.exe"] {
+        path.push(component);
+        if path.symlink_metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
         }
     }
-    if let Some(env_path) = env::var_os("LENS_EXE_PATH") {
-        let candidate = PathBuf::from(env_path);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    // Lens writes `<nexus_home>/lens-install.json` with its current executable path on startup.
-    if let Ok(raw) = fs::read_to_string(config.nexus_home.join("lens-install.json")) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(exe) = val.get("executablePath").and_then(|v| v.as_str()) {
-                let candidate = PathBuf::from(exe.trim());
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
-            let candidate = PathBuf::from(local_app_data)
-                .join("Programs")
-                .join("Egregore Lens")
-                .join("egregore-lens.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    path.is_file().then_some(path)
 }
 
 #[cfg(target_os = "windows")]
-fn open_lens_with_target(config: &TrayConfig, target: &LensOpenTarget) -> bool {
-    let Some(exe) = resolve_lens_executable(config) else {
-        return false;
-    };
-    let mut cmd = std::process::Command::new(&exe);
-    if *target != LensOpenTarget::Focus {
-        if let Ok(encoded) = serde_json::to_string(target) {
-            cmd.arg("--open-target").arg(encoded);
+fn lens_command(exe: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env_clear();
+    for key in ["SystemRoot", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+        "TEMP", "TMP", "USERNAME", "USERDOMAIN", "ProgramData", "ProgramFiles",
+        "ProgramFiles(x86)", "HOMEDRIVE", "HOMEPATH", "PATH", "PATHEXT", "ComSpec"] {
+        if let Some(value) = env::var_os(key) {
+            cmd.env(key, value);
         }
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn().is_ok()
+    cmd.current_dir(exe.parent().expect("installed absolute path"))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd
 }
 
 fn read_daemon_identity(nexus_home: &Path) -> Option<DaemonIdentity> {
@@ -1653,8 +1633,12 @@ mod win_ui {
         });
 
         match action {
-            TrayAction::OpenLens(target) => {
-                let _ = open_lens_with_target(&config, &target);
+            TrayAction::OpenLens(_) => {
+                // Only the local menu selection reaches here. Never pass a
+                // target, executable override or command line to the desktop.
+                if let Some(exe) = installed_lens() {
+                    let _ = lens_command(&exe).spawn();
+                }
             }
             TrayAction::StartNexus => {
                 let _ = cmd_tx.send(SupervisorCmd::Start);
@@ -1831,9 +1815,7 @@ mod win_ui {
         match msg {
             WM_TRAY_CALLBACK => {
                 let ev = (lparam & 0xFFFF) as u32;
-                if ev == WM_LBUTTONUP {
-                    dispatch_action(TrayAction::OpenLens(LensOpenTarget::Focus));
-                } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                if matches!(ev, WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU) {
                     show_context_menu();
                 }
                 0
@@ -2144,6 +2126,21 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_launch_has_no_arguments_or_runtime_overrides() {
+        let exe = Path::new(r"C:\Programs\Egregore Lens\egregore-lens.exe");
+        let cmd = lens_command(exe);
+        assert_eq!(cmd.get_program(), exe.as_os_str());
+        assert_eq!(cmd.get_args().count(), 0);
+        assert!(cmd.get_envs().all(|(name, _)| {
+            let name = name.to_string_lossy().to_ascii_uppercase();
+            !["LENS_", "NEXUS_", "ELECTRON_", "NODE_", "PYTHON"]
+                .iter().any(|p| name.starts_with(*p))
+        }));
+        assert!(parse_args(["--lens-bin", "alternate.exe"], exe).is_err());
+    }
 
     #[test]
     fn parses_run_stop_and_restart_modes_with_sibling_daemon() {
