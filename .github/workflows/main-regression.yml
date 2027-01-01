@@ -25,6 +25,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Verify Windows desktop Schedule timestamps
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="$(mktemp)"
+          cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus --lib windows_desktop_schedule -- --test-threads=1 --format pretty | tee "$results"
+          # A filter that matches no tests otherwise exits successfully.
+          grep -F 'windows_desktop_schedule_requires_complete_matching_generations ... ok' "$results"
+          grep -F 'windows_desktop_schedule_matches_live_process_times ... ok' "$results"
       - name: Cross-platform config and process contract
         run: cargo test --manifest-path core/Cargo.toml -p egregore-nexus gateway_lifecycle_contracts
       # These suites hold the only tests that execute a real Windows `.cmd` shim end to end.
