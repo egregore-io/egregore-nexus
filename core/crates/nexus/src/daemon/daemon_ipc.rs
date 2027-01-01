@@ -1630,7 +1630,42 @@ fn maintenance_query(call: &DaemonIpcCall) -> bool {
         | "proxy.status" | "whoami"))
 }
 
-/// Discovery files and a service name alone do not prove the Linux Gateway.
+#[cfg(windows)]
+fn note_gateway_refusal(state: &AppState, peer: &PeerProvenance, probe: &dyn ProcessProvenanceProbe) {
+    let PeerProvenance::WindowsNamedPipe { pid: Some(pid) } = peer else { return };
+    if probe.process_start_ticks(*pid)
+        .is_some_and(|start| super::gateway_supervisor::supervises(*pid, start))
+    {
+        super::gateway_supervisor::record_storage_refusal(&state.gateway_supervisor_status, *pid);
+    }
+}
+
+/// The Windows named pipe peer must be the supervised packaged child.
+#[cfg(windows)]
+async fn verified_gateway_forwarder(
+    _home: &Path,
+    peer: &crate::operator_provenance::PeerCredentialsSummary,
+    probe: &dyn ProcessProvenanceProbe,
+) -> bool {
+    let Some(pid) = peer.pid else { return false };
+    if peer.harness_ancestor.is_some() || peer.cgroup_scope.is_some() {
+        return false;
+    }
+    let Some(start) = probe.process_start_ticks(pid) else { return false };
+    if !super::gateway_supervisor::supervises(pid, start) {
+        return false;
+    }
+    let Ok(daemon) = std::env::current_exe().and_then(std::fs::canonicalize) else { return false };
+    let Some(runtime) = daemon.parent().and_then(Path::parent) else { return false };
+    let Some(node) = probe.process_exe(pid) else { return false };
+    let Some(script) = probe.launcher_script(pid) else { return false };
+    probe.inspect_process(pid).is_ok_and(|p| p.ppid == Some(std::process::id()))
+        && super::handle_binding::packaged_gateway_paths(runtime, &node, &script)
+        && probe.process_start_ticks(pid) == Some(start)
+        && super::gateway_supervisor::supervises(pid, start)
+}
+
+#[cfg(not(windows))]
 async fn verified_gateway_forwarder(
     home: &Path,
     peer: &crate::operator_provenance::PeerCredentialsSummary,
@@ -1902,6 +1937,19 @@ async fn verify_request_process_identity(
         .then(|| super::handle_binding::mcp_hub_peer_identity(&home))
         .flatten();
     let is_gateway_forwarder = verified_gateway_forwarder(&home, &peer_creds, probe).await;
+    // A service principal is reserved even if sender-kind enforcement is in audit mode.
+    #[cfg(windows)]
+    if matches!(provenance, PeerProvenance::WindowsNamedPipe { .. })
+        && request.caller.as_ref().is_some_and(is_gateway_service)
+        && !is_gateway_forwarder
+    {
+        if matches!(&request.call, DaemonIpcCall::Query { method, .. }
+            if matches!(method.as_str(), "plugin.db.capability_token" | "plugin.retry"))
+        {
+            note_gateway_refusal(state, provenance, probe);
+        }
+        return Err((codes::FORBIDDEN, "Gateway service requires the supervised packaged child".into()));
+    }
     let forwarder_pid = peer_creds.pid.filter(|_| is_gateway_forwarder);
     let is_mcp_hub_forwarder = allow_mcp_hub
         && peer_creds.pid.is_some_and(|pid| {
@@ -4052,7 +4100,14 @@ async fn handle_query(
         return lens_store::handle_query(state, request_id, caller, &method, params).await;
     }
     if plugin_control::is_plugin_control_method(&method) {
-        return plugin_control::handle_query(state, request_id, caller, &method, params).await;
+        let response = plugin_control::handle_query(state, request_id, caller, &method, params).await;
+        #[cfg(windows)]
+        if matches!(method.as_str(), "plugin.db.capability_token" | "plugin.retry")
+            && response.error.as_ref().is_some_and(|e| e.code == codes::FORBIDDEN)
+        {
+            note_gateway_refusal(state, provenance, probe);
+        }
+        return response;
     }
     if plugin_mcp::is_plugin_mcp_method(&method) {
         return plugin_mcp::handle_query(state, request_id, caller, &method, params).await;

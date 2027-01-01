@@ -327,10 +327,11 @@ async fn run_supervision_loop(
         };
 
         let child_pid = child.id();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let registration = child_pid.and_then(ChildRegistration::capture);
         update_status(&status, |s| {
             s.pid = child_pid;
+            s.url = None;
             s.state = GatewaySupervisorState::Starting;
             s.last_error = None;
         });
@@ -384,7 +385,7 @@ async fn run_supervision_loop(
                                 "supervised gateway child healthy"
                             );
                         }
-                    } else if !marked_healthy && started_at.elapsed() >= Duration::from_secs(2) {
+                    } else if !cfg!(windows) && !marked_healthy && started_at.elapsed() >= Duration::from_secs(2) {
                         // Child stayed alive past immediate startup even if discovery has not
                         // yet published a port (e.g. unit test fixture or slow first bind).
                         marked_healthy = true;
@@ -393,7 +394,7 @@ async fn run_supervision_loop(
                             s.consecutive_failures = 0;
                         });
                     }
-                    if started_at.elapsed() >= stable_uptime_reset {
+                    if marked_healthy && started_at.elapsed() >= stable_uptime_reset {
                         backoff_index = 0;
                         crash_timestamps.clear();
                     }
@@ -401,7 +402,7 @@ async fn run_supervision_loop(
             }
         };
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         drop(registration);
         if let Some(handle) = stderr_drain {
             handle.abort();
@@ -410,8 +411,13 @@ async fn run_supervision_loop(
             break;
         }
 
+        #[cfg(windows)]
+        if stop_after_refusal(&status, child_pid) {
+            return;
+        }
+
         let failure_msg = exit_detail.unwrap_or_else(|| "Gateway exited unexpectedly".into());
-        if started_at.elapsed() >= stable_uptime_reset {
+        if marked_healthy && started_at.elapsed() >= stable_uptime_reset {
             backoff_index = 0;
             crash_timestamps.clear();
         }
@@ -444,18 +450,18 @@ async fn run_supervision_loop(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 static SUPERVISED_CHILD: std::sync::Mutex<Option<(u32, u64)>> = std::sync::Mutex::new(None);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) fn supervises(pid: u32, start: u64) -> bool {
     SUPERVISED_CHILD.lock().is_ok_and(|child| *child == Some((pid, start)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 struct ChildRegistration(u32, u64);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl ChildRegistration {
     fn capture(pid: u32) -> Option<Self> {
         let identity = nexus_common::process_ids::process_identity_for_pid(pid)?;
@@ -465,7 +471,7 @@ impl ChildRegistration {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl Drop for ChildRegistration {
     fn drop(&mut self) {
         if let Ok(mut child) = SUPERVISED_CHILD.lock() {
@@ -474,6 +480,35 @@ impl Drop for ChildRegistration {
             }
         }
     }
+}
+
+#[cfg(any(windows, test))]
+const ACCESS_REFUSED: &str = "Nexus refused Gateway access to plugin storage";
+
+#[cfg(any(windows, test))]
+pub(super) fn record_storage_refusal(status: &Arc<RwLock<GatewaySupervisorSnapshot>>, pid: u32) {
+    update_status(status, |s| {
+        if s.supervised && s.pid == Some(pid) && s.state == GatewaySupervisorState::Starting {
+            s.last_error = Some(ACCESS_REFUSED.into());
+            s.state = GatewaySupervisorState::Degraded;
+            tracing::warn!(pid, "Gateway storage access refused during startup");
+        }
+    });
+}
+
+#[cfg(any(windows, test))]
+fn stop_after_refusal(status: &Arc<RwLock<GatewaySupervisorSnapshot>>, pid: Option<u32>) -> bool {
+    let mut stop = false;
+    update_status(status, |s| {
+        if pid.is_some() && s.pid == pid && s.last_error.as_deref() == Some(ACCESS_REFUSED) {
+            s.pid = None;
+            s.url = None;
+            s.consecutive_failures = s.consecutive_failures.saturating_add(1);
+            tracing::error!("Gateway stopped after storage access refusal; automatic restart suspended");
+            stop = true;
+        }
+    });
+    stop
 }
 
 fn spawn_gateway_child(spec: &GatewaySpawnSpec) -> std::io::Result<Child> {
@@ -558,6 +593,9 @@ fn read_gateway_url_for_pid(nexus_home: &Path, expected_pid: Option<u32>) -> Opt
     let raw = std::fs::read_to_string(nexus_home.join("gateway.json")).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
     if let Some(pid) = expected_pid {
+        if cfg!(windows) && val.get("pid").and_then(|v| v.as_u64()) != Some(u64::from(pid)) {
+            return None;
+        }
         if let Some(file_pid) = val.get("pid").and_then(|v| v.as_u64()) {
             if file_pid != u64::from(pid) {
                 return None;
@@ -583,6 +621,24 @@ fn update_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_refused_starting_child_stops_restarts() {
+        let status = Arc::new(RwLock::new(GatewaySupervisorSnapshot {
+            supervised: true,
+            state: GatewaySupervisorState::Starting,
+            pid: Some(42),
+            ..Default::default()
+        }));
+        record_storage_refusal(&status, 43);
+        assert!(!stop_after_refusal(&status, Some(42)));
+        record_storage_refusal(&status, 42);
+        assert!(stop_after_refusal(&status, Some(42)));
+        let snapshot = status.read().unwrap();
+        assert_eq!(snapshot.state, GatewaySupervisorState::Degraded);
+        assert!(snapshot.last_error.is_some());
+        assert_eq!(snapshot.pid, None);
+    }
 
     #[tokio::test]
     async fn crashing_gateway_enters_crash_loop_without_panicking_or_taking_down_caller() {
