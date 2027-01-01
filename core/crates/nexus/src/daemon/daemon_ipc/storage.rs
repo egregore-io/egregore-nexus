@@ -193,14 +193,62 @@ impl Inventory {
         } else {
             self.walk.seen.extend(self.walk.pending.drain());
         }
-        let former = owner.is_some_and(|o| self.names.as_ref().is_some_and(|n| !n.contains_key(o)));
-        let title = owner
+        let agent = owner.filter(|_| matches!(kind, "recording" | "search"));
+        let former = agent.is_some_and(|o| self.names.as_ref().is_some_and(|n| !n.contains_key(o)));
+        let title = agent
             .and_then(|o| self.names.as_ref()?.get(o)?.as_deref())
             .unwrap_or(label);
-        let busy = in_use.or_else(|| Some(self.active.as_ref()?.contains(owner?)));
+        let busy = in_use.or_else(|| Some(self.active.as_ref()?.contains(agent?)));
         self.items.insert(key.clone(),json!({"key":key,"kind":kind,"label":title,"owner":owner,
             "bytes":(!size.unknown).then_some(size.bytes),"files":(!size.unknown).then_some(size.files),
             "modifiedAt":size.modified,"inUse":busy,"former":former}));
+    }
+    // Only filenames and metadata are needed. Do not open conversation contents or
+    // expose encoded project paths to the display.
+    fn harness(&mut self, root: &Path, id: &str, label: &str) {
+        use sha2::{Digest, Sha256};
+        let mut files = Vec::new();
+        let safe = root
+            .ancestors()
+            .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && plain(&m)));
+        if !safe
+            || collect_history(root, &mut files, &mut self.walk.visits, 0).is_err()
+            || files.is_empty()
+        {
+            self.add(
+                "harness",
+                id,
+                label,
+                if safe
+                    && files.is_empty()
+                    && fs::read_dir(root).is_ok_and(|mut r| r.next().is_none())
+                {
+                    Some(root)
+                } else {
+                    None
+                },
+                Some(id),
+                None,
+            );
+            return;
+        }
+        files.sort();
+        for file in files {
+            if self.items.len() >= MAX_ITEMS {
+                self.truncated = true;
+                break;
+            }
+            let relative = file.strip_prefix(root).expect("history child");
+            let digest = Sha256::digest(relative.as_os_str().as_encoded_bytes());
+            self.add(
+                "harness",
+                &format!("{id}:{digest:x}"),
+                label,
+                Some(&file),
+                Some(id),
+                None,
+            );
+        }
     }
     fn children(&mut self, root: &Path, kind: &str, label: &str) {
         let Ok(paths) = children(root) else {
@@ -237,6 +285,33 @@ impl Inventory {
             );
         }
     }
+}
+fn collect_history(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    visits: &mut usize,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > 12 {
+        return Err(io::Error::other("history depth limit"));
+    }
+    for entry in fs::read_dir(dir)? {
+        *visits += 1;
+        if *visits >= MAX_VISITS || files.len() >= MAX_ITEMS {
+            return Err(io::Error::other("history measurement limit"));
+        }
+        let p = entry?.path();
+        let m = fs::symlink_metadata(&p)?;
+        if !plain(&m) {
+            continue;
+        }
+        if m.is_dir() {
+            collect_history(&p, files, visits, depth + 1)?;
+        } else if m.is_file() {
+            files.push(p);
+        }
+    }
+    Ok(())
 }
 fn children(root: &Path) -> io::Result<Vec<PathBuf>> {
     if !root
@@ -316,14 +391,10 @@ fn inventory(home: &Path, names: Option<Names>, active: Option<HashSet<String>>)
             (
                 "antigravity",
                 "Antigravity",
-                ".gemini/antigravity/conversations",
+                ".gemini/antigravity-cli/conversations",
             ),
         ] {
-            let root = user.join(rel);
-            let safe = root
-                .ancestors()
-                .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && plain(&m)));
-            inv.add("harness", id, label, safe.then_some(&root), None, None);
+            inv.harness(&user.join(rel), id, label);
         }
     } else {
         inv.add("search", "unknown", "Chat search", None, None, None);
@@ -336,7 +407,14 @@ fn inventory(home: &Path, names: Option<Names>, active: Option<HashSet<String>>)
             let dir = validate_state_dir_name(&record.state_dir)
                 .ok()
                 .map(|s| home.join(s));
-            inv.add("plugin", &record.id, &record.id, dir.as_deref(), None, None);
+            inv.add(
+                "plugin",
+                &record.id,
+                &record.id,
+                dir.as_deref(),
+                Some(&record.id),
+                None,
+            );
         }
     } else {
         inv.add("plugin", "unknown", "Plugin data", None, None, None);
@@ -407,6 +485,30 @@ mod tests {
         assert_eq!(inv.items.len(), 2);
         assert_eq!(inv.items["recording:agent:a"]["files"], 2);
         assert!(inv.items["other:bad"]["bytes"].is_null());
+    }
+    #[test]
+    fn history_is_per_file_without_exposing_project_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("private-project")).unwrap();
+        for name in ["one.jsonl", "two.jsonl"] {
+            fs::write(root.join("private-project").join(name), b"sample").unwrap();
+        }
+        let mut inv = Inventory {
+            names: Some(HashMap::new()),
+            ..Default::default()
+        };
+        inv.harness(&root, "claude", "Claude");
+        assert_eq!(inv.items.len(), 2);
+        assert!(!serde_json::to_string(&inv.items)
+            .unwrap()
+            .contains("private-project"));
+        for row in inv.items.values() {
+            assert_eq!(row["owner"], "claude");
+            assert_eq!(row["bytes"], 6);
+            assert_eq!(row["former"], false);
+            assert!(row["inUse"].is_null());
+        }
     }
     #[test]
     fn unknown_is_distinct_from_empty() {
