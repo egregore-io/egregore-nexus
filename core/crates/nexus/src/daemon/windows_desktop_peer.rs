@@ -331,10 +331,19 @@ pub(super) fn scheduled_supervisor(tray: &WindowsDesktopPeer) -> Result<(), &'st
     let handle = if raw.is_null() {
         // SAFETY: read the calling thread error before any other Windows API.
         let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-        tracing::warn!(win32_error = error, "Schedule process handle unavailable");
         if error != windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED {
+            tracing::warn!(win32_error = error, "Schedule process handle unavailable");
             return Err("tray Schedule process unavailable");
         }
+        // Access denial is expected for an interactive user. Only the log is
+        // once per daemon. The live identity checks still run on every call.
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| {
+            tracing::info!(
+                win32_error = error,
+                "Checking Schedule creation time with system snapshots"
+            );
+        });
         None
     } else {
         // SAFETY: OpenProcess returned a new, non-null handle.
