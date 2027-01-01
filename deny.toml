@@ -7,6 +7,7 @@ ignore = [
   { id = "RUSTSEC-2026-0724", reason = "Local session D-Bus only via zbus 4.4 / keyring 3; major upgrade tracked separately." },
   { id = "RUSTSEC-2026-0740", reason = "Local session D-Bus only via zbus 4.4 / keyring 3; major upgrade tracked separately." },
   { id = "RUSTSEC-2026-0741", reason = "Local session D-Bus only via zbus 4.4 / keyring 3; major upgrade tracked separately." },
+  { id = "RUSTSEC-2026-0752", reason = "Tray handlers never register, remove or look up D-Bus objects during calls. Startup registers both objects and a separate task looks them up for signals. Keyring is client-only." },
   # Unmaintained status notices (no vulnerability advisory).
   { id = "RUSTSEC-2026-0543", reason = "Unmaintained notice only; no vulnerability advisory." },
   { id = "RUSTSEC-2026-0555", reason = "Unmaintained notice only; no vulnerability advisory." },
