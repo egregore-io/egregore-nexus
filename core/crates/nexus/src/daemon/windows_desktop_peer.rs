@@ -311,26 +311,33 @@ fn schedule_pid() -> Option<u32> {
     }
 }
 
-pub(super) fn scheduled_supervisor(tray: &WindowsDesktopPeer) -> Option<()> {
-    let daemon = WindowsDesktopPeer::capture(std::process::id()).ok()?;
+pub(super) fn scheduled_supervisor(tray: &WindowsDesktopPeer) -> Result<(), &'static str> {
+    let daemon = WindowsDesktopPeer::capture(std::process::id())
+        .map_err(|_| "tray daemon identity unavailable")?;
     if daemon.parent_pid() != tray.pid() || daemon.start_ticks() <= tray.start_ticks() {
-        return None;
+        return Err("tray daemon parent mismatch");
     }
-    let pid = schedule_pid()?;
+    let pid = schedule_pid().ok_or("tray Schedule service unavailable")?;
     if tray.parent_pid() != pid {
-        return None;
+        return Err("tray Schedule parent mismatch");
     }
     // SAFETY: process metadata only. A successful open transfers ownership.
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if raw.is_null() {
-        return None;
+        return Err("tray Schedule process unavailable");
     }
     let _handle = unsafe { OwnedHandle::from_raw_handle(raw) };
     let [mut created, mut exit, mut kernel, mut cpu] = [FILETIME::default(); 4];
     // SAFETY: held process handle and four writable, independent FILETIMEs.
     if unsafe { GetProcessTimes(raw, &mut created, &mut exit, &mut kernel, &mut cpu) } == 0 {
-        return None;
+        return Err("tray Schedule creation time unavailable");
     }
     let birth = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    (birth != 0 && birth < tray.start_ticks() && schedule_pid() == Some(pid)).then_some(())
+    if birth == 0 || birth >= tray.start_ticks() {
+        return Err("tray Schedule start order invalid");
+    }
+    if schedule_pid() != Some(pid) {
+        return Err("tray Schedule identity changed");
+    }
+    Ok(())
 }

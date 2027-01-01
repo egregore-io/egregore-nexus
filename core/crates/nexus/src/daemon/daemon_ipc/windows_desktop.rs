@@ -2,7 +2,8 @@
 //! open across the store lookup. A PID supplied by an IPC caller is never a peer.
 use super::AppState;
 use crate::daemon::{
-    operator_proof::DesktopBinding, windows_desktop_peer::{PinnedImage, WindowsDesktopPeer as Peer},
+    operator_proof::DesktopBinding,
+    windows_desktop_peer::{PinnedImage, WindowsDesktopPeer as Peer},
 };
 use crate::operator_provenance::{
     classify_process_harness, PeerProvenance, ProcessProvenanceProbe,
@@ -204,42 +205,62 @@ fn binding(chain: &[Peer]) -> Option<DesktopBinding> {
     Some((client.pid(), client.start_ticks(), parent))
 }
 
-fn tray_binding(chain: &[Peer], home: &Path) -> Option<()> {
+fn tray_binding(chain: &[Peer], home: &Path) -> Result<(), &'static str> {
     use crate::daemon::windows_desktop_peer::scheduled_supervisor;
     use std::sync::Mutex;
     static VERIFIED: Mutex<Option<(PinnedImage, PinnedImage)>> = Mutex::new(None);
 
-    let tray = chain.last()?;
+    let tray = chain.last().ok_or("tray parent missing")?;
     let main = match chain {
         [main, _] => main,
-        [bridge, main, _] if bridge.image().file_name()?.eq_ignore_ascii_case("python.exe") => main,
-        _ => return None,
+        [bridge, main, _]
+            if bridge
+                .image()
+                .file_name()
+                .ok_or("tray bridge image unavailable")?
+                .eq_ignore_ascii_case("python.exe") =>
+        {
+            main
+        }
+        _ => return Err("tray ancestry shape invalid"),
     };
-    let daemon = std::env::current_exe().ok()?;
-    let root = local_app_data()?.join("Programs").join("Egregore Lens");
+    let daemon = std::env::current_exe().map_err(|_| "tray daemon path unavailable")?;
+    let root = local_app_data()
+        .ok_or("tray install root unavailable")?
+        .join("Programs")
+        .join("Egregore Lens");
     let active = daemon.with_file_name("nexus-tray.exe");
     let bundled = root.join("resources/nexus/bin/nexus-tray.exe");
-    if main.image() != root.join("egregore-lens.exe")
-        || tray.image() != active
-        || tray.argv().len() != 3
-        || tray.argv()[1] != "--nexus-home"
-        || Path::new(&tray.argv()[2]) != home
-    {
-        return None;
+    if main.image() != root.join("egregore-lens.exe") {
+        return Err("tray desktop image mismatch");
+    }
+    if tray.image() != active {
+        return Err("tray supervisor image mismatch");
+    }
+    if tray.argv().len() != 3 || tray.argv()[1] != "--nexus-home" {
+        return Err("tray arguments invalid");
+    }
+    if Path::new(&tray.argv()[2]) != home {
+        return Err("tray home mismatch");
     }
     // The ordinary binding already established the exact packaged main and
     // daemon. Require the sibling tray from that same active release.
     scheduled_supervisor(tray)?;
-    let mut running = PinnedImage::open(&active)?;
-    let mut packaged = PinnedImage::open(&bundled)?;
-    let mut cached = VERIFIED.lock().ok()?;
-    if !cached.as_ref().is_some_and(|(a, b)| a.id == running.id && b.id == packaged.id) {
-        if running.digest()? != packaged.digest()? {
-            return None;
+    let mut running = PinnedImage::open(&active).ok_or("active tray unavailable")?;
+    let mut packaged = PinnedImage::open(&bundled).ok_or("bundled tray unavailable")?;
+    let mut cached = VERIFIED.lock().map_err(|_| "tray cache unavailable")?;
+    if !cached
+        .as_ref()
+        .is_some_and(|(a, b)| a.id == running.id && b.id == packaged.id)
+    {
+        if running.digest().ok_or("active tray digest unavailable")?
+            != packaged.digest().ok_or("bundled tray digest unavailable")?
+        {
+            return Err("tray digest mismatch");
         }
         *cached = Some((running, packaged));
     }
-    Some(())
+    Ok(())
 }
 
 fn capture_chain(mut pid: u32, shell: u32) -> Option<Vec<Peer>> {
@@ -292,17 +313,19 @@ pub(super) async fn verify_live(
     let peers = capture_chain(pid, shell).ok_or("desktop ancestry unavailable")?;
     let home = std::path::PathBuf::from(state.nexus_home());
     let (peers, identity) = tokio::task::spawn_blocking(move || {
-        let identity = binding(&peers).and_then(|id| {
-            if peers.last()?.pid() != shell {
-                tray_binding(&peers, &home)?;
-            }
-            Some(id)
-        });
+        let identity = binding(&peers)
+            .ok_or("packaged desktop required")
+            .and_then(|id| {
+                if peers.last().ok_or("desktop ancestry unavailable")?.pid() != shell {
+                    tray_binding(&peers, &home)?;
+                }
+                Ok(id)
+            });
         (peers, identity)
     })
     .await
     .map_err(|_| "desktop package check unavailable")?;
-    let identity = identity.ok_or("packaged desktop required")?;
+    let identity = identity?;
     require_unmanaged(state, &peers, probe).await?;
     if shell_pid() != Some(shell) || peers.iter().rev().any(|p| p.recheck().is_err()) {
         return Err("desktop process changed".into());
