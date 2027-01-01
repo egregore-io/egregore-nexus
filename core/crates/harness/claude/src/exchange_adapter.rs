@@ -8,7 +8,7 @@ use nexus_harness_core::wire::{
     anthropic_limits_from_headers, build_proxy_error_piece_data, derive_tool_role,
     detect_wire_format, error_kind_from_status, header_value, parse_anthropic_response_chunks,
     parse_retry_after_ms, stamp_event, status_error_event, summarize_anthropic_request,
-    AdapterLaneState, AnthropicRequestSummary, ModelExchangeAdapter, NormalizedEvent,
+    AdapterLaneState, AnthropicRequestSummary, ExchangeCaller, ModelExchangeAdapter, NormalizedEvent,
     NormalizedExchange, PromptOriginRef, RawProxyExchange, RequestKind, SeenRecorderPiece,
     WireFormat,
 };
@@ -559,6 +559,38 @@ fn separate_continuation(
         .map(nexus_harness_core::wire::prompt_text_sha256);
 }
 
+// After Stop, Claude can prepend its interruption marker as a separate
+// text block to the next user request. Only unwrap a verified new prompt.
+// Retain the original occurrence digests so a replay cannot spend another ID.
+fn interrupted_followup(
+    summary: &mut AnthropicRequestSummary,
+    refs: &[PromptOriginRef],
+    caller: &ExchangeCaller,
+    state: &AdapterLaneState,
+) -> Option<PromptOriginRef> {
+    let [marker, prompt] = summary.trailing_prompt_blocks.as_slice() else {
+        return None;
+    };
+    let whole = summary.last_user_text.as_deref()?;
+    if !summary.trailing_tool_results.is_empty()
+        || !matches!(
+            marker.as_str(),
+            "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
+        )
+        || whole.split_once('\n') != Some((marker.as_str(), prompt.as_str()))
+    {
+        return None;
+    }
+    let digest = nexus_harness_core::wire::prompt_text_sha256(prompt);
+    let origin = nexus_harness_core::wire::match_prompt_origin_ref(
+        refs, &summary.user_message_digests, Some(&digest), caller, state,
+    )?;
+    summary.last_user_text = Some(prompt.clone());
+    summary.last_user_sha256 = Some(digest);
+    summary.trailing_prompt_blocks.remove(0);
+    Some(origin)
+}
+
 fn attach_exchange_fields(
     obj: &mut Map<String, Value>,
     turn_id: &str,
@@ -643,15 +675,16 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
             }
         }
 
-        let matched_prompt = nexus_harness_core::wire::match_prompt_origin_ref(
-            &exchange.prompt_refs,
-            req_summary
-                .as_ref()
-                .map_or(&[][..], |s| s.user_message_digests.as_slice()),
-            req_summary.as_ref().and_then(|s| s.last_user_sha256.as_deref()),
-            &caller,
-            state,
-        );
+        let matched_prompt = req_summary.as_mut().and_then(|summary| {
+            nexus_harness_core::wire::match_prompt_origin_ref(
+                &exchange.prompt_refs,
+                &summary.user_message_digests,
+                summary.last_user_sha256.as_deref(),
+                &caller,
+                state,
+            )
+            .or_else(|| interrupted_followup(summary, &exchange.prompt_refs, &caller, state))
+        });
 
         let classification = classify_claude_exchange(
             exchange,
@@ -1200,7 +1233,7 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexus_harness_core::wire::{prompt_text_sha256, ExchangeCaller, ToolRole};
+    use nexus_harness_core::wire::{prompt_text_sha256, ToolRole};
 
     fn claude_caller() -> ExchangeCaller {
         ExchangeCaller {
@@ -1229,6 +1262,69 @@ mod tests {
             "messages": messages,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn interrupted_followup_uses_only_the_next_admitted_prompt() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let marker = "[Request interrupted by user]";
+        let prompt = "try again";
+        let whole = format!("{marker}\n{prompt}");
+        let body = |content| make_messages_req(
+            "Test",
+            json!([
+                {"role":"user","content":"stop this"},
+                {"role":"assistant","content":"partial"},
+                {"role":"user","content":content}
+            ]),
+            json!([]), 1024, false,
+        );
+        let reference = |id: &str, text: &str| PromptOriginRef {
+            client_message_id: id.into(),
+            text_sha256: prompt_text_sha256(text),
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+        let mut request = RawProxyExchange {
+            exchange_id: "after-stop".into(),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            status: Some(200),
+            caller: claude_caller(),
+            request_body: body(json!([
+                {"type":"text","text":marker}, {"type":"text","text":prompt}
+            ])),
+            prompt_refs: vec![reference("old", prompt), reference("new", prompt)],
+            response_chunks: vec![br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"answer"}],"stop_reason":"end_turn"}"#.to_vec()],
+            ..Default::default()
+        };
+        let mut state = AdapterLaneState::default();
+        state.consume_client_message_id("old");
+        let out = adapter.translate_exchange(&request, &mut state);
+        let inputs: Vec<_> = out.recorder_pieces.iter()
+            .filter(|p| p.kind == AgentUpdateKind::UserInput).collect();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].data["clientMessageId"], "new");
+        assert_eq!(inputs[0].data["text"], prompt);
+        assert_eq!(out.recorder_pieces.last().unwrap().data["clientMessageId"], "new");
+        assert!(adapter.translate_exchange(&request, &mut state).matched_prompt.is_none());
+
+        // A matching whole message wins. A marker typed in prose stays literal.
+        request.prompt_refs.push(reference("full", &whole));
+        let full = adapter.translate_exchange(&request, &mut AdapterLaneState::default());
+        assert_eq!(full.recorder_pieces[0].data["clientMessageId"], "full");
+        assert_eq!(full.recorder_pieces[0].data["text"], whole);
+        request.prompt_refs.pop();
+        let mut missing = request.clone();
+        missing.prompt_refs.clear();
+        let unlinked = adapter.translate_exchange(&missing, &mut AdapterLaneState::default());
+        assert_eq!(unlinked.recorder_pieces[0].data["text"], whole);
+        assert!(unlinked.matched_prompt.is_none());
+        request.request_body = body(json!([{"type":"text","text":whole}]));
+        let literal = adapter.translate_exchange(&request, &mut AdapterLaneState::default());
+        assert!(literal.matched_prompt.is_none());
+        assert_eq!(literal.recorder_pieces[0].data["text"], whole);
     }
 
     #[test]

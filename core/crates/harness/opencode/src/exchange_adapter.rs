@@ -30,6 +30,7 @@ struct CommonToolResult {
 }
 
 struct CommonRequestSummary {
+    title_helper: bool,
     model: Option<String>,
     user_message_digests: Vec<String>,
     last_user_text: Option<String>,
@@ -77,12 +78,32 @@ fn flush_coalesced_text(
     });
 }
 
+// OpenCode sends the original prompt to its title agent too. Identify the
+// helper by its system instruction and separate preamble, never the prompt.
+fn is_title_helper(request: &Value) -> bool {
+    const SYSTEM: &str = "You are a title generator. You output ONLY a thread title. Nothing else.";
+    const PREAMBLE: &str = "Generate a title for this conversation:";
+    if !request["tools"].is_null() && !request["tools"].as_array().is_some_and(Vec::is_empty) {
+        return false;
+    }
+    let Some(messages) = request["messages"].as_array() else {
+        return false;
+    };
+    messages.len() >= 3
+        && messages[0]["role"] == "system"
+        && messages[0]["content"].as_str().is_some_and(|s| s.starts_with(SYSTEM))
+        && messages[1]["role"] == "user"
+        && messages[1]["content"].as_str().is_some_and(|s| s.trim() == PREAMBLE)
+        && messages[2]["role"] == "user"
+}
+
 fn summarize_request(format: WireFormat, body: &[u8]) -> Option<CommonRequestSummary> {
     let val = serde_json::from_slice::<Value>(body).ok()?;
     match format {
         WireFormat::Anthropic => {
             let s = summarize_anthropic_request(&val)?;
             Some(CommonRequestSummary {
+                title_helper: false,
                 model: s.model,
                 user_message_digests: s.user_message_digests,
                 last_user_text: s.last_user_text,
@@ -103,6 +124,7 @@ fn summarize_request(format: WireFormat, body: &[u8]) -> Option<CommonRequestSum
         WireFormat::OpenAiResponses | WireFormat::OpenAiChat => {
             let s = summarize_openai_request(&val)?;
             Some(CommonRequestSummary {
+                title_helper: format == WireFormat::OpenAiChat && is_title_helper(&val),
                 model: s.model,
                 user_message_digests: s.user_message_digests,
                 last_user_text: s.last_user_text,
@@ -225,7 +247,10 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
             caller = caller.with_resolved_model(s.model.as_deref());
         }
 
-        let matched_prompt: Option<PromptOriginRef> =
+        let title_helper = req_summary.as_ref().is_some_and(|s| s.title_helper);
+        let matched_prompt: Option<PromptOriginRef> = if title_helper {
+            None
+        } else {
             nexus_harness_core::wire::match_prompt_origin_ref(
                 &exchange.prompt_refs,
                 req_summary
@@ -234,15 +259,20 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
                 req_summary.as_ref().and_then(|s| s.last_user_sha256.as_deref()),
                 &caller,
                 state,
-            );
+            )
+        };
 
-        let classification_kind = if supported {
+        let classification_kind = if title_helper {
+            RequestKind::Helper
+        } else if supported {
             RequestKind::Chat
         } else {
             RequestKind::Unknown
         };
         let classification_reason = if !supported {
             "unsupported_opencode_wire_format"
+        } else if title_helper {
+            "opencode_title"
         } else if matched_prompt.is_some() {
             "matched_nexus_prompt"
         } else {
@@ -813,6 +843,36 @@ mod tests {
         assert!(adapter.supports_wire_format(WireFormat::OpenAiChat));
         assert!(!adapter.supports_wire_format(WireFormat::Google));
 
+        let mut request = RawProxyExchange {
+            exchange_id: "title".into(),
+            attempt: 1,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            status: Some(200),
+            caller: opencode_caller(),
+            prompt_refs: vec![PromptOriginRef {
+                client_message_id: "initial-prompt:s_oc".into(),
+                text_sha256: prompt_text_sha256("Run pwd"),
+                turn_origin: None,
+                is_meta: false,
+                wakeup_source: None,
+            }],
+            request_body: serde_json::to_vec(&json!({
+                "model": "deepseek-v4-flash",
+                "messages": [
+                    {"role":"system","content":"You are a title generator. You output ONLY a thread title. Nothing else.\n\n<task>"},
+                    {"role":"user","content":"Generate a title for this conversation:\n"},
+                    {"role":"user","content":"Run pwd"}
+                ]
+            })).unwrap(),
+            response_chunks: vec![b"data: {\"choices\":[{\"delta\":{\"content\":\"Directory\"},\"finish_reason\":\"stop\"}]}\n\n".to_vec()],
+            ..Default::default()
+        };
+        let title = adapter.translate_exchange(&request, &mut state);
+        assert_eq!(title.request_kind, RequestKind::Helper);
+        assert!(title.turn_id.is_none() && title.matched_prompt.is_none());
+        assert!(title.recorder_pieces.is_empty());
+
         let req_chat = serde_json::to_vec(&json!({
             "model": "deepseek-v4-flash",
             "stream": true,
@@ -823,21 +883,17 @@ mod tests {
             "data: {\"id\":\"chatcmpl-1\",\"model\":\"deepseek-v4-flash\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: [DONE]\n\n",
         );
-        let out1 = adapter.translate_exchange(
-            &RawProxyExchange {
-                exchange_id: "oc-1".into(),
-                attempt: 1,
-                method: "POST".into(),
-                path: "/v1/chat/completions".into(),
-                status: Some(200),
-                request_body: req_chat,
-                response_chunks: vec![resp_chat.as_bytes().to_vec()],
-                caller: opencode_caller(),
-                ..Default::default()
-            },
-            &mut state,
+        request.exchange_id = "oc-1".into();
+        request.request_body = req_chat;
+        request.response_chunks = vec![resp_chat.as_bytes().to_vec()];
+        let out1 = adapter.translate_exchange(&request, &mut state);
+        assert_eq!(
+            out1.recorder_pieces[0].data["clientMessageId"],
+            "initial-prompt:s_oc"
         );
-        assert_eq!(out1.recorder_pieces[0].data["turnOrigin"], "unknown");
+        request.prompt_refs.clear();
+        let unlinked = adapter.translate_exchange(&request, &mut AdapterLaneState::default());
+        assert_eq!(unlinked.recorder_pieces[0].data["turnOrigin"], "unknown");
         assert_eq!(out1.recorder_pieces[0].data["text"], "Run pwd");
         assert!(out1.awaiting_tool_result);
         assert!(out1.events.iter().any(|e| matches!(

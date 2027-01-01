@@ -394,6 +394,11 @@ impl AppState {
                 return Err(error);
             }
         };
+        let prompt_ref = self.delivery_confirmation.announce_initial_prompt(
+            &registered.session.0,
+            &prepared.client_message_id,
+            &prepared.rendered_prompt,
+        );
         let mut first_poll_lease = Some(lease);
         let mut prompt_fut = std::pin::pin!(self.agent.prompt_observed(
             &registered.session,
@@ -410,6 +415,7 @@ impl AppState {
         .await;
         match prompt_result {
             Ok(()) => {
+                prompt_ref.commit();
                 delivery
                     .mark_accepted(&registered.session.0, now())
                     .await
@@ -417,6 +423,7 @@ impl AppState {
                 Ok(())
             }
             Err(error) => {
+                drop(prompt_ref);
                 let _ = delivery
                     .mark_failed(&registered.session.0, &error.message, now())
                     .await;
@@ -447,6 +454,11 @@ impl AppState {
                 return Err(error);
             }
         };
+        let prompt_ref = self.delivery_confirmation.announce_initial_prompt(
+            &registered.session.0,
+            &prepared.client_message_id,
+            &prepared.rendered_prompt,
+        );
         let mut first_poll_lease = Some(lease);
         let mut accept_fut = std::pin::pin!(self.submit_prompt_for_acceptance(
             None,
@@ -477,6 +489,7 @@ impl AppState {
         };
         match prompt_result {
             Ok(()) => {
+                prompt_ref.commit();
                 delivery
                     .mark_accepted(&registered.session.0, now())
                     .await
@@ -484,6 +497,7 @@ impl AppState {
                 Ok(())
             }
             Err(error) => {
+                drop(prompt_ref);
                 let _ = delivery
                     .mark_failed(&registered.session.0, &error.message, now())
                     .await;
