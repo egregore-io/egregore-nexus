@@ -8,7 +8,6 @@ use super::{
 
 /// Programs a person opens a shell in, and the desktop itself.
 const TERMINALS: &[&str] = &[
-    "explorer",
     "windowsterminal",
     "openconsole",
     "conhost",
@@ -18,15 +17,19 @@ const TERMINALS: &[&str] = &[
     "code",
     "code - insiders",
 ];
-/// Parts of Windows that open a terminal or the desktop.
-const SYSTEM: &[&str] = &[
-    "svchost",
-    "sihost",
-    "runtimebroker",
-    "userinit",
-    "winlogon",
-    "taskmgr",
-];
+#[cfg(windows)]
+pub(crate) fn shell_pid() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+    // SAFETY: GetShellWindow returns a borrowed HWND. The output lives through the call.
+    let shell = unsafe { GetShellWindow() };
+    if shell.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    // SAFETY: pid is writable and a stale window yields zero.
+    let thread = unsafe { GetWindowThreadProcessId(shell, &mut pid) };
+    (thread != 0 && pid != 0).then_some(pid)
+}
 
 fn program(snapshot: &ProcessSnapshot) -> Option<String> {
     snapshot.comm.as_deref().map(normalized_exec_basename)
@@ -72,7 +75,9 @@ fn powershell_waits(args: &[String]) -> bool {
             || short_for("executionpolicy", 2)
             || short_for("workingdirectory", 2)
         {
-            args.next();
+            if args.next().is_none() {
+                return false;
+            }
         } else {
             return false;
         }
@@ -85,47 +90,63 @@ fn waits(name: &str, pid: u32, probe: &dyn ProcessProvenanceProbe) -> bool {
     let Some(args) = probe.shell_arguments(pid) else {
         return false;
     };
+    let Some(rest) = args.get(1..) else {
+        return false;
+    };
     match name {
-        "cmd" => cmd_waits(args.get(1..).unwrap_or(&[])),
-        "powershell" | "pwsh" => powershell_waits(args.get(1..).unwrap_or(&[])),
+        "cmd" => cmd_waits(rest),
+        "powershell" | "pwsh" => powershell_waits(rest),
         _ => classify_interactive_shell(Some(name), &args),
     }
 }
 
-/// The parent, unless it has ended and its number belongs to a younger process by now.
-fn parent(child: &ProcessSnapshot, probe: &dyn ProcessProvenanceProbe) -> Option<ProcessSnapshot> {
-    let parent = probe
-        .inspect_process(child.ppid.filter(|pid| *pid != 0)?)
-        .ok()?;
-    let older = probe.process_start_ticks(parent.pid)? <= probe.process_start_ticks(child.pid)?;
-    older.then_some(parent)
+pub(super) fn older_than(
+    parent: &ProcessSnapshot,
+    child: &ProcessSnapshot,
+    probe: &dyn ProcessProvenanceProbe,
+) -> bool {
+    matches!((probe.process_start_ticks(parent.pid), probe.process_start_ticks(child.pid)),
+        (Some(p), Some(c)) if p > 0 && p < c)
 }
 
-/// True when `shell` is a shell that a person opened: none of its arguments starts a command, and
-/// everything above it is a shell, a terminal or the desktop. Agents run in programs that are none
-/// of these, and many of them only show up as `node.exe`.
+/// A terminal can outlive its launcher. Only the current desktop shell ends the walk.
 pub(super) fn person_sits_at(shell: &ProcessSnapshot, probe: &dyn ProcessProvenanceProbe) -> bool {
+    let Some(desktop) = probe.desktop_shell_pid().filter(|pid| *pid != 0) else {
+        return false;
+    };
     let mut below = shell.clone();
-    let mut in_terminal = false;
-    for _ in 0..MAX_ANCESTOR_DEPTH {
+    for depth in 0..MAX_ANCESTOR_DEPTH {
         let Some(name) = program(&below) else {
             return false;
         };
-        if TERMINALS.contains(&name.as_str()) {
-            in_terminal = true;
-        } else if !is_shell(&name) {
-            return in_terminal && SYSTEM.contains(&name.as_str());
-        } else if !in_terminal && !waits(&name, below.pid, probe) {
-            // A shell above the terminal only opened it, and may have done so by command.
+        if below.pid == desktop {
+            return depth > 0 && name == "explorer" && probe.desktop_shell_pid() == Some(desktop);
+        }
+        if is_shell(&name) {
+            if !waits(&name, below.pid, probe) {
+                return false;
+            }
+        } else if depth == 0 || !TERMINALS.contains(&name.as_str()) {
             return false;
         }
-        match parent(&below, probe) {
-            Some(next) => below = next,
-            // The desktop and most terminals outlive what opened them.
-            None => return in_terminal,
+        let Some(pid) = below.ppid.filter(|pid| *pid != 0) else {
+            return false;
+        };
+        let Ok(parent) = probe.inspect_process(pid) else {
+            return false;
+        };
+        if parent.pid != pid || !older_than(&parent, &below, probe) {
+            return false;
         }
+        below = parent;
     }
     false
+}
+
+pub(crate) fn verified_windows_console(peer: &super::PeerCredentialsSummary) -> bool {
+    peer.pid.is_some_and(|pid| pid != 0)
+        && peer.parent_is_interactive_shell == Some(true)
+        && peer.harness_ancestor.is_none()
 }
 
 #[cfg(test)]
@@ -144,6 +165,9 @@ mod tests {
         }
         fn has_windows_consoles(&self) -> bool {
             true
+        }
+        fn desktop_shell_pid(&self) -> Option<u32> {
+            self.0.keys().max().copied()
         }
         fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
             self.0
@@ -178,6 +202,58 @@ mod tests {
     fn person(programs: &[&[&str]]) -> bool {
         let probe = chain(programs);
         person_sits_at(&probe.inspect_process(10).unwrap(), &probe)
+    }
+
+    #[test]
+    fn direct_launch_needs_positive_console_proof() {
+        let peer = PeerProvenance::WindowsNamedPipe { pid: Some(10) };
+        let fixture = chain(&[&["nexus.exe"], &["powershell.exe"], &["explorer.exe"]]);
+        let mut creds = extract_peer_credentials(&peer, &fixture);
+        assert!(verified_windows_console(&creds));
+        creds.harness_ancestor = Some("opencode".into());
+        assert!(!verified_windows_console(&creds));
+        assert!(!verified_windows_console(&Default::default()));
+        let tool = chain(&[
+            &["nexus.exe"],
+            &["cmd.exe", "/c", "step.cmd"],
+            &["conhost.exe"],
+            &["opencode.exe"],
+            &["powershell.exe"],
+            &["explorer.exe"],
+        ]);
+        assert!(!verified_windows_console(&extract_peer_credentials(
+            &peer, &tool
+        )));
+    }
+
+    #[test]
+    fn incomplete_console_evidence_refuses_launch() {
+        let peer = PeerProvenance::WindowsNamedPipe { pid: Some(10) };
+        let fixture = || {
+            chain(&[
+                &["nexus.exe"],
+                &["cmd.exe"],
+                &["conhost.exe"],
+                &["explorer.exe"],
+            ])
+        };
+        let refused = |probe: &Chain| {
+            assert_eq!(
+                extract_peer_credentials(&peer, probe).parent_is_interactive_shell,
+                Some(false)
+            )
+        };
+        let mut probe = fixture();
+        probe.0.remove(&12);
+        refused(&probe);
+        let mut probe = fixture();
+        probe.0.get_mut(&11).unwrap().1.clear();
+        refused(&probe);
+        for pid in 11..=13 {
+            let mut probe = fixture();
+            probe.0.get_mut(&pid).unwrap().2 = 1001 - u64::from(pid);
+            refused(&probe);
+        }
     }
 
     #[test]
@@ -219,15 +295,24 @@ mod tests {
                 &["WindowsTerminal.exe"],
                 desktop,
             ],
-            &[&["cmd.exe"], &["WindowsTerminal.exe"], &["svchost.exe"]],
             // A shell inside of a shell, and the terminal of an editor.
             &[&["cmd.exe"], &["powershell.exe"], desktop],
-            &[&["cmd.exe"], &["Code.exe"], &["Code.exe"]],
+            &[&["cmd.exe"], &["Code.exe"], &["Code.exe"], desktop],
             &[&["bash.exe", "--login", "-i"], &["mintty.exe"], desktop],
         ] {
             assert!(person(programs), "{programs:?}");
         }
         for programs in [
+            &[&["cmd.exe"], &["WindowsTerminal.exe"], &["svchost.exe"]],
+            &[&["cmd.exe"], &["conhost.exe"]],
+            &[
+                &["cmd.exe"],
+                &["conhost.exe"],
+                &["powershell.exe", "-c", "x"],
+                desktop,
+            ],
+            &[&["cmd.exe"], &["conhost.exe"], &["opencode.exe"], desktop],
+            &[&["conhost.exe"], desktop],
             // Scripts.
             &[&["cmd.exe", "/C", "x.cmd"][..], desktop][..],
             &[&["cmd.exe", "/d/c", "x.cmd"], desktop],

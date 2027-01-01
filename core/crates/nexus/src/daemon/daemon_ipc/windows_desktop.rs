@@ -8,22 +8,8 @@ use crate::operator_provenance::{
     classify_process_harness, PeerProvenance, ProcessProvenanceProbe,
 };
 use std::{os::windows::fs::MetadataExt, path::Path};
-use windows_sys::Win32::{
-    Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
-    UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
-};
-
-fn shell_pid() -> Option<u32> {
-    // SAFETY: GetShellWindow returns a borrowed HWND. The output lives through the call.
-    let shell = unsafe { GetShellWindow() };
-    if shell.is_null() {
-        return None;
-    }
-    let mut pid = 0;
-    // SAFETY: pid is writable and a stale window yields zero.
-    let thread = unsafe { GetWindowThreadProcessId(shell, &mut pid) };
-    (thread != 0 && pid != 0).then_some(pid)
-}
+use crate::operator_provenance::shell_pid;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 fn regular(path: &Path, directory: bool) -> bool {
     path.symlink_metadata().is_ok_and(|meta| {

@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 mod windows_console;
+pub(crate) use windows_console::verified_windows_console;
+#[cfg(windows)]
+pub(crate) use windows_console::shell_pid;
 
 const MAX_ANCESTOR_DEPTH: usize = 64;
 const MAX_SCRIPT_HASH_BYTES: u64 = 512 * 1024 * 1024;
@@ -231,6 +234,9 @@ pub trait ProcessProvenanceProbe: Send + Sync {
     fn has_windows_consoles(&self) -> bool {
         false
     }
+    fn desktop_shell_pid(&self) -> Option<u32> {
+        None
+    }
     /// The whole command line of a shell, read only to classify it and never logged.
     fn shell_arguments(&self, _pid: u32) -> Option<Vec<String>> {
         None
@@ -421,6 +427,11 @@ impl ProcessProvenanceProbe for OsProcessProvenanceProbe {
     #[cfg(windows)]
     fn has_windows_consoles(&self) -> bool {
         true
+    }
+
+    #[cfg(windows)]
+    fn desktop_shell_pid(&self) -> Option<u32> {
+        shell_pid()
     }
 
     #[cfg(windows)]
@@ -1109,6 +1120,7 @@ pub fn extract_peer_credentials(
         } else {
             let asked = !parent_checked || (!stop_script_walk && summary.script_path.is_none());
             asked && windows_console::person_sits_at(&snapshot, probe)
+                && (parent_checked || windows_console::older_than(&snapshot, &start, probe))
         };
         if !parent_checked {
             parent_checked = true;
