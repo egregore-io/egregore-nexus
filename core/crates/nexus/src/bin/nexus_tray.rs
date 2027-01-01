@@ -68,7 +68,6 @@ struct TrayConfig {
     mode: TrayMode,
     nexus_home: PathBuf,
     daemon_bin: PathBuf,
-    lens_bin: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,7 +382,6 @@ where
     let mut mode = TrayMode::Run;
     let mut nexus_home: Option<PathBuf> = None;
     let mut daemon_bin: Option<PathBuf> = None;
-    let mut lens_bin: Option<PathBuf> = None;
 
     let mut iter = args.into_iter().map(Into::into);
     while let Some(arg) = iter.next() {
@@ -401,12 +399,6 @@ where
                     .ok_or_else(|| "--daemon-bin requires a path".to_string())?;
                 daemon_bin = Some(PathBuf::from(value));
             }
-            "--lens-bin" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "--lens-bin requires a path".to_string())?;
-                lens_bin = Some(PathBuf::from(value));
-            }
             "--stop" => {
                 mode = TrayMode::SignalStop;
             }
@@ -423,7 +415,6 @@ where
         mode,
         nexus_home: nexus_home.unwrap_or_else(default_nexus_home),
         daemon_bin: daemon_bin.unwrap_or_else(|| sibling_daemon_binary(current_exe)),
-        lens_bin,
     })
 }
 
@@ -459,59 +450,108 @@ fn open_daemon_log(nexus_home: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_lens_executable(config: &TrayConfig) -> Option<PathBuf> {
-    if let Some(explicit) = config.lens_bin.as_ref() {
-        if explicit.is_file() {
-            return Some(explicit.clone());
+fn installed_lens() -> Option<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, fs::MetadataExt};
+    use windows_sys::Win32::{
+        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+        UI::Shell::{SHGetFolderPathW, CSIDL_LOCAL_APPDATA},
+    };
+    let mut local = [0u16; 260];
+    // SAFETY: current user, MAX_PATH output buffer, no directory creation.
+    if unsafe {
+        SHGetFolderPathW(std::ptr::null_mut(), CSIDL_LOCAL_APPDATA as i32,
+            std::ptr::null_mut(), 0, local.as_mut_ptr())
+    } != 0 {
+        return None;
+    }
+    let end = local.iter().position(|&c| c == 0)?;
+    let mut path = PathBuf::from(std::ffi::OsString::from_wide(&local[..end]));
+    if !path.is_absolute() {
+        return None;
+    }
+    for component in ["Programs", "Egregore Lens", "egregore-lens.exe"] {
+        path.push(component);
+        if path.symlink_metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
         }
     }
-    if let Some(env_path) = env::var_os("LENS_EXE_PATH") {
-        let candidate = PathBuf::from(env_path);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    // Lens writes `<nexus_home>/lens-install.json` with its current executable path on startup.
-    if let Ok(raw) = fs::read_to_string(config.nexus_home.join("lens-install.json")) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(exe) = val.get("executablePath").and_then(|v| v.as_str()) {
-                let candidate = PathBuf::from(exe.trim());
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
-            let candidate = PathBuf::from(local_app_data)
-                .join("Programs")
-                .join("Egregore Lens")
-                .join("egregore-lens.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    path.is_file().then_some(path)
 }
 
 #[cfg(target_os = "windows")]
-fn open_lens_with_target(config: &TrayConfig, target: &LensOpenTarget) -> bool {
-    let Some(exe) = resolve_lens_executable(config) else {
-        return false;
+fn lens_command(exe: &Path) -> io::Result<std::process::Command> {
+    use std::os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     };
-    let mut cmd = std::process::Command::new(&exe);
-    if *target != LensOpenTarget::Focus {
-        if let Ok(encoded) = serde_json::to_string(target) {
-            cmd.arg("--open-target").arg(encoded);
+    use windows_sys::Win32::{
+        Security::{TOKEN_DUPLICATE, TOKEN_QUERY},
+        System::{
+            Environment::ExpandEnvironmentStringsForUserW,
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+    };
+
+    // Read the signed-in user's profile. Even an allowlisted variable such as
+    // PATH must not be copied from the process that started the tray.
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: the process pseudo-handle is valid and raw is writable.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut raw) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken returned an owned handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env_clear();
+    let mut value = vec![0u16; 32768];
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "USERNAME",
+        "USERDOMAIN",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "PATH",
+        "PATHEXT",
+        "ComSpec",
+    ] {
+        let name: Vec<u16> = format!("%{key}%").encode_utf16().chain([0]).collect();
+        // SAFETY: the token remains held, name is terminated and value has
+        // the stated capacity in UTF-16 code units.
+        if unsafe {
+            ExpandEnvironmentStringsForUserW(
+                token.as_raw_handle(),
+                name.as_ptr(),
+                value.as_mut_ptr(),
+                value.len() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let end = value
+            .iter()
+            .position(|&c| c == 0)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        if end != 0 && value[..end] != name[..name.len() - 1] {
+            cmd.env(key, OsString::from_wide(&value[..end]));
         }
     }
-    cmd.stdin(Stdio::null())
+    cmd.current_dir(exe.parent().expect("installed absolute path"))
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.spawn().is_ok()
+    Ok(cmd)
 }
 
 fn read_daemon_identity(nexus_home: &Path) -> Option<DaemonIdentity> {
@@ -1653,9 +1693,16 @@ mod win_ui {
         });
 
         match action {
-            TrayAction::OpenLens(target) => {
-                let _ = open_lens_with_target(&config, &target);
+            TrayAction::OpenLens(LensOpenTarget::Focus) => {
+                // Only the local menu selection reaches here. Never pass a
+                // target, executable override or command line to the desktop.
+                if let Some(exe) = installed_lens() {
+                    if let Err(error) = lens_command(&exe).and_then(|mut cmd| cmd.spawn()) {
+                        tracing::warn!(%error, "Could not start the installed desktop");
+                    }
+                }
             }
+            TrayAction::OpenLens(_) => return,
             TrayAction::StartNexus => {
                 let _ = cmd_tx.send(SupervisorCmd::Start);
             }
@@ -1731,6 +1778,14 @@ mod win_ui {
         }
     }
 
+    pub(super) fn desktop_menu(mut snapshot: TraySnapshot) -> Vec<TrayMenuItem> {
+        // Only change this menu copy. The icon and quit confirmation still
+        // use the complete roster, including work that needs a decision.
+        snapshot.working_agents.clear();
+        snapshot.needs_you.clear();
+        build_menu(&snapshot)
+    }
+
     fn show_context_menu() {
         let (hwnd, menu_items) = UI_STATE.with(|cell| {
             let borrow = cell.borrow();
@@ -1740,7 +1795,7 @@ mod win_ui {
                 .lock()
                 .map(|g| g.snapshot.clone())
                 .unwrap_or_default();
-            (ui.hwnd, build_menu(&snap))
+            (ui.hwnd, desktop_menu(snap))
         });
 
         let hmenu = unsafe { CreatePopupMenu() };
@@ -1831,9 +1886,7 @@ mod win_ui {
         match msg {
             WM_TRAY_CALLBACK => {
                 let ev = (lparam & 0xFFFF) as u32;
-                if ev == WM_LBUTTONUP {
-                    dispatch_action(TrayAction::OpenLens(LensOpenTarget::Focus));
-                } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                if matches!(ev, WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU) {
                     show_context_menu();
                 }
                 0
@@ -2144,6 +2197,85 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn menu_omits_targets_without_changing_running_controls() {
+        let mut snap = TraySnapshot {
+            daemon_state: DaemonRunState::Running,
+            ..Default::default()
+        };
+        let basic = build_menu(&snap);
+        snap.working_agents.push(nexus::tray_model::WorkingAgent {
+            agent_id: "one".into(), session_id: None, name: "One".into(), current_work: None,
+        });
+        snap.needs_you.push(nexus::tray_model::NeedsYouItem {
+            agent_id: "one".into(), session_id: None, name: "One".into(),
+            decision_id: None, title: None, kind: None,
+        });
+        assert_ne!(build_menu(&snap), basic);
+        assert_eq!(win_ui::desktop_menu(snap), basic);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_launch_has_no_arguments_or_runtime_overrides() {
+        // Use subprocesses so the test never changes the runner environment.
+        const TEST: &str = "tests::desktop_launch_has_no_arguments_or_runtime_overrides";
+        fn run_stage(cmd: &mut std::process::Command, stage: &str) {
+            let output = cmd
+                .args(["--exact", TEST])
+                .env("TRAY_LAUNCH_TEST_STAGE", stage)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stage}: {output:?}"
+            );
+        }
+        const OVERRIDES: [&str; 5] = [
+            "NODE_OPTIONS",
+            "ELECTRON_RUN_AS_NODE",
+            "PYTHONPATH",
+            "NEXUS_HOME",
+            "LENS_DATA_HOME",
+        ];
+        let exe = env::current_exe().unwrap();
+        match env::var("TRAY_LAUNCH_TEST_STAGE").as_deref() {
+            Ok("desktop") => {
+                for key in OVERRIDES {
+                    assert!(env::var_os(key).is_none(), "unexpected {key}");
+                }
+                assert_ne!(
+                    env::var_os("ComSpec"),
+                    Some(OsString::from("tray-override"))
+                );
+                assert!(env::var_os("SystemRoot").is_some());
+                return;
+            }
+            Ok("tray") => {
+                assert_eq!(env::var("ComSpec").unwrap(), "tray-override");
+                let mut cmd = lens_command(&exe).unwrap();
+                assert_eq!(cmd.get_program(), exe.as_os_str());
+                assert_eq!(cmd.get_args().count(), 0);
+                assert_eq!(cmd.get_current_dir(), exe.parent());
+                assert!(parse_args(["--lens-bin", "alternate.exe"], &exe).is_err());
+                // Only the test executable needs the harness arguments.
+                run_stage(&mut cmd, "desktop");
+            }
+            _ => {
+                let mut cmd = std::process::Command::new(exe);
+                for key in OVERRIDES {
+                    cmd.env(key, "1");
+                }
+                cmd.env("ComSpec", "tray-override");
+                run_stage(&mut cmd, "tray");
+            }
+        }
+    }
 
     #[test]
     fn parses_run_stop_and_restart_modes_with_sibling_daemon() {

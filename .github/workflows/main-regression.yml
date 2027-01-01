@@ -25,6 +25,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Verify Windows tray desktop launch
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="$(mktemp)"
+          cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus --bin nexus-tray desktop_launch_has_no_arguments_or_runtime_overrides -- --test-threads=1 --format pretty | tee "$results"
+          # A filter that matches no tests otherwise exits successfully.
+          grep -F 'desktop_launch_has_no_arguments_or_runtime_overrides ... ok' "$results"
       - name: Cross-platform config and process contract
         run: cargo test --manifest-path core/Cargo.toml -p egregore-nexus gateway_lifecycle_contracts
       # These suites hold the only tests that execute a real Windows `.cmd` shim end to end.
