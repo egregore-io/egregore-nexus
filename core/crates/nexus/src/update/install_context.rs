@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum InstallMethod {
     Npm,
     Cargo,
+    Application,
     Manual,
     Development,
 }
@@ -83,6 +84,13 @@ pub fn detect_install_context_with(
         && environment.command_path("cargo").is_some()
     {
         return Ok(unmanaged_context(InstallMethod::Cargo, executable, wsl));
+    }
+
+    #[cfg(windows)]
+    if let Some(app) = application_launcher(&executable)? {
+        let mut context = unmanaged_context(InstallMethod::Application, executable, wsl);
+        context.launcher_path = Some(app);
+        return Ok(context);
     }
 
     let normalized = executable.to_string_lossy().replace('\\', "/");
@@ -246,4 +254,85 @@ fn find_command(name: &str) -> Option<PathBuf> {
             .flat_map(|directory| candidates.iter().map(move |name| directory.join(name)))
             .find(|candidate| candidate.is_file())
     })
+}
+
+// An application bundle places the receipt beside its CLI, under resources/nexus/bin.
+// Never accept a command line, an absolute path, or a launcher outside that bundle.
+#[cfg(any(windows, test))]
+fn application_launcher(executable: &Path) -> io::Result<Option<PathBuf>> {
+    use sha2::{Digest, Sha256};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        application: String,
+        sha256: String,
+    }
+
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid application update receipt",
+        )
+    };
+    if !executable.ends_with("resources/nexus/bin/nexus.exe") {
+        return Ok(None);
+    }
+    let note = executable.with_file_name("nexus-update.json");
+    let metadata = match fs::symlink_metadata(&note) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    if !metadata.is_file() || metadata.len() > 1024 {
+        return Err(invalid());
+    }
+    let receipt: Receipt = serde_json::from_slice(&fs::read(note)?).map_err(|_| invalid())?;
+    let name = &receipt.application;
+    if !name.ends_with(".exe")
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_. ".contains(&b))
+    {
+        return Err(invalid());
+    }
+    let root = executable.ancestors().nth(4).ok_or_else(invalid)?;
+    let app = root.join(name);
+    if !fs::symlink_metadata(&app)?.is_file() || app.canonicalize()? != app {
+        return Err(invalid());
+    }
+    let mut digest = Sha256::new();
+    io::copy(&mut fs::File::open(&app)?, &mut digest)?;
+    if format!("{:x}", digest.finalize()) != receipt.sha256 {
+        return Err(invalid());
+    }
+    Ok(Some(app))
+}
+
+#[test]
+fn application_update_requires_the_recorded_bundle_executable() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let exe = root.join("resources/nexus/bin/nexus.exe");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    assert_eq!(application_launcher(&exe).unwrap(), None);
+    let app = root.join("desktop.exe");
+    fs::write(&app, b"desktop").unwrap();
+    let write = |name: &str| {
+        fs::write(
+            exe.with_file_name("nexus-update.json"),
+            serde_json::json!({
+                "application": name, "sha256": format!("{:x}", Sha256::digest(b"desktop")),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write("../desktop.exe");
+    assert!(application_launcher(&exe).is_err());
+    write("desktop.exe");
+    assert_eq!(application_launcher(&exe).unwrap().as_ref(), Some(&app));
+    fs::write(&app, b"changed").unwrap();
+    assert!(application_launcher(&exe).is_err());
 }

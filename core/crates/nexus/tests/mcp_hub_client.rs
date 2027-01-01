@@ -1,23 +1,26 @@
 //! T-1923 Slice 1 tests for `nexus::daemon::mcp_hub_client` over plugin IPC (`hub.sock`).
 //!
-//! Zero HTTP control server: every test runs against a real Unix domain socket at
-//! `<state_dir>/hub.sock` discovered strictly via an enabled `"mcp.hub"` plugin in
-//! `$NEXUS_HOME/plugins/registry.json`.
+//! Exercise discovery through an enabled plugin and real local IPC on Unix and Windows.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
 use nexus::daemon::mcp_hub_client::{
-    is_live_hub_reachable_for_cutover, issue_launch_token_with_policy, revoke_tokens_best_effort,
-    HubTokenIssueParams, HubTokenRevokeParams, IssuedHubTokenGuard,
+    is_live_hub_reachable_for_cutover, revoke_tokens_best_effort, HubTokenRevokeParams,
+    IssuedHubTokenGuard,
 };
+use nexus::daemon::mcp_hub_client::{issue_launch_token_with_policy, HubTokenIssueParams};
 use nexus_common::write_private_file_atomic;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixListener;
 
+#[cfg(unix)]
 fn short_tmp() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("nhc-")
@@ -62,6 +65,7 @@ fn register_fake_mcp_hub_plugin(nexus_home: &Path, state_dir_name: &str) -> Path
     state_dir
 }
 
+#[cfg(unix)]
 async fn spawn_fake_hub_ipc_socket<F>(socket_path: PathBuf, handler: F) -> tokio::task::JoinHandle<()>
 where
     F: Fn(&str, Value) -> Result<Value, (&'static str, String)> + Send + Sync + 'static,
@@ -116,6 +120,7 @@ fn sample_issue_params() -> HubTokenIssueParams {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn issue_health_and_revoke_strictly_over_plugin_ipc_socket() {
     let dir = short_tmp();
@@ -187,8 +192,10 @@ async fn issue_health_and_revoke_strictly_over_plugin_ipc_socket() {
     srv.abort();
 }
 
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 #[tokio::test]
 async fn refuses_non_loopback_malformed_discovery_and_broker_mode_mismatch() {
     // 1. Malformed hub.json fails closed even when required == false.
@@ -271,6 +278,74 @@ async fn refuses_non_loopback_malformed_discovery_and_broker_mode_mismatch() {
     srv.abort();
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn only_registered_local_pipe_can_issue_a_launch_token() {
+    use nexus::cli::plugin_registry::find_enabled_mcp_hub_plugin;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let home = tempfile::tempdir().unwrap();
+    let state = register_fake_mcp_hub_plugin(home.path(), "mcp-hub");
+    let expected = find_enabled_mcp_hub_plugin(home.path())
+        .unwrap()
+        .ipc_socket_path;
+    let publish = |pipe: &str| {
+        write_private_file_atomic(
+            &state.join("hub.json"),
+            &json!({
+                "mcpUrl": "http://127.0.0.1:4102/mcp", "ipcSocket": pipe,
+                "brokerMode": "live", "ready": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let name = expected.to_str().unwrap();
+    for wrong in [
+        format!("{name}0"),
+        name.replace(r"\\.\pipe", r"\\remote\pipe"),
+        format!("{name} "),
+        state.join("hub.sock").display().to_string(),
+    ] {
+        publish(&wrong);
+        let err = issue_launch_token_with_policy(home.path(), &sample_issue_params(), true, false)
+            .await
+            .expect_err("must reject before connecting");
+        assert!(err.to_string().contains("refusing MCP hub ipcSocket"));
+    }
+
+    publish(name);
+    let server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .create(&expected)
+        .unwrap();
+    let task = tokio::spawn(async move {
+        server.connect().await.unwrap();
+        let mut stream = BufReader::new(server);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "tokens.issue");
+        let reply = json!({"id":req["id"], "ok":true, "result":{
+            "brokerMode":"live", "token":"nxmcp_live_tok_1"
+        }});
+        stream
+            .get_mut()
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+        stream
+    });
+    let cfg = issue_launch_token_with_policy(home.path(), &sample_issue_params(), true, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cfg.token, "nxmcp_live_tok_1");
+    drop(task.await.unwrap());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn sync_agent_auth_required_and_archive_revoke_fail_while_offline_then_reconcile_on_recovery() {
     use nexus::daemon::mcp_hub_client::{

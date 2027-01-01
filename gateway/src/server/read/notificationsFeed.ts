@@ -487,7 +487,7 @@ export async function loadPrimaryDeliveryByMessageIds(
     const chunk = unique.slice(i, i + DELIVERY_LOOKUP_CHUNK);
     const placeholders = chunk.map(() => "?").join(", ");
     const res = await db.execute({
-      sql: `SELECT message_id, recipient_agent_id, recipient_runtime_id, state, created_at, updated_at
+      sql: `SELECT message_id, recipient_agent_id, recipient_runtime_id, state, error_json, created_at, updated_at
             FROM core_shared_delivery_v1
             WHERE message_id IN (${placeholders})`,
       args: chunk,
@@ -498,9 +498,19 @@ export async function loadPrimaryDeliveryByMessageIds(
       const state = normalizeDeliveryState(row.state);
       const recipientAgentId = nonEmptyString(row.recipient_agent_id);
       const recipientSessionId = nonEmptyString(row.recipient_runtime_id);
+      const error = extractShortDeliveryError(row.error_json);
       const sortRank = deliveryStateRank(state);
       const sortTs = Number(row.updated_at ?? row.created_at ?? 0);
       const sortKey = `${recipientAgentId ?? ""}:${recipientSessionId ?? ""}`;
+      const summary: DeliveryOutcomeSummary = {
+        recipientAgentId,
+        recipientSessionId,
+        state,
+        error,
+        sortRank,
+        sortTs,
+        sortKey,
+      };
       const existing = byMessage.get(messageId);
       if (
         !existing
@@ -508,15 +518,19 @@ export async function loadPrimaryDeliveryByMessageIds(
         || (sortRank === existing.sortRank && sortTs > existing.sortTs)
         || (sortRank === existing.sortRank && sortTs === existing.sortTs && sortKey > existing.sortKey)
       ) {
-        byMessage.set(messageId, {
-          recipientAgentId,
-          recipientSessionId,
-          state,
-          error: null,
-          sortRank,
-          sortTs,
-          sortKey,
-        });
+        byMessage.set(messageId, summary);
+      }
+      if (recipientAgentId) {
+        const pairKey = `${messageId}\0${recipientAgentId}`;
+        const existingPair = byMessage.get(pairKey);
+        if (
+          !existingPair
+          || sortRank < existingPair.sortRank
+          || (sortRank === existingPair.sortRank && sortTs > existingPair.sortTs)
+          || (sortRank === existingPair.sortRank && sortTs === existingPair.sortTs && sortKey > existingPair.sortKey)
+        ) {
+          byMessage.set(pairKey, summary);
+        }
       }
     }
   }
@@ -555,7 +569,19 @@ async function collectAuthorizedFeedItems(
     const messageId = nonEmptyString(row.message_id);
     const targetRaw = parseJsonSafe(row.target_json);
     const routedTo = extractRoutedTokens(targetRaw);
-    const matchedDelivery = messageId ? deliveryByMessage.get(messageId) : undefined;
+    const targetObj =
+      targetRaw && typeof targetRaw === "object" && !Array.isArray(targetRaw)
+        ? (targetRaw as Record<string, unknown>)
+        : null;
+    const explicitTargetAgentId = nonEmptyString(targetObj?.agentId)
+      ?? (nonEmptyString(targetObj?.name)
+        ? lookups.identityByName.get(nonEmptyString(targetObj?.name)!)?.agentId ?? null
+        : null);
+    const matchedDelivery = messageId
+      ? ((explicitTargetAgentId
+          ? deliveryByMessage.get(`${messageId}\0${explicitTargetAgentId}`)
+          : undefined) ?? deliveryByMessage.get(messageId))
+      : undefined;
     const outcome = matchedDelivery
       ? {
         recipientAgentId: matchedDelivery.recipientAgentId,
@@ -603,7 +629,7 @@ async function collectAuthorizedFeedItems(
 
   const failureRows = await db.execute({
     sql: `SELECT d.message_id, d.recipient_agent_id, d.recipient_runtime_id AS recipient_session_id,
-                 d.state, d.created_at AS attempted_at, d.updated_at AS settled_at,
+                 d.state, d.error_json, d.created_at AS attempted_at, d.updated_at AS settled_at,
                  m.kind AS msg_kind, m.from_name, m.to_name, m.to_agent_id, m.thread_id, m.topic,
                  m.summary, m.body, m.created_at
           FROM core_shared_delivery_v1 d
@@ -800,6 +826,10 @@ export function extractShortDeliveryError(raw: unknown): string | null {
   if (raw === null || raw === undefined) return null;
   const text = String(raw).trim();
   if (!text) return null;
+  const sanitize = (value: string): string | null => {
+    const clean = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+    return clean ? boundText(clean, MAX_NOTIFICATION_ERROR_CHARS) : null;
+  };
   const parsed = parseJsonSafe(text);
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     const rec = parsed as Record<string, unknown>;
@@ -807,9 +837,10 @@ export function extractShortDeliveryError(raw: unknown): string | null {
       ?? nonEmptyString(rec.error)
       ?? nonEmptyString(rec.reason)
       ?? nonEmptyString(rec.code);
-    if (candidate) return boundText(candidate, MAX_NOTIFICATION_ERROR_CHARS);
+    if (candidate) return sanitize(candidate);
+    return null;
   }
-  return boundText(text, MAX_NOTIFICATION_ERROR_CHARS);
+  return sanitize(text);
 }
 
 function parseJsonSafe(raw: unknown): unknown {

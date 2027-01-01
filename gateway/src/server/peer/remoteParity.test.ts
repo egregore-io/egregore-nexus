@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { generateKeyPairSync } from "node:crypto";
 import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { createServer, type Server } from "node:http";

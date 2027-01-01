@@ -2109,8 +2109,12 @@ mod proxy_access_control_tests {
         );
 
         // Initially not healthy & routing not ready -> proxyOn == false.
-        state.proxy_lifecycle.set_global_enabled(false, Some("stopped".into()));
-        state.plugin_runtime.set_proxy_routing_endpoint(None);
+        state
+            .generic_proxy_lifecycle
+            .set_global_enabled(false, Some("stopped".into()));
+        state
+            .plugin_runtime
+            .set_proxy_routing_endpoint_for(crate::daemon::proxy_control::lifecycle::ProxySlot::Generic, None);
         let off_resp = handle_query(
             &state,
             "req-off".into(),
@@ -2127,8 +2131,8 @@ mod proxy_access_control_tests {
         assert_eq!(off_val["reason"], json!("stopped"));
 
         // Mode On + global enabled, but routing endpoint not yet ready -> proxyOn still false.
-        state.proxy_lifecycle.set_global_enabled(true, None);
-        state.proxy_lifecycle.mark_healthy();
+        state.generic_proxy_lifecycle.set_global_enabled(true, None);
+        state.generic_proxy_lifecycle.mark_healthy();
         let not_ready_resp = handle_query(
             &state,
             "req-not-ready".into(),
@@ -2144,9 +2148,10 @@ mod proxy_access_control_tests {
         assert_eq!(not_ready_val["proxyOn"], json!(false));
 
         // Routing endpoint ready + mode On + global enabled -> proxyOn == true.
-        state
-            .plugin_runtime
-            .set_proxy_routing_endpoint(Some("http://127.0.0.1:4199".into()));
+        state.plugin_runtime.set_proxy_routing_endpoint_for(
+            crate::daemon::proxy_control::lifecycle::ProxySlot::Generic,
+            Some("http://127.0.0.1:4199".into()),
+        );
         let on_resp = handle_query(
             &state,
             "req-on".into(),
@@ -2543,18 +2548,40 @@ mod proxy_access_control_tests {
             enforce_workspace_cwd: true,
         };
         let path = dir.path().join("worker");
-        std::fs::copy("/bin/sleep", &path).unwrap();
+        std::fs::copy("/bin/sh", &path).unwrap();
         let digest = compute_file_sha256(&path).unwrap();
         let launch = |binary: &Path| {
             tokio::process::Command::new(binary)
-                .arg("30").kill_on_drop(true).spawn().unwrap()
+                .arg("-c")
+                .arg("trap '' HUP TERM INT; while :; do sleep 1; done")
+                .stdin(std::process::Stdio::piped())
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
         };
-        let child = launch(&path);
+        let mut child = launch(&path);
         let peer = |pid| PeerProvenance::UnixSocket {
             pid: Some(pid),
             uid: OsProcessProvenanceProbe.current_euid(),
         };
         let pid = child.id().unwrap();
+        // Let the spawned executable settle before the identity probe reads /proc/<pid>/exe.
+        {
+            use crate::operator_provenance::ProcessProvenanceProbe as _;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while OsProcessProvenanceProbe.process_exe(pid).as_deref() != Some(path.as_path())
+                || OsProcessProvenanceProbe.process_start_ticks(pid).is_none()
+            {
+                let status = child.try_wait().unwrap();
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker identity never became visible (status={status:?})"
+                );
+                assert_eq!(status, None, "worker exited before identity checks");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         let check = |pid, method: &str| {
             let mut req = DaemonIpcRequest {
                 version: DAEMON_IPC_PROTOCOL_VERSION,
@@ -2609,6 +2636,19 @@ mod proxy_access_control_tests {
         let bad = pool.track_pinned(pid, "accounts", &path, "wrong".into());
         assert!(check(pid, "account_binding.get").await.is_err());
         drop(bad);
+        {
+            use crate::operator_provenance::ProcessProvenanceProbe as _;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while OsProcessProvenanceProbe.process_start_ticks(pid).is_none() {
+                let status = child.try_wait().unwrap();
+                assert_eq!(status, None, "worker exited before lens bridge");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker start ticks remained unavailable while alive"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         let bridge = pool.track_worker(&child, "lens");
         assert_eq!(check(pid, "live.subscribe").await.unwrap().kind, Kind::System);
         assert!(check(pid, "account_binding.get").await.is_err());

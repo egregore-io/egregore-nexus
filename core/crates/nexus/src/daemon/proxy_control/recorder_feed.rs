@@ -922,11 +922,7 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
 
         let mut loss_notice = None;
         let mut synthesized_turn_id = None;
-        // A recognized command check deliberately emits no chat pieces, even
-        // if interrupted. A malformed request still takes the loss path.
-        let verdict_check = program.eq_ignore_ascii_case("agy")
-            && normalized.request_kind == nexus_harness_core::wire::RequestKind::Check;
-        if !verdict_check && pieces.is_empty()
+        if pieces.is_empty()
             && (truncated || !exchange.ok || exchange.end_reason.is_some())
         {
             // Evicted header-only / malformed / empty-body exchanges MUST NOT silently advance ACK
@@ -1145,7 +1141,10 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.advance_watermark(cursor);
         if let Some(ref path) = self.state_path {
-            save_adapter_handler_state(path, &guard)?;
+            if let Err(err) = save_adapter_handler_state(path, &guard) {
+                *guard = load_adapter_handler_state(path);
+                return Err(err);
+            }
             if let Some(parent) = path.parent() {
                 let _ = std::fs::remove_file(parent.join(RECORDER_FEED_CURSOR_FILENAME));
             }
@@ -1756,6 +1755,7 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>>
 
 /// Configuration for running Core's persistent proxy recorder-feed consumer task.
 pub struct ProxyRecorderFeedClientConfig {
+    pub native_sink: crate::daemon::services::ws_sink::WsSink,
     pub nexus_home: PathBuf,
     pub store: Arc<Store>,
     pub feeder: PactRecorderFeeder,
@@ -1972,9 +1972,13 @@ where
         return SessionOutcome::Disconnected { progressed: false };
     }
 
-    if !instance_id.is_empty() {
-        cursor.instance_id = instance_id;
-    }
+    // A ready frame describes this connection, not the saved adapter lanes.
+    // A disconnect before the first commit must retry the old pair intact.
+    let stream_instance = if instance_id.is_empty() {
+        cursor.instance_id.clone()
+    } else {
+        instance_id
+    };
     if oldest_available > cursor.acked_seq.saturating_add(1) {
         let msg = format!(
             "proxy recorder spool evicted unacked records before reconnect (cursor={}, oldestAvailableSeq={oldest_available})",
@@ -2061,7 +2065,7 @@ where
         if safe_ack > cursor.acked_seq {
             let next_cursor = RecorderFeedCursor {
                 version: PROTOCOL_VERSION as u32,
-                instance_id: cursor.instance_id.clone(),
+                instance_id: stream_instance.clone(),
                 acked_seq: safe_ack,
             };
             if let Err(err) = cfg.handler.persist_watermark(&next_cursor) {
@@ -2082,6 +2086,8 @@ where
                     return SessionOutcome::Disconnected { progressed: false };
                 }
             }
+            // A lost wire ACK cannot roll back the durable checkpoint.
+            *cursor = next_cursor;
             let ack_msg = json!({ "ack": safe_ack }).to_string();
             let ack_res = tokio::select! {
                 biased;
@@ -2091,7 +2097,6 @@ where
             if !matches!(ack_res, Ok(Ok(()))) {
                 return SessionOutcome::Disconnected { progressed };
             }
-            *cursor = next_cursor;
             progressed = true;
         } else if persisted_any {
             // An out-of-order exchange finished above the contiguous ACK watermark (e.g. B2
@@ -2119,6 +2124,29 @@ fn close_piece_gaps(piece: &mut FeedPieceEmission, omitted: &[usize]) {
             }
         }
     }
+}
+
+// The owner of an opener need not have observed a later steer. Serialize
+// unseen inputs with the native lane before acknowledging the proxy exchange.
+async fn preserve_peer_inputs(
+    cfg: &ProxyRecorderFeedClientConfig,
+    pieces: &[FeedPieceEmission],
+    helper: &str,
+    owner: &str,
+    created: i64,
+) -> Result<(), ()> {
+    if owner.starts_with("seen-turn-") {
+        return Ok(());
+    }
+    for piece in pieces {
+        if piece.kind == AgentUpdateKind::UserInput {
+            cfg.native_sink.record_proxy_input(
+                &cfg.store, &cfg.feeder, &piece.session_id, helper, owner,
+                &piece.data, created,
+            ).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn persist_completed_exchange(
@@ -2166,24 +2194,32 @@ async fn persist_completed_exchange(
         if let (Some(ref sid), Some(ref turn_id)) = (&plan.session_id, &plan.turn_id) {
             // The spool's sealed-source cache is bounded. Durable settlement still
             // suppresses a late replay of this same turn after cache eviction.
+            let turn_state = crate::daemon::chat_history::seen_turn_completion_state(
+                &cfg.store, &sid.0, &plan.helper_id, turn_id,
+            )
+            .await
+            .map_err(|_| ())?;
             if plan.pieces.iter().all(|p| {
                 p.data["turnId"].as_str() == Some(turn_id.as_str())
                     && p.data["lateAfterEnd"] != true
                     && p.data["scopedAfterEnd"] != true
-            }) && crate::daemon::chat_history::seen_turn_completion_state(
-                &cfg.store, &sid.0, &plan.helper_id, turn_id,
-            )
-            .await
-            .map_err(|_| ())? == crate::daemon::chat_history::TurnCompletionState::Completed
+            }) && turn_state == crate::daemon::chat_history::TurnCompletionState::Completed
             {
                 if let Some(commit) = plan.commit_state {
                     commit();
                 }
                 return Ok(());
             }
-            // Only a turn opener can be a complete replay of a native turn.
+            // When native won the opener, the adapter can still emit seq > 1
+            // on a later exchange. Check the original prompt before writing
+            // that continuation into a nonexistent proxy turn.
             // An existing turn must finish even when a peer owns a later piece.
-            if plan.pieces.first().is_some_and(|p| p.data["pieceSeq"] == 1) {
+            let opener = plan.pieces.first().is_some_and(|p| p.data["pieceSeq"] == 1);
+            if opener || (turn_state == crate::daemon::chat_history::TurnCompletionState::Missing
+                && !crate::daemon::chat_history::has_turn_owner(
+                    &cfg.store, &sid.0, &plan.helper_id, turn_id,
+                ).await.map_err(|_| ())?)
+            {
                 if let Some(ref cid) = plan.turn_client_message_id {
                     match crate::daemon::chat_history::owner_turn_for_client_message(
                         &cfg.store,
@@ -2203,6 +2239,7 @@ async fn persist_completed_exchange(
                                 exchange_id = %completed.exchange_id,
                                 "skipping duplicate proxy replay for prompt already durably owned by another turn"
                             );
+                            preserve_peer_inputs(cfg, &plan.pieces, &plan.helper_id, &existing_turn_id, created).await?;
                             if let Some(commit) = plan.commit_state {
                                 commit();
                             }
@@ -2239,6 +2276,7 @@ async fn persist_completed_exchange(
                                 exchange_id = %completed.exchange_id,
                                 "skipping duplicate proxy replay for tool call already durably owned by another turn"
                             );
+                            preserve_peer_inputs(cfg, &plan.pieces, &plan.helper_id, &existing_turn_id, created).await?;
                             if let Some(commit) = plan.commit_state {
                                 commit();
                             }
@@ -2260,7 +2298,8 @@ async fn persist_completed_exchange(
         }
     }
 
-    for mut emission in plan.pieces {
+    let mut emissions = plan.pieces.into_iter();
+    while let Some(mut emission) = emissions.next() {
         close_piece_gaps(&mut emission, &plan.omitted.lock().unwrap_or_else(|e| e.into_inner()));
         let mut destination = crate::daemon::chat_history::Destination::Pact;
         if cfg.store.has_split_authority()
@@ -2372,7 +2411,20 @@ async fn persist_completed_exchange(
                     plan.omitted.lock().unwrap_or_else(|e| e.into_inner()).push(emission.item_position);
                     continue;
                 }
-                // A lost first-piece claim has no turn row for later pieces.
+                // The native writer won between preflight and the first insert.
+                // Keep subsequent steers even when that race hid the opener.
+                let peer = if let Some(cid) = emission.data["clientMessageId"].as_str() {
+                    crate::daemon::chat_history::owner_turn_for_client_message(
+                        &cfg.store, &emission.session_id.0, &plan.helper_id, cid,
+                    ).await.map_err(|_| ())?
+                } else if let Some(tool) = crate::daemon::chat_history::tool_id(&emission.data) {
+                    crate::daemon::chat_history::owner_turn_for_tool_call(
+                        &cfg.store, &emission.session_id.0, &plan.helper_id, tool,
+                    ).await.map_err(|_| ())?
+                } else { None };
+                if let Some(owner) = peer {
+                    preserve_peer_inputs(cfg, emissions.as_slice(), &plan.helper_id, &owner, created).await?;
+                }
                 break;
             }
             crate::daemon::chat_history::Destination::Incomplete => {
@@ -2516,7 +2568,23 @@ if len(sys.argv) > 1 and sys.argv[1] == "root-fence":
     sys.exit(0)
 for line in sys.stdin:
     req = json.loads(line)
+    if req.get("protocol") == "nexus.recording.read_auth/v1":
+        print(json.dumps({
+            "protocol": req["protocol"],
+            "requestId": req["requestId"],
+            "generation": req["generation"],
+            "result": {"ok": True},
+        }), flush=True)
+        continue
     if req.get("protocol") == "nexus.processing.batch/v1":
+        if any(e["document"]["data"].get("turnOrigin") in ("harness:command_check", "harness:summary", "unknown") for e in req["events"]):
+            with open(os.path.join(os.path.dirname(__file__), "auxiliary-batches"), "a") as sample:
+                print(line, file=sample, end="")
+        with open(os.path.join(os.path.dirname(__file__), "input-order"), "a") as observed:
+            for event in req.get("events", []):
+                data = event.get("document", {}).get("data", {})
+                label = data.get("clientMessageId") or data.get("text") or "end"
+                observed.write(str(data.get("pieceSeq")) + ":" + label + "\n")
         reply = {
             "protocol": "nexus.processing.batch/v1",
             "requestId": req["requestId"],
@@ -2616,7 +2684,11 @@ for line in sys.stdin:
             "tools":[{"functionDeclarations":[{"name":"submit_verdict"}]}]
         }}).to_string().into_bytes();
         let plan = handler.plan_exchange(&ex);
-        assert!(plan.pieces.is_empty() && plan.turn_id.is_none() && plan.loss_notice.is_none());
+        assert!(plan.turn_id.is_none() && plan.loss_notice.is_none());
+        assert_eq!(plan.pieces.len(), 1);
+        assert_eq!(plan.pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(plan.pieces[0].data["turnOrigin"], "harness:command_check");
+        assert_eq!(plan.pieces[0].data["text"], "Check command");
         ex.request_body.clear();
         let malformed = handler.plan_exchange(&ex);
         assert_eq!(malformed.pieces.len(), 1);
@@ -2625,14 +2697,209 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn recorded_agy_verdict_preserves_both_documents_without_chat_ownership() {
+        use nexus_harness_antigravity::exchange_adapter::AntigravityExchangeAdapter;
+        let (dir, nexus_home, store, feeder) = feed_fixture().await;
+        let cfg = ProxyRecorderFeedClientConfig {
+            native_sink: crate::daemon::services::ws_sink::WsSink::new(64, None),
+            nexus_home,
+            store: store.clone(),
+            feeder,
+            handler: Arc::new(AdapterRegistryExchangeHandler::new(vec![
+                Arc::new(AntigravityExchangeAdapter::new()),
+            ])),
+            core_events: None,
+            feed_ready: Arc::new(AtomicBool::new(false)),
+            shutdown: CancellationToken::new(),
+        };
+        let text = "<USER_REQUEST>\nClassify the following command <command>pwd</command>\n</USER_REQUEST>";
+        let mut ex = PendingExchange::new(
+            1, "check".into(), "binding".into(),
+            json!({"sessionId":"s_proxy_feed_test","program":"agy"}), 100,
+        ).into_captured(true, Some(200), None, false, 2);
+        ex.method = "POST".into();
+        ex.path = "/v1internal:streamGenerateContent".into();
+        ex.request_body = json!({"request":{
+            "systemInstruction":{"parts":[{"text":"Synthetic policy"}]},
+            "contents":[{"role":"user","parts":[{"text":text}]}],
+            "tools":[{"functionDeclarations":[{"name":"submit_verdict"}]}]
+        }}).to_string().into_bytes();
+        let response = json!({"response":{
+            "candidates":[{"index":0,"finishReason":"STOP","content":{"parts":[
+                {"functionCall":{"id":"verdict","name":"submit_verdict","args":{"verdict":"allow"}}}
+            ]}}]
+        }});
+        ex.response_chunks = vec![format!("data: {response}\n\n").into_bytes()];
+        persist_completed_exchange(&cfg, &ex).await.unwrap();
+        ex.exchange_id = "check-again".into();
+        ex.first_seq = 3;
+        ex.last_seq = 4;
+        persist_completed_exchange(&cfg, &ex).await.unwrap();
+        ex.binding["labels"] = json!({"clientMessageId":"unlinked"});
+        for (seq, id) in [(5, "unknown-a"), (7, "unknown-b")] {
+            ex.exchange_id = id.into();
+            ex.first_seq = seq;
+            ex.last_seq = seq + 1;
+            persist_completed_exchange(&cfg, &ex).await.unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while cfg.feeder.spool().tracked_bytes() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        cfg.feeder.shutdown().await;
+        use crate::daemon::pact_recorder::deterministic_piece_invocation_id;
+        use crate::daemon::pact_spool::RecorderPieceSource;
+        let mut verdicts = std::collections::HashSet::new();
+        let mut docs = Vec::new();
+        for line in std::fs::read_to_string(dir.path().join("auxiliary-batches")).unwrap().lines() {
+            eprintln!("AUX_BATCH {line}");
+            let batch: Value = serde_json::from_str(line).unwrap();
+            for event in batch["events"].as_array().unwrap() {
+                let doc = &event["document"];
+                if doc["kind"] == "tool_call" {
+                    let data = &doc["data"];
+                    let replay = deterministic_piece_invocation_id(
+                        RecorderPieceSource::Seen, data["exchangeId"].as_str(), 1, 1,
+                        AgentUpdateKind::ToolCall, data,
+                    );
+                    assert_eq!(event["invocationId"], replay);
+                    assert!(verdicts.insert(replay));
+                }
+                docs.push(doc.clone());
+            }
+        }
+        assert_eq!(docs.len(), 8);
+        for (docs, exchange_id) in docs.chunks_exact(2).zip(["check", "check-again", "unknown-a", "unknown-b"]) {
+            let origin = if exchange_id.starts_with("unknown") { "unknown" } else { "harness:command_check" };
+            for doc in docs {
+                assert_eq!(doc["data"]["exchangeId"], exchange_id);
+                let data = &doc["data"];
+                assert_eq!(data["turnOrigin"], origin);
+                assert!(data.get("turnId").is_none() && data.get("clientMessageId").is_none());
+            }
+            assert_eq!(docs[0]["kind"], "user_input");
+            assert_eq!(docs[0]["data"]["text"], text);
+            assert_eq!(docs[1]["kind"], "tool_call");
+            assert_eq!(docs[1]["data"]["name"], "submit_verdict");
+            assert_eq!(docs[1]["data"]["input"], json!({"verdict":"allow"}));
+        }
+        let mut owners = store.identity_conn().query("SELECT 1 FROM chat_turn_owners", ()).await.unwrap();
+        assert!(owners.next().await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recorded_claude_summary_preserves_prefill_and_tool_result_during_main_tool() {
+        use nexus_harness_core::wire::prompt_text_sha256;
+        let (dir, nexus_home, store, feeder) = feed_fixture().await;
+        let cfg = ProxyRecorderFeedClientConfig {
+            native_sink: crate::daemon::services::ws_sink::WsSink::new(64, None),
+            nexus_home,
+            store: store.clone(),
+            feeder,
+            handler: Arc::new(AdapterRegistryExchangeHandler::new(vec![
+                Arc::new(nexus_harness_claude::ClaudeExchangeAdapter::new()),
+            ])),
+            core_events: None,
+            feed_ready: Arc::new(AtomicBool::new(false)),
+            shutdown: CancellationToken::new(),
+        };
+        let sid = SessionId("s_proxy_feed_test".into());
+        let mut first = PendingExchange::new(
+            1, "mixed".into(), "binding".into(),
+            json!({"sessionId":sid.0,"program":"claude"}), 100,
+        ).into_captured(true, Some(200), None, false, 2);
+        first.method = "POST".into();
+        first.path = "/v1/messages".into();
+        first.request_body = include_bytes!("../../../../harness/claude/tests/fixtures/mixed/first.json").to_vec();
+        first.response_chunks = vec![include_bytes!("../../../../harness/claude/tests/fixtures/mixed/tool.sse").to_vec()];
+        first.prompt_refs = json!([{"clientMessageId":"one","textSha256":prompt_text_sha256("LOOP_FIRST")}]);
+        persist_completed_exchange(&cfg, &first).await.unwrap();
+        for (seq, id, tail) in [
+            (3, "prefill", json!([
+                {"role":"user","content":"  summarize  "},
+                {"role":"assistant","content":"Here is "}
+            ])),
+            (5, "result", json!([
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"other","content":"  output  "}]}
+            ])),
+        ] {
+            let mut aux = first.clone();
+            aux.first_seq = seq;
+            aux.last_seq = seq + 1;
+            aux.exchange_id = id.into();
+            aux.request_headers.push(("x-nexus-purpose".into(), "summary".into()));
+            let mut rows = vec![json!({"role":"user","content":"carried"}),
+                                json!({"role":"assistant","content":"previous answer"})];
+            rows.extend(tail.as_array().unwrap().iter().cloned());
+            aux.request_body = json!({"model":"sample","messages":rows,"max_tokens":256}).to_string().into_bytes();
+            aux.response_chunks = vec![json!({"type":"message","role":"assistant",
+                "content":[{"type":"text","text":format!("answer-{id}")}],
+                "stop_reason":"end_turn"}).to_string().into_bytes()];
+            persist_completed_exchange(&cfg, &aux).await.unwrap();
+        }
+        let mut next = first.clone();
+        next.first_seq = 7;
+        next.last_seq = 8;
+        next.exchange_id = "continuation".into();
+        next.request_body = include_bytes!("../../../../harness/claude/tests/fixtures/mixed/second.json").to_vec();
+        next.response_chunks.clear();
+        next.truncated = true;
+        next.prompt_refs.as_array_mut().unwrap().push(
+            json!({"clientMessageId":"two","textSha256":prompt_text_sha256("LOOP_SECOND")}),
+        );
+        let plan = cfg.handler.plan_exchange(&next);
+        assert_eq!(plan.turn_client_message_id.as_deref(), Some("one"));
+        assert_eq!(plan.pieces[0].data["id"], "call_test");
+        assert_eq!(plan.pieces[1].data["clientMessageId"], "two");
+        persist_completed_exchange(&cfg, &next).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while cfg.feeder.spool().tracked_bytes() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        cfg.feeder.shutdown().await;
+        let mut docs = Vec::new();
+        for line in std::fs::read_to_string(dir.path().join("auxiliary-batches")).unwrap().lines() {
+            let batch: Value = serde_json::from_str(line).unwrap();
+            for event in batch["events"].as_array().unwrap() {
+                let doc = &event["document"];
+                if doc["data"]["turnOrigin"] == "harness:summary" {
+                    assert!(doc["data"].get("turnId").is_none());
+                    assert!(doc["data"].get("clientMessageId").is_none());
+                    docs.push(doc.clone());
+                }
+            }
+        }
+        assert_eq!(docs.len(), 5);
+        assert_eq!(docs[0]["kind"], "user_input");
+        assert_eq!(docs[0]["data"]["text"], "  summarize  ");
+        assert_eq!(docs[1]["data"]["prefill"], true);
+        assert_eq!(docs[1]["data"]["text"], "Here is ");
+        assert_eq!(docs[2]["data"]["text"], "answer-prefill");
+        assert_eq!(docs[3]["kind"], "tool_call");
+        assert_eq!(docs[3]["data"]["id"], "other");
+        assert_eq!(docs[3]["data"]["result"], "  output  ");
+        assert_eq!(docs[4]["data"]["text"], "answer-result");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn mixed_tool_feed_keeps_the_turn_when_a_hook_races_the_second_prompt() {
         use crate::daemon::chat_history::{record, Destination};
         use nexus_harness_core::wire::prompt_text_sha256;
-        for order in ["hook-first", "proxy-first", "concurrent"] {
+        use nexus_contracts::{EventSink, WsEvent};
+        for order in ["hook-first", "proxy-first", "concurrent", "native-opener", "proxy-only-steer", "pact-steer"] {
             let (_dir, nexus_home, store, feeder) = feed_fixture().await;
-            // Exercise durable ownership and inspect all saved pieces in SQLite.
-            std::fs::write(nexus_home.join("nexus.toml"), "[recording]\nenabled = false\n").unwrap();
+            if order != "pact-steer" {
+                std::fs::write(nexus_home.join("nexus.toml"), "[recording]\nenabled = false\n").unwrap();
+            }
+            let gw = crate::daemon::gateway_stream_socket::GatewayStreamPublisher::new(64);
+            gw.attach_daemon_pact_recorder(feeder.clone());
             let cfg = ProxyRecorderFeedClientConfig {
+                native_sink: crate::daemon::services::ws_sink::WsSink::new(64, Some(store.clone()))
+                    .with_gateway_stream(gw),
                 nexus_home,
                 store: store.clone(),
                 feeder,
@@ -2653,6 +2920,20 @@ for line in sys.stdin:
             first.request_body = include_bytes!("../../../../harness/claude/tests/fixtures/mixed/first.json").to_vec();
             first.response_chunks = vec![include_bytes!("../../../../harness/claude/tests/fixtures/mixed/tool.sse").to_vec()];
             first.prompt_refs = json!([{"clientMessageId":"one","textSha256":prompt_text_sha256("LOOP_FIRST")}]);
+            if matches!(order, "native-opener" | "proxy-only-steer") {
+                for (seq, cid, text) in [(1, "one", "LOOP_FIRST"), (2, "two", "LOOP_SECOND")] {
+                    if order == "proxy-only-steer" && seq == 2 { break; }
+                    let data = json!({"turnId":"turn_native","pieceSeq":seq,"clientMessageId":cid,"text":text});
+                    assert_eq!(record(&store, &sid, AgentUpdateKind::UserInput, &data, 99, false, false)
+                        .await.unwrap(), Destination::Plain);
+                }
+            }
+            if order == "pact-steer" {
+                cfg.native_sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(), kind: AgentUpdateKind::UserInput,
+                    data: json!({"clientMessageId":"one","text":"LOOP_FIRST","producerTurnId":"A"}),
+                }).await;
+            }
             persist_completed_exchange(&cfg, &first).await.unwrap();
 
             let mut next = first.clone();
@@ -2668,6 +2949,91 @@ for line in sys.stdin:
             let plan = cfg.handler.plan_exchange(&next);
             assert_eq!(plan.turn_client_message_id.as_deref(), Some("one"));
             assert_eq!(plan.pieces.len(), 3);
+            if order == "pact-steer" {
+                let owner = |cid| crate::daemon::chat_history::owner_turn_for_client_message(
+                    &store, &sid.0, "", cid,
+                );
+                let tid = owner("one").await.unwrap().unwrap();
+                store.identity_conn().execute(
+                    "CREATE TRIGGER refuse_link BEFORE INSERT ON chat_prompt_links
+                     WHEN NEW.identifier='two' BEGIN SELECT RAISE(ABORT,'injected link failure'); END", (),
+                ).await.unwrap();
+                assert!(persist_completed_exchange(&cfg, &next).await.is_err());
+                assert!(owner("two").await.unwrap().is_none());
+                assert_eq!(cfg.feeder.spool().pending_input(&sid.0,"","two").await.unwrap(),
+                    Some((tid.clone(), Some(2))));
+                assert_eq!(cfg.native_sink.next_foreground_sequence(&sid), Some(3));
+                cfg.native_sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(), kind: AgentUpdateKind::Text,
+                    data: json!({"text":"after steer","producerTurnId":"A"}),
+                }).await;
+                assert_eq!(cfg.native_sink.next_foreground_sequence(&sid), Some(4));
+                // A late native copy cannot consume an extra sequence number.
+                for (kind, data) in [
+                    (AgentUpdateKind::UserInput, json!({"clientMessageId":"two","text":"LOOP_SECOND"})),
+                    (AgentUpdateKind::TurnEnd, json!({"ok":true})),
+                ] {
+                    cfg.native_sink.emit(WsEvent::AgentUpdate {session_id:sid.clone(), kind, data}).await;
+                }
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    while crate::daemon::chat_history::seen_turn_completion_state(&store, &sid.0, "", &tid)
+                        .await.unwrap() != crate::daemon::chat_history::TurnCompletionState::Completed {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                }).await.unwrap();
+                // The ACK can precede identity repair. Retry must only fill
+                // the missing link, even though the native owner is now sealed.
+                store.identity_conn().execute("DROP TRIGGER refuse_link", ()).await.unwrap();
+                persist_completed_exchange(&cfg, &next).await.unwrap();
+                persist_completed_exchange(&cfg, &next).await.unwrap();
+                assert_eq!(owner("two").await.unwrap().as_deref(), Some(tid.as_str()));
+                assert!(cfg.feeder.spool().pending_input(&sid.0,"","two").await.unwrap().is_none());
+                let bytes = std::fs::read_to_string(_dir.path().join("input-order")).unwrap();
+                assert_eq!(bytes.lines().collect::<Vec<_>>(), ["1:one", "2:two", "3:after steer", "4:end"]);
+                cfg.native_sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(), kind: AgentUpdateKind::UserInput,
+                    data: json!({"clientMessageId":"three","text":"next","producerTurnId":"B"}),
+                }).await;
+                let next_tid = owner("three").await.unwrap().unwrap();
+                assert_eq!(cfg.native_sink.next_foreground_sequence(&sid), Some(2));
+                cfg.native_sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(), kind: AgentUpdateKind::UserInput,
+                    data: json!({"clientMessageId":"two","text":"LOOP_SECOND","producerTurnId":"A"}),
+                }).await;
+                assert_eq!(cfg.native_sink.active_foreground_turn_id(&sid).as_deref(), Some(next_tid.as_str()));
+                assert_eq!(cfg.native_sink.next_foreground_sequence(&sid), Some(2));
+                cfg.native_sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(), kind: AgentUpdateKind::TurnEnd,
+                    data: json!({"ok":true,"producerTurnId":"B"}),
+                }).await;
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    while crate::daemon::chat_history::seen_turn_completion_state(&store, &sid.0, "", &next_tid)
+                        .await.unwrap() != crate::daemon::chat_history::TurnCompletionState::Completed {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                }).await.unwrap();
+                cfg.feeder.shutdown().await;
+                continue;
+            }
+            if matches!(order, "native-opener" | "proxy-only-steer") {
+                persist_completed_exchange(&cfg, &next).await.unwrap();
+                persist_completed_exchange(&cfg, &next).await.unwrap();
+                let mut rows = store.identity_conn().query(
+                    "SELECT t.turn_id, p.seq, p.data FROM chat_plain_pieces p JOIN chat_turn_owners t
+                     ON p.turn_position=t.position ORDER BY t.position,p.seq", (),
+                ).await.unwrap();
+                for seq in 1..=2 {
+                    let row = rows.next().await.unwrap().unwrap();
+                    assert_eq!(row.get::<String>(0).unwrap(), "turn_native");
+                    assert_eq!(row.get::<i64>(1).unwrap(), seq);
+                    let piece: Value = serde_json::from_str(&row.get::<String>(2).unwrap()).unwrap();
+                    assert_eq!(piece["clientMessageId"], if seq == 1 { "one" } else { "two" });
+                    assert_eq!(piece["text"], if seq == 1 { "LOOP_FIRST" } else { "LOOP_SECOND" });
+                }
+                assert!(rows.next().await.unwrap().is_none());
+                cfg.feeder.shutdown().await;
+                continue;
+            }
             let data = json!({"turnId":"turn_backup","pieceSeq":1,"clientMessageId":"two","text":"LOOP_SECOND"});
             let hook = record(&store, &sid, AgentUpdateKind::UserInput, &data, 101, false, false);
             let proxy = persist_completed_exchange(&cfg, &next);
@@ -2711,6 +3077,86 @@ for line in sys.stdin:
             assert_eq!(end.data["pieceCount"], seen);
             cfg.feeder.shutdown().await;
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restarted_proxy_retries_from_durable_pair_and_keeps_orphan_tail_once() {
+        use crate::daemon::chat_history::{record, Destination};
+
+        let (_dir, nexus_home, store, feeder) = feed_fixture().await;
+        let cfg = ProxyRecorderFeedClientConfig {
+            handler: Arc::new(AdapterRegistryExchangeHandler::open(&nexus_home, vec![])),
+            native_sink: crate::daemon::services::ws_sink::WsSink::new(64, None),
+            nexus_home,
+            store,
+            feeder,
+            core_events: None,
+            feed_ready: Arc::new(AtomicBool::new(false)),
+            shutdown: CancellationToken::new(),
+        };
+        let mut cursor = RecorderFeedCursor {
+            version: PROTOCOL_VERSION as u32,
+            instance_id: "old".into(),
+            acked_seq: 10,
+        };
+        cfg.handler.persist_watermark(&cursor).unwrap();
+        for retry in [false, true] {
+            let (client, mut proxy) = tokio::io::duplex(4096);
+            let ready = json!({"ok":true,"instanceId":"new","lastAckedSeq":10});
+            write_frame(&mut proxy, ready.to_string().as_bytes())
+                .await
+                .unwrap();
+            if retry {
+                write_frame(&mut proxy, br#"{"kind":"recorder_gap","spoolSeq":11}"#)
+                    .await
+                    .unwrap();
+            }
+            tokio::io::AsyncWriteExt::shutdown(&mut proxy)
+                .await
+                .unwrap();
+            drive_feed_stream(&cfg, client, "test", &mut cursor).await;
+            cfg.handler.verify_watermark(&cursor).unwrap();
+            let saved = load_recorder_feed_cursor(&cfg.nexus_home);
+            assert_eq!(saved.instance_id, if retry { "new" } else { "old" });
+            assert_eq!(saved.acked_seq, if retry { 11 } else { 10 });
+        }
+
+        let sid = SessionId("s_proxy_feed_test".into());
+        for (turn, seq, expected) in [
+            ("seen-turn-tail", 4, Destination::PlainIncomplete),
+            ("seen-turn-tail", 4, Destination::PlainIncomplete),
+            ("seen-turn-next", 1, Destination::Plain),
+        ] {
+            let data = json!({"turnId":turn,"pieceSeq":seq,"text":"answer"});
+            let dest = record(
+                &cfg.store,
+                &sid,
+                AgentUpdateKind::Text,
+                &data,
+                100,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(dest, expected);
+        }
+        let mut rows = cfg
+            .store
+            .identity_conn()
+            .query(
+                "SELECT COUNT(*) FROM chat_plain_pieces p JOIN chat_turn_owners t
+                 ON p.turn_position=t.position WHERE t.session_id='s_proxy_feed_test'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            2
+        );
+        cfg.feeder.shutdown().await;
     }
 
     #[cfg(unix)]
@@ -2877,6 +3323,7 @@ for line in sys.stdin:
         feeder.spool().set_simulated_enospc(true);
         let shutdown = CancellationToken::new();
         let client = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+            native_sink: crate::daemon::services::ws_sink::WsSink::new(64, None),
             nexus_home: nexus_home.clone(),
             store: store.clone(),
             feeder: feeder.clone(),

@@ -413,13 +413,9 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
                     let mut obj = Map::new();
                     attach_exchange_fields(&mut obj, tid, exchange);
                     obj.insert("text".into(), json!(user_text));
-                    if let Some(origin) = origin {
-                        origin.attach_to_input(&mut obj);
-                        if is_tool_continuation {
-                            continuation_ids.push(origin.client_message_id.clone());
-                        }
-                    } else if format == WireFormat::OpenAiResponses {
-                        obj.insert("turnOrigin".into(), json!("unknown"));
+                    nexus_harness_core::wire::attach_input_origin(&mut obj, origin);
+                    if let Some(origin) = origin.filter(|_| is_tool_continuation) {
+                        continuation_ids.push(origin.client_message_id.clone());
                     }
                     recorder_pieces.push(SeenRecorderPiece {
                         kind: AgentUpdateKind::UserInput,
@@ -841,6 +837,8 @@ mod tests {
             },
             &mut state,
         );
+        assert_eq!(out1.recorder_pieces[0].data["turnOrigin"], "unknown");
+        assert_eq!(out1.recorder_pieces[0].data["text"], "Run pwd");
         assert!(out1.awaiting_tool_result);
         assert!(out1.events.iter().any(|e| matches!(
             &e.event,

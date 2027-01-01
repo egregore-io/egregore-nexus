@@ -59,6 +59,65 @@ pub const CONTRACT_ERROR_CODE: &str = "contract_error";
 pub const COMPLETION_TIMEOUT_ERROR_CODE: &str = "completion_timeout";
 pub const DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE: &str = "delivery_outcome_unknown";
 
+const MAX_DELIVERY_ERROR_REASON_CHARS: usize = 300;
+const MAX_DELIVERY_ERROR_CODE_CHARS: usize = 64;
+
+fn sanitize_bounded_error_text(raw: &str, max_chars: usize) -> Option<String> {
+    let mut cleaned = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= max_chars {
+        return Some(trimmed.to_string());
+    }
+    let mut bounded: String = trimmed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    bounded.push('…');
+    Some(bounded)
+}
+
+fn bounded_delivery_error_json(code: &str, reason: &str) -> Option<String> {
+    let clean_reason = sanitize_bounded_error_text(reason, MAX_DELIVERY_ERROR_REASON_CHARS);
+    let clean_code = sanitize_bounded_error_text(code, MAX_DELIVERY_ERROR_CODE_CHARS);
+    match (clean_code, clean_reason) {
+        (Some(code), Some(reason)) => Some(
+            serde_json::json!({
+                "code": code,
+                "reason": reason,
+            })
+            .to_string(),
+        ),
+        (None, Some(reason)) => Some(
+            serde_json::json!({
+                "reason": reason,
+            })
+            .to_string(),
+        ),
+        (Some(code), None) if code != DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE => Some(
+            serde_json::json!({
+                "code": code,
+            })
+            .to_string(),
+        ),
+        _ => None,
+    }
+}
+
 /// Filters for operator dead-letter scans and batch mutations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeadLetterFilter {
@@ -759,6 +818,7 @@ impl<'a> Inbox<'a> {
             self.audit_unknown(message, recipient, reason).await?;
         }
         let agent_id = self.agent_id_for_runtime(recipient).await?;
+        let failed_at = now();
         let changed = self
             .store
             .conn
@@ -770,18 +830,31 @@ impl<'a> Inbox<'a> {
                 params![
                     message.0.clone(),
                     recipient.0.clone(),
-                    now(),
+                    failed_at,
                     code,
                     reason,
                     details_json,
-                    agent_id
+                    agent_id.clone()
                 ],
             )
             .await
             .map_err(store_err)?;
         if changed > 0 && self.store.has_split_authority() {
+            let obligation_state = if code == DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE {
+                "unknown"
+            } else {
+                "error"
+            };
+            let error_json = bounded_delivery_error_json(code, reason);
             DeliveryObligations::new(self.store)
-                .remove_for_runtime(&message.0, &recipient.0)
+                .record_delivery_error_for_runtime(
+                    &message.0,
+                    &recipient.0,
+                    agent_id.as_deref(),
+                    obligation_state,
+                    error_json.as_deref(),
+                    failed_at,
+                )
                 .await?;
         }
         Ok(changed)

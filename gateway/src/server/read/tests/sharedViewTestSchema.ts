@@ -117,13 +117,14 @@ const SHARED_VIEW_FIXTURE_STATEMENTS: readonly string[] = [
     recipient_agent_id TEXT NOT NULL,
     recipient_runtime_id TEXT,
     state TEXT NOT NULL,
+    error_json TEXT,
     attempt BIGINT NOT NULL DEFAULT 1,
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
     PRIMARY KEY (message_id, recipient_agent_id)
   )`,
   `CREATE VIEW IF NOT EXISTS core_shared_delivery_v1 AS
-   SELECT message_id, recipient_agent_id, recipient_runtime_id, state, attempt, created_at, updated_at
+   SELECT message_id, recipient_agent_id, recipient_runtime_id, state, error_json, attempt, created_at, updated_at
    FROM _fixture_core_shared_delivery`,
 
   `CREATE TABLE IF NOT EXISTS _fixture_core_shared_delivery_receipts (

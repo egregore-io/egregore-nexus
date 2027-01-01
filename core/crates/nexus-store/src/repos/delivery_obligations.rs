@@ -58,7 +58,7 @@ pub(crate) async fn settle_purged_obligations_in_txn(
         .query(
             "SELECT message_id, recipient_agent_id, recipient_runtime_id, attempt
              FROM delivery_obligations
-             WHERE state NOT IN ('delivered', 'rejected')
+             WHERE state NOT IN ('delivered', 'rejected', 'error', 'unknown', 'failed')
                AND ((?1 IS NOT NULL AND recipient_agent_id = ?1)
                  OR (?2 IS NOT NULL AND recipient_runtime_id = ?2))
              ORDER BY created_at, message_id, recipient_agent_id",
@@ -87,7 +87,7 @@ pub(crate) async fn settle_purged_obligations_in_txn(
              FROM delivery_obligations d
              JOIN bus_positions b
                ON d.message_id = b.message_id AND d.recipient_agent_id = b.consumer
-             WHERE d.state NOT IN ('delivered', 'rejected')
+             WHERE d.state NOT IN ('delivered', 'rejected', 'error', 'unknown', 'failed')
                AND ((?1 IS NOT NULL AND d.recipient_agent_id = ?1)
                  OR (?2 IS NOT NULL AND d.recipient_runtime_id = ?2))",
             params![agent_id, runtime_id, now_ms, RECIPIENT_PURGED_ERROR_CODE],
@@ -96,7 +96,7 @@ pub(crate) async fn settle_purged_obligations_in_txn(
     }
     tx.execute(
         "DELETE FROM delivery_obligations
-         WHERE state NOT IN ('delivered', 'rejected')
+         WHERE state NOT IN ('delivered', 'rejected', 'error', 'unknown', 'failed')
            AND ((?1 IS NOT NULL AND recipient_agent_id = ?1)
              OR (?2 IS NOT NULL AND recipient_runtime_id = ?2))",
         params![agent_id, runtime_id],
@@ -213,6 +213,7 @@ impl<'a> DeliveryObligations<'a> {
                    dedupe_key = excluded.dedupe_key,
                    attempt = excluded.attempt,
                    state = excluded.state,
+                   error_json = NULL,
                    updated_at = excluded.updated_at"
         ))
     }
@@ -308,7 +309,7 @@ impl<'a> DeliveryObligations<'a> {
                 "SELECT message_id, recipient_agent_id, recipient_runtime_id, payload_json,
                         dedupe_key, attempt, state, created_at, updated_at
                  FROM delivery_obligations
-                 WHERE state NOT IN ('delivered', 'rejected', 'queued')
+                 WHERE state NOT IN ('delivered', 'rejected', 'queued', 'error', 'unknown', 'failed')
                  ORDER BY created_at, message_id, recipient_agent_id",
                 (),
             )
@@ -343,7 +344,7 @@ impl<'a> DeliveryObligations<'a> {
                         dedupe_key, attempt, state, created_at, updated_at
                  FROM delivery_obligations
                  WHERE recipient_agent_id = ?1
-                   AND state NOT IN ('delivered', 'rejected', 'queued')
+                   AND state NOT IN ('delivered', 'rejected', 'queued', 'error', 'unknown', 'failed')
                  ORDER BY created_at, message_id",
                 params![agent_id],
             )
@@ -387,7 +388,7 @@ impl<'a> DeliveryObligations<'a> {
                      JOIN bus_positions b
                        ON d.message_id = b.message_id AND d.recipient_agent_id = b.consumer
                      WHERE d.recipient_agent_id = ?1
-                       AND d.state NOT IN ('delivered', 'rejected')",
+                       AND d.state NOT IN ('delivered', 'rejected', 'error', 'unknown', 'failed')",
                     params![agent_id, now_ms],
                 )
                 .await?;
@@ -396,7 +397,7 @@ impl<'a> DeliveryObligations<'a> {
                 .execute(
                     "DELETE FROM delivery_obligations
                      WHERE recipient_agent_id = ?1
-                       AND state NOT IN ('delivered', 'rejected')",
+                       AND state NOT IN ('delivered', 'rejected', 'error', 'unknown', 'failed')",
                     params![agent_id],
                 )
                 .await?;
@@ -563,6 +564,7 @@ impl<'a> DeliveryObligations<'a> {
                        dedupe_key = excluded.dedupe_key,
                        attempt = excluded.attempt,
                        state = excluded.state,
+                       error_json = NULL,
                        updated_at = excluded.updated_at",
                     params![
                         ob.message_id.clone(),
@@ -648,6 +650,49 @@ impl<'a> DeliveryObligations<'a> {
                    )
                  )",
                 params![message_id, recipient_runtime_id],
+            )
+            .await
+    }
+
+    /// Record a terminal delivery failure and its bounded safe reason on the recipient's
+    /// durable obligation so shared delivery projections expose the authoritative reason
+    /// without re-delivering the message.
+    pub async fn record_delivery_error_for_runtime(
+        &self,
+        message_id: &str,
+        recipient_runtime_id: &str,
+        recipient_agent_id: Option<&str>,
+        state: &str,
+        error_json: Option<&str>,
+        settled_at: i64,
+    ) -> Result<u64, NexusError> {
+        self.store
+            .execute_identity_parameterized_write(
+                "delivery_obligation_record_error",
+                "UPDATE delivery_obligations
+                 SET state = ?3,
+                     error_json = ?4,
+                     updated_at = ?5
+                 WHERE state NOT IN ('delivered', 'rejected', 'queued')
+                   AND message_id = ?1
+                   AND (
+                     recipient_runtime_id = ?2
+                     OR (?6 IS NOT NULL AND recipient_agent_id = ?6)
+                     OR recipient_agent_id = (
+                       SELECT agent_id FROM agent_runtimes WHERE runtime_id = ?2 LIMIT 1
+                     )
+                     OR recipient_agent_id = (
+                       SELECT agent_id FROM session_bindings WHERE active_session_id = ?2 LIMIT 1
+                     )
+                   )",
+                params![
+                    message_id,
+                    recipient_runtime_id,
+                    state,
+                    error_json,
+                    settled_at,
+                    recipient_agent_id,
+                ],
             )
             .await
     }
@@ -908,7 +953,7 @@ impl<'a> DeliveryObligations<'a> {
                     .query(
                         "SELECT d.message_id, d.recipient_agent_id, d.recipient_runtime_id, d.attempt
                          FROM delivery_obligations d
-                         WHERE d.state NOT IN ('delivered', 'rejected', 'queued')
+                         WHERE d.state NOT IN ('delivered', 'rejected', 'queued', 'error', 'unknown', 'failed')
                            AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = d.recipient_agent_id)
                            AND NOT EXISTS (SELECT 1 FROM session_bindings b WHERE b.agent_id = d.recipient_agent_id)
                            AND (d.recipient_runtime_id IS NULL
@@ -937,7 +982,7 @@ impl<'a> DeliveryObligations<'a> {
                              FROM delivery_obligations d
                              JOIN bus_positions b
                                ON d.message_id = b.message_id AND d.recipient_agent_id = b.consumer
-                             WHERE d.state NOT IN ('delivered', 'rejected', 'queued')
+                             WHERE d.state NOT IN ('delivered', 'rejected', 'queued', 'error', 'unknown', 'failed')
                                AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = d.recipient_agent_id)
                                AND NOT EXISTS (SELECT 1 FROM session_bindings b2 WHERE b2.agent_id = d.recipient_agent_id)
                                AND (d.recipient_runtime_id IS NULL
@@ -948,7 +993,7 @@ impl<'a> DeliveryObligations<'a> {
                     }
                     tx.execute(
                         "DELETE FROM delivery_obligations
-                         WHERE state NOT IN ('delivered', 'rejected', 'queued')
+                         WHERE state NOT IN ('delivered', 'rejected', 'queued', 'error', 'unknown', 'failed')
                            AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = delivery_obligations.recipient_agent_id)
                            AND NOT EXISTS (SELECT 1 FROM session_bindings b WHERE b.agent_id = delivery_obligations.recipient_agent_id)
                            AND (recipient_runtime_id IS NULL

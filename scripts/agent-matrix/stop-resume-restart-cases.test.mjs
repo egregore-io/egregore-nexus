@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {
   classifyPromptOutcome,
   cleanDiagnosticStderr,
@@ -458,4 +459,21 @@ test('assertSealedContainerRuntime refuses non-container hosts, existing ~/.nexu
   });
   assert.equal(clean.ok, true);
   assert.equal(clean.nexusHome, '/work/h');
+});
+
+test('interactive PTY shell exits with the command status immediately when attach returns', () => {
+  const ok = spawnSync('script', ['-q', '-e', '-c', 'bash -i', '/dev/null'], {
+    input: "sh -c 'echo tok_early; exit 0'; exit $?\n",
+    encoding: 'utf8',
+    timeout: 3000,
+  });
+  assert.equal(ok.status, 0);
+  assert.match(`${ok.stdout}\n${ok.stderr}`, /tok_early/);
+
+  const failed = spawnSync('script', ['-q', '-e', '-c', 'bash -i', '/dev/null'], {
+    input: "sh -c 'exit 7'; exit $?\n",
+    encoding: 'utf8',
+    timeout: 3000,
+  });
+  assert.equal(failed.status, 7);
 });

@@ -990,3 +990,15 @@ fn spec() -> GatewayServiceSpec {
         allow_talk_links: false,
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn packaged_gateway_receives_the_script_first_even_on_a_small_heap() {
+    use nexus::gateway_lifecycle::gateway_exec_args_for_budget;
+
+    let root = PathBuf::from("/opt/egregore-lens/resources/nexus");
+    let launcher = root.join("node-runtime/node");
+    let script = root.join("gateway/scripts/nexus-gateway.mjs");
+    let args = [script.into_os_string(), OsString::from("--api-only")];
+    assert_eq!(gateway_exec_args_for_budget(&launcher, &args, 128), args);
+}

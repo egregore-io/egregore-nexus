@@ -1734,8 +1734,16 @@ pub fn deterministic_piece_invocation_id(
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| format!("{kind:?}"));
+    // Internal tools can reuse the same local ID on every check. They
+    // have no shared chat hook, so use the exchange key below for replay.
+    let auxiliary = source == RecorderPieceSource::Seen
+        && exchange_id.is_some_and(|id| !id.trim().is_empty())
+        && data.get("turnId").is_none()
+        && data.get("turn_id").is_none()
+        && data["source"] == "seen"
+        && data["exchangeId"].as_str() == exchange_id;
     match kind {
-        AgentUpdateKind::ToolCall => {
+        AgentUpdateKind::ToolCall if !auxiliary => {
             if let Some(tid) = extract_trimmed_str(data, &["toolCallId", "tool_call_id", "id"]) {
                 let phase = extract_trimmed_str(data, &["status"]).unwrap_or_else(|| "call".into());
                 return format!(
@@ -2330,6 +2338,7 @@ fn is_retriable_write_error(err: &RecorderWriteError) -> bool {
 /// `live.turn_recorded` receipts only after verified `1..=pieceCount` coverage.
 #[derive(Clone)]
 pub struct PactRecorderFeeder {
+    pub(crate) native_health: Arc<crate::daemon::gateway_stream_socket::RecordingWriteHealth>,
     config: PactWriterConfig,
     spool: PactWaystationSpool,
     wake: Arc<Notify>,
@@ -2507,6 +2516,7 @@ impl PactRecorderFeeder {
             compact_relay,
             shutdown_token,
             store,
+            native_health: Arc::new(crate::daemon::gateway_stream_socket::RecordingWriteHealth::native(core_events.clone())),
             core_events,
             worker: Arc::new(AsyncMutex::new(Some(worker))),
         }
@@ -2623,6 +2633,7 @@ impl PactRecorderFeeder {
                 kind,
                 data,
                 RecorderPieceSource::Reported,
+                false,
                 None,
                 1,
                 0,
@@ -2630,6 +2641,18 @@ impl PactRecorderFeeder {
                 None,
             )
             .await;
+    }
+
+    pub(crate) async fn observe_native_input_durable(
+        &self, store: &Store, sid: &SessionId, data: &Value, created: i64,
+    ) -> Result<(), ()> {
+        match self.observe_with_source(
+            store, sid, AgentUpdateKind::UserInput, data,
+            RecorderPieceSource::Reported, true, None, 1, 0, None, Some(created),
+        ).await {
+            Ok(true) => Ok(()),
+            _ => Err(()),
+        }
     }
 
     /// Observe one normalized proxy-originated piece (`source = "seen"`, carrying `exchange_id`,
@@ -2663,6 +2686,7 @@ impl PactRecorderFeeder {
             kind,
             data,
             RecorderPieceSource::Seen,
+            false,
             exchange_id,
             attempt.max(1),
             item_position,
@@ -2707,6 +2731,7 @@ impl PactRecorderFeeder {
         kind: AgentUpdateKind,
         data: &Value,
         source: RecorderPieceSource,
+        pending_link: bool,
         exchange_id: Option<String>,
         attempt: u32,
         item_position: usize,
@@ -2723,7 +2748,13 @@ impl PactRecorderFeeder {
             data.get("lateAfterEnd") == Some(&Value::Bool(true))
                 || data.get("scopedAfterEnd") == Some(&Value::Bool(true));
 
+        let report = |agent: Option<&str>, failed| {
+            if source == RecorderPieceSource::Reported {
+                self.native_health.report(&session_id.0, agent, failed);
+            }
+        };
         if self.draining.load(Ordering::Acquire) || self.shutdown_token.is_cancelled() {
+            report(data["agentId"].as_str(), true);
             self.notify_turn_dropped(
                 extract_trimmed_str(data, &["agentId", "agent_id"]),
                 &session_id.0,
@@ -2737,6 +2768,7 @@ impl PactRecorderFeeder {
         let mut binding = match resolve_verified_agent_binding(store, session_id).await {
             Ok(binding) => binding,
             Err(reason) => {
+                report(data["agentId"].as_str(), true);
                 self.notify_turn_dropped(
                     extract_trimmed_str(data, &["agentId", "agent_id"]),
                     &session_id.0,
@@ -2755,6 +2787,7 @@ impl PactRecorderFeeder {
         let agent_id = binding.agent_id.clone();
         let approx_bytes = data.to_string().len().saturating_add(512);
         if approx_bytes > MAX_SINGLE_EVENT_BYTES {
+            report(Some(&agent_id), true);
             let durable_drop_recorded = if let Some(ref tid) = turn_id {
                 self.spool
                     .mark_turn_dropped(&session_id.0, helper_id.as_deref(), tid, "frame_too_large")
@@ -2778,7 +2811,9 @@ impl PactRecorderFeeder {
                 durable_drop_recorded,
                 "daemon PACT feeder rejected oversized event exceeding singleton frame limit"
             );
-            return if durable_drop_recorded {
+            return if pending_link {
+                Err("native_input_too_large")
+            } else if durable_drop_recorded {
                 Ok(true)
             } else {
                 Err("frame_too_large_drop_not_persisted")
@@ -2810,11 +2845,16 @@ impl PactRecorderFeeder {
             created_at: created_at_ms.unwrap_or_else(nexus_common::now),
         };
 
-        match self.spool.enqueue(piece).await {
+        match self.spool.enqueue_with_link(piece, pending_link).await {
             Ok(SpoolEnqueueOutcome::Enqueued { .. }) => {
+                if self.spool.accepts_new_turns() {
+                    report(Some(&agent_id), false);
+                }
                 self.wake.notify_one();
                 Ok(true)
             }
+            Ok(SpoolEnqueueOutcome::DuplicateSourceRejected { .. } | SpoolEnqueueOutcome::DuplicatePieceRejected)
+                if pending_link => Err("native_input_slot_taken"),
             Ok(SpoolEnqueueOutcome::DuplicateSourceRejected { existing_source }) => {
                 tracing::debug!(
                     target: "nexus::pact_recorder",
@@ -2849,7 +2889,7 @@ impl PactRecorderFeeder {
                         .mark_turn_dropped(&session_id.0, helper_id.as_deref(), tid, reason)
                         .await;
                 }
-                self.notify_turn_dropped(Some(agent_id), &session_id.0, helper_id, turn_id, reason);
+                self.notify_turn_dropped(Some(agent_id.clone()), &session_id.0, helper_id, turn_id, reason);
                 if matches!(
                     err,
                     SpoolEnqueueError::LogicalCapExceeded { .. } | SpoolEnqueueError::DiskFull(_)
@@ -2889,6 +2929,7 @@ impl PactRecorderFeeder {
                         "daemon PACT feeder could not spool finished piece"
                     );
                 }
+                report(Some(&agent_id), true);
                 Err(reason)
             }
         }

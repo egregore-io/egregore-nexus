@@ -109,7 +109,7 @@ pub fn package_version_probe(
                 env_overrides: BTreeMap::from([("CARGO_BUILD_JOBS".into(), jobs)]),
             })
         }
-        InstallMethod::Manual | InstallMethod::Development => {
+        InstallMethod::Application | InstallMethod::Manual | InstallMethod::Development => {
             Err(PackageManagerError::ManuallyManaged)
         }
     }
@@ -132,7 +132,7 @@ pub fn package_manager_plan(
             target_version,
             inherited_environment,
         ),
-        InstallMethod::Manual | InstallMethod::Development => {
+        InstallMethod::Application | InstallMethod::Manual | InstallMethod::Development => {
             Err(PackageManagerError::ManuallyManaged)
         }
     }

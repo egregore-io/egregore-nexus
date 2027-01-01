@@ -1055,18 +1055,22 @@ async fn absent_generic_package_settles_to_off_and_rejects_wrong_slot_package_na
     let state = AppState::wire(store, &Config::default())
         .with_nexus_home(temp_home.path().to_string_lossy().to_string());
     let handle = spawn_proxy_supervisor(state.clone()).await.unwrap();
-    assert!(handle.is_none());
+    let handle = handle.expect("unused legacy slot remains available for a later selection");
+    assert!(handle.provisioned().is_none());
+    let legacy = state.proxy_lifecycle_for(ProxySlot::Legacy);
+    assert_eq!(legacy.mode(), ProxyMode::Off);
+    assert!(legacy.last_reason().is_none());
+    enable_legacy_slot(&state).await;
+    assert_eq!(legacy.wait_until_settled(Duration::from_secs(3)).await, ProxyMode::Off);
+    assert_eq!(legacy.last_reason().as_deref(), Some("managed_proxy_unavailable"));
+    handle.shutdown_with_budget(Duration::from_secs(1)).await;
     assert_eq!(
         state.proxy_lifecycle_for(ProxySlot::Generic).mode(),
         ProxyMode::Off
     );
-    assert_eq!(
-        state
-            .proxy_lifecycle_for(ProxySlot::Generic)
-            .last_reason()
-            .as_deref(),
-        Some("managed_proxy_unavailable")
-    );
+    let reason = state.proxy_lifecycle_for(ProxySlot::Generic).last_reason().unwrap();
+    assert!(reason.starts_with("managed_proxy_unavailable: no native proxy package found"));
+    assert!(reason.contains("never falling back silently to legacy"));
 }
 
 #[tokio::test]
@@ -1875,9 +1879,35 @@ fn oversized_standing_instructions_omitted_from_proxy_control_payload() {
     );
 }
 
+async fn enable_legacy_slot(state: &AppState) {
+    handle_mode_set_rpc(
+        state,
+        &local_operator(),
+        ProxyModeSetRequest {
+            agent_id: None,
+            proxy_choice: Some("legacy".into()),
+            enabled: Some(true),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn external_proxy_grant_stays_enabled_when_managed_package_absent() {
+    check_external_legacy_grant(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn named_legacy_enable_restores_external_grant_instead_of_starting_node() {
+    check_external_legacy_grant(true).await;
+}
+
+#[cfg(unix)]
+async fn check_external_legacy_grant(install_package: bool) {
     use nexus_contracts::{ProxyCapability, ProxyProtocol};
     use nexus_store::repos::proxy_state::{
         ProxyArtifactFile, ProxyGrantRecord, ProxyGrantStatus, ProxyInstallation,
@@ -1892,8 +1922,10 @@ async fn external_proxy_grant_stays_enabled_when_managed_package_absent() {
     let store = Arc::new(Store::open(db_path.to_str().unwrap()).await.unwrap());
     store.migrate().await.unwrap();
 
-    // Register an external operator grant for `egregore.proxy` (Legacy slot) with no managed
-    // proxy package installed under NEXUS_HOME.
+    if install_package {
+        install_standin_legacy_proxy_package(tmp.path(), tmp.path());
+    }
+    // The external operator owns this slot, even when a package is also available.
     let tx = store.begin_identity_write_txn("test_ext_grant").await.unwrap();
     ProxyState::new(&store)
         .register_in_txn(
@@ -1940,10 +1972,39 @@ async fn external_proxy_grant_stays_enabled_when_managed_package_absent() {
     let handle = spawn_proxy_supervisor(state.clone())
         .await
         .expect("spawn_proxy_supervisor");
-    assert!(
-        handle.is_none(),
-        "external grant without managed package should not spawn a managed child"
-    );
+    let handle = handle.expect("the listener must follow later changes to the slot");
+    let lifecycle = state.proxy_lifecycle_for(ProxySlot::Legacy);
+    if install_package {
+        assert_eq!(lifecycle.mode(), ProxyMode::Off);
+        assert!(lifecycle.last_reason().is_none());
+        enable_legacy_slot(&state).await;
+    }
+    assert_eq!(lifecycle.wait_until_settled(Duration::from_secs(3)).await, ProxyMode::On);
+    let endpoint = state.plugin_runtime.proxy_base_url().unwrap();
+    assert!(lifecycle.has_live_supervisor());
+    handle_mode_set_rpc(
+        &state,
+        &local_operator(),
+        ProxyModeSetRequest {
+            agent_id: None,
+            proxy_choice: Some("legacy".into()),
+            enabled: Some(false),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(lifecycle.mode(), ProxyMode::Off);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while state.plugin_runtime.proxy_base_url().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    enable_legacy_slot(&state).await;
+    assert_eq!(lifecycle.wait_until_settled(Duration::from_secs(3)).await, ProxyMode::On);
+    assert_eq!(state.plugin_runtime.proxy_base_url(), Some(endpoint));
+    assert!(handle.provisioned().is_none());
+    handle.shutdown_with_budget(Duration::from_secs(1)).await;
     assert!(
         state.proxy_lifecycle_for(ProxySlot::Legacy).is_global_enabled(),
         "external operator egregore.proxy grant must stay globally enabled at boot"
@@ -1993,6 +2054,7 @@ async fn unsafe_proxy_dir_permissions_settle_to_degraded() {
         .expect("provisioned");
     std::fs::set_permissions(&bad_home, std::fs::Permissions::from_mode(0o775)).unwrap();
 
+    legacy_proxy_choice::select_legacy(&state.store).await;
     let handle = spawn_proxy_supervisor(state.clone())
         .await
         .expect("spawn_proxy_supervisor")
@@ -2460,6 +2522,7 @@ async fn ten_running_agents_resume_after_proxy_kill_with_zero_startup_503() {
         .with_nexus_home(temp_home.path().to_string_lossy().to_string());
     let pty = state.pty_supervisor().expect("wire_pty provides PtySupervisor").clone();
 
+    legacy_proxy_choice::select_legacy(&state.store).await;
     let mut handle = spawn_proxy_supervisor(state.clone())
         .await
         .expect("spawn_proxy_supervisor")
@@ -2649,3 +2712,6 @@ async fn ten_running_agents_resume_after_proxy_kill_with_zero_startup_503() {
 
     handle.shutdown_with_budget(Duration::from_secs(2)).await;
 }
+
+#[path = "support/legacy_proxy_choice.rs"]
+mod legacy_proxy_choice;

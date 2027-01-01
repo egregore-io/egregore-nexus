@@ -529,6 +529,8 @@ impl AppState {
         let slot =
             crate::daemon::account_launch::agent_proxy_choice_in_store(&self.store, agent_id).await;
         let lifecycle = self.proxy_lifecycle_for(slot);
+        // Covers an agent created with its proxy choice already present in metadata.
+        lifecycle.request_start();
         let mut mode = if lifecycle.is_supervised()
             && lifecycle.mode() == crate::daemon::proxy_control::lifecycle::ProxyMode::Recovering
         {

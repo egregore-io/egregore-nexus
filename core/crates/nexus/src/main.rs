@@ -161,6 +161,16 @@ fn main() -> ExitCode {
         let repair = !matches!(
             &cli.command,
             cli::Command::Doctor(_)
+                | cli::Command::Msg(_)
+                | cli::Command::Dm(_)
+                | cli::Command::Notify(_)
+                | cli::Command::Send(_)
+                | cli::Command::Post(_)
+                | cli::Command::Publish(_)
+                | cli::Command::Reply(_)
+                | cli::Command::Status(_)
+                | cli::Command::Read(_)
+                | cli::Command::Listen(_)
                 | cli::Command::Update(nexus::cli::commands::update::UpdateArgs { check: true })
                 | cli::Command::Gateway(
                     nexus::cli::commands::gateway::GatewayCmd::Stop(_)
@@ -301,6 +311,10 @@ async fn run_daemon(
     // and `daemon.lock` stay on disk until Tokio runtime shutdown completes.
     let state_dir = lifecycle_paths.home.to_string_lossy().to_string();
     let daemon_singleton = nexus::daemon::process_guard::DaemonSingleton::acquire(&state_dir)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if nexus::daemon::lifecycle::is_default_nexus_home(&lifecycle_paths.home) {
+        nexus::service_upgrade::protect_service_upgrade_record(&lifecycle_paths.home)?;
+    }
     match nexus_common::derive_node_id() {
         Ok(node_id) => tracing::info!(%node_id, "nexus daemon node identity derived"),
         Err(error) => {
@@ -396,16 +410,7 @@ async fn run_daemon(
     let proxy_recorder_feed_shutdown = tokio_util::sync::CancellationToken::new();
     let spawn_proxy_feed = |feeder: nexus::daemon::pact_recorder::PactRecorderFeeder| {
         let adapters = nexus::harness_registry::builtin_model_exchange_adapters();
-        let adapted_programs: Vec<String> = adapters
-            .iter()
-            .map(|a| a.program().to_string())
-            .collect();
         let feed_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        gateway_stream.attach_proxy_seen_ownership(
-            state.session_proxy_slots_handle(),
-            adapted_programs,
-            Arc::clone(&feed_ready),
-        );
         let handler = Arc::new(
             nexus::daemon::proxy_control::recorder_feed::AdapterRegistryExchangeHandler::open(
                 &lifecycle_paths.home,
@@ -414,6 +419,7 @@ async fn run_daemon(
         );
         nexus::daemon::proxy_control::recorder_feed::spawn_proxy_recorder_feed_client(
             nexus::daemon::proxy_control::recorder_feed::ProxyRecorderFeedClientConfig {
+                native_sink: state.ws.clone(),
                 nexus_home: lifecycle_paths.home.clone(),
                 store: store.clone(),
                 feeder,
@@ -645,7 +651,7 @@ async fn run_daemon(
             Ok(Some(mut handle)) => {
                 let ready = handle.wait_initial_ready(Duration::from_secs(10)).await;
                 let (control_port, model_port) = handle
-                    .provisioned()
+                    .provisioned_for(handle.primary_slot())
                     .map(|p| (p.control_port, p.model_port))
                     .unwrap_or((0, 0));
                 tracing::info!(

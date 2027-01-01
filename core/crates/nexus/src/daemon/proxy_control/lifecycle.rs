@@ -42,7 +42,7 @@ pub const DEGRADED_RETRY_INTERVAL_MS: u64 = 8_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxySlot {
-    /// Existing built-in Node.js proxy (`egregore.proxy`, default for all agents).
+    /// Existing built-in Node.js proxy (`egregore.proxy`, explicit rollback choice).
     #[default]
     Legacy,
     /// Pass-through native Rust proxy (`egregore.proxy.generic`).
@@ -92,7 +92,15 @@ pub enum ProxyMode {
     Off,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SlotDemand {
+    Initial,
+    Parked,
+    Requested,
+}
+
 pub struct ProxyLifecycle {
+    demand: watch::Sender<SlotDemand>,
     global_enabled: watch::Sender<bool>,
     mode: watch::Sender<ProxyMode>,
     supervised: AtomicBool,
@@ -127,6 +135,7 @@ impl ProxyLifecycle {
         let (global_enabled, _) = watch::channel(initial_enabled);
         let (mode, _) = watch::channel(initial_mode);
         Self {
+            demand: watch::channel(SlotDemand::Initial).0,
             global_enabled,
             mode,
             supervised: AtomicBool::new(supervised),
@@ -151,7 +160,34 @@ impl ProxyLifecycle {
         *self.global_enabled.borrow()
     }
 
+    // A switch can race the initial store scan. Never overwrite a pending request.
+    pub(super) fn park_until_requested(&self) -> watch::Receiver<SlotDemand> {
+        self.demand.send_if_modified(|d| {
+            if *d != SlotDemand::Initial {
+                return false;
+            }
+            *d = SlotDemand::Parked;
+            true
+        });
+        self.demand.subscribe()
+    }
+
+    pub(crate) fn request_start(&self) {
+        self.demand.send_if_modified(|d| {
+            let changed = *d != SlotDemand::Requested;
+            *d = SlotDemand::Requested;
+            changed
+        });
+    }
+
+    fn parked(&self) -> bool {
+        *self.demand.borrow() == SlotDemand::Parked
+    }
+
     pub fn mode(&self) -> ProxyMode {
+        if self.parked() {
+            return ProxyMode::Off;
+        }
         *self.mode.borrow()
     }
 
@@ -259,6 +295,9 @@ impl ProxyLifecycle {
     /// settles to [`ProxyMode::On`], [`ProxyMode::Degraded`], or [`ProxyMode::Off`],
     /// or `timeout` elapses.
     pub async fn wait_until_settled(&self, timeout: Duration) -> ProxyMode {
+        if self.parked() {
+            return ProxyMode::Off;
+        }
         let mut rx = self.mode.subscribe();
         let current = *rx.borrow_and_update();
         if current != ProxyMode::Recovering {
@@ -625,6 +664,24 @@ async fn probe_slot_status_report(
     let routing_ready = state.plugin_runtime.is_proxy_routing_ready_for(slot);
     let proxy_on = compute_proxy_on_for(state, slot);
     let (mut installed, plugin_enabled) = registry_entry.unwrap_or((false, false));
+
+    if lc.parked() {
+        return ProxySlotStatusReport {
+            slot,
+            plugin_id: slot.plugin_id().to_string(),
+            installed,
+            plugin_enabled,
+            mode,
+            global_enabled,
+            routing_ready,
+            running: false,
+            proxy_on,
+            capabilities: ProxyReportedCapabilities::default(),
+            capabilities_reported: false,
+            instance_id: None,
+            reason: None,
+        };
+    }
 
     if let Some(err) = registry_error {
         return ProxySlotStatusReport {
@@ -1104,6 +1161,7 @@ pub async fn handle_mode_set_rpc(
                 .set_agent_proxy_choice(aid, slot.as_str())
                 .await
                 .map_err(|err| err.to_contract_error())?;
+            state.proxy_lifecycle_for(slot).request_start();
         }
         return Ok(build_mode_response_for(state, Some(aid), None).await);
     }
@@ -1119,6 +1177,10 @@ pub async fn handle_mode_set_rpc(
         state
             .proxy_lifecycle_for(slot)
             .set_global_enabled(enabled, req.reason);
+        if enabled {
+            // A named slot is an explicit selection. A blanket enable is not.
+            state.proxy_lifecycle_for(slot).request_start();
+        }
         if !enabled && !live_supervisor {
             stop_active_proxy_routed_turns_for_reason(
                 state,

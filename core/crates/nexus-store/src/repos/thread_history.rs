@@ -389,7 +389,7 @@ pub async fn prune(
                 "history_thread_prune",
                 "DELETE FROM core_thread_messages WHERE message_id IN (
               SELECT t.message_id FROM core_thread_messages t WHERE t.created_at < ?1
-              AND NOT EXISTS (SELECT 1 FROM delivery_obligations d WHERE d.message_id=t.message_id)
+              AND NOT EXISTS (SELECT 1 FROM delivery_obligations d WHERE d.message_id=t.message_id AND d.state NOT IN ('delivered','rejected','error','unknown','failed'))
               ORDER BY t.created_at,t.message_id LIMIT ?2)",
                 params![cutoff, bound],
             )
@@ -404,7 +404,7 @@ pub async fn prune(
                 "DELETE FROM core_delivery_receipts WHERE (message_id,recipient_agent_id) IN (
               SELECT r.message_id,r.recipient_agent_id FROM core_delivery_receipts r
               WHERE r.settled_at < ?1 AND (r.delivered_at IS NULL OR r.inbox_applied_at IS NOT NULL)
-              AND NOT EXISTS (SELECT 1 FROM delivery_obligations d WHERE d.message_id=r.message_id)
+              AND NOT EXISTS (SELECT 1 FROM delivery_obligations d WHERE d.message_id=r.message_id AND d.state NOT IN ('delivered','rejected','error','unknown','failed'))
               ORDER BY r.settled_at,r.message_id,r.recipient_agent_id LIMIT ?2)",
                 params![cutoff, bound],
             )
@@ -446,7 +446,7 @@ pub async fn prune_non_thread(
                 "DELETE FROM core_non_thread_messages WHERE message_id IN (
                   SELECT m.message_id FROM core_non_thread_messages m
                   WHERE m.kind = ?1 AND m.created_at < ?2
-                    AND NOT EXISTS (SELECT 1 FROM delivery_obligations d WHERE d.message_id = m.message_id)
+                    AND NOT EXISTS (SELECT 1 FROM delivery_obligations d WHERE d.message_id = m.message_id AND d.state NOT IN ('delivered','rejected','error','unknown','failed'))
                   ORDER BY m.created_at, m.message_id LIMIT ?3)",
                 params![kind, cutoff, bound],
             )

@@ -191,6 +191,7 @@ export async function applyGatewayDurableTestSchema(db: Client): Promise<void> {
         recipient_agent_id,
         NULL AS recipient_runtime_id,
         state,
+        error_json,
         CASE
           WHEN last_event_id LIKE 'delivery:%:%:%' THEN
             CAST(substr(
@@ -222,7 +223,7 @@ export async function applyGatewayDurableTestSchema(db: Client): Promise<void> {
     await db.execute(`
       CREATE TABLE IF NOT EXISTS core_shared_delivery_v1 (
         message_id TEXT, recipient_agent_id TEXT, recipient_runtime_id TEXT,
-        state TEXT, attempt BIGINT, created_at BIGINT, updated_at BIGINT
+        state TEXT, error_json TEXT, attempt BIGINT, created_at BIGINT, updated_at BIGINT
       )
     `);
     await db.execute(`

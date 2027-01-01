@@ -656,14 +656,22 @@ async fn locked_boot_queues_signature_pending_then_unlock_flushes_and_signs() {
     state
         .session_key_proofs
         .record_root_process("s_new", 5555, Some(111));
-    state
-        .ensure_signed_session_mint("s_new", "a_new", "claude", "ck_new", Some(MintReason::Launch))
-        .await
-        .unwrap();
+    assert!(matches!(
+        state
+            .ensure_signed_session_mint("s_new", "a_new", "claude", "ck_new", Some(MintReason::Launch))
+            .await,
+        Err(nexus_common::NexusError::Invalid(_))
+    ));
     assert!(matches!(
         verify_caller_ticket_with_pending(&store, "s_new", "ck_new", true, Some((5555, Some(111)))).await.unwrap(),
         MintTicketStatus::Unminted
     ));
+
+    assert!(SessionMints::new(&store)
+        .find_pending_signature("s_new")
+        .await
+        .unwrap()
+        .is_none());
 
     // Login unlocks keyring: refresh loads persistent owner key and flush signs s_two chained to s_one.
     let svc_post_login = Arc::new(SessionMintService::with_key_dir_and_backend(
@@ -1263,10 +1271,12 @@ async fn locked_adoption_after_rotation_refuses_obsolete_ticket_on_corrupt_or_mi
     state
         .session_key_proofs
         .record_root_process("s_rchk", 8100, Some(333));
-    state
-        .ensure_signed_session_mint("s_rchk", "a_rchk", "claude", "", Some(MintReason::Resume))
-        .await
-        .unwrap();
+    assert!(matches!(
+        state
+            .ensure_signed_session_mint("s_rchk", "a_rchk", "claude", "", Some(MintReason::Resume))
+            .await,
+        Err(nexus_common::NexusError::Invalid(_))
+    ));
     assert!(
         repo.find_pending_signature("s_rchk").await.unwrap().is_none(),
         "corrupt rotation history must defer without queuing obsolete ticket digest"
@@ -1716,10 +1726,33 @@ async fn delayed_monitor_attach_waits_for_ack_and_rechecks_missed_unlock() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    let count: u32 = std::fs::read_to_string(&counter_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(count >= 2, "expected monitor to reconnect at least once, got {count}");
+    // The look every two seconds can be first, so give the monitor time to attach again.
+    let attached_twice = || {
+        std::fs::read_to_string(&counter_file)
+            .ok()
+            .and_then(|count| count.trim().parse::<u32>().ok())
+            .is_some_and(|count| count >= 2)
+    };
+    let deadline3 = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !attached_twice() {
+        assert!(tokio::time::Instant::now() < deadline3, "the monitor never reconnected");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    // A login opens the keyring without any signal: the attached monitor stays silent.
+    unlocked.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        svc.refresh_owner_key_state(&store, true).await.unwrap(),
+        OwnerKeyState::Locked { .. }
+    ));
+    unlocked.store(true, Ordering::SeqCst);
+    let silent_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while svc.is_owner_key_locked() {
+        assert!(
+            tokio::time::Instant::now() < silent_deadline,
+            "an unlock without a signal was never noticed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 }

@@ -139,12 +139,14 @@ SELECT
 FROM agent_runtimes r
 LEFT JOIN agents a ON a.agent_id = r.agent_id;
 
+DROP VIEW IF EXISTS core_shared_delivery_v1;
 CREATE VIEW IF NOT EXISTS core_shared_delivery_v1 AS
 SELECT
   message_id,
   recipient_agent_id,
   recipient_runtime_id,
   state,
+  error_json,
   attempt,
   created_at,
   updated_at
@@ -462,6 +464,7 @@ impl DaemonStore {
         ensure_column_if_missing(&identity, "agent_runtimes", "account_login_handle", "TEXT")
             .await?;
         ensure_column_if_missing(&identity, "agent_runtimes", "account_login_name", "TEXT").await?;
+        ensure_column_if_missing(&identity, "delivery_obligations", "error_json", "TEXT").await?;
         identity
             .conn
             .execute_batch(

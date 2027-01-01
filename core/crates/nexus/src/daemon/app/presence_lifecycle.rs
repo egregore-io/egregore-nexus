@@ -646,9 +646,12 @@ impl AppState {
         }
     }
 
-    /// Spawn an event-driven listener (zero polling) that refreshes the persistent owner key
+    /// Spawn a listener that refreshes the persistent owner key
     /// and flushes pending session signatures + legacy key handovers + missing service mints when
     /// the OS login keyring unlocks or the Secret Service starts after daemon boot.
+    ///
+    /// gnome-keyring sends no D-Bus signal when a login opens it, so the lock is also looked at
+    /// again every two seconds, only while it is closed.
     ///
     /// Returns a oneshot receiver that fires once the D-Bus monitor acknowledges subscription.
     pub fn spawn_owner_key_unlock_listener(&self) -> tokio::sync::oneshot::Receiver<()> {
@@ -666,6 +669,22 @@ impl AppState {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let st = self.clone();
         let notify = self.session_mints.unlock_notify();
+        let mints = self.session_mints.clone();
+        tokio::spawn(async move {
+            let notify = mints.unlock_notify();
+            let mut notice = mints.subscribe_owner_notice();
+            loop {
+                while !mints.is_owner_key_locked() {
+                    if notice.changed().await.is_err() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if mints.is_owner_key_locked() {
+                    notify.notify_one();
+                }
+            }
+        });
         #[cfg(target_os = "linux")]
         let monitor_program = monitor_program.to_string();
         #[cfg(target_os = "linux")]

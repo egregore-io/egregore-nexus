@@ -310,6 +310,15 @@ impl HarnessOrderProvider for ClaudeOrderProvider {
     }
 
     fn parse_transcript_user_row(&self, v: &Value) -> Option<ParsedTranscriptUserRow> {
+        // Mid-turn prompts can be consumed as queued_command attachments without a user row.
+        if v.get("type")?.as_str()? == "attachment" && v.get("isMeta") != Some(&Value::Bool(true)) {
+            let input = nexus_harness_claude::native::transcript::transcript_user_input(v)?;
+            return Some(ParsedTranscriptUserRow {
+                text: input.text,
+                explicit_index: None,
+                ts_ms: parse_timestamp_ms(v.get("timestamp")),
+            });
+        }
         if v.get("type").and_then(Value::as_str) != Some("user")
             || v.get("isSidechain").and_then(Value::as_bool) == Some(true)
             || v.get("isMeta").and_then(Value::as_bool) == Some(true)

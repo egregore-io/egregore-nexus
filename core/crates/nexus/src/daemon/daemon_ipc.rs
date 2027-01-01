@@ -312,6 +312,9 @@ pub struct DaemonIpcEndpoint {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonStoreStatusSnapshot {
+    /// Work tied to this daemon that cannot finish after transport teardown.
+    #[serde(default)]
+    pub pending_shutdown_turns: usize,
     /// Presentation only. Detailed identity evidence stays in the operator audit.
     #[serde(default)]
     pub owner_notice: crate::daemon::session_mint::OwnerKeyNotice,
@@ -6161,6 +6164,7 @@ async fn handle_local_daemon_status_query(
     let pact_recorder = Some(state.daemon_pact_recorder_status());
     let node_id = nexus_common::derive_node_id().ok();
     let snapshot = DaemonStoreStatusSnapshot {
+        pending_shutdown_turns: state.agent.shutdown_drain_turn_sessions().len(),
         owner_notice: state.session_mints.owner_notice(),
         owner_locked: state.session_mints.is_owner_key_locked(),
         node_id,

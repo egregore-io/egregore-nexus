@@ -1576,7 +1576,7 @@ impl<'a> Sessions<'a> {
                 if crate::repos::delivery_obligations::table_exists_in_txn(&tx, "delivery_obligations").await? {
                     let mut remaining = tx.query(
                         "SELECT 1 FROM delivery_obligations
-                         WHERE state NOT IN ('delivered', 'rejected')
+                         WHERE state NOT IN ('delivered', 'rejected', 'error', 'unknown', 'failed')
                            AND ((?1 IS NOT NULL AND recipient_agent_id=?1) OR recipient_runtime_id=?2)
                          LIMIT 1",
                         params![effective_agent_id.as_deref(), session.0.as_str()],

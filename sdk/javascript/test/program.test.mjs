@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, createPublicKey, verify } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -14,6 +15,7 @@ import {
   connectProgram,
   signOperatorAction,
 } from '../src/program.mjs';
+import { daemonFrames } from '../src/endpoint.mjs';
 
 function startFakeDaemon(dir, handler) {
   const home = path.join(dir, 'nexus-home');
@@ -637,4 +639,21 @@ test('a correlated negative answer is refused and a mismatched reply is unknown'
     if (row.delivered === false) throw new Refusal(row.status);
   }, { command: true, callId: 'notice' });
   assert.deepEqual(delivery, { state: 'refused', reason: 'muted_for_agent', callId: 'notice' });
+});
+
+test('a call cancelled before or while it connects rejects without an uncaught exception', async t => {
+  const pipe = process.platform === 'win32' ? `\\\\.\\pipe\\cancelled-connect-${process.pid}` : path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cancel-')), 's');
+  const server = net.createServer().listen(pipe);
+  await once(server, 'listening');
+  const uncaught = [];
+  const seen = error => uncaught.push(error);
+  process.on('uncaughtException', seen);
+  t.after(() => { process.off('uncaughtException', seen); server.close(); });
+  for (const cancel of [c => c.abort(), c => queueMicrotask(() => c.abort())]) {
+    const controller = new AbortController();
+    cancel(controller);
+    await assert.rejects(daemonFrames({ path: pipe }, Buffer.from('{}'), 1000, controller.signal).next(), { name: 'AbortError' });
+  }
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(uncaught, []);
 });

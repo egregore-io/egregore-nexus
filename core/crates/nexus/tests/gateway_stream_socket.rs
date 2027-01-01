@@ -1758,17 +1758,13 @@ async fn queue_epoch_captured_before_ready_does_not_absorb_commits_during_replay
 async fn ready_negotiates_log_mode_without_extra_frame_and_resyncs_on_reconnect() {
     use tokio::io::AsyncWriteExt;
 
-    let dir = std::env::temp_dir().join(format!(
-        "nexus-stream-logmode-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let prev_home = std::env::var_os("NEXUS_HOME");
-    std::env::set_var("NEXUS_HOME", &dir);
+    std::env::set_var("NEXUS_HOME", dir.path());
 
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
-    nexus_common::persist_log_mode(&dir, Some(nexus_common::LogMode::ErrorsOnly)).unwrap();
+    nexus_common::persist_log_mode(dir.path(), Some(nexus_common::LogMode::ErrorsOnly)).unwrap();
 
     // First connection requests logSettings:true and receives logMode:"errors" inside Ready.
     let (client1, server1) = duplex(4096);
@@ -1823,7 +1819,7 @@ async fn ready_negotiates_log_mode_without_extra_frame_and_resyncs_on_reconnect(
     task1.await.unwrap().unwrap();
 
     // Mode changes while disconnected; reconnect receives updated mode inside Ready.
-    nexus_common::persist_log_mode(&dir, Some(nexus_common::LogMode::Everything)).unwrap();
+    nexus_common::persist_log_mode(dir.path(), Some(nexus_common::LogMode::Everything)).unwrap();
     let (client2, server2) = duplex(4096);
     let task2 = tokio::spawn(serve_gateway_stream_connection(
         server2,
@@ -1869,5 +1865,4 @@ async fn ready_negotiates_log_mode_without_extra_frame_and_resyncs_on_reconnect(
         Some(v) => std::env::set_var("NEXUS_HOME", v),
         None => std::env::remove_var("NEXUS_HOME"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -164,6 +164,8 @@ impl ClaudeAdapter {
                     dirs.push(serde_json::Value::String(shared_str));
                 }
             }
+            // Claude can keep a dead HTTP connection after the Hub restarts.
+            ctx.prefer_hub_proxy = true;
             if let Some(hub) = ctx.mcp_hub.clone() {
                 let options = ensure_claude_options(&mut ctx)?;
                 if matches!(options.get("settings"), Some(serde_json::Value::Null)) {
