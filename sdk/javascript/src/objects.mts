@@ -275,3 +275,4 @@ export function permits(call: unknown, scope: Scope): boolean {
     agent.name === p.name && agent.sessionId === p.expectedSessionId && target.callId === p.clientMessageId &&
     typeof p.text === 'string' && !!p.text.trim();
 }
+export { Storage, type StorageEntry, type StorageSnapshot } from './storage.mjs';
