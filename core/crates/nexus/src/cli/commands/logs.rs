@@ -372,10 +372,12 @@ pub async fn run(args: LogsArgs, json_output: bool) -> ExitCode {
         cfg = cfg.normalized();
         match db.enforce_retention(&logs_dir, &cfg, now()).await {
             Ok(stats) => {
-                // Log every prune pass (including 0-row no-op passes), falling back to spool on write error.
-                let rec = retention_log_record("cli", "local", &stats);
-                if db.insert_batch(std::slice::from_ref(&rec)).await.is_err() {
-                    let _ = append_emergency_spool(&logs_dir, "cli", &[rec]);
+                let (mode, _, _) = nexus_common::resolve_effective_log_mode(&nexus_home);
+                if mode == nexus_common::LogMode::Everything {
+                    let rec = retention_log_record("cli", "local", &stats);
+                    if db.insert_batch(std::slice::from_ref(&rec)).await.is_err() {
+                        let _ = append_emergency_spool(&logs_dir, "cli", &[rec]);
+                    }
                 }
                 if let Some(warn) = &stats.auto_vacuum_warning {
                     eprintln!("nexus logs: warning: {warn}");
