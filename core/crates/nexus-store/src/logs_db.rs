@@ -1364,7 +1364,7 @@ pub fn spawn_logs_db_writer_with_config(
                 let mut db = LogsDb::open(&db_path).await.ok();
                 if let Some(ref handle) = db {
                     if let Ok(drained) = handle.drain_spools(&bg_dir).await {
-                        if drained > 0 {
+                        if drained > 0 && !nexus_common::is_errors_only() {
                             let mut rec = StructuredLogRecord::new(
                                 LogLevel::Info,
                                 &bg_comp,
@@ -1410,7 +1410,7 @@ pub fn spawn_logs_db_writer_with_config(
                     // Surface any dropped records explicitly as a `log.dropped` event.
                     let dropped_cnt = bg_dropped.swap(0, Ordering::Relaxed)
                         + nexus_common::take_stderr_dropped_count();
-                    if dropped_cnt > 0 {
+                    if dropped_cnt > 0 && !nexus_common::is_errors_only() {
                         let mut rec = StructuredLogRecord::new(
                             LogLevel::Warn,
                             &bg_comp,
@@ -1530,9 +1530,10 @@ pub fn spawn_logs_db_writer_with_config(
                                 } else {
                                     retention_cfg.interval_secs
                                 };
-                                // Log every pass, including 0-row no-op passes, for visibility.
-                                let rec = retention_log_record(&ret_comp, &ret_node, &stats);
-                                emit_retention_record(db.as_ref(), &ret_dir, &ret_comp, rec).await;
+                                if !nexus_common::is_errors_only() {
+                                    let rec = retention_log_record(&ret_comp, &ret_node, &stats);
+                                    emit_retention_record(db.as_ref(), &ret_dir, &ret_comp, rec).await;
+                                }
                             }
                             Err(err) => {
                                 wait_secs = retention_cfg.interval_secs;
