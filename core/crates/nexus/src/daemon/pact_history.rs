@@ -1222,6 +1222,28 @@ async fn query_hook_service_page_adaptive_on_semaphore(
     }
 }
 
+// record_auxiliary_blocks writes proxy evidence without a chat turn or
+// piece sequence. Older archives lack trafficKind. Require the producer's
+// envelope: an unknown origin by itself is valid foreground chat.
+fn is_unscoped_proxy_auxiliary(doc: &Value) -> bool {
+    let Some(data) = doc.get("data").and_then(Value::as_object) else {
+        return false;
+    };
+    matches!(doc["kind"].as_str(), Some("text" | "tool_call" | "user_input"))
+        && data.get("source").and_then(Value::as_str) == Some("seen")
+        && data.get("exchangeId").and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+        && data.get("attempt").and_then(Value::as_u64).is_some()
+        && data.get("turnOrigin").and_then(Value::as_str)
+            .is_some_and(|origin| origin == "unknown" || origin.starts_with("harness:"))
+        && ![
+            "turnId", "turn_id", "pieceSeq", "piece_seq", "helperId", "helper_id",
+            "clientMessageId", "client_message_id",
+        ]
+        .iter()
+        .any(|key| data.contains_key(*key))
+}
+
 fn extract_hook_document(row: &Value) -> Option<&Value> {
     row.get("hook")
         .and_then(|h| h.get("document"))
@@ -1231,6 +1253,9 @@ fn extract_hook_document(row: &Value) -> Option<&Value> {
                 .and_then(|p| p.get("event"))
                 .and_then(|e| e.get("document"))
         })
+        // Apply the same projection to history pages, expanded blocks and
+        // completion scans. Physical records stay in place for cursor spans.
+        .filter(|doc| !is_unscoped_proxy_auxiliary(doc))
 }
 
 fn non_empty_str(v: Option<&Value>) -> Option<String> {
@@ -1713,7 +1738,10 @@ fn merge_compaction_block(block: &mut Map<String, Value>, mut update: Map<String
 }
 
 fn extract_stamped_turn_id(row: &Value) -> Option<String> {
-    let doc = extract_hook_document(row)?;
+    stamped_document_turn_id(extract_hook_document(row)?)
+}
+
+fn stamped_document_turn_id(doc: &Value) -> Option<String> {
     let data = doc.get("data")?.as_object()?;
     non_empty_str(data.get("turnId").or_else(|| data.get("turn_id")))
 }
@@ -1783,9 +1811,14 @@ fn group_pact_rows_into_turns(
     let mut turn_groups: Vec<Vec<usize>> = Vec::new();
     let mut stamped_group_idx: HashMap<String, usize> = HashMap::new();
     let mut cur_legacy_group: Option<usize> = None;
+    let mut max_kept_raw_idx = 0;
     for &raw_idx in kept_indices {
         let row = &raw_rows[raw_idx];
-        if let Some(tid) = extract_stamped_turn_id(row) {
+        let Some(doc) = extract_hook_document(row) else {
+            continue;
+        };
+        max_kept_raw_idx = raw_idx;
+        if let Some(tid) = stamped_document_turn_id(doc) {
             cur_legacy_group = None;
             if let Some(&gidx) = stamped_group_idx.get(&tid) {
                 turn_groups[gidx].push(raw_idx);
@@ -1803,7 +1836,6 @@ fn group_pact_rows_into_turns(
         }
     }
 
-    let max_kept_raw_idx = kept_indices.last().copied().unwrap_or(0);
     let origin_prefix = origin_id_prefix(gateway_origin);
     let mut built_turns = Vec::with_capacity(turn_groups.len());
     for slice_indices in turn_groups {
@@ -4879,6 +4911,52 @@ mod tests {
         let (older_kept, _, _) =
             prune_superseded_pact_rows(&older_page, &sup_ids, &sup_parents, None);
         assert!(older_kept.is_empty());
+    }
+
+    #[test]
+    fn auxiliary_proxy_report_never_becomes_legacy_assistant_blocks() {
+        let mut rows = vec![mk_hook_row(1, 0, "old", "text", json!({
+            "text": "legacy answer", "turnOrigin": "unknown"
+        }))];
+        // The helper's native answer and the parent notification are interleaved
+        // with unscoped proxy deltas, including a word across a fetch boundary.
+        let mut push = |kind: &str, data: Value| {
+            let rev = rows.len() as u64 + 1;
+            rows.push(mk_hook_row(rev, 0, &format!("r{rev}"), kind, data));
+        };
+        push("user_input", json!({"turnId":"parent", "text":"<task-notification>done</task-notification>"}));
+        push("text", json!({"turnId":"helper-turn", "helperId":"helper", "text":"pictures"}));
+        for i in 0..=MAX_BLOCK_FETCH_SPAN {
+            let text = if i == MAX_BLOCK_FETCH_SPAN { "ures" } else { "pict" };
+            push("text", json!({
+                "source":"seen", "recordingSource":"seen", "exchangeId":"aux",
+                "attempt":0, "turnOrigin":"unknown", "stepNumber":42, "text":text
+            }));
+        }
+        push("text", json!({
+            "turnId":"main", "source":"seen", "exchangeId":"chat", "attempt":1,
+            "turnOrigin":"unknown", "text":"actual answer"
+        }));
+
+        push("user_input", json!({
+            "source":"seen", "exchangeId":"aux-next", "attempt":0,
+            "turnOrigin":"harness:subagent", "text":"internal task"
+        }));
+        let indices: Vec<_> = (0..rows.len()).collect();
+        let turns = group_pact_rows_into_turns(&rows, &indices, None, "agent", DEFAULT_GATEWAY_ORIGIN, false);
+        let answers: Vec<_> = turns.iter()
+            .flat_map(|t| t.turn_json["messages"].as_array().unwrap())
+            .filter(|m| m["role"] == "assistant")
+            .flat_map(|m| m["blocks"].as_array().unwrap())
+            .filter(|b| b["helperId"].is_null())
+            .map(|b| b["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(answers, ["legacy answer", "actual answer"]);
+        let last = &turns.last().unwrap().turn_json;
+        assert_eq!(last["turnId"], "main");
+        assert_eq!(last["status"], "streaming");
+        assert!(turns.iter().any(|t| t.turn_json["turnId"] == "helper-turn"));
+        assert!(turns.iter().any(|t| t.turn_json["turnId"] == "parent"));
     }
 
     #[test]
