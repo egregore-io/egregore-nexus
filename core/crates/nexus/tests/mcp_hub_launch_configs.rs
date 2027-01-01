@@ -1233,11 +1233,16 @@ fn claude_acp_constructor_sets_settings_suppression_without_strict_mcp_config() 
                 settings["disabledMcpjsonServers"]
             );
             assert_eq!(req_servers.len(), 1);
-            let SchemaMcpServer::Http(http) = &req_servers[0] else {
-                panic!("expected single nexus-bus HTTP MCP entry");
+            let SchemaMcpServer::Stdio(stdio) = &req_servers[0] else {
+                panic!("expected the reconnecting Hub proxy");
             };
-            assert_eq!(http.name, MCP_HUB_ENTRY_NAME);
-            assert_eq!(http.url, hub.hub_url);
+            assert_eq!(stdio.name, MCP_HUB_ENTRY_NAME);
+            assert_eq!(stdio.args, vec!["mcp-proxy".to_string()]);
+            assert_no_token_in_args(&stdio.args, &hub.token);
+            assert!(stdio
+                .env
+                .iter()
+                .any(|v| v.name == NEXUS_MCP_URL_ENV && v.value == hub.hub_url));
         }
     }
 

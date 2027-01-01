@@ -82,6 +82,7 @@ export interface CoreSharedDeliveryRow {
   recipient_agent_id: string;
   recipient_runtime_id: string | null;
   state: string;
+  error_json: string | null;
   attempt: number;
   created_at: number;
   updated_at: number;
@@ -332,7 +333,7 @@ export class GatewaySharedViewsReader {
     const limit = clampLimit(opts?.limit);
     if (opts?.messageId && opts?.recipientAgentId) {
       return this.client.queryObjects<CoreSharedDeliveryRow>(
-        "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, attempt, created_at, updated_at " +
+        "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, error_json, attempt, created_at, updated_at " +
           "FROM core_shared_delivery_v1 WHERE message_id = ? AND recipient_agent_id = ? " +
           "ORDER BY created_at ASC, message_id ASC LIMIT ?",
         [opts.messageId, opts.recipientAgentId, limit],
@@ -341,7 +342,7 @@ export class GatewaySharedViewsReader {
     }
     if (opts?.messageId) {
       return this.client.queryObjects<CoreSharedDeliveryRow>(
-        "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, attempt, created_at, updated_at " +
+        "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, error_json, attempt, created_at, updated_at " +
           "FROM core_shared_delivery_v1 WHERE message_id = ? " +
           "ORDER BY recipient_agent_id ASC LIMIT ?",
         [opts.messageId, limit],
@@ -350,7 +351,7 @@ export class GatewaySharedViewsReader {
     }
     if (opts?.recipientAgentId) {
       return this.client.queryObjects<CoreSharedDeliveryRow>(
-        "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, attempt, created_at, updated_at " +
+        "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, error_json, attempt, created_at, updated_at " +
           "FROM core_shared_delivery_v1 WHERE recipient_agent_id = ? " +
           "ORDER BY updated_at DESC, message_id ASC LIMIT ?",
         [opts.recipientAgentId, limit],
@@ -358,7 +359,7 @@ export class GatewaySharedViewsReader {
       );
     }
     return this.client.queryObjects<CoreSharedDeliveryRow>(
-      "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, attempt, created_at, updated_at " +
+      "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, error_json, attempt, created_at, updated_at " +
         "FROM core_shared_delivery_v1 ORDER BY updated_at DESC, message_id ASC LIMIT ?",
       [limit],
       { ...opts, maxRows: limit },

@@ -486,6 +486,20 @@ fn read_and_validate_discovery(nexus_home: &Path) -> Result<Option<ValidatedDisc
             info.discovery_path.display()
         )));
     }
+    // Named pipes have no filesystem parent. Compare the original spelling (Path
+    // equality normalizes separators) and connect only to the registry endpoint.
+    #[cfg(windows)]
+    let ipc_socket = {
+        if let Some(name) = doc.ipc_socket.as_deref() {
+            if std::ffi::OsStr::new(name) != info.ipc_socket_path.as_os_str() {
+                return Err(NexusError::Invalid(
+                    "refusing MCP hub ipcSocket other than the registered local pipe".into(),
+                ));
+            }
+        }
+        info.ipc_socket_path
+    };
+    #[cfg(not(windows))]
     let ipc_socket = doc
         .ipc_socket
         .as_deref()
@@ -493,7 +507,7 @@ fn read_and_validate_discovery(nexus_home: &Path) -> Result<Option<ValidatedDisc
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| info.ipc_socket_path.clone());
-    // Enforce that ipc_socket stays strictly inside the enabled plugin's validated state_dir.
+    #[cfg(not(windows))]
     if ipc_socket.parent() != Some(info.state_dir.as_path()) {
         return Err(NexusError::Invalid(format!(
             "refusing MCP hub ipcSocket '{}' outside plugin state_dir '{}'",

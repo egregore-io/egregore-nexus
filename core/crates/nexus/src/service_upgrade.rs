@@ -135,7 +135,16 @@ impl SystemUpgrade {
             )?;
             file.write_all(b"\n")?;
             file.sync_all()?;
-            fs::rename(&temporary, self.home.join("service-upgrade.json"))?;
+            let dest = record_path(&self.home)?;
+            if let Err(err) = fs::rename(&temporary, &dest) {
+                // The daemon may have exchanged the legacy stamp for the
+                // directory between path resolution and this installer write.
+                let migrated = record_path(&self.home)?;
+                if dest == migrated {
+                    return Err(err);
+                }
+                fs::rename(&temporary, migrated)?;
+            }
             #[cfg(unix)]
             File::open(&self.home)?.sync_all()?;
             Ok(())
@@ -207,7 +216,7 @@ impl UpgradeBackend for SystemUpgrade {
 }
 
 fn read_record(home: &Path) -> Result<Option<Record>, String> {
-    let file = match File::open(home.join("service-upgrade.json")) {
+    let file = match File::open(record_path(home).map_err(|e| e.to_string())?) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
@@ -220,6 +229,52 @@ fn read_record(home: &Path) -> Result<Option<Record>, String> {
         return Ok(None);
     }
     Ok(serde_json::from_slice(&bytes).ok())
+}
+
+fn record_path(home: &Path) -> std::io::Result<PathBuf> {
+    let path = home.join("service-upgrade.json");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_dir() => Ok(home.join("service-upgrade-receipt.json")),
+        Ok(meta) if meta.is_file() => Ok(path),
+        Ok(_) => Err(std::io::Error::other("invalid service upgrade record")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(err) => Err(err),
+    }
+}
+
+/// The daemon singleton serializes this migration before readiness. Legacy
+/// installers read this path *after* taking the upgrade lock, including those
+/// already queued at startup. A directory rejects both that read and a stale
+/// pending-record rename before either service definition can be changed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn protect_service_upgrade_record(home: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    use std::os::unix::fs::DirBuilderExt;
+    let path = home.join("service-upgrade.json");
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(&path) {
+        Ok(()) => return File::open(home)?.sync_all(),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let current = home.join("service-upgrade-receipt.json");
+    if record_path(home)? == current {
+        return Ok(());
+    }
+    // The new record name itself is the staging directory. EXCHANGE moves
+    // whichever stamp is current at the instant of the swap to its final
+    // name. No stale copy or unlink, even when another installer just saved.
+    match builder.create(&current) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&current)?.is_dir()
+                && fs::read_dir(&current)?.next().is_none() => {}
+        Err(e) => return Err(e),
+    }
+    renameat_with(CWD, &current, CWD, &path, RenameFlags::EXCHANGE)?;
+    File::open(home)?.sync_all()
 }
 
 /// Help/version parsing occurs before this entry. Internal daemon/mux foreground jobs never call it.
@@ -251,6 +306,11 @@ pub async fn repair_npm_services() -> Result<bool, String> {
             return Ok(false);
         }
         let home = lifecycle::nexus_home();
+        // Automatic recovery, including a pending Gateway restart, is deferred
+        // while Core is live. Explicit Gateway maintenance remains available.
+        if crate::daemon::process_guard::DaemonSingleton::is_lock_held(&home) {
+            return Ok(false);
+        }
         fs::create_dir_all(&home).map_err(|e| e.to_string())?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -278,6 +338,10 @@ pub async fn repair_npm_services() -> Result<bool, String> {
                     ))
                 }
             }
+        }
+        // A preceding installer may have brought the service up while we waited.
+        if crate::daemon::process_guard::DaemonSingleton::is_lock_held(&home) {
+            return Ok(false);
         }
         let metadata = fs::metadata(&context.executable).map_err(|e| e.to_string())?;
         let stamp = Stamp {

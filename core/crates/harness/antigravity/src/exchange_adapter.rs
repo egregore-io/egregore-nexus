@@ -139,18 +139,21 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
                 state,
             );
 
+        // A verdict can quote exactly the text of an unrelated waiting prompt.
+        // Only a verified explicit client ID can override its isolated shape.
+        let verified = matched_prompt.as_ref().is_some_and(|origin| {
+            caller.explicit_client_message_id() == Some(origin.client_message_id.as_str())
+        });
         let (classification_kind, classification_reason) = if !is_google {
             (RequestKind::Unknown, "non_google_wire_format")
+        } else if !verified && req_json.as_ref().is_some_and(is_verdict_check) {
+            (RequestKind::Check, "agy_command_verdict")
         } else if matched_prompt.is_some() {
             (RequestKind::Chat, "matched_nexus_prompt")
-        } else if !caller.labels.contains_key("clientMessageId")
-            && !caller.labels.contains_key("client_message_id")
-            && req_json.as_ref().is_some_and(is_verdict_check)
-        {
-            (RequestKind::Check, "agy_command_verdict")
         } else {
             (RequestKind::Chat, "google_primary_chat")
         };
+        let matched_prompt = matched_prompt.filter(|_| classification_kind == RequestKind::Chat);
 
         let parsed = if is_google {
             parse_google_response_chunks(&exchange.response_chunks)
@@ -161,6 +164,25 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
 
         let mut events = Vec::new();
         let mut recorder_pieces = Vec::new();
+        if classification_kind == RequestKind::Check {
+            // Preserve the original wrapper and whitespace, not the normalized
+            // prompt used for matching. is_verdict_check verified every part.
+            if let Some(body) = req_json.as_ref() {
+                let request = body.get("request").unwrap_or(body);
+                let text: String = request["contents"][0]["parts"].as_array()
+                    .into_iter().flatten().filter_map(|part| part["text"].as_str()).collect();
+                recorder_pieces = nexus_harness_core::wire::auxiliary::record_auxiliary(
+                    exchange,
+                    if caller.explicit_client_message_id().is_some() {
+                        "unknown"
+                    } else {
+                        "harness:command_check"
+                    },
+                    &text,
+                    &parsed.events,
+                );
+            }
+        }
         let mut continuation_ids = Vec::new();
         let mut is_tool_continuation = false;
         let mut matching_pending_ids = Vec::new();
@@ -310,11 +332,9 @@ impl ModelExchangeAdapter for AntigravityExchangeAdapter {
                     let mut obj = Map::new();
                     attach_exchange_fields(&mut obj, tid, exchange);
                     obj.insert("text".into(), json!(user_text));
-                    if let Some(origin) = origin {
-                        origin.attach_to_input(&mut obj);
-                        if is_tool_continuation {
-                            continuation_ids.push(origin.client_message_id.clone());
-                        }
+                    nexus_harness_core::wire::attach_input_origin(&mut obj, origin);
+                    if let Some(origin) = origin.filter(|_| is_tool_continuation) {
+                        continuation_ids.push(origin.client_message_id.clone());
                     }
                     recorder_pieces.push(SeenRecorderPiece {
                         kind: AgentUpdateKind::UserInput,
@@ -664,7 +684,19 @@ mod tests {
             check.truncated = i == 9;
             let result = adapter.translate_exchange(&check, &mut lane);
             assert_eq!(result.request_kind, RequestKind::Check);
-            assert!(result.turn_id.is_none() && result.recorder_pieces.is_empty());
+            assert!(result.turn_id.is_none());
+            let pieces = &result.recorder_pieces;
+            assert_eq!(pieces.len(), 2);
+            assert_eq!(pieces[0].kind, AgentUpdateKind::UserInput);
+            let body: Value = serde_json::from_slice(&check.request_body).unwrap();
+            assert_eq!(pieces[0].data["text"], body["request"]["contents"][0]["parts"][0]["text"]);
+            assert_eq!(pieces[1].kind, AgentUpdateKind::ToolCall);
+            assert_eq!(pieces[1].data["name"], "submit_verdict");
+            for piece in pieces {
+                assert_eq!(piece.data["turnOrigin"], "harness:command_check");
+                assert!(piece.data.get("turnId").is_none());
+                assert!(piece.data.get("clientMessageId").is_none());
+            }
             assert_eq!(result.events.len(), 1);
             assert!(matches!(result.events[0].event, NormalizedEvent::Usage { input: 10, output: 3, .. }));
             assert_eq!(lane.active_turn_id, before.active_turn_id);
@@ -691,6 +723,9 @@ mod tests {
             let mut ex = verdict_request();
             let mut body: Value = serde_json::from_slice(&ex.request_body).unwrap();
             let request = &mut body["request"];
+            if variant == "linked" {
+                ex.caller.labels.insert("clientMessageId".into(), "real".into());
+            }
             match variant {
                 "linked" => ex.prompt_refs.push(PromptOriginRef {
                     client_message_id: "real".into(),
@@ -710,13 +745,20 @@ mod tests {
             }
             ex.request_body = body.to_string().into_bytes();
             let result = adapter.translate_exchange(&ex, &mut AdapterLaneState::default());
+            if variant == "explicit" {
+                assert!(result.turn_id.is_none() && result.matched_prompt.is_none());
+                assert_eq!(result.recorder_pieces[0].data["turnOrigin"], "unknown");
+                continue;
+            }
             assert_eq!(result.request_kind, RequestKind::Chat, "{variant}");
+            if variant == "other-tool" {
+                assert_eq!(result.recorder_pieces[0].data["turnOrigin"], "unknown");
+            }
             assert_eq!(result.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
         }
     }
 
-    #[test]
-    fn synthetic_interrupted_mixed_request_keeps_the_tool_and_new_input() {
+    fn pending_tool_fixture() -> (AntigravityExchangeAdapter, AdapterLaneState, RawProxyExchange, NormalizedExchange) {
         use nexus_harness_core::wire::{prompt_text_sha256, PromptOriginRef};
 
         let adapter = AntigravityExchangeAdapter::new();
@@ -744,8 +786,61 @@ mod tests {
         assert!(start.awaiting_tool_result);
         assert_eq!(start.recorder_pieces[0].data["clientMessageId"], "one");
 
-        request.exchange_id = "interrupted".into();
         request.prompt_refs.push(reference("two", "LOOP_SECOND"));
+        (adapter, state, request, start)
+    }
+
+    #[test]
+    fn verdict_collision_keeps_pending_id_for_real_continuation() {
+        let (adapter, mut state, mut request, start) = pending_tool_fixture();
+        request.exchange_id = "continuation".into();
+        let mut aux = verdict_request();
+        let mut body: Value = serde_json::from_slice(&aux.request_body).unwrap();
+        body["request"]["contents"][0]["parts"][0]["text"] = json!("LOOP_SECOND");
+        aux.request_body = body.to_string().into_bytes();
+        aux.prompt_refs = request.prompt_refs.clone();
+        let before = state.clone();
+        assert!(!before.pending_tool_call_ids.is_empty());
+        let internal = adapter.translate_exchange(&aux, &mut state);
+        assert_eq!(internal.request_kind, RequestKind::Check);
+        assert!(internal.turn_id.is_none() && internal.matched_prompt.is_none());
+        assert_eq!(internal.recorder_pieces[0].data["turnOrigin"], "harness:command_check");
+        assert!(internal.recorder_pieces.iter().all(|p| p.data.get("clientMessageId").is_none()));
+        assert_eq!(state.active_turn_id, before.active_turn_id);
+        assert_eq!(state.active_turn_client_message_id, before.active_turn_client_message_id);
+        assert_eq!(state.active_turn_piece_seq, before.active_turn_piece_seq);
+        assert_eq!(state.pending_tool_call_ids, before.pending_tool_call_ids);
+        assert_eq!(state.last_observed_user_tail, before.last_observed_user_tail);
+        assert_eq!(state.completed_turn_count, before.completed_turn_count);
+        assert!(state.main_awaiting_tool_result);
+        assert!(!state.is_client_message_consumed("two"));
+
+        for key in ["clientMessageId", "client_message_id"] {
+            let mut linked = aux.clone();
+            linked.caller.labels.insert(key.into(), "two".into());
+            let chat = adapter.translate_exchange(&linked, &mut before.clone());
+            assert_eq!(chat.request_kind, RequestKind::Chat);
+            assert_eq!(chat.recorder_pieces[0].data["clientMessageId"], "two");
+        }
+
+        request.request_body = include_bytes!("../tests/fixtures/mixed/second.json").to_vec();
+        request.response_chunks.clear();
+        request.truncated = true;
+        let next = adapter.translate_exchange(&request, &mut state);
+        assert_eq!(next.turn_id, start.turn_id);
+        assert_eq!(next.recorder_pieces[0].kind, AgentUpdateKind::ToolCall);
+        let inputs: Vec<_> = next.recorder_pieces.iter()
+            .filter(|p| p.kind == AgentUpdateKind::UserInput).collect();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].data["clientMessageId"], "two");
+        assert_eq!(inputs[0].data["text"], "LOOP_SECOND");
+        assert!(state.is_client_message_consumed("two"));
+    }
+
+    #[test]
+    fn synthetic_interrupted_mixed_request_keeps_the_tool_and_new_input() {
+        let (adapter, mut state, mut request, start) = pending_tool_fixture();
+        request.exchange_id = "interrupted".into();
         request.request_body = include_bytes!("../tests/fixtures/mixed/second.json").to_vec();
         request.response_chunks.clear();
         request.truncated = true;

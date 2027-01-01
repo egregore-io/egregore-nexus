@@ -65,7 +65,10 @@ function packet(payload) {
 }
 
 export async function* daemonFrames(endpoint, payload, timeoutMs, signal, beforeWrite) {
+  signal?.throwIfAborted();
   const socket = createConnection({ path: endpoint.path, signal });
+  // A cancelled connect also reports on the socket, after once() has stopped listening.
+  socket.on('error', () => {});
   const timer = setTimeout(() => socket.destroy(new Error('Nexus timed out')), timeoutMs);
   try {
     await once(socket, 'connect', { signal });
@@ -86,6 +89,7 @@ export function commandSocket(endpoint, timeoutMs, decode) {
   let connection, opening;
   async function open() {
     const socket = createConnection(endpoint.path), pending = new Map();
+    socket.on('error', () => {});
     socket.setTimeout(timeoutMs, () => socket.destroy(new ProgramIdentityError('disconnected')));
     await once(socket, 'connect');
     socket.unref();

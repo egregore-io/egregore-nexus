@@ -1695,6 +1695,23 @@ fn raw_block_from_hook_doc(kind: &str, data: &Map<String, Value>, ts: i64) -> Op
     }
 }
 
+// A tool or a prompt may separate the two phases. Only the observed
+// compaction sequences belong to the merged block, never the whole span.
+fn merge_compaction_block(block: &mut Map<String, Value>, mut update: Map<String, Value>) {
+    if let Some(seq) = update.remove("pieceSeq") {
+        let first = block.entry("pieceSeq").or_insert_with(|| seq.clone()).clone();
+        if first != seq {
+            let coverage = block.entry("pieceSeqs").or_insert_with(|| json!([first]));
+            if let Some(seqs) = coverage.as_array_mut() {
+                if !seqs.contains(&seq) {
+                    seqs.push(seq);
+                }
+            }
+        }
+    }
+    block.extend(update.into_iter().filter(|(_, value)| !value.is_null()));
+}
+
 fn extract_stamped_turn_id(row: &Value) -> Option<String> {
     let doc = extract_hook_document(row)?;
     let data = doc.get("data")?.as_object()?;
@@ -2159,11 +2176,7 @@ fn group_pact_rows_into_turns(
                 } else if matches!(phase, "ended" | "cleared") {
                     if let Some(&pos) = compaction_index_by_key.get(&key) {
                         let slot = &mut assistant_blocks[pos];
-                        for (k, v) in raw_block {
-                            if !v.is_null() {
-                                slot.raw.insert(k, v);
-                            }
-                        }
+                        merge_compaction_block(&mut slot.raw, raw_block);
                         slot.last_raw_idx = raw_idx;
                     }
                     // Fail-closed: unmatched `ended` without `started` is dropped, matching Lens.
@@ -3917,11 +3930,19 @@ pub(crate) async fn fetch_pact_history_block(
         });
     }
 
+    reconstruct_pact_block(&page.records, &ptr, block_id)
+}
+
+fn reconstruct_pact_block(
+    records: &[Value],
+    ptr: &PactBlockPointer,
+    block_id: &str,
+) -> Result<Value, RpcError> {
     // Reconstruct the exact block (handling merged streaming text/thinking deltas and tool updates).
     let mut merged: Option<Map<String, Value>> = None;
     let mut matched_kind: Option<String> = None;
 
-    for row in &page.records {
+    for row in records {
         let rec_id = row_record_id(row);
         let Some(doc) = extract_hook_document(row) else {
             continue;
@@ -3965,11 +3986,7 @@ pub(crate) async fn fetch_pact_history_block(
                     && cur.get("source") == data.get("source")
                 {
                     if let Some(upd) = raw_block_from_hook_doc(kind, data, ts) {
-                        for (k, v) in upd {
-                            if !v.is_null() {
-                                cur.insert(k, v);
-                            }
-                        }
+                        merge_compaction_block(cur, upd);
                     }
                 }
             }
@@ -4908,6 +4925,44 @@ mod tests {
         assert_eq!(assistant_blocks[3]["type"], "compaction");
         assert_eq!(assistant_blocks[3]["phase"], "ended");
         assert_eq!(assistant_blocks[3]["summary"], "brief summary");
+    }
+
+    #[test]
+    fn compaction_pair_keeps_both_sequences_without_claiming_an_intervening_tool() {
+        for phase in ["cleared", "ended"] {
+            let episode = |seq: u64, phase: &str| {
+                json!({
+                    "turnId": "turn_active", "pieceSeq": seq,
+                    "source": "native", "operationId": "episode", "phase": phase
+                })
+            };
+            let rows = vec![
+                mk_hook_row(1, 0, "start", "compaction", episode(297, "started")),
+                mk_hook_row(1, 1, "tool", "tool_call", json!({
+                    "turnId": "turn_active", "pieceSeq": 298,
+                    "id": "call", "tool": "read", "status": "completed"
+                })),
+                mk_hook_row(1, 2, "finish", "compaction", episode(299, phase)),
+            ];
+            let meta = CursorMeta {
+                source: "src_abc".into(),
+                identity: "fid_abc".into(),
+                snapshot: 1,
+            };
+            let turns = group_pact_rows_into_turns(
+                &rows, &[0, 1, 2], Some(&meta), "a_test", DEFAULT_GATEWAY_ORIGIN, false,
+            );
+            let blocks = &turns[0].turn_json["messages"][0]["blocks"];
+            assert_eq!(blocks[1]["pieceSeq"], 298);
+            let id = blocks[0]["blockId"].as_str().unwrap();
+            let ptr = decode_pact_block_id(id).unwrap();
+            let expanded = reconstruct_pact_block(&rows, &ptr, id).unwrap();
+            for block in [&blocks[0], &expanded] {
+                assert_eq!(block["phase"], phase);
+                assert_eq!(block["pieceSeq"], 297);
+                assert_eq!(block["pieceSeqs"], json!([297, 299]));
+            }
+        }
     }
 
     #[test]

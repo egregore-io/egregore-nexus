@@ -10,6 +10,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   rpc,
+  rpcInOperatorPtyAsync,
+  runCmdInOperatorPty,
   hubRpc,
   gatewayFetch,
   sleep,
@@ -364,7 +366,7 @@ async function startHub(mode) {
 }
 
 function stopDaemon() {
-  runCmd(nexusBin(), ['daemon', 'stop'], { timeoutMs: 15_000 });
+  runCmdInOperatorPty(nexusBin(), ['daemon', 'stop'], { timeoutMs: 15_000 });
   for (let i = 0; i < 60; i++) {
     const chk = spawnSync('pgrep', ['-x', 'nexus']);
     if (chk.status !== 0) break;
@@ -393,7 +395,7 @@ function powerCutDaemonAndAgents() {
 }
 
 async function startDaemon(extraEnv = {}) {
-  const res = runCmd(nexusBin(), ['daemon', 'start'], { env: extraEnv, timeoutMs: 25_000 });
+  const res = runCmdInOperatorPty(nexusBin(), ['daemon', 'start'], { env: extraEnv, timeoutMs: 25_000 });
   if (res.status !== 0) {
     throw new Error(`daemon start failed (rc=${res.status}): ${(res.stderr || res.stdout).trim()}`);
   }
@@ -401,7 +403,10 @@ async function startDaemon(extraEnv = {}) {
   while (Date.now() < deadline) {
     if (fs.existsSync(`${NEXUS_HOME}/daemon-ipc-endpoint.json`) && fs.existsSync(`${NEXUS_HOME}/daemon-ipc.sock`)) {
       try {
-        const ping = await rpc({ mode: 'query', method: 'local.operator.token', params: null }, { timeoutMs: 3000 });
+        const ping = await rpcInOperatorPtyAsync(
+          { mode: 'query', method: 'local.operator.token', params: null },
+          { nexusHome: NEXUS_HOME, env: extraEnv, timeoutMs: 6_000 },
+        );
         if (!ping.error) return;
       } catch {}
     }
@@ -429,7 +434,7 @@ function ensureSyntheticAntigravityAccount() {
 
 function installPlugins(names = ['mcp-hub']) {
   const alreadyEnabled = new Set();
-  const listRes = runCmd(nexusBin(), ['plugins', 'list', '--json'], { timeoutMs: 10_000 });
+  const listRes = runCmdInOperatorPty(nexusBin(), ['plugins', 'list', '--json'], { timeoutMs: 10_000 });
   if (listRes.status === 0 && listRes.stdout.trim()) {
     try {
       const parsed = JSON.parse(listRes.stdout);
@@ -443,10 +448,10 @@ function installPlugins(names = ['mcp-hub']) {
     if (alreadyEnabled.has(name)) continue;
     const src = `${NEXUS_LINK}/plugins/${name}`;
     if (!fs.existsSync(src)) continue;
-    let res = runCmd(nexusBin(), ['plugins', 'add', src, '--yes'], { timeoutMs: 20_000 });
+    let res = runCmdInOperatorPty(nexusBin(), ['plugins', 'add', src, '--yes'], { timeoutMs: 20_000 });
     if (res.status !== 0 && /is not installed|active proxy migration hook/i.test(`${res.stderr}\n${res.stdout}`)) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);
-      res = runCmd(nexusBin(), ['plugins', 'add', src, '--yes'], { timeoutMs: 20_000 });
+      res = runCmdInOperatorPty(nexusBin(), ['plugins', 'add', src, '--yes'], { timeoutMs: 20_000 });
     }
     if (res.status !== 0) {
       throw new Error(`plugins add ${name} failed (rc=${res.status}): ${(res.stderr || res.stdout).trim()}`);
@@ -496,7 +501,10 @@ function resetHome(standinOpts = {}) {
 }
 
 async function listMembers() {
-  const r = await rpc({ mode: 'query', method: 'members', params: {} }, { timeoutMs: 10_000 });
+  const r = await rpcInOperatorPtyAsync(
+    { mode: 'query', method: 'members', params: {} },
+    { nexusHome: NEXUS_HOME, timeoutMs: 10_000 },
+  );
   if (r.error) throw new Error(`members error: ${JSON.stringify(r.error)}`);
   return r.result?.members || r.result || [];
 }
@@ -509,7 +517,7 @@ async function findMember(name) {
 function listAllRegisteredAgents() {
   const rows = listAgentSessions(NEXUS_HOME);
   if (rows.length > 0) return rows;
-  const res = runCmd(nexusBin(), ['agents', 'list', '--json'], { timeoutMs: 10_000 });
+  const res = runCmdInOperatorPty(nexusBin(), ['agents', 'list', '--json'], { timeoutMs: 10_000 });
   if (res.status !== 0) return [];
   try {
     const parsed = JSON.parse(res.stdout);
@@ -601,7 +609,7 @@ async function verifyPromptRoundTrip(member, harness, mode, label, { timeoutMs =
 
   let promptRes;
   try {
-    promptRes = await rpc(
+    promptRes = await rpcInOperatorPtyAsync(
       {
         mode: 'command',
         commandId: `cmd_prompt_${label}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
@@ -614,7 +622,7 @@ async function verifyPromptRoundTrip(member, harness, mode, label, { timeoutMs =
           clientMessageId: `msg_${token}`,
         },
       },
-      { timeoutMs },
+      { nexusHome: NEXUS_HOME, timeoutMs },
     );
   } catch (err) {
     return {
@@ -3585,7 +3593,7 @@ async function runBridgeChatWithGatewayCase() {
     startGateway,
     installPlugins,
     startHub,
-    runCmd,
+    runCmd: runCmdInOperatorPty,
     launchArgsFor,
     waitMemberPresence,
     findMember,
@@ -3605,7 +3613,7 @@ async function runBridgeChatNoGatewayCase() {
     startGateway,
     installPlugins,
     startHub,
-    runCmd,
+    runCmd: runCmdInOperatorPty,
     launchArgsFor,
     waitMemberPresence,
     findMember,
@@ -3625,7 +3633,7 @@ async function runBridgeTurnEdgesWithGatewayCase() {
     startGateway,
     installPlugins,
     startHub,
-    runCmd,
+    runCmd: runCmdInOperatorPty,
     launchArgsFor,
     waitMemberPresence,
     findMember,
@@ -3645,7 +3653,7 @@ async function runBridgeTurnEdgesNoGatewayCase() {
     startGateway,
     installPlugins,
     startHub,
-    runCmd,
+    runCmd: runCmdInOperatorPty,
     launchArgsFor,
     waitMemberPresence,
     findMember,
@@ -3665,7 +3673,7 @@ async function runHeadedStopAllHarnessesCase() {
     startGateway,
     installPlugins,
     startHub,
-    runCmd,
+    runCmd: runCmdInOperatorPty,
     launchArgsFor,
     waitMemberPresence,
     findMember,
@@ -3685,7 +3693,7 @@ async function runBridgeNextFeaturesWithGatewayCase() {
     startGateway,
     installPlugins,
     startHub,
-    runCmd,
+    runCmd: runCmdInOperatorPty,
     launchArgsFor,
     waitMemberPresence,
     findMember,
@@ -3705,7 +3713,7 @@ async function runBridgeNextFeaturesNoGatewayCase() {
     startGateway,
     installPlugins,
     startHub,
-    runCmd,
+    runCmd: runCmdInOperatorPty,
     launchArgsFor,
     waitMemberPresence,
     findMember,
@@ -3723,7 +3731,7 @@ function lifecycleCtx() {
     stopDaemon,
     installPlugins,
     startHub,
-    runCmd,
+    runCmd: runCmdInOperatorPty,
     launchArgsFor,
     waitMemberPresence,
     waitMemberStopped,

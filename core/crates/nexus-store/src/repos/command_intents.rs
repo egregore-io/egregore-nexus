@@ -2017,7 +2017,7 @@ impl<'a> CommandIntents<'a> {
             .identity_conn()
             .query(
                 "SELECT 1 FROM delivery_obligations
-                 WHERE state NOT IN ('delivered', 'rejected')
+                 WHERE state NOT IN ('delivered', 'rejected', 'error', 'unknown', 'failed')
                    AND created_at <= ?1
                    AND ((?2 IS NOT NULL AND recipient_agent_id = ?2)
                      OR (?3 IS NOT NULL AND recipient_runtime_id = ?3))

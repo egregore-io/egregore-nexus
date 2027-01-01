@@ -34,7 +34,7 @@ struct ExchangeClassification {
 /// Structural guard for Claude Code's session-title helper request:
 /// explicit `"tools": []`, a single `user` message, no positive main `metadata.querySource`,
 /// and `output_config.format` enforcing a `json_schema` object with only a required string
-/// `title` property (no wording checks). Linked chats (`matched_prompt.is_some()`) always win
+/// `title` property (no wording checks). Explicitly linked chats always win
 /// before this check runs.
 fn is_standalone_title_schema_request(
     req_json: Option<&Value>,
@@ -116,6 +116,84 @@ fn is_standalone_title_schema_request(
         .is_some_and(|req| req.len() == 1 && req[0].as_str() == Some("title"))
 }
 
+/// Only the final request and its optional text prefill belong to this
+/// exchange. Never search backwards across an assistant response or tool.
+fn auxiliary_request_blocks(body: &Value, origin: &str) -> Vec<(AgentUpdateKind, Value)> {
+    use nexus_harness_core::wire::extract_text_from_content;
+    let mut blocks = Vec::new();
+    let rows = body["messages"].as_array().map_or(&[][..], Vec::as_slice);
+    let Some((last, earlier)) = rows.split_last() else { return blocks };
+    let mut prefill = String::new();
+    let user = if last["role"] == "assistant" && origin != "unknown" {
+        let content = &last["content"];
+        if content.as_array().is_some_and(|parts| parts.iter().any(|p| p["type"] != "text")) {
+            return blocks;
+        }
+        prefill = extract_text_from_content(content);
+        if prefill.is_empty() { return blocks; }
+        earlier.last()
+    } else {
+        Some(last)
+    };
+    if let Some(user) = user.filter(|row| row["role"] == "user") {
+        let content = &user["content"];
+        if let Some(parts) = content.as_array() {
+            for part in parts {
+                if part["type"] == "tool_result" {
+                    let failed = part["is_error"].as_bool().unwrap_or(false);
+                    blocks.push((AgentUpdateKind::ToolCall, json!({
+                        "id":part["tool_use_id"], "result":part["content"], "isError":failed,
+                        "status":if failed { "failed" } else { "completed" }
+                    })));
+                } else if part["type"] == "text" && part["text"].is_string() {
+                    blocks.push((AgentUpdateKind::UserInput, json!({"text":part["text"]})));
+                }
+            }
+        } else if content.is_string() {
+            blocks.push((AgentUpdateKind::UserInput, json!({"text":content})));
+        }
+    }
+    if !prefill.is_empty() {
+        blocks.push((AgentUpdateKind::Text, json!({"text":prefill,"prefill":true})));
+    }
+    blocks
+}
+
+/// Only explicit metadata and established structural signatures identify
+/// internal work. Text heuristics used for routing are not attribution.
+fn auxiliary_origin(
+    reason: &str,
+    exchange: &RawProxyExchange,
+    body: &Value,
+) -> &'static str {
+    if ["clientMessageId", "client_message_id"].iter()
+        .any(|key| exchange.caller.labels.contains_key(*key))
+    {
+        return "unknown";
+    }
+    match reason {
+        "header_subagent" | "metadata_subagent" => "harness:subagent",
+        "header_purpose_compaction" | "metadata_purpose_compaction" => "harness:compaction",
+        "header_purpose_suggestion" | "metadata_purpose_suggestion" => "harness:suggestion",
+        "header_purpose_check" | "metadata_purpose_check" => "harness:check",
+        "title_schema_no_tools" => "harness:title",
+        "header_purpose_helper" | "metadata_purpose_helper" => {
+            let purpose = if reason == "header_purpose_helper" {
+                header_value(&exchange.request_headers, "x-nexus-purpose")
+            } else {
+                body["metadata"]["purpose"].as_str()
+            };
+            match purpose.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+                "title" => "harness:title",
+                "summary" => "harness:summary",
+                "subagent" => "harness:subagent",
+                _ => "harness:helper",
+            }
+        }
+        _ => "unknown",
+    }
+}
+
 fn classify_claude_exchange(
     exchange: &RawProxyExchange,
     format: WireFormat,
@@ -165,6 +243,30 @@ fn classify_claude_exchange(
             reason: "unparseable_request_body",
         };
     };
+
+    // A verified client ID wins even if a real prompt resembles internal work.
+    if matched_prompt.is_some_and(|origin| {
+        exchange.caller.explicit_client_message_id() == Some(origin.client_message_id.as_str())
+    }) {
+        return ExchangeClassification {
+            kind: RequestKind::Chat,
+            reason: "matched_nexus_prompt",
+        };
+    }
+
+    // Exact same-lane pending tool_use ID continuation also outranks structural heuristics
+    // (such as dropped_tools_vs_main_lane), including while a helper is running.
+    let matches_pending_tool_id = state.active_turn_id.is_some()
+        && summary
+            .trailing_tool_results
+            .iter()
+            .any(|tr| state.pending_tool_call_ids.contains(&tr.tool_use_id));
+    if matches_pending_tool_id {
+        return ExchangeClassification {
+            kind: RequestKind::Chat,
+            reason: "matched_pending_tool_result",
+        };
+    }
 
     if let Some(purpose) = header_value(&exchange.request_headers, "x-nexus-purpose") {
         match purpose.to_ascii_lowercase().as_str() {
@@ -270,6 +372,22 @@ fn classify_claude_exchange(
         }
     }
 
+    if is_standalone_title_schema_request(req_json, summary) {
+        return ExchangeClassification {
+            kind: RequestKind::Helper,
+            reason: "title_schema_no_tools",
+        };
+    }
+
+    // Text alone can identify a pending prompt only after explicit auxiliary
+    // metadata and the standalone title schema have been ruled out.
+    if matched_prompt.is_some() {
+        return ExchangeClassification {
+            kind: RequestKind::Chat,
+            reason: "matched_nexus_prompt",
+        };
+    }
+
     let sys_lower = summary.system_text.to_ascii_lowercase();
     if sys_lower.contains("generate a title")
         || sys_lower.contains("short title")
@@ -307,29 +425,6 @@ fn classify_claude_exchange(
         return ExchangeClassification {
             kind: RequestKind::Unknown,
             reason: "empty_conversation_body",
-        };
-    }
-
-    // Authoritative Core prompt correlation always wins over structural heuristics.
-    if matched_prompt.is_some() {
-        return ExchangeClassification {
-            kind: RequestKind::Chat,
-            reason: "matched_nexus_prompt",
-        };
-    }
-
-    // Exact same-lane pending tool_use ID continuation also outranks structural heuristics
-    // (such as dropped_tools_vs_main_lane), while explicit header/metadata/system auxiliary
-    // guards above remain authoritative.
-    let matches_pending_tool_id = state.active_turn_id.is_some()
-        && summary
-            .trailing_tool_results
-            .iter()
-            .any(|tr| state.pending_tool_call_ids.contains(&tr.tool_use_id));
-    if matches_pending_tool_id {
-        return ExchangeClassification {
-            kind: RequestKind::Chat,
-            reason: "matched_pending_tool_result",
         };
     }
 
@@ -411,16 +506,6 @@ fn classify_claude_exchange(
                 reason: "different_system_no_tools",
             };
         }
-    }
-
-    // Cold-start title-generation call identified strictly by request structure
-    // (zero tools, single user message, json_schema requiring only string `title`).
-    // Any linked prompt (`matched_prompt.is_some()`) already returned Chat above.
-    if is_standalone_title_schema_request(req_json, summary) {
-        return ExchangeClassification {
-            kind: RequestKind::Helper,
-            reason: "title_schema_no_tools",
-        };
     }
 
     ExchangeClassification {
@@ -531,6 +616,7 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
             state,
         );
 
+        let matched_prompt = matched_prompt.filter(|_| classification.kind == RequestKind::Chat);
         let parsed = if format == WireFormat::Anthropic {
             parse_anthropic_response_chunks(&exchange.response_chunks)
         } else {
@@ -540,6 +626,20 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
 
         let mut events = Vec::new();
         let mut recorder_pieces = Vec::new();
+
+        if matches!(classification.kind, RequestKind::Helper | RequestKind::Suggestion
+            | RequestKind::Check | RequestKind::Compaction)
+            && format == WireFormat::Anthropic
+            && exchange.method.eq_ignore_ascii_case("POST")
+            && classification.reason != "auxiliary_endpoint"
+        {
+            if let Some(body) = req_json.as_ref() {
+                let origin = auxiliary_origin(classification.reason, exchange, body);
+                recorder_pieces = nexus_harness_core::wire::auxiliary::record_auxiliary_blocks(
+                    exchange, origin, auxiliary_request_blocks(body, origin), &parsed.events,
+                );
+            }
+        }
 
         // Determine turn attachment for primary Chat exchanges.
         let mut continuation_ids = Vec::new();
@@ -727,11 +827,9 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
                     let mut obj = Map::new();
                     attach_exchange_fields(&mut obj, tid, exchange);
                     obj.insert("text".into(), json!(user_text));
-                    if let Some(origin) = origin {
-                        origin.attach_to_input(&mut obj);
-                        if is_tool_continuation {
-                            continuation_ids.push(origin.client_message_id.clone());
-                        }
+                    nexus_harness_core::wire::attach_input_origin(&mut obj, origin);
+                    if let Some(origin) = origin.filter(|_| is_tool_continuation) {
+                        continuation_ids.push(origin.client_message_id.clone());
                     }
                     recorder_pieces.push(SeenRecorderPiece {
                         kind: AgentUpdateKind::UserInput,
@@ -1088,7 +1186,49 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_mixed_request_keeps_the_tool_and_new_input() {
+    fn explicit_auxiliary_purpose_preserves_payload_and_respects_linked_input() {
+        use nexus_harness_core::wire::prompt_text_sha256;
+
+        let adapter = ClaudeExchangeAdapter::new();
+        let text = "  Raw request\n<system-reminder>quoted</system-reminder>  ";
+        let mut request = RawProxyExchange {
+            exchange_id: "summary".into(),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            attempt: 1,
+            status: Some(200),
+            caller: claude_caller(),
+            request_headers: vec![("x-nexus-purpose".into(), "summary".into())],
+            request_body: make_messages_req(
+                "Test", json!([{"role":"user","content":text}]), json!([]), 256, false,
+            ),
+            response_chunks: vec![br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"answer"}],"stop_reason":"end_turn"}"#.to_vec()],
+            ..Default::default()
+        };
+        let mut state = AdapterLaneState::default();
+        let result = adapter.translate_exchange(&request, &mut state);
+        assert!(result.turn_id.is_none());
+        assert_eq!(state.completed_turn_count, 0);
+        assert_eq!(result.recorder_pieces.len(), 2);
+        assert_eq!(result.recorder_pieces[0].data["text"], text);
+        assert_eq!(result.recorder_pieces[1].data["text"], "answer");
+        for p in result.recorder_pieces {
+            assert_eq!(p.data["turnOrigin"], "harness:summary");
+            assert!(p.data.get("turnId").is_none());
+        }
+        request.prompt_refs.push(PromptOriginRef {
+            client_message_id: "linked".into(),
+            text_sha256: prompt_text_sha256("Raw request"),
+            turn_origin: Some("operator".into()),
+            ..Default::default()
+        });
+        request.caller.labels.insert("clientMessageId".into(), "linked".into());
+        let linked = adapter.translate_exchange(&request, &mut state);
+        assert_eq!(linked.request_kind, RequestKind::Chat);
+        assert_eq!(linked.recorder_pieces[0].data["turnOrigin"], "operator");
+    }
+
+    fn pending_tool_fixture() -> (ClaudeExchangeAdapter, AdapterLaneState, RawProxyExchange, NormalizedExchange) {
         use nexus_harness_core::wire::{prompt_text_sha256, PromptOriginRef};
 
         let adapter = ClaudeExchangeAdapter::new();
@@ -1116,8 +1256,73 @@ mod tests {
         assert!(start.awaiting_tool_result);
         assert_eq!(start.recorder_pieces[0].data["clientMessageId"], "one");
 
-        request.exchange_id = "interrupted".into();
         request.prompt_refs.push(reference("two", "LOOP_SECOND"));
+        (adapter, state, request, start)
+    }
+
+    #[test]
+    fn summary_collision_keeps_pending_id_for_real_continuation() {
+        let (adapter, mut state, mut request, start) = pending_tool_fixture();
+        request.exchange_id = "continuation".into();
+        let mut aux = request.clone();
+        aux.exchange_id = "summary".into();
+        aux.request_headers.push(("x-nexus-purpose".into(), "summary".into()));
+        aux.request_body = make_messages_req(
+            "Test", json!([{"role":"user","content":"LOOP_SECOND"}]), json!([]), 256, false,
+        );
+        aux.response_chunks.clear();
+        let before = state.clone();
+        assert!(!before.pending_tool_call_ids.is_empty());
+        let internal = adapter.translate_exchange(&aux, &mut state);
+        assert_eq!(internal.request_kind, RequestKind::Helper);
+        assert!(internal.turn_id.is_none() && internal.matched_prompt.is_none());
+        assert_eq!(internal.recorder_pieces[0].data["turnOrigin"], "harness:summary");
+        assert!(internal.recorder_pieces.iter().all(|p| p.data.get("clientMessageId").is_none()));
+        assert_eq!(state.active_turn_id, before.active_turn_id);
+        assert_eq!(state.active_turn_client_message_id, before.active_turn_client_message_id);
+        assert_eq!(state.active_turn_piece_seq, before.active_turn_piece_seq);
+        assert_eq!(state.pending_tool_call_ids, before.pending_tool_call_ids);
+        assert_eq!(state.last_observed_user_tail, before.last_observed_user_tail);
+        assert_eq!(state.completed_turn_count, before.completed_turn_count);
+        assert!(state.main_awaiting_tool_result);
+        assert!(!state.is_client_message_consumed("two"));
+
+        let mut metadata = aux.clone();
+        metadata.request_headers.clear();
+        let mut body: Value = serde_json::from_slice(&metadata.request_body).unwrap();
+        body["metadata"] = json!({"purpose":"summary"});
+        metadata.request_body = body.to_string().into_bytes();
+        let summary = adapter.translate_exchange(&metadata, &mut state);
+        assert_eq!(summary.request_kind, RequestKind::Helper);
+        assert!(summary.matched_prompt.is_none());
+        assert_eq!(summary.recorder_pieces[0].data["turnOrigin"], "harness:summary");
+
+        for key in ["clientMessageId", "client_message_id"] {
+            let mut linked = aux.clone();
+            linked.caller.labels.insert(key.into(), "two".into());
+            let chat = adapter.translate_exchange(&linked, &mut before.clone());
+            assert_eq!(chat.request_kind, RequestKind::Chat);
+            assert_eq!(chat.recorder_pieces[0].data["clientMessageId"], "two");
+        }
+
+        request.request_body = include_bytes!("../tests/fixtures/mixed/second.json").to_vec();
+        request.response_chunks.clear();
+        request.truncated = true;
+        let next = adapter.translate_exchange(&request, &mut state);
+        assert_eq!(next.turn_id, start.turn_id);
+        assert_eq!(next.recorder_pieces[0].kind, AgentUpdateKind::ToolCall);
+        let inputs: Vec<_> = next.recorder_pieces.iter()
+            .filter(|p| p.kind == AgentUpdateKind::UserInput).collect();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].data["clientMessageId"], "two");
+        assert_eq!(inputs[0].data["text"], "LOOP_SECOND");
+        assert!(state.is_client_message_consumed("two"));
+    }
+
+    #[test]
+    fn interrupted_mixed_request_keeps_the_tool_and_new_input() {
+        let (adapter, mut state, mut request, start) = pending_tool_fixture();
+        request.exchange_id = "interrupted".into();
         request.request_body = include_bytes!("../tests/fixtures/mixed/second.json").to_vec();
         request.response_chunks.clear();
         request.truncated = true;
@@ -1411,7 +1616,9 @@ mod tests {
         };
         let helper_out = adapter.translate_exchange(&helper_ex, &mut state);
         assert_eq!(helper_out.request_kind, RequestKind::Helper);
-        assert!(helper_out.recorder_pieces.is_empty());
+        assert_eq!(helper_out.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(helper_out.recorder_pieces[0].data["turnOrigin"], "unknown");
+        assert!(helper_out.recorder_pieces.iter().all(|p| p.data.get("turnId").is_none()));
         assert!(helper_out
             .events
             .iter()
@@ -1514,7 +1721,9 @@ mod tests {
         };
         let suggest_out = adapter.translate_exchange(&suggest_ex, &mut state);
         assert_eq!(suggest_out.request_kind, RequestKind::Suggestion);
-        assert!(suggest_out.recorder_pieces.is_empty());
+        assert_eq!(suggest_out.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(suggest_out.recorder_pieces[0].data["turnOrigin"], "unknown");
+        assert!(suggest_out.recorder_pieces.iter().all(|p| p.data.get("turnId").is_none()));
     }
 
     #[test]
@@ -1543,7 +1752,9 @@ mod tests {
         };
         let out_probe = adapter.translate_exchange(&probe_ex, &mut state);
         assert_eq!(out_probe.request_kind, RequestKind::Check);
-        assert!(out_probe.recorder_pieces.is_empty());
+        assert_eq!(out_probe.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(out_probe.recorder_pieces[0].data["turnOrigin"], "unknown");
+        assert!(out_probe.recorder_pieces.iter().all(|p| p.data.get("turnId").is_none()));
 
         // Same tiny body, but delivered by Nexus with a matching prompt ref -> primary Chat!
         let real_ex = RawProxyExchange {
@@ -2053,7 +2264,9 @@ mod tests {
         assert_eq!(title_out.request_kind, RequestKind::Helper);
         assert_eq!(title_out.classification_reason, "title_schema_no_tools");
         assert!(title_out.turn_id.is_none());
-        assert!(title_out.recorder_pieces.is_empty());
+        assert_eq!(title_out.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(title_out.recorder_pieces[0].data["turnOrigin"], "harness:title");
+        assert!(title_out.recorder_pieces.iter().all(|p| p.data.get("turnId").is_none()));
         assert!(
             title_out
                 .events
@@ -2279,6 +2492,8 @@ mod tests {
         assert_eq!(unlinked.request_kind, RequestKind::Chat);
         assert_eq!(unlinked.classification_reason, "main_generation_turn");
         assert_eq!(unlinked.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
+        assert_eq!(unlinked.recorder_pieces[0].data["turnOrigin"], "unknown");
+        assert_eq!(unlinked.recorder_pieces[0].data["text"], prompt_text);
         assert!(unlinked.recorder_pieces[0].data.get("clientMessageId").is_none());
         assert!(unlinked
             .recorder_pieces
@@ -2632,29 +2847,33 @@ mod tests {
 
         // Linked prompt carrying the same title-only json_schema MUST stay a Chat turn.
         let mut linked_state = AdapterLaneState::default();
-        let linked = adapter.translate_exchange(
-            &RawProxyExchange {
-                exchange_id: "ex-linked-title-schema".into(),
-                attempt: 1,
-                step_number: Some(1),
-                method: "POST".into(),
-                path: "/v1/messages".into(),
-                status: Some(200),
-                request_body: title_schema_req,
-                response_chunks: vec![resp.as_bytes().to_vec()],
-                caller: claude_caller(),
-                prompt_refs: vec![PromptOriginRef {
-                    client_message_id: "cm_title_user".into(),
-                    text_sha256: nexus_harness_core::wire::prompt_text_sha256(user_prompt),
-                    turn_origin: Some("operator".into()),
-                    is_meta: false,
-                    wakeup_source: None,
-                }],
-                occurred_at_ms: 1_798_649_200_000,
-                ..Default::default()
-            },
-            &mut linked_state,
-        );
+        let mut title_request = RawProxyExchange {
+            exchange_id: "ex-linked-title-schema".into(),
+            attempt: 1,
+            step_number: Some(1),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            status: Some(200),
+            request_body: title_schema_req,
+            response_chunks: vec![resp.as_bytes().to_vec()],
+            caller: claude_caller(),
+            prompt_refs: vec![PromptOriginRef {
+                client_message_id: "cm_title_user".into(),
+                text_sha256: nexus_harness_core::wire::prompt_text_sha256(user_prompt),
+                turn_origin: Some("operator".into()),
+                is_meta: false,
+                wakeup_source: None,
+            }],
+            occurred_at_ms: 1_798_649_200_000,
+            ..Default::default()
+        };
+        let unlinked = adapter.translate_exchange(&title_request, &mut linked_state);
+        assert_eq!(unlinked.request_kind, RequestKind::Helper);
+        assert!(unlinked.matched_prompt.is_none());
+        assert_eq!(unlinked.recorder_pieces[0].data["turnOrigin"], "harness:title");
+        assert!(!linked_state.is_client_message_consumed("cm_title_user"));
+        title_request.caller.labels.insert("clientMessageId".into(), "cm_title_user".into());
+        let linked = adapter.translate_exchange(&title_request, &mut linked_state);
         assert_eq!(linked.request_kind, RequestKind::Chat);
         assert_eq!(linked.recorder_pieces[0].data["clientMessageId"], "cm_title_user");
 

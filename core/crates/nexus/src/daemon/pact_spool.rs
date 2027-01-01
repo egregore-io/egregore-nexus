@@ -353,6 +353,13 @@ impl PactWaystationSpool {
                     AND helper_id=OLD.helper_id AND turn_id=OLD.turn_id AND piece_seq=OLD.piece_seq;
             END;
 
+            -- Survives piece ACK until the identity store has committed the prompt link.
+            CREATE TABLE IF NOT EXISTS pact_spool_pending_inputs (
+                session_id TEXT NOT NULL, helper_id TEXT NOT NULL,
+                client TEXT NOT NULL, turn_id TEXT NOT NULL, piece_seq INTEGER,
+                PRIMARY KEY(session_id, helper_id, client)
+            ) WITHOUT ROWID;
+
             CREATE TABLE IF NOT EXISTS pact_spool_pending_batches (
                 agent_id TEXT PRIMARY KEY,
                 request_id TEXT NOT NULL,
@@ -565,6 +572,32 @@ impl PactWaystationSpool {
             .await
     }
 
+    pub(crate) async fn pending_input(&self, session: &str, helper: &str, client: &str)
+        -> Result<Option<(String, Option<u64>)>, SpoolEnqueueError>
+    {
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query(
+            "SELECT turn_id,piece_seq FROM pact_spool_pending_inputs WHERE session_id=? AND helper_id=? AND client=?",
+            params![session,helper,client],
+        ).await.map_err(|e| classify_libsql_err("read pending input", e))?;
+        let Some(row) = rows.next().await.map_err(|e| classify_libsql_err("read pending input", e))? else {
+            return Ok(None);
+        };
+        let owner = row.get::<String>(0).map_err(|e| classify_libsql_err("read pending owner", e))?;
+        let seq = row.get::<Option<i64>>(1).map_err(|e| classify_libsql_err("read pending sequence", e))?;
+        Ok(Some((owner, seq.map(|n| n as u64))))
+    }
+
+    pub(crate) async fn settle_input(&self, session: &str, helper: &str, client: &str, turn: &str)
+        -> Result<(), SpoolEnqueueError>
+    {
+        self.conn.lock().await.execute(
+            "DELETE FROM pact_spool_pending_inputs WHERE session_id=? AND helper_id=? AND client=? AND turn_id=?",
+            params![session, helper, client, turn],
+        ).await.map_err(|e| classify_libsql_err("settle pending input", e))?;
+        Ok(())
+    }
+
     /// Persist one finished piece into `pact_spool_pieces`.
     ///
     /// Atomically enforces:
@@ -576,7 +609,15 @@ impl PactWaystationSpool {
     ///   `LogicalCapExceeded` from actual `DiskFull` (`ENOSPC` / `SQLITE_FULL`).
     pub async fn enqueue(
         &self,
+        piece: SpoolPieceInput,
+    ) -> Result<SpoolEnqueueOutcome, SpoolEnqueueError> {
+        self.enqueue_with_link(piece, false).await
+    }
+
+    pub(crate) async fn enqueue_with_link(
+        &self,
         mut piece: SpoolPieceInput,
+        pending_link: bool,
     ) -> Result<SpoolEnqueueOutcome, SpoolEnqueueError> {
         if let Some(obj) = piece.data.as_object_mut() {
             obj.entry("recordingSource".to_string())
@@ -698,12 +739,16 @@ impl PactWaystationSpool {
                 }
             }
 
-            if piece.source == RecorderPieceSource::Seen && !piece.late_after_end {
+            if !piece.late_after_end {
                 if let Some(seq) = piece.piece_seq {
                     tx.execute("INSERT INTO pact_spool_proxy_prefix VALUES (?1,?2,?3,?4,?5)",
                         params![piece.binding.session_id.as_str(), helper, turn_id, seq as i64,
-                            recovery::identity(piece.kind, &piece.data)])
-                        .await.map_err(|e| self.map_write_err("save proxy prefix", e))?;
+                            if piece.source == RecorderPieceSource::Seen {
+                                recovery::identity(piece.kind, &piece.data)
+                            } else {
+                                recovery::reported_identity(piece.kind, &piece.data)
+                            }])
+                        .await.map_err(|e| self.map_write_err("save turn prefix", e))?;
                 }
             }
 
@@ -720,6 +765,15 @@ impl PactWaystationSpool {
                 .await
                 .map_err(|e| self.map_write_err("persist explicit incomplete flag", e))?;
             }
+        }
+
+        if pending_link {
+            tx.execute(
+                "INSERT INTO pact_spool_pending_inputs(session_id,helper_id,client,turn_id,piece_seq)
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![piece.binding.session_id.as_str(), helper, piece.client_message_id.as_deref(),
+                    piece.turn_id.as_deref(), piece.piece_seq.map(|n| n as i64)],
+            ).await.map_err(|e| self.map_write_err("queue native input link", e))?;
         }
 
         let res = Self::insert_piece(&tx, piece, kind_str, data_json, approx_bytes).await;

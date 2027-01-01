@@ -1301,3 +1301,33 @@ async fn headless_proxy_unkeyed_dispatch_stays_proxy_only_in_both_orders() {
     assert_eq!(order_b_events.len(), 1, "unkeyed order B must emit once via proxy only");
     assert_eq!(order_b_events[0]["confirmedBy"], json!("proxy"));
 }
+
+#[test]
+fn claude_queue_removal_needs_the_consumed_prompt_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queued.jsonl");
+    let start = nexus_common::now();
+    for delay in [3_100, 11_000] {
+        let prompt = "review the open changes";
+        let receipt = |sidechain, mode| {
+            json!({
+                "type": "attachment", "timestamp": start + delay, "isSidechain": sidechain,
+                "attachment": {"type": "queued_command", "commandMode": mode, "prompt": prompt}
+            })
+        };
+        let queue = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({"type":"queue-operation", "operation":"enqueue", "content":prompt, "timestamp":start}),
+            json!({"type":"queue-operation", "operation":"remove", "content":prompt, "timestamp":start+delay}),
+            receipt(true, "prompt"),
+            receipt(false, "bash"),
+        );
+        let find = || find_user_message_in_transcript_json("claude", &path, prompt, Some(start));
+        std::fs::write(&path, &queue).unwrap();
+        assert!(find().is_none());
+        std::fs::write(&path, format!("{queue}{}\n", receipt(false, "prompt"))).unwrap();
+        let position = find().expect("the root prompt was consumed");
+        assert_eq!(position.ts_ms, Some(start + delay));
+        assert_eq!(position.index, Some(4));
+    }
+}

@@ -266,13 +266,9 @@ impl ModelExchangeAdapter for CodexExchangeAdapter {
                     let mut obj = Map::new();
                     attach_exchange_fields(&mut obj, tid, exchange);
                     obj.insert("text".into(), json!(user_text));
-                    if let Some(origin) = origin {
-                        origin.attach_to_input(&mut obj);
-                        if is_tool_continuation {
-                            continuation_ids.push(origin.client_message_id.clone());
-                        }
-                    } else if format == WireFormat::OpenAiResponses {
-                        obj.insert("turnOrigin".into(), json!("unknown"));
+                    nexus_harness_core::wire::attach_input_origin(&mut obj, origin);
+                    if let Some(origin) = origin.filter(|_| is_tool_continuation) {
+                        continuation_ids.push(origin.client_message_id.clone());
                     }
                     recorder_pieces.push(SeenRecorderPiece {
                         kind: AgentUpdateKind::UserInput,

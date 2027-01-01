@@ -553,6 +553,30 @@ async fn restart(args: RestartArgs) -> Result<(), LifecycleError> {
     restart_with_announcement(args, true).await
 }
 
+// ACP closes with daemon stdio. Wait before signalling so the ordinary
+// shutdown deadline and the recovery path for a wedged daemon stay intact.
+async fn wait_before_restart<F: std::future::Future<Output = Option<usize>>>(
+    mut probe: impl FnMut() -> F,
+    grace: Duration,
+) -> Result<(), LifecycleError> {
+    let Some(count) = probe().await.filter(|count| *count > 0) else {
+        return Ok(());
+    };
+    eprintln!("Waiting for {count} active turn(s) to finish before restarting Nexus.");
+    tokio::time::timeout(grace, async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if probe().await == Some(0) {
+                return;
+            }
+        }
+    })
+    .await
+    .map_err(|_| LifecycleError::Command(
+        "Nexus could not confirm that active turns finished. The daemon was left running. Retry when idle or use --force to interrupt them.".into(),
+    ))
+}
+
 async fn restart_with_announcement(
     args: RestartArgs,
     announce: bool,
@@ -560,6 +584,13 @@ async fn restart_with_announcement(
     ensure_operator_supervision_for("restart")?;
     let paths = DaemonPaths::resolve();
     ensure_nexus_home_dir(&paths.home)?;
+    if !args.force && dependency_running() {
+        wait_before_restart(
+            || async { collect_store_status().await.pending_shutdown_turns },
+            DEFAULT_STOP_GRACE,
+        )
+        .await?;
+    }
     write_shutdown_attribution(&paths, "restart")?;
     let binary = args.binary.unwrap_or(current_exe()?);
     let supervisor = select_control_supervisor(&paths, binary);
@@ -1926,6 +1957,7 @@ enum StoreStatusOutcome {
 }
 
 struct StoreStatusProbe {
+    pending_shutdown_turns: Option<usize>,
     owner_notice: OwnerKeyNotice,
     outcome: StoreStatusOutcome,
     node_id: Option<String>,
@@ -1944,6 +1976,7 @@ impl StoreStatusProbe {
     fn failed(outcome: StoreStatusOutcome, message: String) -> Self {
         Self {
             outcome,
+            pending_shutdown_turns: None,
             node_id: None,
             lane_depths: Vec::new(),
             wedged_intents: 0,
@@ -2162,6 +2195,7 @@ async fn collect_store_status() -> StoreStatusProbe {
         };
     StoreStatusProbe {
         outcome: StoreStatusOutcome::Ok,
+        pending_shutdown_turns: Some(snapshot.pending_shutdown_turns),
         node_id: snapshot.node_id,
         lane_depths: snapshot
             .lane_depths

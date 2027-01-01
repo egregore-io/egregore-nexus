@@ -1042,6 +1042,12 @@ pub fn gateway_node_options_for_budget(budget_mb: u32) -> String {
 /// where Node CLI flags like `--optimize-for-size` (disallowed in `NODE_OPTIONS`) may be passed
 /// before the script argument.
 pub fn is_node_executable(executable: &Path) -> bool {
+    // The packaged launcher execs Electron. Its verified Gateway entrypoint
+    // must be the first argument, just as when the daemon launches it.
+    #[cfg(target_os = "linux")]
+    if executable.ends_with("resources/nexus/node-runtime/node") {
+        return false;
+    }
     executable
         .file_stem()
         .and_then(OsStr::to_str)

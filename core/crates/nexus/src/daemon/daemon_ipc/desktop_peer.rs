@@ -92,16 +92,104 @@ fn archive_manifest(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn is_forbidden_electron_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-e" | "-p"
+            | "-r"
+            | "-i"
+            | "--eval"
+            | "--print"
+            | "--type"
+            | "--require"
+            | "--import"
+            | "--loader"
+            | "--experimental-loader"
+            | "--inspect"
+            | "--inspect-brk"
+            | "--inspect-port"
+            | "--inspect-wait"
+            | "--interactive"
+            | "--version"
+            | "-v"
+    ) || [
+        "--type=",
+        "--eval=",
+        "--print=",
+        "--require=",
+        "--import=",
+        "--loader=",
+        "--experimental-loader=",
+        "--inspect=",
+        "--inspect-brk=",
+        "--inspect-port=",
+        "--inspect-wait=",
+    ]
+    .iter()
+    .any(|prefix| arg.starts_with(prefix))
+}
+
+/// Extract desktop arguments from `/proc/<pid>/cmdline`, handling Chromium's Linux
+/// `setproctitle` behavior where NUL argument separators are replaced by spaces.
+/// Returns `(args, joined)` and refuses any ambiguous or exe-mismatched joined line.
+fn desktop_args<'a>(
+    process: &'a ProcessSnapshot,
+    exe: &Path,
+    probe: &dyn ProcessProvenanceProbe,
+) -> Option<(Vec<&'a str>, bool)> {
+    if process.cmdline.len() > 1 {
+        return Some((process.cmdline[1..].iter().map(String::as_str).collect(), false));
+    }
+    let line = process.cmdline.first()?;
+    if line.is_empty() {
+        return None;
+    }
+    if !line.contains(' ') {
+        return Some((Vec::new(), false));
+    }
+    let exe_str = exe.to_str()?;
+    if line == exe_str {
+        return Some((Vec::new(), true));
+    }
+    let rest = if let Some(after) = line.strip_prefix(exe_str) {
+        after.strip_prefix(' ')?
+    } else {
+        let (raw_program, after) = line.split_once(' ')?;
+        let program_path = Path::new(raw_program);
+        let resolved = if program_path.is_absolute() {
+            program_path.to_path_buf()
+        } else {
+            probe.process_cwd(process.pid)?.join(program_path)
+        };
+        if resolved.canonicalize().ok().as_deref() != Some(exe) {
+            return None;
+        }
+        after
+    };
+    if rest.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r' || b == b'\n') {
+        return None;
+    }
+    let tokens: Vec<&str> = rest.split(' ').collect();
+    if tokens.iter().any(|t| t.is_empty()) {
+        return None;
+    }
+    Some((tokens, true))
+}
+
 // This checks the shape of an Electron main process, not an approved deployment.
 // A trusted application launch record belongs here when one is available.
 fn desktop_entry(process: &ProcessSnapshot, probe: &dyn ProcessProvenanceProbe) -> Option<()> {
     let exe = probe.process_exe(process.pid)?;
-    if process.cmdline.iter().skip(1).any(|arg| {
-        matches!(arg.as_str(), "-e" | "-p" | "--eval" | "--print" | "--type")
-            || arg.starts_with("--type=")
-            || arg.starts_with("--eval=")
-            || arg.starts_with("--print=")
-    }) {
+    let (args, joined) = desktop_args(process, &exe, probe)?;
+    if args.iter().any(|arg| is_forbidden_electron_arg(arg)) {
+        return None;
+    }
+    let positional: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    if joined && positional.len() > 1 {
         return None;
     }
     match exe.file_name()?.to_str()? {
@@ -109,7 +197,7 @@ fn desktop_entry(process: &ProcessSnapshot, probe: &dyn ProcessProvenanceProbe) 
         "electron" => {}
         _ => return None,
     }
-    let entry = process.cmdline.iter().skip(1).find(|arg| !arg.starts_with('-'))?;
+    let entry = *positional.first()?;
     let entry = Path::new(entry);
     let path = if entry.is_absolute() {
         entry.to_owned()
@@ -121,7 +209,7 @@ fn desktop_entry(process: &ProcessSnapshot, probe: &dyn ProcessProvenanceProbe) 
     } else {
         path.join("electron/main.cjs")
     };
-    main.is_file().then_some(())
+    main.symlink_metadata().ok()?.is_file().then_some(())
 }
 
 fn bridge(process: &ProcessSnapshot, probe: &dyn ProcessProvenanceProbe) -> Option<()> {
@@ -718,6 +806,168 @@ mod tests {
             assert_eq!(Agents::new(&store).find_by_name(name).await.unwrap().unwrap().project, "default");
             assert!(topics.iter().any(|topic| topic == name));
             assert!(jobs.iter().any(|job| job.name == name));
+        }
+    }
+
+    #[test]
+    fn space_joined_desktop_cmdline_validates_strictly_without_guessing() {
+        struct LocalProbe {
+            exe: PathBuf,
+            cwd: PathBuf,
+        }
+        impl ProcessProvenanceProbe for LocalProbe {
+            fn current_euid(&self) -> Option<u32> {
+                Some(1000)
+            }
+            fn process_start_ticks(&self, _: u32) -> Option<u64> {
+                Some(10)
+            }
+            fn process_exe(&self, _: u32) -> Option<PathBuf> {
+                Some(self.exe.clone())
+            }
+            fn process_cwd(&self, _: u32) -> Option<PathBuf> {
+                Some(self.cwd.clone())
+            }
+            fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
+                Err(format!("unused {pid}"))
+            }
+        }
+        let snap = |cmdline: Vec<String>| ProcessSnapshot {
+            pid: 50,
+            ppid: Some(1),
+            comm: Some("electron".into()),
+            cmdline,
+            cgroup_text: Some("0::/".into()),
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dist = root.join("dist");
+        let app_electron = root.join("electron");
+        let spaced_dir = root.join("with space/electron");
+        let symlink_dir = root.join("linked/electron");
+        let packaged_dir = root.join("pkg");
+        let packaged_app = packaged_dir.join("resources/app");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::create_dir_all(&app_electron).unwrap();
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        std::fs::create_dir_all(&symlink_dir).unwrap();
+        std::fs::create_dir_all(packaged_app.join("electron")).unwrap();
+
+        let electron_bin = dist.join("electron");
+        std::fs::write(&electron_bin, b"bin").unwrap();
+        let main_cjs = app_electron.join("main.cjs");
+        std::fs::write(&main_cjs, b"main").unwrap();
+        std::fs::write(spaced_dir.join("main.cjs"), b"main").unwrap();
+        std::os::unix::fs::symlink(&main_cjs, symlink_dir.join("main.cjs")).unwrap();
+        let packaged_bin = packaged_dir.join("egregore-lens");
+        std::fs::write(&packaged_bin, b"bin").unwrap();
+        std::fs::write(
+            packaged_app.join("package.json"),
+            br#"{"name":"egregore-lens-electron-prealpha","main":"electron/main.cjs"}"#,
+        )
+        .unwrap();
+        std::fs::write(packaged_app.join("electron/main.cjs"), b"main").unwrap();
+
+        let exe = electron_bin.canonicalize().unwrap();
+        let probe = LocalProbe {
+            exe: exe.clone(),
+            cwd: root.to_owned(),
+        };
+        let exe_s = exe.to_string_lossy();
+        let main_s = main_cjs.to_string_lossy();
+
+        // NUL-delimited Electron launch remains accepted.
+        assert!(desktop_entry(
+            &snap(vec![
+                exe_s.to_string(),
+                "--no-first-run".into(),
+                "--no-sandbox".into(),
+                main_s.to_string(),
+            ]),
+            &probe,
+        )
+        .is_some());
+
+        // Space-joined launcher line with exact canonical exe and relative argv[0].
+        assert!(desktop_entry(
+            &snap(vec![format!(
+                "{exe_s} --no-first-run --no-sandbox --disable-gpu {main_s}"
+            )]),
+            &probe,
+        )
+        .is_some());
+        assert!(desktop_entry(
+            &snap(vec![
+                "dist/electron --remote-debugging-port=9463 electron/main.cjs".into()
+            ]),
+            &probe,
+        )
+        .is_some());
+
+        // Space-joined packaged binary validates from /proc/<pid>/exe directly.
+        let pkg_exe = packaged_bin.canonicalize().unwrap();
+        let pkg_probe = LocalProbe {
+            exe: pkg_exe.clone(),
+            cwd: root.to_owned(),
+        };
+        assert!(desktop_entry(
+            &snap(vec![format!("{} --no-sandbox", pkg_exe.to_string_lossy())]),
+            &pkg_probe,
+        )
+        .is_some());
+        assert!(desktop_entry(
+            &snap(vec![format!(
+                "{} --type=renderer",
+                pkg_exe.to_string_lossy()
+            )]),
+            &pkg_probe,
+        )
+        .is_none());
+
+        // Forbidden flags refused in space-joined lines.
+        for flag in [
+            "-e",
+            "-p",
+            "-r",
+            "-i",
+            "--eval=1",
+            "--print=1",
+            "--require=x",
+            "--import=x",
+            "--inspect",
+            "--inspect-brk=9229",
+            "--type=renderer",
+            "--loader=x",
+        ] {
+            assert!(
+                desktop_entry(
+                    &snap(vec![format!("{exe_s} {flag} {main_s}")]),
+                    &probe,
+                )
+                .is_none(),
+                "flag should be refused: {flag}"
+            );
+        }
+
+        // Ambiguous, spoofed, missing, or symlinked entries refused.
+        for line in [
+            format!("{exe_s} --no-sandbox {}", spaced_dir.join("main.cjs").display()),
+            format!("{exe_s} --no-sandbox {main_s} extra"),
+            format!("{exe_s}  --no-sandbox {main_s}"),
+            format!("{exe_s} --no-sandbox\t{main_s}"),
+            format!("{exe_s} --no-sandbox\n{main_s}"),
+            format!("{} --no-sandbox {main_s}", root.join("other/electron").display()),
+            format!("electron --no-sandbox {main_s}"),
+            format!("{exe_s}-evil --no-sandbox {main_s}"),
+            format!("{exe_s} --no-sandbox"),
+            format!("{exe_s} --no-sandbox {}", root.join("missing/electron/main.cjs").display()),
+            format!("{exe_s} --no-sandbox {}", symlink_dir.join("main.cjs").display()),
+        ] {
+            assert!(
+                desktop_entry(&snap(vec![line.clone()]), &probe).is_none(),
+                "line should be refused: {line}"
+            );
         }
     }
 }

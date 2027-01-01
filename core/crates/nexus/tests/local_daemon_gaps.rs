@@ -15,6 +15,7 @@ use nexus::daemon::daemon_ipc;
 use nexus::daemon::operator_proof::{
     canonical_target_digest, OperatorKeyAttestation, SignedOperatorProof,
 };
+use nexus::daemon::session_mint::{MintSessionInput, SessionMintService};
 use nexus::daemon::AppState;
 use nexus::operator_provenance::{
     compute_file_sha256, OsProcessProvenanceProbe, PeerProvenance, ProcessProvenanceProbe,
@@ -27,7 +28,9 @@ use nexus_contracts::{
     AgentId, Caller, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, MessageId,
     ProjectId, SessionId, ThreadId, Tier, DAEMON_IPC_PROTOCOL_VERSION,
 };
-use nexus_store::repos::{Agents, Messages, NewAgent, NewSession, Sessions, Threads};
+use nexus_store::repos::{
+    Agents, Messages, MintContinuityKind, MintReason, NewAgent, NewSession, Sessions, Threads,
+};
 use nexus_store::Store;
 use serde_json::{json, Value};
 
@@ -49,6 +52,36 @@ fn local_operator_caller() -> DaemonIpcCaller {
         tier: Tier::Admin,
         device_authority: None,
     }
+}
+
+async fn mint_registration(
+    state: &AppState,
+    registered: &nexus_contracts::RegisterResponse,
+    harness: &str,
+    name: &str,
+) {
+    state
+        .session_mints
+        .mint_session(
+            &state.store,
+            MintSessionInput {
+                session_id: registered.session_id.0.clone(),
+                agent_id: registered.agent_id.as_ref().unwrap().0.clone(),
+                harness: harness.into(),
+                reason: MintReason::Launch,
+                continuity_kind: MintContinuityKind::None,
+                continuity_point: None,
+                prev_mint_hash: None,
+                forked_from_agent_id: None,
+                forked_from_session_id: None,
+                forked_at_point: None,
+                client_key: Some(format!("client-{name}")),
+                minted_at_ms: None,
+            },
+            true,
+        )
+        .await
+        .expect("mint registered session");
 }
 
 async fn register_manual_program(
@@ -116,6 +149,7 @@ async fn register_manual_program(
         })
         .await
         .expect("register system program session");
+    mint_registration(state, &registered, "other", name).await;
     DaemonIpcCaller {
         name: Some(name.into()),
         project: "default".into(),
@@ -160,14 +194,22 @@ impl ProcessProvenanceProbe for ProgramProbe {
         Some(self.euid)
     }
 
+    fn process_start_ticks(&self, pid: u32) -> Option<u64> {
+        (pid == self.pid).then_some(u64::from(pid))
+    }
+
     fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
         if pid == self.pid {
+            let mut cmdline = vec![self.exe.to_string_lossy().into_owned()];
+            if self.exe.ends_with("electron") {
+                cmdline.push(self.exe.with_file_name("main.cjs").to_string_lossy().into_owned());
+            }
             Ok(ProcessSnapshot {
                 pid,
                 ppid: Some(1),
                 comm: Some("program".into()),
-                cmdline: vec![self.exe.to_string_lossy().into_owned()],
-                cgroup_text: None,
+                cmdline,
+                cgroup_text: Some("0::/".into()),
             })
         } else {
             Err(format!("unknown pid {pid}"))
@@ -261,12 +303,26 @@ async fn call_query(
     .await
 }
 
-async fn register_operator_proof_key(state: &AppState) -> (SigningKey, OperatorKeyAttestation) {
+struct Desktop {
+    key: SigningKey,
+    attestation: OperatorKeyAttestation,
+    probe: Arc<ProgramProbe>,
+}
+
+async fn register_operator_proof_key(state: &AppState, root: &std::path::Path) -> Desktop {
     let mut seed = [0_u8; 32];
     seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     let key = SigningKey::from_bytes(&seed);
     let pub_b64 = B64_STD.encode(key.verifying_key().to_bytes());
+    let electron = root.join("electron");
+    std::fs::create_dir(&electron).unwrap();
+    std::fs::write(electron.join("main.cjs"), b"").unwrap();
+    let desktop = ProgramProbe {
+        euid: unsafe { libc::geteuid() },
+        pid: std::process::id(),
+        exe: electron.join("electron"),
+    };
     let reg = daemon_ipc::handle_request_with_key_proof(
         state,
         TEST_TOKEN,
@@ -284,7 +340,7 @@ async fn register_operator_proof_key(state: &AppState) -> (SigningKey, OperatorK
             pid: Some(std::process::id()),
             uid: Some(unsafe { libc::geteuid() }),
         },
-        &OsProcessProvenanceProbe,
+        &desktop,
         TEST_BOOT_ID,
         None,
     )
@@ -293,13 +349,12 @@ async fn register_operator_proof_key(state: &AppState) -> (SigningKey, OperatorK
     let att: OperatorKeyAttestation =
         serde_json::from_value(reg.result.expect("proof result")["attestation"].clone())
             .expect("attestation");
-    (key, att)
+    Desktop { key, attestation: att, probe: Arc::new(desktop) }
 }
 
 async fn call_signed_live_command(
     state: &AppState,
-    key: &SigningKey,
-    attestation: &OperatorKeyAttestation,
+    desktop: &Desktop,
     method: &str,
     params: Value,
 ) -> Value {
@@ -309,30 +364,47 @@ async fn call_signed_live_command(
         "method": method,
         "params": params,
     });
-    let mut proof = SignedOperatorProof {
-        daemon_boot_id: TEST_BOOT_ID.to_string(),
-        action: "live.command".to_string(),
-        target_digest: canonical_target_digest(&target),
-        nonce: format!("nonce-{}", uuid::Uuid::new_v4().simple()),
-        issued_at_ms: now(),
-        attestation: attestation.clone(),
-        sig: String::new(),
+    use tokio::io::AsyncWriteExt;
+    let sign = |action: &str, value: &Value| {
+        let mut proof = SignedOperatorProof {
+            daemon_boot_id: desktop.attestation.daemon_boot_id.clone(),
+            action: action.into(),
+            target_digest: canonical_target_digest(value),
+            nonce: uuid::Uuid::new_v4().to_string(),
+            issued_at_ms: now(),
+            attestation: desktop.attestation.clone(),
+            sig: String::new(),
+        };
+        proof.sig = B64_STD.encode(desktop.key.sign(&proof.signing_bytes()).to_bytes());
+        json!(proof)
     };
-    let sig = key.sign(&proof.signing_bytes());
-    proof.sig = B64_STD.encode(sig.to_bytes());
-
-    let resp = call_query(
-        state,
-        Some(local_operator_caller()),
-        "live.command",
-        json!({
-            "callId": call_id,
-            "method": method,
-            "params": params,
-            "operatorProof": serde_json::to_value(proof).expect("proof json"),
-        }),
-    )
-    .await;
+    let mut params = target;
+    params["operatorProof"] = sign("live.command", &params);
+    let call = json!({"mode": "query", "method": "live.command", "params": params});
+    let mut wire = json!({
+        "version": DAEMON_IPC_PROTOCOL_VERSION, "token": TEST_TOKEN,
+        "requestId": call_id, "call": call,
+    });
+    #[cfg(target_os = "linux")]
+    {
+        wire["operatorProof"] = sign("daemon.ipc", &call);
+    }
+    let bytes = serde_json::to_vec(&wire).unwrap();
+    let (mut client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(daemon_ipc::serve_connection_with_provenance(
+        server,
+        state.clone(),
+        TEST_TOKEN.into(),
+        PeerProvenance::UnixSocket {
+            pid: Some(desktop.probe.pid),
+            uid: Some(desktop.probe.euid),
+        },
+        desktop.probe.clone(),
+    ));
+    client.write_u32(bytes.len() as u32).await.unwrap();
+    client.write_all(&bytes).await.unwrap();
+    let resp = daemon_ipc::read_response_frame(&mut client).await.unwrap();
+    task.await.unwrap().unwrap();
     assert!(
         resp.error.is_none(),
         "live.command {method} failed: {:?}",
@@ -352,7 +424,9 @@ async fn setup_state() -> (tempfile::TempDir, AppState) {
     let store = Arc::new(daemon.compatibility_store());
     let mut cfg = Config::default();
     cfg.db_path = db_path.to_string_lossy().into_owned();
-    let state = AppState::wire(store, &cfg).with_nexus_home(dir.path().to_string_lossy());
+    let mut state = AppState::wire(store, &cfg).with_nexus_home(dir.path().to_string_lossy());
+    // A temporary database has no login keyring or daemon startup to unlock it.
+    state.session_mints = Arc::new(SessionMintService::in_memory());
     (dir, state)
 }
 
@@ -450,11 +524,10 @@ async fn auto_approve_get_and_set_enforce_operator_authority() {
     );
 
     // Operator can toggle it via signed live.command.
-    let (proof_key, proof_att) = register_operator_proof_key(&state).await;
+    let desktop = register_operator_proof_key(&state, dir.path()).await;
     let updated = call_signed_live_command(
         &state,
-        &proof_key,
-        &proof_att,
+        &desktop,
         "permissions.autoApprove.set",
         json!({ "agentId": "a_worker", "autoApprove": false }),
     )
@@ -767,11 +840,10 @@ async fn notification_feed_and_mark_read_match_shape_and_preserve_earliest_read_
     assert_eq!(feed_val["counts"]["byKind"]["delivery_failure"], 1);
 
     // Mark n_1 read twice via signed live.command; earliest read_at must stay stable.
-    let (proof_key, proof_att) = register_operator_proof_key(&state).await;
+    let desktop = register_operator_proof_key(&state, dir.path()).await;
     let m1 = call_signed_live_command(
         &state,
-        &proof_key,
-        &proof_att,
+        &desktop,
         "notification.mark_read",
         json!({ "ids": ["n_1", "n_1", "  "] }),
     )
@@ -783,8 +855,7 @@ async fn notification_feed_and_mark_read_match_shape_and_preserve_earliest_read_
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     let _m2 = call_signed_live_command(
         &state,
-        &proof_key,
-        &proof_att,
+        &desktop,
         "notification.mark_read",
         json!({ "ids": ["n_1"] }),
     )
@@ -1230,6 +1301,7 @@ async fn registered_local_program_reads_roster_and_system_list_only() {
         })
         .await
         .expect("register ordinary agent session");
+    mint_registration(&state, &worker_reg, "claude", "worker-spoof").await;
     let spoofed_agent = DaemonIpcCaller {
         name: Some("worker-spoof".into()),
         project: "default".into(),
@@ -1559,4 +1631,99 @@ async fn notification_feed_tied_failures_mixed_kinds_older_agent_and_cap_exhaust
         d2v["items"][0]["id"], "n_old",
         "failure for message_id with existing notification must remain deduped on page 2"
     );
+}
+
+#[tokio::test]
+async fn notification_feed_projects_per_recipient_bounded_delivery_errors_and_durable_dm_body() {
+    let (_dir, state) = setup_state().await;
+    seed_agent(&state.store, "a_first", "first").await;
+    seed_agent(&state.store, "a_second", "second").await;
+    let long_reason = format!("transport\n\tclosed\x00unexpectedly {}", "q".repeat(400));
+    let long_err_json = serde_json::json!({ "code": "target_unreachable", "reason": long_reason })
+        .to_string();
+    let short_err_json = serde_json::json!({ "code": "provider_limit", "reason": "quota exhausted" })
+        .to_string();
+    let dm_err_json = serde_json::json!({ "code": "target_dead", "reason": "session exited\r\nbefore delivery" })
+        .to_string();
+
+    state
+        .store
+        .identity_conn()
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS gateway_notifications (
+                notification_id TEXT PRIMARY KEY,
+                message_id TEXT,
+                source TEXT,
+                target_json TEXT,
+                summary TEXT,
+                body TEXT,
+                created_at INTEGER
+            );
+            INSERT INTO gateway_notifications
+              (notification_id, message_id, source, target_json, summary, body, created_at)
+            VALUES
+              ('n_first', 'm_shared', 'dispatch', '{\"kind\":\"agent\",\"agentId\":\"a_first\"}', 'Shared', 'Body', 100),
+              ('n_second', 'm_shared', 'dispatch', '{\"kind\":\"agent\",\"name\":\"second\"}', 'Shared', 'Body', 100);
+            INSERT INTO core_non_thread_messages
+              (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
+            VALUES
+              ('m_dm_durable', 'dm', 'operator', 'a_operator', 'first', 'a_first', 'Durable DM original body', '{}', 200);",
+        )
+        .await
+        .unwrap();
+
+    for (mid, aid, rid, st, err, ts) in [
+        ("m_shared", "a_first", "s_first", "error", Some(long_err_json.as_str()), 101i64),
+        ("m_shared", "a_second", "s_second", "error", Some(short_err_json.as_str()), 102i64),
+        ("m_dm_durable", "a_first", "s_first", "error", Some(dm_err_json.as_str()), 201i64),
+        ("m_dm_durable", "a_second", "s_second", "unknown", None, 202i64),
+    ] {
+        state
+            .store
+            .identity_conn()
+            .execute(
+                "INSERT INTO delivery_obligations
+                  (message_id, recipient_agent_id, recipient_runtime_id, payload_json, dedupe_key, state, error_json, attempt, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, '{}', ?4, ?5, ?6, 1, ?7, ?7)",
+                libsql::params![mid, aid, rid, format!("dk_{mid}_{aid}"), st, err, ts],
+            )
+            .await
+            .unwrap();
+    }
+
+    let resp = call_query(
+        &state,
+        Some(local_operator_caller()),
+        "notification.feed",
+        json!({ "limit": 20 }),
+    )
+    .await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    let body = resp.result.unwrap();
+    let items = body["items"].as_array().unwrap();
+
+    let n_first = items.iter().find(|i| i["id"] == "n_first").unwrap();
+    let first_err = n_first["deliveryError"].as_str().unwrap();
+    assert!(first_err.starts_with("transport closed unexpectedly "));
+    assert!(first_err.chars().count() <= 300);
+    assert!(!first_err.chars().any(|c| c.is_control()));
+
+    let n_second = items.iter().find(|i| i["id"] == "n_second").unwrap();
+    assert_eq!(n_second["deliveryError"], "quota exhausted");
+
+    let dm_first = items
+        .iter()
+        .find(|i| i["id"] == "df:m_dm_durable:a_first")
+        .unwrap();
+    assert_eq!(dm_first["body"], "Durable DM original body");
+    assert_eq!(dm_first["deliveryState"], "error");
+    assert_eq!(dm_first["deliveryError"], "session exited before delivery");
+
+    let dm_second = items
+        .iter()
+        .find(|i| i["id"] == "df:m_dm_durable:a_second")
+        .unwrap();
+    assert_eq!(dm_second["body"], "Durable DM original body");
+    assert_eq!(dm_second["deliveryState"], "unknown");
+    assert!(dm_second["deliveryError"].is_null());
 }

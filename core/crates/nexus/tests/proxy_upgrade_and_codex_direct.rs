@@ -156,6 +156,7 @@ async fn managed_proxy_in_place_upgrade_preserves_port_grant_and_live_routes() {
     let state = AppState::wire_pty(store.clone(), &cfg);
 
     // 1. Start v1 managed proxy.
+    legacy_proxy_choice::select_legacy(&state.store).await;
     let mut legacy_supervisor = spawn_proxy_supervisor(state.clone())
         .await
         .expect("v1 supervisor provision")
@@ -365,3 +366,6 @@ async fn dead_port_refuses_adoption_so_session_restarts() {
         None => std::env::remove_var("NEXUS_HOME"),
     }
 }
+
+#[path = "support/legacy_proxy_choice.rs"]
+mod legacy_proxy_choice;

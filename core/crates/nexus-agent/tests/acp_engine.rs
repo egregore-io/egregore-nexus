@@ -3551,6 +3551,36 @@ async fn live_streaming_turn_outlives_turn_timeout_while_silent_turn_times_out()
     silent_engine.kill().await;
 }
 
+#[tokio::test]
+async fn codex_compact_waits_past_silence_for_the_matching_end() {
+    let engine = AcpEngine::for_harness(HarnessId::new("codex").unwrap());
+    let mut command = fake_command();
+    command.env.extend([
+        // No bridge output until after the ordinary eight-second quiet window.
+        ("FAKE_ACP_PROMPT_DELAY_MS".into(), "8500".into()),
+        ("FAKE_ACP_REPLY".into(), "coalesced".into()),
+        (
+            "FAKE_ACP_REPLY_BODY".into(),
+            "*Context compacted to fit the model's context window.*\n\n".into(),
+        ),
+    ]);
+    engine.spawn_and_initialize(&command).await.unwrap();
+    engine.new_session(None, &LaunchCtx::default()).await.unwrap();
+    engine.compact_with_slash_command(None).await.unwrap();
+    let events = engine.take_updates();
+    engine.kill().await;
+
+    let phases: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == AgentUpdateKind::Compaction)
+        .map(|event| &event.data)
+        .collect();
+    assert_eq!(phases.len(), 2);
+    assert_eq!(phases[0]["phase"], "started");
+    assert_eq!(phases[1]["phase"], "ended");
+    assert_eq!(phases[0]["operationId"], phases[1]["operationId"]);
+}
+
 // T-1050: OpenCode 2.4.1 advertises `compact` after `session/new`; headless compact sends that
 // advertised command instead of failing closed.
 #[tokio::test]

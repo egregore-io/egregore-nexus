@@ -1274,6 +1274,8 @@ pub struct LaunchCtx {
     /// claude/codex leave this `false` and keep getting the bus over ACP. Default
     /// `false` (inject) for backward-compatible behavior.
     pub suppress_acp_mcp: bool,
+    /// Use the reconnecting Hub proxy even when the ACP client supports HTTP.
+    pub prefer_hub_proxy: bool,
     /// Captured prepared-factory reporting; absent for legacy/unobserved launches.
     pub model_reporting: Option<super::AdapterModelReporting>,
     /// Last validated configured model for this exact native resume root. Adapters
@@ -5360,7 +5362,9 @@ impl AcpEngine {
         let mut prompt_response = TrackedPromptFuture::new(prompt_turn.block_task());
         let outcome = {
             let prompt_outcome = async {
-                if strict {
+                // Codex can stay silent until compaction finishes. Our own started
+                // event must not release the turn lock after a quiet window.
+                if strict || manual_compaction_guard.is_some() {
                     TurnEnd::Response((&mut prompt_response).await)
                 } else if require_terminal_response && is_queue_backed_harness(self.harness.as_ref()) {
                     tokio::select! {
@@ -6628,7 +6632,7 @@ pub fn bus_mcp_servers_for_capabilities(
         return servers;
     }
     if let Some(hub) = &ctx.mcp_hub {
-        if supports_http {
+        if supports_http && !ctx.prefer_hub_proxy {
             let http = McpServerHttp::new(nexus_common::MCP_HUB_ENTRY_NAME, hub.hub_url.clone())
                 .headers(vec![HttpHeader::new(
                     "Authorization",

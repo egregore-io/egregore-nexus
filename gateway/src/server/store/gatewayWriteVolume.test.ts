@@ -42,6 +42,7 @@ async function createCountingAdapter() {
       message_id TEXT,
       recipient_agent_id TEXT,
       state TEXT,
+      error_json TEXT,
       attempt INTEGER,
       updated_at INTEGER
     )

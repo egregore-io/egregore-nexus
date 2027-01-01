@@ -25,6 +25,39 @@ pub async fn run(args: UpdateArgs, json: bool) -> ExitCode {
             return render_initial_error("INSTALL_CONTEXT_INVALID", &error.to_string(), json)
         }
     };
+    if context.method == InstallMethod::Application {
+        let Some(app) = context.launcher_path else {
+            return render_initial_error(
+                "INSTALL_CONTEXT_INVALID",
+                "missing application updater",
+                json,
+            );
+        };
+        let flag = if args.check {
+            "--nexus-update-check"
+        } else {
+            "--nexus-update"
+        };
+        let launched = std::process::Command::new(&app)
+            .current_dir(app.parent().expect("verified application directory"))
+            .arg(flag)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Err(error) = launched {
+            return render_initial_error("UPDATER_START_FAILED", &error.to_string(), json);
+        }
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"status":"delegated", "checkOnly":args.check})
+            );
+        } else {
+            println!("Check the application window for updates to the app and Nexus.");
+        }
+        return ExitCode::SUCCESS;
+    }
     if matches!(
         context.method,
         InstallMethod::Manual | InstallMethod::Development

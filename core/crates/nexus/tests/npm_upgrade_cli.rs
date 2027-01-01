@@ -254,7 +254,7 @@ async fn first_normal_cli_repairs_existing_service_waits_for_real_ipc_and_is_ide
     )));
     assert!(!unit.contains("/old/edited"));
     assert!(unit.contains("KillMode=mixed\nTimeoutStopSec=60s"));
-    let stamp_path = fixture.nexus_home.join("service-upgrade.json");
+    let stamp_path = fixture.nexus_home.join("service-upgrade-receipt.json");
     let stamp_bytes = fs::read(&stamp_path).unwrap();
     let stamp: Value = serde_json::from_slice(&stamp_bytes).unwrap();
     assert_eq!(stamp["complete"], true);
@@ -388,9 +388,97 @@ async fn unsafe_or_unknown_systemd_stop_state_refuses_disruption_and_retains_pen
         serde_json::from_slice::<MemberListResponse>(&resumed.stdout).unwrap();
         assert_eq!(fixture.restart_count(), 1);
         let complete: Value = serde_json::from_slice(
-            &fs::read(fixture.nexus_home.join("service-upgrade.json")).unwrap(),
+            &fs::read(fixture.nexus_home.join("service-upgrade-receipt.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(complete["complete"], true);
+    }
+}
+
+#[test]
+fn queued_and_fresh_legacy_clients_cannot_read_or_replace_the_upgrade_record() {
+    use nexus::service_upgrade::protect_service_upgrade_record;
+    use std::io::Read;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("service-upgrade.json");
+    let lock = root.path().join("service-upgrade.lock");
+    let installer = fs::File::create(&lock).unwrap();
+    installer.try_lock().unwrap();
+    let queued = fs::File::open(&lock).unwrap();
+    assert!(matches!(
+        queued.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let previous = br#"{"complete":false,"daemon":true,"gateway":true}"#;
+    fs::write(&path, b"old complete stamp").unwrap();
+    // Pause migration after creating the exchange target. The installer
+    // publishes newer pending intent while still holding the original lock.
+    fs::create_dir(root.path().join("service-upgrade-receipt.json")).unwrap();
+    let pending = root.path().join("new-pending.tmp");
+    fs::write(&pending, previous).unwrap();
+    fs::rename(&pending, &path).unwrap();
+    protect_service_upgrade_record(root.path()).unwrap();
+    drop(installer);
+    for caller in [queued, fs::File::open(&lock).unwrap()] {
+        caller.try_lock().unwrap();
+        let mut bytes = Vec::new();
+        let err = fs::File::open(&path)
+            .unwrap()
+            .take(16385)
+            .read_to_end(&mut bytes)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EISDIR));
+        let stale = root.path().join("stale.tmp");
+        fs::write(&stale, b"stale").unwrap();
+        assert!(fs::rename(&stale, &path).is_err());
+        protect_service_upgrade_record(root.path()).unwrap();
+        assert_eq!(
+            fs::read(root.path().join("service-upgrade-receipt.json")).unwrap(),
+            previous
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_npm_commands_leave_a_live_daemon_and_pending_upgrade_alone() {
+    let mut fixture = Fixture::new();
+    let started = output(fixture.command(&["--json", "members"])).await;
+    fixture.pin_started_daemon();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let pid = fixture.nexus_home.join("daemon.pid");
+    let original_pid = fs::read(&pid).unwrap();
+    let stamp = fixture.nexus_home.join("service-upgrade-receipt.json");
+    let mut pending: Value = serde_json::from_slice(&fs::read(&stamp).unwrap()).unwrap();
+    pending["complete"] = json!(false);
+    pending["daemon"] = json!(true);
+    pending["gateway"] = json!(true);
+    pending["stamp"]["release"] = json!("99.0.0");
+    let saved = serde_json::to_vec(&pending).unwrap();
+    fs::write(&stamp, &saved).unwrap();
+    let newer = "[Service]\nExecStart=/newer/nexus daemon run\n";
+    fs::write(&fixture.unit, newer).unwrap();
+    let before = fs::read(&fixture.calls).unwrap();
+    for args in [
+        &["notify", "--target", "missing", "test"][..],
+        &["dm", "missing", "-m", "test"],
+        &["msg", "dm", "missing", "-m", "test"],
+        &["status"],
+        &["members"],
+    ] {
+        let result = output(fixture.command(args)).await;
+        assert_ne!(
+            result.status.code(),
+            Some(2),
+            "{args:?} {:?}",
+            result.stderr
+        );
+        assert_eq!(fs::read(&fixture.calls).unwrap(), before, "{args:?}");
+        assert_eq!(fs::read(&pid).unwrap(), original_pid);
+        assert_eq!(fs::read(&stamp).unwrap(), saved);
+        assert_eq!(fs::read_to_string(&fixture.unit).unwrap(), newer);
     }
 }

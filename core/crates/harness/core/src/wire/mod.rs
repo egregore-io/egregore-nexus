@@ -6,6 +6,7 @@
 //! without knowing any provider wire protocol or agent-program quirks.
 
 pub mod anthropic;
+pub mod auxiliary;
 pub mod decompress;
 pub mod google;
 pub mod openai;
@@ -208,6 +209,15 @@ impl Default for ExchangeCaller {
 }
 
 impl ExchangeCaller {
+    /// The caller's explicit link, if any. A digest match alone is not an ID.
+    pub fn explicit_client_message_id(&self) -> Option<&str> {
+        self.labels
+            .get("clientMessageId")
+            .or_else(|| self.labels.get("client_message_id"))
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+    }
+
     /// Normalize all string fields, replacing empty/whitespace values with `"unknown"`.
     pub fn normalized(&self) -> Self {
         fn clean(s: &str) -> String {
@@ -647,14 +657,7 @@ pub fn match_prompt_origin_ref(
     caller: &ExchangeCaller,
     state: &AdapterLaneState,
 ) -> Option<PromptOriginRef> {
-    let explicit_cid = caller
-        .labels
-        .get("clientMessageId")
-        .or_else(|| caller.labels.get("client_message_id"))
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(cid) = explicit_cid {
+    if let Some(cid) = caller.explicit_client_message_id() {
         if state.is_client_message_consumed(cid) {
             return None;
         }
@@ -671,6 +674,19 @@ pub fn match_prompt_origin_ref(
         .iter()
         .find(|r| r.text_sha256 == hash && !state.is_client_message_consumed(&r.client_message_id))
         .cloned()
+}
+
+/// A provider's user role alone does not establish who supplied this input.
+/// Keep a matched prompt's own attribution independent of the surrounding turn.
+pub fn attach_input_origin(
+    obj: &mut serde_json::Map<String, Value>,
+    origin: Option<&PromptOriginRef>,
+) {
+    if let Some(origin) = origin {
+        origin.attach_to_input(obj);
+    } else {
+        obj.entry("turnOrigin").or_insert_with(|| json!("unknown"));
+    }
 }
 
 impl PromptOriginRef {
@@ -1033,6 +1049,31 @@ pub fn build_proxy_error_piece_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_origin_preserves_terminal_and_linked_metadata() {
+        let mut data = serde_json::Map::new();
+        data.insert("turnOrigin".into(), json!("prompt"));
+        attach_input_origin(&mut data, None);
+        assert_eq!(data["turnOrigin"], "prompt");
+        data.clear();
+        attach_input_origin(&mut data, None);
+        assert_eq!(data["turnOrigin"], "unknown");
+        assert!(!data.contains_key("clientMessageId"));
+        data.clear();
+        let origin = PromptOriginRef {
+            client_message_id: "bus:1".into(),
+            text_sha256: String::new(),
+            turn_origin: Some("bus".into()),
+            is_meta: true,
+            wakeup_source: Some("message".into()),
+        };
+        attach_input_origin(&mut data, Some(&origin));
+        assert_eq!(data["clientMessageId"], "bus:1");
+        assert_eq!(data["turnOrigin"], "bus");
+        assert_eq!(data["isMeta"], true);
+        assert_eq!(data["wakeupSource"], "message");
+    }
 
     #[test]
     fn detects_wire_formats_and_tool_roles_from_canonical_rules() {

@@ -103,7 +103,7 @@ impl UpdatePort for SystemUpdatePort {
         let version = match self.context.method {
             InstallMethod::Npm => read_npm_version(&self.context)?,
             InstallMethod::Cargo => env!("CARGO_PKG_VERSION").into(),
-            InstallMethod::Manual | InstallMethod::Development => {
+            InstallMethod::Application | InstallMethod::Manual | InstallMethod::Development => {
                 return Err("automatic update requires an npm or Cargo installation".into())
             }
         };
@@ -280,7 +280,7 @@ fn parse_target_version(method: InstallMethod, output: &str) -> Result<String, S
             .map(str::to_owned)
             .ok_or_else(|| "Cargo registry response did not contain egregore-nexus".into())
             .and_then(nonempty_version),
-        InstallMethod::Manual | InstallMethod::Development => {
+        InstallMethod::Application | InstallMethod::Manual | InstallMethod::Development => {
             Err("automatic update requires an npm or Cargo installation".into())
         }
     }
@@ -314,7 +314,7 @@ fn verify_binary(context: &InstallContext, expected_version: &str) -> Result<(),
             return Err("replacement binary version does not match the requested version".into())
         }
         InstallMethod::Npm | InstallMethod::Cargo => {}
-        InstallMethod::Manual | InstallMethod::Development => {
+        InstallMethod::Application | InstallMethod::Manual | InstallMethod::Development => {
             return Err("automatic update requires an npm or Cargo installation".into())
         }
     }

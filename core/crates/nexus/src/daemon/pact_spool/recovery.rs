@@ -51,6 +51,23 @@ struct Row {
     data: Value,
 }
 
+// Keep only the evidence needed to distinguish a new suffix from a replay.
+pub(super) fn reported_identity(kind: Kind, data: &Value) -> String {
+    match kind {
+        Kind::UserInput => format!(
+            "client:{}",
+            digest(
+                data["clientMessageId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .as_bytes()
+            )
+        ),
+        Kind::ToolCall => identity(kind, data),
+        _ => "other".into(),
+    }
+}
+
 struct Piece {
     kind: Kind,
     data: Value,
@@ -62,6 +79,16 @@ fn decode(
     sid: &str,
     helper: &str,
     native: &str,
+) -> Option<(Vec<Piece>, Option<String>)> {
+    decode_rows(contents, sid, helper, native, false)
+}
+
+fn decode_rows(
+    contents: &str,
+    sid: &str,
+    helper: &str,
+    native: &str,
+    continuation: bool,
 ) -> Option<(Vec<Piece>, Option<String>)> {
     let mut pieces = Vec::<Piece>::new();
     let mut client = None;
@@ -84,7 +111,31 @@ fn decode(
             "DeliveryStatus" => Kind::DeliveryStatus,
             _ => return None,
         };
-        if let Some(c) = row.client_message_id.filter(|c| !c.trim().is_empty()) {
+        // The sink consumes its private stop marker before persistence.
+        // The persisted incomplete status is itself a terminal refusal.
+        if kind == Kind::TurnEnd && row.data["status"] == "incomplete" {
+            return None;
+        }
+        if continuation {
+            if row.data["incompleteContinuation"] != true
+                || row.data["incomplete"] == true
+                || row.data["dropped"] == true
+                || row.data["_syntheticStop"] == true
+                || row.data["lateAfterEnd"] == true
+                || row.data["scopedAfterEnd"] == true
+            {
+                return None;
+            }
+            if kind == Kind::UserInput {
+                let cid = row
+                    .client_message_id
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())?;
+                if row.data["clientMessageId"] != cid {
+                    return None;
+                }
+            }
+        } else if let Some(c) = row.client_message_id.filter(|c| !c.trim().is_empty()) {
             if client.as_ref().is_some_and(|other| other != &c) {
                 return None;
             }
@@ -100,7 +151,7 @@ fn decode(
                 .or_else(|| data["helper_id"].as_str())
                 .unwrap_or("")
                 != helper
-            || has_explicit_incomplete_flag(&data)
+            || (!continuation && has_explicit_incomplete_flag(&data))
             || (kind == Kind::ToolCall && tool(&data).is_none())
         {
             return None;
@@ -233,6 +284,8 @@ struct Claim<'a> {
     turn: &'a str,
     client: Option<&'a str>,
     tools: BTreeSet<String>,
+    continuation_inputs: Option<BTreeSet<String>>,
+    producer: Option<String>,
 }
 
 impl Claim<'_> {
@@ -245,7 +298,7 @@ impl Claim<'_> {
             .query(
                 "SELECT position,turn_id,owner, CASE WHEN ?5 IS NULL OR client=?5 OR EXISTS (
                 SELECT 1 FROM chat_prompt_links l WHERE l.turn_position=t.position
-                AND l.relation='client' AND l.identifier=?5) THEN 1 ELSE 0 END AS matches_client
+                AND l.relation='client' AND l.identifier=?5) THEN 1 ELSE 0 END AS matches_client,producer
              FROM chat_turn_owners t WHERE session_id=?1 AND helper_id=?2 AND
              (turn_id IN (?3,?4) OR client=?5 OR EXISTS (
                 SELECT 1 FROM chat_prompt_links l WHERE l.turn_position=t.position
@@ -267,6 +320,7 @@ impl Claim<'_> {
         if row.get::<String>(1).ok()? != self.turn
             || row.get::<String>(2).ok()? != "pact"
             || row.get::<i64>(3).ok()? != 1
+            || matches!((&self.producer, row.get::<Option<String>>(4).ok()?), (Some(a), Some(b)) if a != &b)
             || rows.next().await.ok()?.is_some()
         {
             return None;
@@ -303,12 +357,98 @@ impl Claim<'_> {
         if self.client.is_none() && self.native != self.turn && !linked {
             return None;
         }
+        if let Some(inputs) = &self.continuation_inputs {
+            if !linked {
+                return None;
+            }
+            for cid in inputs {
+                if self.client == Some(cid.as_str()) {
+                    return None;
+                }
+                let mut owners = txn.query(
+                    "SELECT position FROM chat_turn_owners t WHERE session_id=? AND helper_id=?
+                      AND (client=? OR EXISTS (SELECT 1 FROM chat_prompt_links WHERE turn_position=t.position
+                          AND relation='client' AND identifier=?))",
+                    params![self.session,self.helper,cid.as_str(),cid.as_str()],
+                ).await.ok()?;
+                let mut present = false;
+                while let Some(owner) = owners.next().await.ok()? {
+                    if owner.get::<i64>(0).ok()? != pos {
+                        return None;
+                    }
+                    present = true;
+                }
+                drop(owners);
+                if !present {
+                    if !link_tools {
+                        return None;
+                    }
+                    txn.execute(
+                        "INSERT INTO chat_prompt_links VALUES(?,'client',?)",
+                        params![pos, cid.as_str()],
+                    )
+                    .await
+                    .ok()?;
+                }
+            }
+        }
         txn.commit().await.ok()?;
         Some(())
     }
 }
 
+async fn reported_next(conn: &Connection, sid: &str, helper: &str, turn: &str) -> Option<u64> {
+    let row = conn
+        .query(
+            "WITH pending AS MATERIALIZED (
+            SELECT json_extract(j.value,'$.pieceSeq') seq,
+                   json_extract(j.value,'$.pieceCount') total
+            FROM pact_spool_pending_batches b, json_each(b.turn_meta_json) j
+            WHERE json_extract(j.value,'$.sessionId')=?1
+              AND COALESCE(json_extract(j.value,'$.helperId'),'')=?2
+              AND json_extract(j.value,'$.turnId')=?3
+         )
+         SELECT MAX(p.piece_seq)+1 FROM pact_spool_seen_pieces p
+         JOIN pact_spool_turn_source t USING(session_id,helper_id,turn_id)
+         WHERE p.session_id=?1 AND p.helper_id=?2 AND p.turn_id=?3
+           AND t.source='reported' AND t.sealed=0 AND NOT EXISTS (SELECT 1 FROM pending WHERE total IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM pact_spool_turn_flags
+               WHERE session_id=?1 AND helper_id=?2 AND turn_id=?3 AND dropped!=0)
+           AND NOT EXISTS (SELECT 1 FROM pact_spool_pieces
+               WHERE session_id=?1 AND helper_id=?2 AND turn_id=?3 AND piece_count IS NOT NULL)
+         HAVING MIN(p.piece_seq)=1 AND COUNT(*)=MAX(p.piece_seq)
+            AND SUM(CASE WHEN EXISTS (SELECT 1 FROM pact_spool_turn_coverage c
+                 WHERE c.session_id=?1 AND c.helper_id=?2 AND c.turn_id=?3 AND c.piece_seq=p.piece_seq)
+                OR EXISTS (SELECT 1 FROM pact_spool_pieces q
+                 WHERE q.session_id=?1 AND q.helper_id=?2 AND q.turn_id=?3 AND q.piece_seq=p.piece_seq)
+                OR p.piece_seq IN (SELECT seq FROM pending) THEN 1 ELSE 0 END)=COUNT(*)",
+            params![sid, helper, turn],
+        )
+        .await
+        .ok()?
+        .next()
+        .await
+        .ok()??;
+    u64::try_from(row.get::<i64>(0).ok()?).ok()
+}
+
 impl PactWaystationSpool {
+    /// Include acknowledged, prepared and queued pieces.
+    /// A queued end has not necessarily set sealed yet.
+    pub(crate) async fn reported_next(&self, sid: &str, helper: &str, turn: &str) -> Option<u64> {
+        let conn = self.conn.lock().await;
+        reported_next(&conn, sid, helper, turn).await
+    }
+
+    async fn has_recovered_tail(&self, claim: &Claim<'_>) -> bool {
+        let conn = self.conn.lock().await;
+        let Ok(mut rows) = conn.query(
+            "SELECT 1 FROM pact_spool_turn_source WHERE session_id=? AND helper_id=? AND turn_id=? AND exchange_id=?",
+            params![claim.session,claim.helper,claim.turn,format!("backup:{}",claim.native)],
+        ).await else { return false };
+        matches!(rows.next().await, Ok(Some(_)))
+    }
+
     async fn finish_from_backup(
         &self,
         binding: AgentHookBinding,
@@ -328,45 +468,96 @@ impl PactWaystationSpool {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
-        let mut rows = tx
-            .query(
-                "SELECT source,sealed FROM pact_spool_turn_source
-             WHERE session_id=? AND helper_id=? AND turn_id=?",
-                params![sid, helper, turn],
-            )
-            .await?;
-        if let Some(row) = rows.next().await? {
-            if row.get::<String>(0)? != "seen" || row.get::<i64>(1)? != 0 {
+        let continuation = claim.continuation_inputs.is_some();
+        let (offset, rest) = if continuation {
+            let Some(next) = reported_next(&tx, sid, helper, turn).await else {
+                return Ok(false);
+            };
+            // A position in the identity store proves ownership, not that the
+            // terminal result or a subsequent input is absent from PACT.
+            let mut rows = tx
+                .query(
+                    "SELECT identity FROM pact_spool_proxy_prefix
+                WHERE session_id=? AND helper_id=? AND turn_id=? ORDER BY piece_seq",
+                    params![sid, helper, turn],
+                )
+                .await?;
+            let mut prefix = BTreeSet::new();
+            let mut count = 0;
+            while let Some(row) = rows.next().await? {
+                prefix.insert(row.get::<String>(0)?);
+                count += 1;
+            }
+            drop(rows);
+            if count != next - 1 {
                 return Ok(false);
             }
-        } else if !new_turn {
-            return Ok(false);
-        }
-        drop(rows);
-        let mut rows = tx
-            .query(
-                "SELECT s.piece_seq,p.identity FROM pact_spool_seen_pieces s
+            for (index, piece) in pieces.iter().enumerate() {
+                match piece.kind {
+                    Kind::UserInput
+                        if prefix.contains(&reported_identity(piece.kind, &piece.data)) =>
+                    {
+                        return Ok(false)
+                    }
+                    Kind::ToolCall => {
+                        let Some(id) = tool(&piece.data) else {
+                            return Ok(false);
+                        };
+                        let base = format!("tool:{}", digest(id.as_bytes()));
+                        if (index == 0 && !prefix.contains(&format!("{base}:active")))
+                            || ["completed", "failed", "cancelled"]
+                                .iter()
+                                .any(|s| prefix.contains(&format!("{base}:{s}")))
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (next - 1, pieces)
+        } else {
+            let mut rows = tx
+                .query(
+                    "SELECT source,sealed FROM pact_spool_turn_source
+             WHERE session_id=? AND helper_id=? AND turn_id=?",
+                    params![sid, helper, turn],
+                )
+                .await?;
+            if let Some(row) = rows.next().await? {
+                if row.get::<String>(0)? != "seen" || row.get::<i64>(1)? != 0 {
+                    return Ok(false);
+                }
+            } else if !new_turn {
+                return Ok(false);
+            }
+            drop(rows);
+            let mut rows = tx
+                .query(
+                    "SELECT s.piece_seq,p.identity FROM pact_spool_seen_pieces s
              LEFT JOIN pact_spool_proxy_prefix p USING(session_id,helper_id,turn_id,piece_seq)
              WHERE s.session_id=? AND s.helper_id=? AND s.turn_id=? ORDER BY s.piece_seq",
-                params![sid, helper, turn],
-            )
-            .await?;
-        let mut prefix = Vec::new();
-        while let Some(row) = rows.next().await? {
-            if row.get::<i64>(0)? != prefix.len() as i64 + 1 {
-                return Ok(false);
+                    params![sid, helper, turn],
+                )
+                .await?;
+            let mut prefix = Vec::new();
+            while let Some(row) = rows.next().await? {
+                if row.get::<i64>(0)? != prefix.len() as i64 + 1 {
+                    return Ok(false);
+                }
+                prefix.push(row.get::<String>(1)?);
             }
-            prefix.push(row.get::<String>(1)?);
-        }
-        drop(rows);
-        let Some(rest) = suffix(&prefix, pieces) else {
-            return Ok(false);
+            drop(rows);
+            let Some(rest) = suffix(&prefix, pieces) else {
+                return Ok(false);
+            };
+            (prefix.len() as u64, rest)
         };
-        let count = (prefix.len() + rest.len()) as u64;
+        let count = offset + rest.len() as u64;
         let mut bytes = self.tracked_bytes.load(Ordering::Acquire);
         let mut added = 0;
         for (idx, p) in rest.into_iter().enumerate() {
-            let seq = (prefix.len() + idx + 1) as u64;
+            let seq = offset + idx as u64 + 1;
             let mut data = p.data;
             data["turnId"] = json!(turn);
             data["pieceSeq"] = json!(seq);
@@ -375,7 +566,21 @@ impl PactWaystationSpool {
             if !helper.is_empty() {
                 data["helperId"] = json!(helper)
             }
-            if let Some(c) = &client {
+            let piece_client = if continuation {
+                data.as_object_mut()
+                    .unwrap()
+                    .remove("incompleteContinuation");
+                if p.kind == Kind::UserInput {
+                    data["clientMessageId"].as_str().map(str::to_owned)
+                } else if p.kind == Kind::TurnEnd {
+                    client.clone()
+                } else {
+                    None
+                }
+            } else {
+                client.clone()
+            };
+            if let Some(c) = &piece_client {
                 data["clientMessageId"] = json!(c)
             }
             let piece_count = (p.kind == Kind::TurnEnd).then_some(count);
@@ -402,7 +607,7 @@ impl PactWaystationSpool {
                 binding: binding.clone(),
                 helper_id: (!helper.is_empty()).then(|| helper.to_owned()),
                 turn_id: Some(turn.into()),
-                client_message_id: client.clone(),
+                client_message_id: piece_client,
                 piece_seq: Some(seq),
                 piece_count,
                 late_after_end: false,
@@ -431,6 +636,10 @@ impl PactWaystationSpool {
         tx.execute("INSERT INTO pact_spool_turn_source(session_id,helper_id,turn_id,source,sealed,updated_at)
              VALUES(?,?,?,'reported',0,?) ON CONFLICT(session_id,helper_id,turn_id)
              DO UPDATE SET source='reported',updated_at=excluded.updated_at",params![sid,helper,turn,nexus_common::now()]).await?;
+        if continuation {
+            tx.execute("UPDATE pact_spool_turn_source SET exchange_id=? WHERE session_id=? AND helper_id=? AND turn_id=?",
+                params![format!("backup:{}",claim.native),sid,helper,turn]).await?;
+        }
         // Commit routing before making the suffix drainable. If interrupted
         // between databases, retry binds the same IDs to the same open owner.
         if claim.confirm(store, true).await.is_none() {
@@ -470,7 +679,55 @@ pub(crate) async fn recover(
         return None;
     }
     let path = gateway.proxy_backup_spool_path(sid)?;
-    let (mut pieces, client) = decode(&read(&path).await?, &sid.0, helper, native)?;
+    let contents = read(&path).await?;
+    let mut continuation_inputs = None;
+    let mut producer = None;
+    let (mut pieces, client) = if let Some(whole) = decode(&contents, &sid.0, helper, native) {
+        whole
+    } else {
+        let (tail, _) = decode_rows(&contents, &sid.0, helper, native, true)?;
+        for piece in &tail {
+            for key in ["producerTurnId", "runId", "run_id"] {
+                if let Some(id) = piece.data[key]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    if producer.as_deref().is_some_and(|other| other != id) {
+                        return None;
+                    }
+                    producer = Some(id.to_owned());
+                }
+            }
+        }
+        let first = tail.first()?;
+        if first.kind != Kind::ToolCall
+            || !matches!(
+                first.data["status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "canceled")
+            )
+        {
+            return None;
+        }
+        let owner =
+            chat_history::owner_turn_for_tool_call(store, &sid.0, helper, tool(&first.data)?)
+                .await
+                .ok()??;
+        if owner == native || owner.starts_with("seen-turn-") {
+            return None;
+        }
+        let opener = chat_history::client_message_for_turn(store, &sid.0, helper, &owner)
+            .await
+            .ok()??;
+        let mut ids = BTreeSet::new();
+        for input in tail.iter().filter(|p| p.kind == Kind::UserInput) {
+            if !ids.insert(input.data["clientMessageId"].as_str()?.to_owned()) {
+                return None;
+            }
+        }
+        continuation_inputs = Some(ids);
+        (tail, Some(opener))
+    };
     let mut owners = BTreeSet::new();
     if let Some(cid) = client.as_deref() {
         if let Some(turn) = chat_history::owner_turn_for_client_message(store, &sid.0, helper, cid)
@@ -508,6 +765,8 @@ pub(crate) async fn recover(
         turn: &turn,
         client: client.as_deref(),
         tools,
+        continuation_inputs,
+        producer,
     };
     let feeder = gateway.daemon_pact_feeder()?;
     let mut settled = feeder.spool().settled.subscribe();
@@ -516,6 +775,9 @@ pub(crate) async fn recover(
         .ok()?;
     if state == TurnCompletionState::Completed {
         claim.confirm(store, false).await?;
+        if claim.continuation_inputs.is_some() && !feeder.spool().has_recovered_tail(&claim).await {
+            return None;
+        }
         gateway.prune_proxy_backup_spool(sid, helper, native);
         return Some(());
     }
@@ -566,6 +828,11 @@ pub(crate) async fn recover(
                 == TurnCompletionState::Completed
             {
                 claim.confirm(store, false).await?;
+                if claim.continuation_inputs.is_some()
+                    && !feeder.spool().has_recovered_tail(&claim).await
+                {
+                    return None;
+                }
                 gateway.prune_proxy_backup_spool(sid, helper, native);
                 return Some(());
             }
@@ -670,6 +937,234 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resumed_reported_backup_joins_only_contiguous_rows_once() {
+        let mut rows = Vec::new();
+        for seq in 1..=37 {
+            let (kind, mut data) = match seq {
+                1 => (Kind::ToolCall, json!({"id":"anchor","status":"completed"})),
+                12 | 25 | 31 => (
+                    Kind::UserInput,
+                    json!({"clientMessageId":format!("input-{seq}"),"text":"more"}),
+                ),
+                13 | 32 | 35 | 36 => (Kind::Text, json!({"text":format!("answer-{seq}")})),
+                37 => (Kind::TurnEnd, json!({"pieceCount":37})),
+                _ => (
+                    Kind::ToolCall,
+                    json!({"id":format!("tool-{seq}"),"status":"completed"}),
+                ),
+            };
+            data["incompleteContinuation"] = json!(true);
+            data["turnId"] = json!("tail");
+            data["pieceSeq"] = json!(seq);
+            rows.push(
+                json!({"sessionId":"session","helperId":"","turnId":"tail",
+                "clientMessageId":data["clientMessageId"],"kind":format!("{kind:?}"),
+                "createdAtMs":seq+23,"data":data})
+                .to_string(),
+            );
+        }
+        let raw = rows.join("\n");
+        let mut interrupted = rows.clone();
+        let mut end: Value = serde_json::from_str(interrupted.last().unwrap()).unwrap();
+        end["data"]["status"] = json!("incomplete");
+        assert!(end["data"].get("_syntheticStop").is_none());
+        *interrupted.last_mut().unwrap() = end.to_string();
+        let saved = interrupted.join("\n");
+        assert!(decode_rows(&saved, "session", "", "tail", true).is_none());
+        assert!(decode(&saved, "session", "", "tail").is_none());
+        rows.remove(12);
+        assert!(decode_rows(&rows.join("\n"), "session", "", "tail", true).is_none());
+        exercise_reported_backup(&raw).await;
+    }
+
+    async fn exercise_reported_backup(raw: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.db");
+        let spool = PactWaystationSpool::open(&path).await.unwrap();
+        let daemon = nexus_store::DaemonStore::open_with_transport(
+            &dir.path().join("nexus.db").to_string_lossy(),
+            &dir.path().join("transport.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let store = daemon.compatibility_store();
+        let first: Row = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        let sid = first.session_id.as_str();
+        let native = first.turn_id.as_str();
+        let anchor = tool(&first.data).unwrap();
+        let binding = AgentHookBinding {
+            agent_id: "agent".into(),
+            runtime_id: "session".into(),
+            session_id: sid.into(),
+        };
+        let turn = "open";
+        store.identity_conn().execute(
+            "INSERT INTO chat_turn_owners(session_id,helper_id,turn_id,owner,segment,client,started,incomplete)
+             VALUES (?1,'',?2,'pact','part','opener',1,1)",params![sid,turn]).await.unwrap();
+        store.identity_conn().execute(
+            "INSERT INTO chat_tool_owners SELECT session_id,helper_id,?,position FROM chat_turn_owners",
+            params![anchor]).await.unwrap();
+        for seq in 1..=23 {
+            let (kind, mut data) = match seq {
+                1 => (
+                    Kind::UserInput,
+                    json!({"clientMessageId":"opener","text":"start"}),
+                ),
+                23 => (Kind::ToolCall, json!({"id":anchor,"status":"in_progress"})),
+                _ => (Kind::Text, json!({"text":"before"})),
+            };
+            data["pieceSeq"] = json!(seq);
+            data["turnId"] = json!(turn);
+            spool
+                .enqueue(SpoolPieceInput {
+                    source: RecorderPieceSource::Reported,
+                    exchange_id: None,
+                    step_number: None,
+                    invocation_id: format!("before-{seq}"),
+                    binding: binding.clone(),
+                    helper_id: None,
+                    turn_id: Some(turn.into()),
+                    client_message_id: Some("opener".into()),
+                    piece_seq: Some(seq),
+                    piece_count: None,
+                    late_after_end: false,
+                    kind,
+                    data,
+                    created_at: 1,
+                })
+                .await
+                .unwrap();
+        }
+        let batch = spool
+            .prepare_next_batch(64, 2000000)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(spool);
+        let spool = PactWaystationSpool::open(&path).await.unwrap();
+        assert_eq!(spool.reported_next(sid, "", turn).await, Some(24));
+
+        let (expected, _) = decode_rows(raw, sid, "", native, true).unwrap();
+        let ids = expected
+            .iter()
+            .filter(|p| p.kind == Kind::UserInput)
+            .map(|p| p.data["clientMessageId"].as_str().unwrap().to_owned())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), 3);
+        let claim = Claim {
+            session: sid,
+            helper: "",
+            native,
+            turn,
+            client: Some("opener"),
+            tools: expected
+                .iter()
+                .filter(|p| p.kind == Kind::ToolCall)
+                .filter_map(|p| tool(&p.data).map(str::to_owned))
+                .collect(),
+            continuation_inputs: Some(ids),
+            producer: Some("a".into()),
+        };
+        store
+            .identity_conn()
+            .execute("UPDATE chat_turn_owners SET producer='other'", ())
+            .await
+            .unwrap();
+        let (pieces, _) = decode_rows(raw, sid, "", native, true).unwrap();
+        assert!(!spool
+            .finish_from_backup(binding.clone(), &store, &claim, pieces)
+            .await
+            .unwrap());
+        assert_eq!(spool.reported_next(sid, "", turn).await, Some(24));
+        // A refused claim schedules a rollback while holding the write lock.
+        // Use the same lock so the test cannot write inside that transaction.
+        let txn = store.begin_identity_write_txn("fixture_owner").await.unwrap();
+        txn.execute("UPDATE chat_turn_owners SET producer='a'", ()).await.unwrap();
+        txn.commit().await.unwrap();
+        for overlap in [
+            reported_identity(Kind::ToolCall, &first.data),
+            reported_identity(Kind::UserInput, &expected[11].data),
+        ] {
+            spool
+                .conn
+                .lock()
+                .await
+                .execute(
+                    "UPDATE pact_spool_proxy_prefix SET identity=? WHERE piece_seq=22",
+                    params![overlap],
+                )
+                .await
+                .unwrap();
+            let (pieces, _) = decode_rows(raw, sid, "", native, true).unwrap();
+            assert!(!spool
+                .finish_from_backup(binding.clone(), &store, &claim, pieces)
+                .await
+                .unwrap());
+            assert_eq!(spool.reported_next(sid, "", turn).await, Some(24));
+        }
+        spool
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE pact_spool_proxy_prefix SET identity='other' WHERE piece_seq=22",
+                (),
+            )
+            .await
+            .unwrap();
+        for accepted in [true, false] {
+            let (pieces, _) = decode_rows(raw, sid, "", native, true).unwrap();
+            assert_eq!(
+                spool
+                    .finish_from_backup(binding.clone(), &store, &claim, pieces)
+                    .await
+                    .unwrap(),
+                accepted
+            );
+        }
+        // The original prepared batch must still be first, even after
+        // accepting the tool completion and suffix before its ACK.
+        let retry = spool
+            .prepare_next_batch(64, 2000000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.invocation_ids, batch.invocation_ids);
+        spool.ack_batch(&retry).await.unwrap();
+        let batch = spool
+            .prepare_next_batch(64, 2000000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.events.len(), 37);
+        for (idx, (actual, prior)) in batch.events.iter().zip(&expected).enumerate() {
+            assert_eq!(actual.kind, prior.kind);
+            assert_eq!(actual.data["pieceSeq"], idx + 24);
+            assert_eq!(actual.data["turnId"], turn);
+            assert!(actual.data.get("incompleteContinuation").is_none());
+            for (key, value) in prior.data.as_object().unwrap() {
+                if !matches!(
+                    key.as_str(),
+                    "pieceSeq"
+                        | "turnId"
+                        | "incompleteContinuation"
+                        | "pieceCount"
+                        | "source"
+                        | "recordingSource"
+                ) {
+                    assert!(actual.data[key] == *value);
+                }
+            }
+        }
+        assert_eq!(batch.events[36].data["pieceCount"], 60);
+        let ack = spool.ack_batch(&batch).await.unwrap();
+        assert_eq!(ack.completed_turns.len(), 1);
+        assert!(spool.has_recovered_tail(&claim).await);
+        assert!(claim.confirm(&store, false).await.is_some());
+        assert!(spool.reported_next(sid, "", turn).await.is_none());
+    }
+
+    #[tokio::test]
     async fn missed_tool_results_and_answer_survive_reopen_and_late_replay() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spool.db");
@@ -770,6 +1265,8 @@ mod tests {
             native: "native",
             turn,
             client: client.as_deref(),
+            continuation_inputs: None,
+            producer: None,
             tools: [
                 "toolu_one".to_owned(),
                 "toolu_two".to_owned(),

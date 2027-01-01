@@ -76,8 +76,11 @@ libc = "0.2"
 url = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["event", "process"] }
+rustix = { version = "1", features = ["event", "process", "fs"] }
 zbus = "4.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

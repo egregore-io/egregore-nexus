@@ -168,6 +168,38 @@ pub(crate) async fn seen_turn_completion_state(
     }
 }
 
+/// A steer filled in by the proxy under the native owner may later
+/// arrive on the native transcript. Only an actual user-input link counts.
+pub(crate) async fn native_input_recorded(
+    store: &Store, session: &str, helper: &str, client: &str,
+) -> Result<bool, NexusError> {
+    let mut rows = store.identity_conn().query(
+        "SELECT 1 FROM chat_prompt_links l JOIN chat_turn_owners t ON t.position=l.turn_position
+         WHERE t.session_id=?1 AND t.helper_id=?2 AND t.turn_id NOT LIKE 'seen-turn-%'
+         AND l.relation='client' AND l.identifier=?3 LIMIT 1",
+        params![session,helper,client],
+    ).await.map_err(error)?;
+    Ok(rows.next().await.map_err(error)?.is_some())
+}
+
+/// A SQLite fallback still owns its turn even though it has no PACT receipt.
+pub(crate) async fn has_turn_owner(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    turn_id: &str,
+) -> Result<bool, NexusError> {
+    let mut rows = store
+        .identity_conn()
+        .query(
+            "SELECT 1 FROM chat_turn_owners WHERE session_id=?1 AND helper_id=?2 AND turn_id=?3",
+            params![session_id, helper_id, turn_id],
+        )
+        .await
+        .map_err(error)?;
+    Ok(rows.next().await.map_err(error)?.is_some())
+}
+
 /// Consult durable turn ownership for `(session_id, helper_id, client_message_id)` across both
 /// native (`"reported"`) and proxy (`"seen"`) paths so disconnect/reconnect replays never
 /// double-record the same prompt under a second `turn_id`.
@@ -299,7 +331,12 @@ pub async fn record(
         params![sid,helper,turn]).await.map_err(error)?.next().await.map_err(error)?.is_some() {
         return Ok(Pact);
     }
-    let proposed = if seq == 1 {
+    // A restored proxy lane can outlive its opener. Preserve the surviving
+    // sequence numbers and use the same peer checks as a normal opener.
+    let orphan = seq != 1
+        && turn.starts_with("seen-turn-")
+        && !has_turn_owner(store, sid, helper, turn).await?;
+    let proposed = if seq == 1 || orphan {
         let home = store
             .identity_home()
             .ok_or_else(|| error("no identity home"))?;
@@ -343,7 +380,7 @@ pub async fn record(
         }
     }
     if let Some(owner) = proposed {
-        let initial_incomplete = if owner == "pact" && premark_pact_incomplete {
+        let initial_incomplete = if orphan || (owner == "pact" && premark_pact_incomplete) {
             1i64
         } else {
             0i64
@@ -436,7 +473,7 @@ pub async fn record(
             }
         }
     }
-    if !late && kind == AgentUpdateKind::UserInput {
+    if (!late || data["scopedAfterEnd"] == true) && kind == AgentUpdateKind::UserInput {
         let links = [
             ("client", &data["clientMessageId"]),
             ("client", &data["client_message_id"]),

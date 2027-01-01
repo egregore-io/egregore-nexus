@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { createServer, type Server } from "node:http";
 import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import type { AddressInfo } from "node:net";
