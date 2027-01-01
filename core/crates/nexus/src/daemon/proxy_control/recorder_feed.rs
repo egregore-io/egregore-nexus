@@ -2307,6 +2307,24 @@ async fn persist_completed_exchange(
                 || emission.data["lateAfterEnd"] == true
                 || emission.data["scopedAfterEnd"] == true)
         {
+            // Serialize the input claim with native admission. A late proxy
+            // copy of a scoped input consumes no sequence number.
+            let _input_guard = if emission.kind == AgentUpdateKind::UserInput {
+                let guard = cfg.native_sink.lane_mutex(&emission.session_id.0, &plan.helper_id)
+                    .lock_owned().await;
+                if let Some(cid) = emission.data["clientMessageId"].as_str() {
+                    if let Some((owner, None)) = cfg.feeder.spool()
+                        .pending_input(&emission.session_id.0, &plan.helper_id, cid).await.map_err(|_| ())? {
+                        if owner.starts_with("seen-turn-") && emission.data["turnId"] == owner {
+                            plan.omitted.lock().unwrap_or_else(|e| e.into_inner()).push(emission.item_position);
+                            continue;
+                        }
+                    }
+                }
+                Some(guard)
+            } else {
+                None
+            };
             destination = match crate::daemon::chat_history::record(
                 &cfg.store,
                 &emission.session_id,
@@ -2580,6 +2598,9 @@ for line in sys.stdin:
         if any(e["document"]["data"].get("turnOrigin") in ("harness:command_check", "harness:summary", "unknown") for e in req["events"]):
             with open(os.path.join(os.path.dirname(__file__), "auxiliary-batches"), "a") as sample:
                 print(line, file=sample, end="")
+        with open(os.path.join(os.path.dirname(__file__), "documents"), "a") as docs:
+            for event in req["events"]:
+                print(json.dumps(event["document"]), file=docs)
         with open(os.path.join(os.path.dirname(__file__), "input-order"), "a") as observed:
             for event in req.get("events", []):
                 data = event.get("document", {}).get("data", {})
@@ -2882,6 +2903,162 @@ for line in sys.stdin:
         assert_eq!(docs[3]["data"]["id"], "other");
         assert_eq!(docs[3]["data"]["result"], "  output  ");
         assert_eq!(docs[4]["data"]["text"], "answer-result");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proxy_opener_keeps_later_native_inputs_once() {
+        use crate::daemon::chat_history::{record, Destination};
+        use nexus_contracts::{AgentUpdateKind::*, EventSink, WsEvent};
+
+        let (dir, nexus_home, store, feeder) = feed_fixture().await;
+        let gw = crate::daemon::gateway_stream_socket::GatewayStreamPublisher::new(64);
+        gw.attach_daemon_pact_recorder(feeder.clone());
+        let sink = crate::daemon::services::ws_sink::WsSink::new(64, Some(store.clone()))
+            .with_gateway_stream(gw);
+        let sid = SessionId("s_proxy_feed_test".into());
+        let opener = json!({"turnId":"seen-turn-first","pieceSeq":1,
+            "clientMessageId":"first","text":"first"});
+        assert_eq!(record(&store, &sid, UserInput, &opener, 100, true, true).await.unwrap(),
+            Destination::Pact);
+        assert!(feeder.observe_seen_durable(&store, &sid, UserInput, &opener,
+            "first", 1, 0, Some(1), Some(100)).await.unwrap());
+        for id in ["first", "new-a", "new-b", "new-a"] {
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(), kind: UserInput,
+                data: json!({"clientMessageId":id,"text":if id == "first" { "first" } else { "same" }}),
+            }).await;
+        }
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(), kind: TurnEnd, data: json!({"ok":true}),
+        }).await;
+        // A later proxy request carries the first steer again. It must lose
+        // only that piece and close the original owner with no sequence hole.
+        struct Replay;
+        impl ProxyExchangeHandler for Replay {
+            fn plan_exchange(&self, ex: &CapturedProxyExchange) -> ExchangeDispatchPlan {
+                let sid = ex.session_id().unwrap();
+                let mut plan = ExchangeDispatchPlan::from_pieces(vec![
+                    FeedPieceEmission {
+                        session_id: sid.clone(), kind: UserInput,
+                        data: json!({"turnId":"seen-turn-first","pieceSeq":2,
+                            "clientMessageId":"new-a","text":"same"}),
+                        exchange_id: ex.exchange_id.clone(), attempt: 1,
+                        item_position: 0, step_number: Some(1),
+                    },
+                    FeedPieceEmission {
+                        session_id: sid.clone(), kind: TurnEnd,
+                        data: json!({"turnId":"seen-turn-first","pieceSeq":3,"pieceCount":3}),
+                        exchange_id: ex.exchange_id.clone(), attempt: 1,
+                        item_position: 1, step_number: Some(1),
+                    },
+                ]);
+                plan.session_id = Some(sid);
+                plan.turn_id = Some("seen-turn-first".into());
+                plan
+            }
+        }
+        let cfg = ProxyRecorderFeedClientConfig {
+            native_sink: sink, nexus_home, store: store.clone(), feeder: feeder.clone(),
+            handler: Arc::new(Replay), core_events: None,
+            feed_ready: Arc::new(AtomicBool::new(false)), shutdown: CancellationToken::new(),
+        };
+        let next = PendingExchange::new(
+            3, "later".into(), "binding".into(), json!({"sessionId":sid.0}), 102,
+        ).into_captured(true, Some(200), None, false, 4);
+        persist_completed_exchange(&cfg, &next).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while feeder.spool().tracked_bytes() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        persist_completed_exchange(&cfg, &next).await.unwrap();
+        feeder.shutdown().await;
+        let docs: Vec<Value> = std::fs::read_to_string(dir.path().join("documents")).unwrap()
+            .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let ids: Vec<_> = docs.iter().filter(|doc| doc["kind"] == "user_input")
+            .map(|doc| doc["data"]["clientMessageId"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["first", "new-a", "new-b"]);
+        assert_eq!(docs.len(), 4);
+        assert!(docs.iter().all(|doc| doc["data"]["turnId"] == "seen-turn-first"));
+        assert_eq!(docs[3]["kind"], "turn_end");
+        assert_eq!(docs[3]["data"]["pieceCount"], 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_tool_keeps_later_native_inputs_once() {
+        use crate::daemon::chat_history::{record, Destination};
+        use nexus_contracts::{AgentUpdateKind::*, EventSink, WsEvent};
+
+        let (dir, _, store, feeder) = feed_fixture().await;
+        let gw = crate::daemon::gateway_stream_socket::GatewayStreamPublisher::new(64);
+        gw.attach_daemon_pact_recorder(feeder.clone());
+        let sink = crate::daemon::services::ws_sink::WsSink::new(64, Some(store.clone()))
+            .with_gateway_stream(gw);
+        let sid = SessionId("s_proxy_feed_test".into());
+        for (index, (kind, mut data)) in [
+            (UserInput, json!({"text":"already","clientMessageId":"already"})),
+            (ToolCall, json!({"id":"shared","tool":"lookup","status":"in_progress"})),
+        ].into_iter().enumerate() {
+            data["turnId"] = "seen-turn-overlap".into();
+            data["pieceSeq"] = (index + 1).into();
+            assert_eq!(record(&store, &sid, kind, &data, 100, true, true).await.unwrap(), Destination::Pact);
+            assert!(feeder.observe_seen_durable(&store, &sid, kind, &data,
+                "overlap", 1, index, Some(1), Some(100)).await.unwrap());
+        }
+        for (kind, data) in [
+            (UserInput, json!({"clientMessageId":"open","text":"open"})),
+            (Text, json!({"text":"before"})),
+            (ToolCall, json!({"id":"shared","tool":"lookup","status":"in_progress"})),
+            (ToolCall, json!({"id":"shared","tool":"lookup","status":"completed"})),
+            (UserInput, json!({"clientMessageId":"five","text":"same"})),
+            (Text, json!({"text":"after"})),
+            (UserInput, json!({"clientMessageId":"already","text":"already"})),
+            (UserInput, json!({"clientMessageId":"eight","text":"same"})),
+            (TurnEnd, json!({"ok":true})),
+        ] {
+            sink.emit(WsEvent::AgentUpdate {session_id:sid.clone(), kind, data}).await;
+        }
+        // The same input flowing in the opposite direction also loses its claim.
+        let replay = json!({"turnId":"seen-turn-overlap","pieceSeq":3,
+            "clientMessageId":"five","text":"same"});
+        assert_eq!(record(&store, &sid, UserInput, &replay, 101, true, true).await.unwrap(),
+            Destination::AlreadyOwnedByPeer);
+
+        let end = json!({"turnId":"seen-turn-overlap","pieceSeq":3,"pieceCount":3,"ok":true});
+        assert_eq!(record(&store, &sid, TurnEnd, &end, 102, true, true).await.unwrap(),
+            Destination::Pact);
+        assert!(feeder.observe_seen_durable(&store, &sid, TurnEnd, &end,
+            "overlap", 1, 3, Some(1), Some(102)).await.unwrap());
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while feeder.spool().tracked_bytes() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        feeder.shutdown().await;
+        let docs: Vec<Value> = std::fs::read_to_string(dir.path().join("documents")).unwrap()
+            .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(docs.len(), 9, "{docs:?}");
+        assert_eq!(docs.iter().filter(|doc| doc["kind"] == "tool_call").count(), 1);
+        for id in ["open", "five", "eight", "already"] {
+            assert_eq!(docs.iter().filter(|doc| doc["kind"] == "user_input"
+                && doc["data"]["clientMessageId"] == id).count(), 1, "{docs:?}");
+        }
+        let turn = &docs.iter().find(|doc| doc["data"]["clientMessageId"] == "open")
+            .unwrap()["data"]["turnId"];
+        let native: Vec<_> = docs.iter().filter(|doc| &doc["data"]["turnId"] == turn).collect();
+        assert_eq!(native.len(), 6, "{docs:?}");
+        for (index, kind) in ["user_input", "text", "user_input", "text", "user_input", "turn_end"]
+            .into_iter().enumerate() {
+            assert_eq!(native[index]["kind"], kind);
+            assert_eq!(native[index]["data"]["pieceSeq"], index + 1);
+        }
+        assert_eq!(native[2]["data"]["clientMessageId"], "five");
+        assert_eq!(native[3]["data"]["text"], "after");
+        assert_eq!(native[4]["data"]["clientMessageId"], "eight");
+        assert_eq!(native[5]["data"]["pieceCount"], 6);
     }
 
     #[cfg(unix)]
