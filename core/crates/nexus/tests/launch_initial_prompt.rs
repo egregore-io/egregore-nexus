@@ -391,3 +391,34 @@ async fn invalid_initial_prompt_template_is_rejected_before_runtime_is_addressab
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
 }
+
+#[tokio::test]
+async fn first_prompt_is_visible_to_proxy_during_send_and_retracted_on_refusal() {
+    for reject in [false, true] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (release, gate) = oneshot::channel();
+        let state = state_with_exec(Arc::new(InitialPromptExec::new(tx, Some(gate), reject))).await;
+        let launcher = state.clone();
+        let launch = tokio::spawn(async move {
+            launcher
+                .launch_agent(
+                    launch_request("first", Some("Hello <var.name>")),
+                    PROJECT,
+                    None,
+                )
+                .await
+        });
+        let session = wait_for_registered(&state, "first").await;
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(event, Some(ExecEvent::Prompt(text)) if text == "Hello first"));
+        let refs = state.delivery_confirmation.recent_prompt_refs(&session.0);
+        assert_eq!(refs.len(), 1, "proxy can observe the request before acceptance");
+        assert_eq!(refs[0].client_message_id, format!("initial-prompt:{}", session.0));
+        release.send(()).unwrap();
+        assert_eq!(launch.await.unwrap().is_err(), reject);
+        let retained = state.delivery_confirmation.recent_prompt_refs(&session.0);
+        assert_eq!(retained.len(), if reject { 0 } else { 1 });
+    }
+}
