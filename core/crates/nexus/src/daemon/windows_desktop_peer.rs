@@ -281,6 +281,8 @@ impl PinnedImage {
 }
 
 // The task definition alone cannot establish which process launched this tray.
+mod schedule;
+
 // Ask the local SCM for the live Schedule service and reject a recycled PID.
 fn schedule_pid() -> Option<u32> {
     use windows_sys::Win32::System::Services::*;
@@ -314,7 +316,10 @@ fn schedule_pid() -> Option<u32> {
 pub(super) fn scheduled_supervisor(tray: &WindowsDesktopPeer) -> Result<(), &'static str> {
     let daemon = WindowsDesktopPeer::capture(std::process::id())
         .map_err(|_| "tray daemon identity unavailable")?;
-    if daemon.parent_pid() != tray.pid() || daemon.start_ticks() <= tray.start_ticks() {
+    if tray.session_id() == 0
+        || daemon.parent_pid() != tray.pid()
+        || daemon.start_ticks() <= tray.start_ticks()
+    {
         return Err("tray daemon parent mismatch");
     }
     let pid = schedule_pid().ok_or("tray Schedule service unavailable")?;
@@ -323,18 +328,41 @@ pub(super) fn scheduled_supervisor(tray: &WindowsDesktopPeer) -> Result<(), &'st
     }
     // SAFETY: process metadata only. A successful open transfers ownership.
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if raw.is_null() {
-        return Err("tray Schedule process unavailable");
+    let handle = if raw.is_null() {
+        // SAFETY: read the calling thread error before any other Windows API.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        tracing::warn!(win32_error = error, "Schedule process handle unavailable");
+        if error != windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED {
+            return Err("tray Schedule process unavailable");
+        }
+        None
+    } else {
+        // SAFETY: OpenProcess returned a new, non-null handle.
+        Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+    };
+    let birth = schedule::snapshot(pid, tray, &daemon).ok_or("tray Schedule snapshot invalid")?;
+    if let Some(handle) = handle.as_ref() {
+        let [mut created, mut exit, mut kernel, mut cpu] = [FILETIME::default(); 4];
+        // SAFETY: held process handle and four writable, independent FILETIMEs.
+        if unsafe {
+            GetProcessTimes(
+                handle.as_raw_handle(),
+                &mut created,
+                &mut exit,
+                &mut kernel,
+                &mut cpu,
+            )
+        } == 0
+        {
+            return Err("tray Schedule creation time unavailable");
+        }
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        if ticks != birth {
+            return Err("tray Schedule creation time mismatch");
+        }
     }
-    let _handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let [mut created, mut exit, mut kernel, mut cpu] = [FILETIME::default(); 4];
-    // SAFETY: held process handle and four writable, independent FILETIMEs.
-    if unsafe { GetProcessTimes(raw, &mut created, &mut exit, &mut kernel, &mut cpu) } == 0 {
-        return Err("tray Schedule creation time unavailable");
-    }
-    let birth = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    if birth == 0 || birth >= tray.start_ticks() {
-        return Err("tray Schedule start order invalid");
+    if schedule_pid() != Some(pid) || schedule::snapshot(pid, tray, &daemon) != Some(birth) {
+        return Err("tray Schedule generation changed");
     }
     if schedule_pid() != Some(pid) {
         return Err("tray Schedule identity changed");
