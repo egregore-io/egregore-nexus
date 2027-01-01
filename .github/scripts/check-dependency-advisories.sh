@@ -116,6 +116,16 @@ for lock in "${LOCKFILES[@]}"; do
       echo "::group::pnpm audit $dir"
       pnpm --dir "$dir" audit --audit-level=moderate --json > "$report" 2> "$err_file"
       rc=$?
+      # Only drizzle-kit uses this esbuild for transforms. It never runs the affected development server.
+      if [[ "$lock" == gateway/pnpm-lock.yaml && "$rc" == 1 ]] && jq -e '
+        .error == null and (.advisories | length == 1) and
+        all(.advisories[]; .github_advisory_id == "GHSA-67mh-4wv8-2f99" and
+          .module_name == "esbuild" and .severity == "moderate" and
+          .findings == [{"version":"0.18.20","paths":[".>drizzle-kit>@esbuild-kit/esm-loader>@esbuild-kit/core-utils>esbuild"]}])
+      ' "$report" >/dev/null; then
+        echo "::notice::Only the known drizzle-kit esbuild development server advisory remains"
+        rc=0
+      fi
       echo "::endgroup::"
       ;;
     package-lock.json)

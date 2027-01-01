@@ -10,8 +10,8 @@ test('SDK owns the exact MIT ws dependency and exports its live and lossless sur
   assert.equal((await lstat(new URL('../node_modules/', import.meta.url))).isSymbolicLink(), false);
   assert.equal((await lstat(new URL('../node_modules/ws/', import.meta.url))).isSymbolicLink(), false);
   const ws = JSON.parse(await readFile(wsUrl));
-  assert.equal(pkg.dependencies.ws, '8.23.2'); assert.equal(ws.version, '8.23.2');
-  assert.equal(lock.packages['node_modules/ws'].version, '8.23.2');
+  assert.equal(pkg.dependencies.ws, '8.23.4'); assert.equal(ws.version, '8.23.4');
+  assert.equal(lock.packages['node_modules/ws'].version, '8.23.4');
   assert.equal(ws.license, 'MIT'); assert.equal(pkg.engines.node, '>=20');
   assert.equal((await realpath(wsUrl)).startsWith(await realpath(new URL('../node_modules/', import.meta.url))), true);
   assert.match(await readFile(new URL('../node_modules/ws/LICENSE', import.meta.url), 'utf8'), /Permission is hereby granted/);
@@ -27,6 +27,6 @@ test('SDK owns the exact MIT ws dependency and exports its live and lossless sur
   const paths = (await files()).sort(), digest = createHash('sha256');
   for (const path of paths) digest.update(path + '\0' + createHash('sha256').update(await readFile(new URL(path, root))).digest('hex') + '\n');
   assert.equal(paths.length, 19);
-  assert.equal(digest.digest('hex'), '38518754b14b8e44846882b95f1242dc0b80e828e925c96f903347f105443df1');
+  assert.equal(digest.digest('hex'), '697ed05f5af84651fb7f3256008ecc5082aa19981a106632e51b91b12ed75519');
   for (const name of ['Client', 'AcpChannel', 'AcpChannelError', 'AcpRemoteError', 'JsonNumber', 'AcpProtocolError', 'parseAcpJson', 'parseAcpMessage', 'stringifyAcpJson', 'Messaging', 'TransportError', 'Mcp', 'McpError']) assert.equal(typeof sdk[name], 'function', name);
 });
