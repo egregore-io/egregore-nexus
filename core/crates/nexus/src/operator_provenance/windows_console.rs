@@ -303,7 +303,7 @@ mod tests {
             assert!(person(programs), "{programs:?}");
         }
         for programs in [
-            &[&["cmd.exe"], &["WindowsTerminal.exe"], &["svchost.exe"]],
+            &[&["cmd.exe"][..], &["WindowsTerminal.exe"], &["svchost.exe"]][..],
             &[&["cmd.exe"], &["conhost.exe"]],
             &[
                 &["cmd.exe"],
