@@ -84,7 +84,6 @@ rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
-  "Wdk_System_SystemInformation",
   "Wdk_System_Threading",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
@@ -93,15 +92,14 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Storage_FileSystem",
   "Win32_System_Console",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Environment",
   "Win32_System_IO",
   "Win32_System_JobObjects",
   "Win32_System_Kernel",
   "Win32_System_LibraryLoader",
   "Win32_System_Pipes",
   "Win32_System_Registry",
-  "Win32_System_Services",
   "Win32_System_Threading",
-  "Win32_System_WindowsProgramming",
   "Win32_UI_Controls",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",

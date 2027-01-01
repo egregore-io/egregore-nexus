@@ -206,7 +206,6 @@ fn binding(chain: &[Peer]) -> Option<DesktopBinding> {
 }
 
 fn tray_binding(chain: &[Peer], home: &Path) -> Result<(), &'static str> {
-    use crate::daemon::windows_desktop_peer::scheduled_supervisor;
     use std::sync::Mutex;
     static VERIFIED: Mutex<Option<(PinnedImage, PinnedImage)>> = Mutex::new(None);
 
@@ -245,7 +244,16 @@ fn tray_binding(chain: &[Peer], home: &Path) -> Result<(), &'static str> {
     }
     // The ordinary binding already established the exact packaged main and
     // daemon. Require the sibling tray from that same active release.
-    scheduled_supervisor(tray)?;
+    // Peer capture checks the current user and session. Holding the tray
+    // through the final recheck also rules out a reused parent PID.
+    let daemon_peer = Peer::capture(std::process::id())
+        .map_err(|_| "tray daemon identity unavailable")?;
+    if tray.session_id() == 0
+        || daemon_peer.parent_pid() != tray.pid()
+        || daemon_peer.start_ticks() <= tray.start_ticks()
+    {
+        return Err("tray daemon parent mismatch");
+    }
     let mut running = PinnedImage::open(&active).ok_or("active tray unavailable")?;
     let mut packaged = PinnedImage::open(&bundled).ok_or("bundled tray unavailable")?;
     let mut cached = VERIFIED.lock().map_err(|_| "tray cache unavailable")?;

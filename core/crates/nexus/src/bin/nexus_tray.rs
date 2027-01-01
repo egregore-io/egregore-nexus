@@ -479,19 +479,79 @@ fn installed_lens() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn lens_command(exe: &Path) -> std::process::Command {
+fn lens_command(exe: &Path) -> io::Result<std::process::Command> {
+    use std::os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Security::{TOKEN_DUPLICATE, TOKEN_QUERY},
+        System::{
+            Environment::ExpandEnvironmentStringsForUserW,
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+    };
+
+    // Read the signed-in user's profile. Even an allowlisted variable such as
+    // PATH must not be copied from the process that started the tray.
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: the process pseudo-handle is valid and raw is writable.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut raw) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken returned an owned handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
     let mut cmd = std::process::Command::new(exe);
     cmd.env_clear();
-    for key in ["SystemRoot", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
-        "TEMP", "TMP", "USERNAME", "USERDOMAIN", "ProgramData", "ProgramFiles",
-        "ProgramFiles(x86)", "HOMEDRIVE", "HOMEPATH", "PATH", "PATHEXT", "ComSpec"] {
-        if let Some(value) = env::var_os(key) {
-            cmd.env(key, value);
+    let mut value = vec![0u16; 32768];
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "USERNAME",
+        "USERDOMAIN",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "PATH",
+        "PATHEXT",
+        "ComSpec",
+    ] {
+        let name: Vec<u16> = format!("%{key}%").encode_utf16().chain([0]).collect();
+        // SAFETY: the token remains held, name is terminated and value has
+        // the stated capacity in UTF-16 code units.
+        if unsafe {
+            ExpandEnvironmentStringsForUserW(
+                token.as_raw_handle(),
+                name.as_ptr(),
+                value.as_mut_ptr(),
+                value.len() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let end = value
+            .iter()
+            .position(|&c| c == 0)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        if end != 0 && value[..end] != name[..name.len() - 1] {
+            cmd.env(key, OsString::from_wide(&value[..end]));
         }
     }
     cmd.current_dir(exe.parent().expect("installed absolute path"))
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(cmd)
 }
 
 fn read_daemon_identity(nexus_home: &Path) -> Option<DaemonIdentity> {
@@ -1637,7 +1697,9 @@ mod win_ui {
                 // Only the local menu selection reaches here. Never pass a
                 // target, executable override or command line to the desktop.
                 if let Some(exe) = installed_lens() {
-                    let _ = lens_command(&exe).spawn();
+                    if let Err(error) = lens_command(&exe).and_then(|mut cmd| cmd.spawn()) {
+                        tracing::warn!(%error, "Could not start the installed desktop");
+                    }
                 }
             }
             TrayAction::OpenLens(_) => return,
@@ -2158,16 +2220,61 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn desktop_launch_has_no_arguments_or_runtime_overrides() {
-        let exe = Path::new(r"C:\Programs\Egregore Lens\egregore-lens.exe");
-        let cmd = lens_command(exe);
-        assert_eq!(cmd.get_program(), exe.as_os_str());
-        assert_eq!(cmd.get_args().count(), 0);
-        assert!(cmd.get_envs().all(|(name, _)| {
-            let name = name.to_string_lossy().to_ascii_uppercase();
-            !["LENS_", "NEXUS_", "ELECTRON_", "NODE_", "PYTHON"]
-                .iter().any(|p| name.starts_with(*p))
-        }));
-        assert!(parse_args(["--lens-bin", "alternate.exe"], exe).is_err());
+        // Use subprocesses so the test never changes the runner environment.
+        const TEST: &str = "tests::desktop_launch_has_no_arguments_or_runtime_overrides";
+        fn run_stage(cmd: &mut std::process::Command, stage: &str) {
+            let output = cmd
+                .args(["--exact", TEST])
+                .env("TRAY_LAUNCH_TEST_STAGE", stage)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stage}: {output:?}"
+            );
+        }
+        const OVERRIDES: [&str; 5] = [
+            "NODE_OPTIONS",
+            "ELECTRON_RUN_AS_NODE",
+            "PYTHONPATH",
+            "NEXUS_HOME",
+            "LENS_DATA_HOME",
+        ];
+        let exe = env::current_exe().unwrap();
+        match env::var("TRAY_LAUNCH_TEST_STAGE").as_deref() {
+            Ok("desktop") => {
+                for key in OVERRIDES {
+                    assert!(env::var_os(key).is_none(), "unexpected {key}");
+                }
+                assert_ne!(
+                    env::var_os("ComSpec"),
+                    Some(OsString::from("tray-override"))
+                );
+                assert!(env::var_os("SystemRoot").is_some());
+                return;
+            }
+            Ok("tray") => {
+                assert_eq!(env::var("ComSpec").unwrap(), "tray-override");
+                let mut cmd = lens_command(&exe).unwrap();
+                assert_eq!(cmd.get_program(), exe.as_os_str());
+                assert_eq!(cmd.get_args().count(), 0);
+                assert_eq!(cmd.get_current_dir(), exe.parent());
+                assert!(parse_args(["--lens-bin", "alternate.exe"], &exe).is_err());
+                // Only the test executable needs the harness arguments.
+                run_stage(&mut cmd, "desktop");
+            }
+            _ => {
+                let mut cmd = std::process::Command::new(exe);
+                for key in OVERRIDES {
+                    cmd.env(key, "1");
+                }
+                cmd.env("ComSpec", "tray-override");
+                run_stage(&mut cmd, "tray");
+            }
+        }
     }
 
     #[test]
