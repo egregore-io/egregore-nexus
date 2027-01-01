@@ -1957,6 +1957,21 @@ async fn verify_request_process_identity(
         });
     let is_trusted_forwarder = is_gateway_forwarder || is_mcp_hub_forwarder;
 
+    // A CLI may carry an agent identity instead of claiming local operator authority.
+    // Require a proven console before either kind of direct Windows launch is queued.
+    if !is_trusted_forwarder
+        && matches!(provenance, PeerProvenance::WindowsNamedPipe { .. })
+        && matches!(&request.call,
+            DaemonIpcCall::Command { kind, .. } | DaemonIpcCall::Enqueue { kind, .. }
+                if kind == nexus_store::command_kinds::harness::LAUNCH)
+        && !crate::operator_provenance::verified_windows_console(&peer_creds)
+    {
+        return Err((
+            codes::UNAUTHORIZED,
+            "operator authority refused (non_interactive_shell_parent): launch from an interactive Windows console".into(),
+        ));
+    }
+
     #[cfg(target_os = "linux")]
     let peer_creds = {
         let mut creds = peer_creds;

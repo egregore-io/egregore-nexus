@@ -11,6 +11,11 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+mod windows_console;
+pub(crate) use windows_console::verified_windows_console;
+#[cfg(windows)]
+pub(crate) use windows_console::shell_pid;
+
 const MAX_ANCESTOR_DEPTH: usize = 64;
 const MAX_SCRIPT_HASH_BYTES: u64 = 512 * 1024 * 1024;
 const FILE_HASH_CACHE_MAX_ENTRIES: usize = 256;
@@ -225,6 +230,17 @@ pub trait ProcessProvenanceProbe: Send + Sync {
             .get(1)
             .map(PathBuf::from)
     }
+    /// Windows has no controlling terminal: `windows_console` decides there who is a person.
+    fn has_windows_consoles(&self) -> bool {
+        false
+    }
+    fn desktop_shell_pid(&self) -> Option<u32> {
+        None
+    }
+    /// The whole command line of a shell, read only to classify it and never logged.
+    fn shell_arguments(&self, _pid: u32) -> Option<Vec<String>> {
+        None
+    }
     /// Resolve the executable path of `pid` (e.g. `/proc/<pid>/exe` on Linux).
     fn process_exe(&self, _pid: u32) -> Option<std::path::PathBuf> {
         None
@@ -406,6 +422,22 @@ impl ProcessProvenanceProbe for OsProcessProvenanceProbe {
     #[cfg(windows)]
     fn launcher_script(&self, pid: u32) -> Option<PathBuf> {
         windows_launcher_script(pid)
+    }
+
+    #[cfg(windows)]
+    fn has_windows_consoles(&self) -> bool {
+        true
+    }
+
+    #[cfg(windows)]
+    fn desktop_shell_pid(&self) -> Option<u32> {
+        shell_pid()
+    }
+
+    #[cfg(windows)]
+    fn shell_arguments(&self, pid: u32) -> Option<Vec<String>> {
+        let args = windows_process_arguments(pid)?;
+        Some(args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect())
     }
 
     fn process_exe(&self, pid: u32) -> Option<std::path::PathBuf> {
@@ -607,6 +639,12 @@ fn inspect_os_process(pid: u32) -> Result<ProcessSnapshot, String> {
 /// Query only tracked launcher children. Keep arguments out of ancestry snapshots and logs.
 #[cfg(windows)]
 fn windows_launcher_script(pid: u32) -> Option<PathBuf> {
+    windows_process_arguments(pid)?.into_iter().nth(1).map(PathBuf::from)
+}
+
+/// The command line of a process that is still running.
+#[cfg(windows)]
+fn windows_process_arguments(pid: u32) -> Option<Vec<std::ffi::OsString>> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
     use windows_sys::Win32::System::Threading::{
@@ -626,9 +664,9 @@ fn windows_launcher_script(pid: u32) -> Option<PathBuf> {
     }
     // SAFETY: OpenProcess returned a new valid handle.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let script = windows_script_argument(&windows_command_line(&handle)?)?;
+    let args = windows_arguments(&windows_command_line(&handle)?)?;
     // SAFETY: the owned handle is live for the duration of this wait.
-    (unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } == WAIT_TIMEOUT).then_some(script)
+    (unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } == WAIT_TIMEOUT).then_some(args)
 }
 
 #[cfg(windows)]
@@ -674,14 +712,6 @@ pub(crate) fn windows_command_line(handle: &std::os::windows::io::OwnedHandle) -
         std::slice::from_raw_parts(storage.as_ptr().cast::<u16>().add(offset / 2), bytes / 2)
     };
     Some(words.to_vec())
-}
-
-#[cfg(windows)]
-fn windows_script_argument(words: &[u16]) -> Option<PathBuf> {
-    windows_arguments(words)?
-        .into_iter()
-        .nth(1)
-        .map(PathBuf::from)
 }
 
 #[cfg(windows)]
@@ -1043,6 +1073,8 @@ pub fn extract_peer_credentials(
         exe,
         has_tty: tty.map(ProcessTtyInfo::has_tty),
         is_foreground_tty: tty.map(ProcessTtyInfo::is_foreground),
+        // A parent that has ended proves no person where there is no terminal to ask.
+        parent_is_interactive_shell: probe.has_windows_consoles().then_some(false),
         ..Default::default()
     };
 
@@ -1083,8 +1115,13 @@ pub fn extract_peer_credentials(
         let Ok(snapshot) = probe.inspect_process(cur_pid) else {
             break;
         };
-        let is_interactive_shell =
-            classify_interactive_shell(snapshot.comm.as_deref(), &snapshot.cmdline);
+        let is_interactive_shell = if !probe.has_windows_consoles() {
+            classify_interactive_shell(snapshot.comm.as_deref(), &snapshot.cmdline)
+        } else {
+            let asked = !parent_checked || (!stop_script_walk && summary.script_path.is_none());
+            asked && windows_console::person_sits_at(&snapshot, probe)
+                && (parent_checked || windows_console::older_than(&snapshot, &start, probe))
+        };
         if !parent_checked {
             parent_checked = true;
             summary.parent_pid = Some(cur_pid);
@@ -1857,8 +1894,8 @@ mod tests {
         let line = r#""C:\Program Files\node.exe" "C:\Program Files\Δ\worker.mjs" --worker"#;
         let words: Vec<u16> = line.encode_utf16().collect();
         assert_eq!(
-            windows_script_argument(&words),
-            Some(PathBuf::from(r"C:\Program Files\Δ\worker.mjs"))
+            windows_arguments(&words).unwrap()[1],
+            std::ffi::OsString::from(r"C:\Program Files\Δ\worker.mjs")
         );
         use std::process::{Command, Stdio};
         let mut child = Command::new("cmd.exe")
