@@ -59,6 +59,7 @@ struct Size {
 struct Walk {
     seen: HashSet<(u64, u64)>,
     visits: usize,
+    pending: HashSet<(u64, u64)>,
 }
 
 #[cfg(unix)]
@@ -122,11 +123,16 @@ impl Walk {
                 }
                 let child = child?;
                 if child.file_type()?.is_symlink() {
+                    self.visits += 1;
                     continue;
                 }
                 self.measure(&child.path(), size, depth + 1)?;
             }
-        } else if meta.is_file() && self.seen.insert(identity(path, &meta)?) {
+        } else if meta.is_file() {
+            let file = identity(path, &meta)?;
+            if self.seen.contains(&file) || !self.pending.insert(file) {
+                return Ok(());
+            }
             size.bytes += meta.len();
             size.files += 1;
             size.modified = size.modified.max(meta.modified().ok().and_then(millis));
@@ -154,16 +160,38 @@ impl Inventory {
         owner: Option<&str>,
         in_use: Option<bool>,
     ) {
+        let roots = path.into_iter().map(Path::to_owned).collect::<Vec<_>>();
+        self.add_group(kind, id, label, &roots, owner, in_use);
+    }
+    fn add_group(
+        &mut self,
+        kind: &str,
+        id: &str,
+        label: &str,
+        roots: &[PathBuf],
+        owner: Option<&str>,
+        in_use: Option<bool>,
+    ) {
         if self.items.len() >= MAX_ITEMS {
             self.truncated = true;
             return;
         }
         let key = format!("{kind}:{id}");
         let mut size = Size::default();
-        if let Some(root) = path {
-            size.unknown = self.walk.measure(root, &mut size, 0).is_err();
+        size.unknown = roots.is_empty()
+            || roots.iter().any(|root| {
+                !root
+                    .ancestors()
+                    .skip(1)
+                    .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && plain(&m)))
+                    || self.walk.measure(root, &mut size, 0).is_err()
+            });
+        // A failed root must not reserve hard links against later complete measurements.
+        if size.unknown {
+            self.walk.pending.clear();
+            size.modified = None;
         } else {
-            size.unknown = true;
+            self.walk.seen.extend(self.walk.pending.drain());
         }
         let former = owner.is_some_and(|o| self.names.as_ref().is_some_and(|n| !n.contains_key(o)));
         let title = owner
@@ -179,6 +207,7 @@ impl Inventory {
             self.add(kind, "unknown", label, None, None, None);
             return;
         };
+        let mut recordings = BTreeMap::<String, Vec<PathBuf>>::new();
         for path in paths {
             let Some(id) = path.file_name().and_then(|v| v.to_str()) else {
                 self.truncated = true;
@@ -188,18 +217,24 @@ impl Inventory {
                 if !id.starts_with("nexus_agent_") && !id.starts_with("nexus_hook_") {
                     continue;
                 }
-                let agent = manifest_agent(&path);
-                self.add(
-                    kind,
-                    id,
-                    agent.as_deref().unwrap_or(id),
-                    Some(&path),
-                    agent.as_deref(),
-                    None,
-                );
+                if let Some(agent) = manifest_agent(&path) {
+                    recordings.entry(agent).or_default().push(path);
+                } else {
+                    self.add(kind, &format!("origin:{id}"), id, Some(&path), None, None);
+                }
             } else {
                 self.add(kind, id, id, Some(&path), Some(id), None);
             }
+        }
+        for (agent, roots) in recordings {
+            self.add_group(
+                kind,
+                &format!("agent:{agent}"),
+                &agent,
+                &roots,
+                Some(&agent),
+                None,
+            );
         }
     }
 }
@@ -211,15 +246,16 @@ fn children(root: &Path) -> io::Result<Vec<PathBuf>> {
         return Err(io::Error::other("unknown directory"));
     }
     let mut paths = Vec::new();
-    for e in fs::read_dir(root)?.take(MAX_ITEMS + 1) {
+    for (index, e) in fs::read_dir(root)?.enumerate() {
+        if index >= MAX_ITEMS {
+            return Err(io::Error::other("measurement limit"));
+        }
         let e = e?;
         if e.file_type()?.is_dir() && plain(&fs::symlink_metadata(e.path())?) {
             paths.push(e.path());
         }
     }
-    if paths.len() > MAX_ITEMS {
-        return Err(io::Error::other("measurement limit"));
-    }
+
     paths.sort();
     Ok(paths)
 }
@@ -235,7 +271,7 @@ fn manifest_agent(root: &Path) -> Option<String> {
         .or_else(|| data.get("agentId"))
         .or_else(|| data.pointer("/binding/agentId"))?
         .as_str()?;
-    (id.len() <= 256).then(|| id.to_owned())
+    (!id.is_empty() && id.len() <= 256).then(|| id.to_owned())
 }
 
 fn inventory(home: &Path, names: Option<Names>, active: Option<HashSet<String>>) -> Value {
@@ -348,6 +384,29 @@ mod tests {
         assert_eq!(b["former"], true);
         assert!(rows.iter().find(|r| r["kind"] == "logs").unwrap()["bytes"].is_null());
         assert!(!data.to_string().contains(root.to_str().unwrap()));
+    }
+    #[test]
+    fn multiple_origins_are_one_agent_and_incomplete_groups_release_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for id in ["nexus_agent_a", "nexus_hook_old"] {
+            let dir = root.join(id);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("manifest.json"), r#"{"binding":{"agentId":"a"}}"#).unwrap();
+        }
+        let mut inv = Inventory::default();
+        inv.add_group(
+            "other",
+            "bad",
+            "Bad",
+            &[root.join("nexus_agent_a"), root.join("missing")],
+            None,
+            None,
+        );
+        inv.children(&root, "recording", "Recordings");
+        assert_eq!(inv.items.len(), 2);
+        assert_eq!(inv.items["recording:agent:a"]["files"], 2);
+        assert!(inv.items["other:bad"]["bytes"].is_null());
     }
     #[test]
     fn unknown_is_distinct_from_empty() {
