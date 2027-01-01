@@ -161,6 +161,7 @@ pub enum OperatorProofError {
     WrongBoot,
     ProofExpired,
     ProofReplayed,
+    DesktopParentNotRegistered,
     UntrustedAttestation,
     TargetDigestMismatch,
     ActionMismatch,
@@ -175,6 +176,7 @@ impl OperatorProofError {
             Self::WrongBoot => "wrong_boot",
             Self::ProofExpired => "proof_expired",
             Self::ProofReplayed => "proof_replayed",
+            Self::DesktopParentNotRegistered => "desktop_parent_not_registered",
             Self::UntrustedAttestation => "untrusted_attestation",
             Self::TargetDigestMismatch => "target_digest_mismatch",
             Self::ActionMismatch => "action_mismatch",
@@ -191,6 +193,9 @@ impl OperatorProofError {
             }
             Self::ProofExpired => "proof_expired: operator proof timestamp is outside allowed window".into(),
             Self::ProofReplayed => "proof_replayed: operator proof nonce was already used".into(),
+            Self::DesktopParentNotRegistered => {
+                "desktop_parent_not_registered: the desktop must register before its bridge".into()
+            }
             Self::UntrustedAttestation => {
                 "untrusted_attestation: operator key attestation was not signed by this daemon".into()
             }
@@ -424,10 +429,12 @@ impl OperatorProofService {
         let mut state = lock(&self.state);
         state.desktop.retain(|_, (_, old)| old.expires_at_ms >= time);
         if let Some((pid, birth)) = binding.2 {
-            if !state.desktop.get(&pid).is_some_and(|(parent, parent_key)| {
-                *parent == (pid, birth, None) && decode_verifying_key(&parent_key.pubkey).ok() != decode_verifying_key(&att.pubkey).ok()
-                    && parent_key.daemon_boot_id == att.daemon_boot_id
-            }) {
+            let (parent, parent_key) = state.desktop.get(&pid)
+                .ok_or(OperatorProofError::DesktopParentNotRegistered)?;
+            if *parent != (pid, birth, None)
+                || decode_verifying_key(&parent_key.pubkey).ok() == decode_verifying_key(&att.pubkey).ok()
+                || parent_key.daemon_boot_id != att.daemon_boot_id
+            {
                 return Err(OperatorProofError::UntrustedAttestation);
             }
         }
@@ -693,10 +700,10 @@ mod tests {
         let public = B64_STD.encode(key.verifying_key().to_bytes());
         let parent = (41, 123, None);
         let child = (42, 124, Some((41, 123)));
-        assert!(svc.register_desktop(&public, child, 1).is_err());
+        assert_eq!(svc.register_desktop(&public, child, 1).unwrap_err(), OperatorProofError::DesktopParentNotRegistered);
         let root = B64_STD.encode(generate_signing_key().verifying_key().to_bytes());
         svc.register_desktop(&root, parent, 2).unwrap();
-        assert!(svc.register_desktop(&root, child, 3).is_err());
+        assert_eq!(svc.register_desktop(&root, child, 3).unwrap_err(), OperatorProofError::UntrustedAttestation);
         let att = svc.register_desktop(&public, child, 4).unwrap();
         let call = json!({"mode":"query","method":"live.subscribe","params":{}});
         let proof = sign_call(&key, &att, "daemon.ipc", "request", &call, 5);
