@@ -55,6 +55,7 @@ pub struct HubLogSubscriber {
     write_stderr_override: Option<bool>,
     node: String,
     allow_debug: bool,
+    released: bool,
 }
 
 impl HubLogSubscriber {
@@ -80,6 +81,7 @@ impl HubLogSubscriber {
             write_stderr_override,
             node,
             allow_debug,
+            released: std::env::var("NEXUS_HUB_CHANNEL").as_deref() == Ok("released"),
         }
     }
 
@@ -207,6 +209,20 @@ fn append_spool_line(logs_dir: &Path, line: &str) {
     append_spool_line_bounded(logs_dir, line, MAX_SPOOL_BYTES);
 }
 
+// The standalone hub has no daemon tracing subscriber. Read the atomically
+// replaced preference at emission, including for already-enabled callsites.
+fn errors_only(logs_dir: &Path, released: bool) -> bool {
+    let Some(home) = logs_dir.parent() else {
+        return released;
+    };
+    let saved = std::fs::read_to_string(home.join("log-mode")).unwrap_or_default();
+    match saved.trim().to_ascii_lowercase().as_str() {
+        "errors" | "errors_only" | "errors-only" | "error" => true,
+        "everything" | "all" | "info" => false,
+        _ => released,
+    }
+}
+
 fn is_sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower.contains("token")
@@ -247,6 +263,12 @@ impl Subscriber for HubLogSubscriber {
         let meta = event.metadata();
         if !self.enabled(meta) {
             return;
+        }
+        if *meta.level() != Level::ERROR {
+            let Ok(dir) = self.logs_dir.read() else { return; };
+            if errors_only(&dir, self.released) {
+                return;
+            }
         }
         let mut collector = FieldCollector::new();
         event.record(&mut collector);
@@ -340,4 +362,39 @@ impl Subscriber for HubLogSubscriber {
 
     fn enter(&self, _span: &Id) {}
     fn exit(&self, _span: &Id) {}
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn saved_mode_changes_apply_to_the_same_hub_without_draining_old_events() {
+        let home = tempfile::tempdir().unwrap();
+        let logs = home.path().join("logs");
+        let mode = home.path().join("log-mode");
+        let spool = logs.join("spool-mcp-hub.jsonl");
+        assert!(errors_only(&logs, true));
+        assert!(!errors_only(&logs, false));
+        std::fs::write(&mode, "everything").unwrap();
+        assert!(!errors_only(&logs, true));
+        let sub = HubLogSubscriber::new(logs, false);
+        tracing::subscriber::with_default(sub, || {
+            let warn = || tracing::warn!(event = "hub.test.warning", "fixture");
+            std::fs::write(&mode, "everything").unwrap();
+            warn();
+            let previous = std::fs::read(&spool).unwrap();
+            std::fs::write(&mode, "errors\n").unwrap();
+            warn();
+            tracing::info!(target: "nexus.structured", event = "hub.test.info", "fixture");
+            assert_eq!(std::fs::metadata(&spool).unwrap().len(), previous.len() as u64);
+            tracing::error!(event = "hub.test.error", "fixture");
+            std::fs::write(&mode, "everything").unwrap();
+            warn();
+            let output = std::fs::read_to_string(&spool).unwrap();
+            assert!(output.as_bytes().starts_with(&previous));
+            assert_eq!(output.lines().count(), 3);
+            assert!(output.lines().nth(1).unwrap().contains("hub.test.error"));
+        });
+    }
 }

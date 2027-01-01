@@ -1299,6 +1299,11 @@ async fn emit_retention_record(
     component: &str,
     rec: StructuredLogRecord,
 ) {
+    // This writer bypasses the tracing sink. Gate new reports here so that
+    // replay of older spool records remains independent of the current mode.
+    if nexus_common::is_errors_only() && rec.level != LogLevel::Error {
+        return;
+    }
     if let Some(handle) = db {
         if handle.insert_batch(std::slice::from_ref(&rec)).await.is_ok() {
             return;
@@ -1633,7 +1638,7 @@ pub fn retention_failure_log_record(
     message: &str,
 ) -> StructuredLogRecord {
     let mut rec = StructuredLogRecord::new(
-        LogLevel::Warn,
+        LogLevel::Error,
         component,
         "log.retention.run",
         format!("Log retention pass failed: {message}"),
@@ -1652,6 +1657,14 @@ pub fn retention_failure_log_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_failure_is_an_error_even_in_quiet_mode() {
+        let failed = retention_failure_log_record("daemon", "node", "open", "fixture");
+        assert_eq!(failed.level, LogLevel::Error);
+        let ok = retention_log_record("daemon", "node", &RetentionStats::default());
+        assert_eq!(ok.level, LogLevel::Info);
+    }
 
     #[tokio::test]
     async fn insert_query_spool_and_archive_30_days() {

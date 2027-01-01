@@ -348,6 +348,7 @@ fn spawn_hub_child(binary: &Path, nexus_home: &Path, state_dir: &Path) -> std::i
         "run",
     ])
     .env("NEXUS_HOME", nexus_home)
+    .env("NEXUS_HUB_CHANNEL", nexus_common::read_packaged_release_channel())
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null())
