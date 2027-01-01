@@ -34,7 +34,7 @@ use nexus::tray_model::{
 };
 #[cfg(target_os = "windows")]
 use nexus::tray_model::{
-    build_menu, tray_mutex_name, tray_restart_event_name, tray_stop_event_name,
+    build_menu, tray_mutex_name, tray_restart_event_name, tray_stop_event_name, LensOpenTarget,
     TrayAction, TrayIconState, TrayMenuItem,
 };
 use nexus_contracts::{DaemonIpcCall, DaemonIpcRequest, DAEMON_IPC_PROTOCOL_VERSION};
@@ -1633,13 +1633,14 @@ mod win_ui {
         });
 
         match action {
-            TrayAction::OpenLens(_) => {
+            TrayAction::OpenLens(LensOpenTarget::Focus) => {
                 // Only the local menu selection reaches here. Never pass a
                 // target, executable override or command line to the desktop.
                 if let Some(exe) = installed_lens() {
                     let _ = lens_command(&exe).spawn();
                 }
             }
+            TrayAction::OpenLens(_) => return,
             TrayAction::StartNexus => {
                 let _ = cmd_tx.send(SupervisorCmd::Start);
             }
@@ -1715,6 +1716,14 @@ mod win_ui {
         }
     }
 
+    pub(super) fn desktop_menu(mut snapshot: TraySnapshot) -> Vec<TrayMenuItem> {
+        // Only change this menu copy. The icon and quit confirmation still
+        // use the complete roster, including work that needs a decision.
+        snapshot.working_agents.clear();
+        snapshot.needs_you.clear();
+        build_menu(&snapshot)
+    }
+
     fn show_context_menu() {
         let (hwnd, menu_items) = UI_STATE.with(|cell| {
             let borrow = cell.borrow();
@@ -1724,7 +1733,7 @@ mod win_ui {
                 .lock()
                 .map(|g| g.snapshot.clone())
                 .unwrap_or_default();
-            (ui.hwnd, build_menu(&snap))
+            (ui.hwnd, desktop_menu(snap))
         });
 
         let hmenu = unsafe { CreatePopupMenu() };
@@ -2126,6 +2135,25 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn menu_omits_targets_without_changing_running_controls() {
+        let mut snap = TraySnapshot {
+            daemon_state: DaemonRunState::Running,
+            ..Default::default()
+        };
+        let basic = build_menu(&snap);
+        snap.working_agents.push(nexus::tray_model::WorkingAgent {
+            agent_id: "one".into(), session_id: None, name: "One".into(), current_work: None,
+        });
+        snap.needs_you.push(nexus::tray_model::NeedsYouItem {
+            agent_id: "one".into(), session_id: None, name: "One".into(),
+            decision_id: None, title: None, kind: None,
+        });
+        assert_ne!(build_menu(&snap), basic);
+        assert_eq!(win_ui::desktop_menu(snap), basic);
+    }
 
     #[cfg(windows)]
     #[test]
