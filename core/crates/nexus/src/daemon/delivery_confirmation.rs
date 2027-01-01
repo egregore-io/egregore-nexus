@@ -665,22 +665,23 @@ pub struct DeliveredPromptRef {
 /// assignment, explicit transcript path hints, confirmation deduplication, and bounded
 /// direct-session transcript confirmation watches.
 /// RAII guard for a `recent_prompts` entry during prompt/steer admission.
-/// Holds the candidate ref privately without publishing it to `recent_prompts` until
-/// [`DeliveredPromptGuard::commit`] is called after admission succeeds, so concurrent proxy
-/// `promptRefs` snapshots never observe or certify an unadmitted or rejected send.
+/// Ordinary sends stay private until commit. A fenced initial prompt is already
+/// visible during transport, so commit only disarms its rollback.
 pub struct DeliveredPromptGuard {
     tracker: Arc<DeliveryConfirmationTracker>,
     session_id: String,
     client_message_id: String,
-    text: String,
+    unpublished_text: Option<String>,
     committed: bool,
 }
 
 impl DeliveredPromptGuard {
     pub fn commit(mut self) {
         self.committed = true;
-        self.tracker
-            .note_delivered_prompt(&self.session_id, &self.client_message_id, &self.text);
+        if let Some(text) = &self.unpublished_text {
+            self.tracker
+                .note_delivered_prompt(&self.session_id, &self.client_message_id, text);
+        }
     }
 }
 
@@ -804,7 +805,25 @@ impl DeliveryConfirmationTracker {
             tracker: Arc::clone(self),
             session_id: session_id.to_string(),
             client_message_id: client_message_id.to_string(),
-            text: text.to_string(),
+            unpublished_text: Some(text.to_string()),
+            committed: false,
+        }
+    }
+
+    /// The proxy can request the launch reference on the first poll of the send.
+    /// Publish once under the fresh launch lease, including across adapter fallback.
+    pub(crate) fn announce_initial_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        client_message_id: &str,
+        text: &str,
+    ) -> DeliveredPromptGuard {
+        self.note_delivered_prompt(session_id, client_message_id, text);
+        DeliveredPromptGuard {
+            tracker: Arc::clone(self),
+            session_id: session_id.to_string(),
+            client_message_id: client_message_id.to_string(),
+            unpublished_text: None,
             committed: false,
         }
     }

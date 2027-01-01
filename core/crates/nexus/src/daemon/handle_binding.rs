@@ -552,10 +552,10 @@ pub fn verify_handle_binding_for_requirement(
     let Some(peer_pid) = peer_pid_for_binding(provenance)? else {
         return Ok(HandleBindingOutcome::Unbound);
     };
-    // Linux ingress supplies only the PID that passed the full async check.
-    #[cfg(target_os = "linux")]
+    // Linux and Windows ingress supply only the PID that passed the full async check.
+    #[cfg(any(target_os = "linux", windows))]
     let verified_gateway = forwarder_pid == Some(peer_pid);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let verified_gateway = is_verified_gateway_peer(peer_pid, forwarder_pid, probe);
     if verified_gateway
         || (allow_mcp_hub && is_verified_mcp_hub_peer(peer_pid, hub_identity, probe))
@@ -694,4 +694,33 @@ fn gateway_installation_accepts_current_runtime_and_rejects_copies() {
     assert!(gateway_user_service(unit, 1000));
     assert!(!gateway_user_service(unit, 1001));
     assert!(!gateway_user_service(&format!("{unit}/child.scope"), 1000));
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn packaged_gateway_paths(
+    runtime: &std::path::Path,
+    node: &std::path::Path,
+    script: &std::path::Path,
+) -> bool {
+    // Compare to literal paths beneath the canonical running runtime. Never
+    // follow an installed link out of the package or trust launch overrides.
+    node.is_absolute() && script.is_absolute()
+        && node.canonicalize().is_ok_and(|p| p == runtime.join("node-runtime").join("node.exe"))
+        && script.canonicalize().is_ok_and(|p| p == runtime.join("gateway").join("scripts").join("gateway-serve.mjs"))
+}
+
+#[test]
+fn packaged_gateway_requires_both_installed_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let node = root.join("node-runtime/node.exe");
+    let script = root.join("gateway/scripts/gateway-serve.mjs");
+    let copy = root.join("gateway-serve.mjs");
+    for path in [&node, &script, &copy] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"fixture").unwrap();
+    }
+    assert!(packaged_gateway_paths(&root, &node, &script));
+    assert!(!packaged_gateway_paths(&root, &node, &copy));
+    assert!(!packaged_gateway_paths(&root, &copy, &script));
 }
