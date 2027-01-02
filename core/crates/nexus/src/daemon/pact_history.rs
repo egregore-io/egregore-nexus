@@ -1239,12 +1239,18 @@ fn is_unscoped_proxy_auxiliary(doc: &Value) -> bool {
         "turnId", "turn_id", "pieceSeq", "piece_seq", "clientMessageId", "client_message_id",
     ]
     .iter()
-    .any(|key| data.contains_key(*key))
+    .any(|key| {
+        data.get(*key).is_some_and(|v| {
+            !v.is_null() && v.as_str().map_or(true, |s| !s.trim().is_empty())
+        })
+    })
     {
         return false;
     }
     let origin = data.get("turnOrigin").and_then(Value::as_str);
-    if origin == Some("harness:check") {
+    if origin == Some("harness:check")
+        || data.get("trafficKind").and_then(Value::as_str) == Some("check")
+    {
         return true;
     }
     data.get("source").and_then(Value::as_str) == Some("seen")
@@ -2047,8 +2053,10 @@ fn group_pact_rows_into_turns(
                 }
             }
             // Skip auxiliary non-chat traffic if present in older PACT files.
+            // Unscoped `trafficKind: "check"` is filtered at extract_hook_document
+            // before turn grouping so it never splits a legacy prompt from its answer.
             if let Some(tk) = data.get("trafficKind").and_then(Value::as_str) {
-                if matches!(tk, "title" | "summary" | "helper" | "check") {
+                if matches!(tk, "title" | "summary" | "helper") {
                     continue;
                 }
             }
@@ -4151,7 +4159,7 @@ fn scan_stream_turns_from_rows(
             && data
                 .get("trafficKind")
                 .and_then(Value::as_str)
-                .is_some_and(|tk| matches!(tk, "title" | "summary" | "helper" | "check"))
+                .is_some_and(|tk| matches!(tk, "title" | "summary" | "helper"))
         {
             continue;
         }
@@ -4335,7 +4343,7 @@ fn audit_turn_in_single_recording(
             && data
                 .get("trafficKind")
                 .and_then(Value::as_str)
-                .is_some_and(|tk| matches!(tk, "title" | "summary" | "helper" | "check"))
+                .is_some_and(|tk| matches!(tk, "title" | "summary" | "helper"))
         {
             continue;
         }
@@ -4925,9 +4933,19 @@ mod tests {
 
     #[test]
     fn auxiliary_proxy_report_never_becomes_legacy_assistant_blocks() {
-        let mut rows = vec![mk_hook_row(1, 0, "old", "text", json!({
-            "text": "legacy answer", "turnOrigin": "unknown"
-        }))];
+        let mut rows = vec![
+            mk_hook_row(1, 0, "old-p", "user_input", json!({
+                "text": "legacy prompt", "turnOrigin": "unknown"
+            })),
+            // Legacy unscoped check between prompt and answer must NOT start a group
+            // or split the legacy prompt from its answer.
+            mk_hook_row(2, 0, "old-chk", "user_input", json!({
+                "text": "quota", "trafficKind": "check"
+            })),
+            mk_hook_row(3, 0, "old", "text", json!({
+                "text": "legacy answer", "turnOrigin": "unknown"
+            })),
+        ];
         // The helper's native answer and the parent notification are interleaved
         // with unscoped proxy deltas, including a word across a fetch boundary.
         let mut push = |kind: &str, data: Value| {
@@ -4943,9 +4961,11 @@ mod tests {
                 "attempt":0, "turnOrigin":"unknown", "stepNumber":42, "text":text
             }));
         }
+        // Scoped check-labeled row using snake_case scope keys must survive
+        // grouping, stream scanning, and single-recording turn audits.
         push("user_input", json!({
-            "turnId":"user-quota", "clientMessageId":"cm-quota",
-            "turnOrigin":"operator", "text":"quota"
+            "turn_id":"user-quota", "piece_seq":1, "client_message_id":"cm-quota",
+            "trafficKind":"check", "turnOrigin":"operator", "text":"quota"
         }));
         push("text", json!({
             "turnId":"main", "source":"seen", "exchangeId":"chat", "attempt":1,
@@ -4965,6 +4985,19 @@ mod tests {
         }));
         let indices: Vec<_> = (0..rows.len()).collect();
         let turns = group_pact_rows_into_turns(&rows, &indices, None, "agent", DEFAULT_GATEWAY_ORIGIN, false);
+        // Legacy prompt and answer stayed together in one turn (not split by unscoped check).
+        let legacy_turn = turns.iter().find(|t| {
+            t.turn_json["messages"].as_array().unwrap().iter().any(|m| {
+                m["blocks"].as_array().unwrap().iter().any(|b| b["text"] == "legacy prompt")
+            })
+        }).expect("legacy turn present");
+        assert!(
+            legacy_turn.turn_json["messages"].as_array().unwrap().iter().any(|m| {
+                m["role"] == "assistant"
+                    && m["blocks"].as_array().unwrap().iter().any(|b| b["text"] == "legacy answer")
+            }),
+            "unscoped trafficKind=check split legacy prompt from its answer"
+        );
         let answers: Vec<_> = turns.iter()
             .flat_map(|t| t.turn_json["messages"].as_array().unwrap())
             .filter(|m| m["role"] == "assistant")
@@ -4979,13 +5012,17 @@ mod tests {
             .flat_map(|m| m["blocks"].as_array().unwrap())
             .filter_map(|b| b["text"].as_str())
             .collect();
-        assert_eq!(prompts, ["<task-notification>done</task-notification>", "quota"]);
+        assert_eq!(prompts, ["legacy prompt", "<task-notification>done</task-notification>", "quota"]);
         let last = &turns.last().unwrap().turn_json;
         assert_eq!(last["turnId"], "main");
         assert_eq!(last["status"], "streaming");
         assert!(turns.iter().any(|t| t.turn_json["turnId"] == "user-quota"));
         assert!(turns.iter().any(|t| t.turn_json["turnId"] == "helper-turn"));
         assert!(turns.iter().any(|t| t.turn_json["turnId"] == "parent"));
+        let scanned = scan_stream_turns_from_rows(&rows, None);
+        assert!(scanned.iter().any(|t| t.turn_ids.contains("user-quota")));
+        let audited = audit_turn_in_single_recording(&rows, "user-quota", None);
+        assert!(audited.matched_any && audited.recorded_by_seq.contains_key(&1));
     }
 
     #[test]

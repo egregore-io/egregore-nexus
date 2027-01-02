@@ -1950,13 +1950,19 @@ mod tests {
         let adapter = ClaudeExchangeAdapter::new();
         let mut state = AdapterLaneState::default();
 
-        let probe_req = make_messages_req(
-            "Short probe",
-            json!([{ "role": "user", "content": "quota" }]),
-            json!([]),
-            1,
-            false,
-        );
+        // Sanitized real Claude Code startup quota-check shape: billing header,
+        // zero tools, max_tokens: 1, single user message "quota".
+        let probe_req = serde_json::to_vec(&json!({
+            "model": "claude-haiku-4-5",
+            "system": [
+                { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.358.272; cc_entrypoint=cli;" }
+            ],
+            "max_tokens": 1,
+            "stream": false,
+            "tools": [],
+            "messages": [{ "role": "user", "content": "quota" }]
+        }))
+        .unwrap();
         let probe_ex = RawProxyExchange {
             exchange_id: "ex-probe".into(),
             attempt: 1,
@@ -1971,9 +1977,20 @@ mod tests {
         };
         let out_probe = adapter.translate_exchange(&probe_ex, &mut state);
         assert_eq!(out_probe.request_kind, RequestKind::Check);
+        // No turn attached, no foreground user/message events, and no active turn started.
+        assert!(out_probe.turn_id.is_none());
+        assert!(state.active_turn_id.is_none());
+        assert!(state.root_first_user_sha256.is_none());
+        assert_eq!(state.completed_turn_count, 0);
+        assert!(out_probe.events.iter().all(|e| e.turn_id.is_none()));
+        assert!(!out_probe.events.iter().any(|e| matches!(
+            &e.event, NormalizedEvent::Message { role, .. } if role == "user"
+        )));
+        // Complete recording is retained with harness:check origin and no turnId.
         assert_eq!(out_probe.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
         assert_eq!(out_probe.recorder_pieces[0].data["turnOrigin"], "harness:check");
         assert!(out_probe.recorder_pieces.iter().all(|p| p.data.get("turnId").is_none()));
+        assert!(out_probe.recorder_pieces.iter().any(|p| p.kind == AgentUpdateKind::Text));
 
         // Same tiny body, but delivered by Nexus with a matching prompt ref -> primary Chat!
         let real_ex = RawProxyExchange {
@@ -1997,6 +2014,7 @@ mod tests {
         };
         let out_real = adapter.translate_exchange(&real_ex, &mut state);
         assert_eq!(out_real.request_kind, RequestKind::Chat);
+        assert!(!out_real.events.is_empty());
         assert_eq!(out_real.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
         assert_eq!(out_real.recorder_pieces[0].data["clientMessageId"], "cm_quota");
     }
