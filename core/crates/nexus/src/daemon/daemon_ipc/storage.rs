@@ -425,6 +425,41 @@ fn scan_nexus_histories(inv: &mut Inventory, home: &Path) {
         "OpenCode",
         "opencode:acp",
     );
+    let opencode_plugin = home.join("opencode-plugin-sessions");
+    match fs::symlink_metadata(&opencode_plugin) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        _ => match children(&opencode_plugin, |_| true) {
+            Ok((dirs, incomplete)) => {
+                if incomplete {
+                    inv.truncated = true;
+                }
+                for dir in dirs {
+                    let opencode_home = dir.join("opencode-home");
+                    let scope = opencode_home
+                        .strip_prefix(home)
+                        .unwrap_or(&opencode_home)
+                        .to_string_lossy();
+                    inv.harness_if_present_scoped(
+                        &opencode_home,
+                        "opencode",
+                        "OpenCode",
+                        &format!("opencode:plugin:{scope}"),
+                    );
+                }
+            }
+            Err(_) => {
+                inv.truncated = true;
+                inv.add(
+                    "harness",
+                    "opencode:plugin",
+                    "OpenCode",
+                    None,
+                    Some("opencode"),
+                    None,
+                );
+            }
+        },
+    }
     for (sessions_dir, include_shared) in [
         (home.join("codex-sessions"), true),
         (home.join("runtime/codex-sessions"), false),
@@ -447,6 +482,7 @@ fn scan_nexus_histories(inv: &mut Inventory, home: &Path) {
             } else {
                 scan_codex_home(inv, home, &dir.join("codex-home"));
                 scan_codex_home(inv, home, &dir.join("codex-home-proxied"));
+                scan_codex_home(inv, home, &dir.join("codex-home-session"));
             }
         }
     }
@@ -643,19 +679,31 @@ mod tests {
     fn custom_home_includes_opencode_and_private_codex_without_personal_paths() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
+        let hooks = root.join("recordings/hooks");
         let oc_a = root.join("opencode-acp-sessions/private-proj/agent-alpha");
         let oc_d = root.join("opencode-acp-sessions/default");
-        let cx_s = root.join("codex-sessions/sess-alpha/codex-home/sessions/2027/01/01");
+        let oc_p = root.join("opencode-plugin-sessions/sess-oc/opencode-home");
+        let cx_s = root.join("codex-sessions/sess-alpha/codex-home/sessions/shard/a/b");
         let cx_a = root.join("codex-sessions/sess-alpha/codex-home-proxied/archived_sessions");
+        let cx_h = root.join("codex-sessions/sess-wrapped/codex-home-session/sessions");
         let cx_shared = root.join("codex-sessions/shared/codex-home/sessions");
         let cx_legacy = root.join("runtime/codex-sessions/legacy-one/codex-home/sessions");
-        for dir in [&oc_a, &oc_d, &cx_s, &cx_a, &cx_shared, &cx_legacy] {
+        for dir in [
+            &hooks, &oc_a, &oc_d, &oc_p, &cx_s, &cx_a, &cx_h, &cx_shared, &cx_legacy,
+        ] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(oc_a.join("opencode.db"), b"opencode-db").unwrap();
         fs::write(oc_d.join("opencode.db"), b"default").unwrap();
+        fs::write(oc_p.join("opencode.db"), b"plugin-db").unwrap();
+        fs::write(
+            root.join("opencode-plugin-sessions/sess-oc/ready.json"),
+            b"{}",
+        )
+        .unwrap();
         fs::write(cx_s.join("rollout.jsonl"), b"codex-1").unwrap();
         fs::write(cx_a.join("rollout.jsonl"), b"arch-1").unwrap();
+        fs::write(cx_h.join("rollout.jsonl"), b"wrap-1").unwrap();
         fs::write(cx_shared.join("rollout.jsonl"), b"shared-1").unwrap();
         fs::write(cx_legacy.join("rollout.jsonl"), b"legacy-1").unwrap();
         fs::write(
@@ -670,17 +718,20 @@ mod tests {
         let opencode: Vec<_> = rows.iter().filter(|r| r["owner"] == "opencode").collect();
         let codex: Vec<_> = rows.iter().filter(|r| r["owner"] == "codex").collect();
         let archive: Vec<_> = rows.iter().filter(|r| r["owner"] == "archive").collect();
-        assert_eq!(opencode.len(), 2);
-        assert_eq!(codex.len(), 3);
+        assert_eq!(opencode.len(), 3);
+        assert_eq!(codex.len(), 4);
         assert_eq!(archive.len(), 1);
         let rendered = data.to_string();
         for private in [
             root.to_str().unwrap(),
             "private-proj",
+            "sess-oc",
             "sess-alpha",
+            "sess-wrapped",
             "legacy-one",
             "auth.json",
             "secret-token",
+            "ready.json",
         ] {
             assert!(!rendered.contains(private), "leaked {private}");
         }
@@ -713,5 +764,21 @@ mod tests {
 
         let (_partial, visit_overflow) = children_with_limits(&root, 10, 3, |_| true).unwrap();
         assert!(visit_overflow);
+    }
+    #[test]
+    fn large_mixed_root_keeps_matching_directory_without_marking_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for i in 0..(MAX_ITEMS + 5) {
+            fs::write(root.join(format!("entry_{i}")), b"").unwrap();
+        }
+        fs::create_dir(root.join("nexus_agent_kept")).unwrap();
+        let (kept, incomplete) = children(&root, |name| {
+            name.starts_with("nexus_agent_") || name.starts_with("nexus_hook_")
+        })
+        .unwrap();
+        assert!(!incomplete);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].ends_with("nexus_agent_kept"));
     }
 }
