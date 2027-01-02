@@ -368,3 +368,156 @@ async fn post_acceptance_turn_end_error_raises_deduplicates_ignores_generic_and_
         .await;
     assert!(logged_after.contains("attention resolve"), "{logged_after}");
 }
+
+#[tokio::test]
+async fn ws_sink_turn_end_isolates_helpers_and_orders_parent_success_after_error() {
+    use nexus::daemon::auth_sign_in::install_headless_sign_in_observers;
+    use nexus_contracts::ports::EventSink;
+    use nexus_contracts::{AgentUpdateKind, WsEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cli = FakeLensCli::install(dir.path());
+
+    let store = Store::open(dir.path().join("nexus.db").to_str().unwrap())
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let state = wire_settled_state(Arc::new(store)).await;
+    let hook_slot = Arc::new(std::sync::OnceLock::new());
+    install_headless_sign_in_observers(&state, &hook_slot);
+
+    let wait_for_presence = |sid: &SessionId, expected: &'static str| {
+        let store = state.store.clone();
+        let sid = sid.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let actual = Sessions::new(&store)
+                    .find_by_session_id(&sid)
+                    .await
+                    .unwrap()
+                    .and_then(|r| r.presence);
+                if actual.as_deref() == Some(expected) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {sid} presence={expected}, last={actual:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+    };
+
+    // 1. Parent TurnEnd error raises needs_setup; helper success TurnEnd must NOT clear it.
+    let sid_parent = SessionId("s_ws_parent_helper_clear".to_string());
+    create_headless_session(&state, &sid_parent, "claude").await;
+    state
+        .ws
+        .emit(WsEvent::AgentUpdate {
+            session_id: sid_parent.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({
+                "outcome": "error",
+                "reason": "native_error",
+                "code": -32603,
+                "message": "Not logged in · Please run /login"
+            }),
+        })
+        .await;
+    wait_for_presence(&sid_parent, "needs_setup").await;
+
+    state
+        .ws
+        .emit(WsEvent::AgentUpdate {
+            session_id: sid_parent.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({ "helperId": "h_sub_1" }),
+        })
+        .await;
+    let _ = cli
+        .wait_for_contains("--dedupe-key sign-in:claude:s_ws_parent_helper_clear")
+        .await;
+    let still_needs_setup = Sessions::new(&state.store)
+        .find_by_session_id(&sid_parent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still_needs_setup.presence.as_deref(),
+        Some("needs_setup"),
+        "helper TurnEnd success must never clear parent sign-in wait"
+    );
+
+    // 2. Inverse: helper TurnEnd sign-in error must NOT mark an online parent needs_setup.
+    let sid_isolated = SessionId("s_ws_helper_err_isolated".to_string());
+    create_headless_session(&state, &sid_isolated, "claude").await;
+    state
+        .ws
+        .emit(WsEvent::AgentUpdate {
+            session_id: sid_isolated.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({
+                "helperId": "h_sub_2",
+                "outcome": "error",
+                "reason": "native_error",
+                "code": -32603,
+                "message": "Not logged in · Please run /login"
+            }),
+        })
+        .await;
+    // Emit a real parent turn_end barrier so any mistakenly queued helper task would have settled.
+    state
+        .ws
+        .emit(WsEvent::AgentUpdate {
+            session_id: sid_isolated.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({}),
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let parent_isolated = Sessions::new(&state.store)
+        .find_by_session_id(&sid_isolated)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        parent_isolated.presence.as_deref(),
+        Some("online"),
+        "helper TurnEnd error must never mark parent needs_setup"
+    );
+    assert!(
+        !cli.read_log().contains("s_ws_helper_err_isolated"),
+        "helper TurnEnd error must not emit lens-cli attention for parent"
+    );
+
+    // 3. Per-session FIFO ordering: parent error immediately followed by parent success settles online.
+    let sid_order = SessionId("s_ws_parent_order".to_string());
+    create_headless_session(&state, &sid_order, "claude").await;
+    state
+        .ws
+        .emit(WsEvent::AgentUpdate {
+            session_id: sid_order.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({
+                "outcome": "error",
+                "reason": "native_error",
+                "code": -32603,
+                "message": "Not logged in · Please run /login"
+            }),
+        })
+        .await;
+    state
+        .ws
+        .emit(WsEvent::AgentUpdate {
+            session_id: sid_order.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({}),
+        })
+        .await;
+    let resolved = cli
+        .wait_for_contains("attention resolve --dedupe-key sign-in:claude:s_ws_parent_order")
+        .await;
+    assert!(resolved.contains("attention resolve"), "{resolved}");
+    wait_for_presence(&sid_order, "online").await;
+}

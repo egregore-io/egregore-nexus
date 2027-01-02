@@ -1725,6 +1725,19 @@ pub(crate) fn install_headless_sign_in_observers(
         state: state.clone(),
     }));
     let turn_end_state = state.clone();
+    let pending_errors: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let turn_end_tx: Arc<
+        Mutex<
+            Option<
+                tokio::sync::mpsc::UnboundedSender<(
+                    SessionId,
+                    Option<String>,
+                    serde_json::Value,
+                    bool,
+                )>,
+            >,
+        >,
+    > = Arc::new(Mutex::new(None));
     state.ws.attach_turn_end_sign_in_observer(Arc::new(
         move |session_id: &SessionId, agent_id: Option<&str>, data: &serde_json::Value| {
             let outcome = data
@@ -1749,20 +1762,84 @@ pub(crate) fn install_headless_sign_in_observers(
                     .lock()
                     .ok()
                     .is_some_and(|map| map.contains_key(&session_id.0));
-                if !has_active {
+                let has_pending_error = pending_errors
+                    .lock()
+                    .ok()
+                    .is_some_and(|map| map.get(&session_id.0).copied().unwrap_or(0) > 0);
+                if !has_active && !has_pending_error {
                     return;
                 }
+            } else if let Ok(mut pending) = pending_errors.lock() {
+                *pending.entry(session_id.0.clone()).or_insert(0) += 1;
             }
-            let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                return;
+
+            let tx = {
+                let mut guard = match turn_end_tx.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                if let Some(existing) = guard.as_ref().filter(|t| !t.is_closed()) {
+                    existing.clone()
+                } else {
+                    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                        if is_error {
+                            if let Ok(mut pending) = pending_errors.lock() {
+                                if let Some(count) = pending.get_mut(&session_id.0) {
+                                    *count = count.saturating_sub(1);
+                                    if *count == 0 {
+                                        pending.remove(&session_id.0);
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    };
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+                        SessionId,
+                        Option<String>,
+                        serde_json::Value,
+                        bool,
+                    )>();
+                    let st = turn_end_state.clone();
+                    let worker_pending = pending_errors.clone();
+                    handle.spawn(async move {
+                        while let Some((sid, aid, payload, was_error)) = rx.recv().await {
+                            let _ = handle_turn_end_event(&st, &sid, aid.as_deref(), &payload).await;
+                            if was_error {
+                                if let Ok(mut pending) = worker_pending.lock() {
+                                    if let Some(count) = pending.get_mut(&sid.0) {
+                                        *count = count.saturating_sub(1);
+                                        if *count == 0 {
+                                            pending.remove(&sid.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    *guard = Some(tx.clone());
+                    tx
+                }
             };
-            let st = turn_end_state.clone();
-            let sid = session_id.clone();
-            let aid = agent_id.map(str::to_string);
-            let payload = data.clone();
-            handle.spawn(async move {
-                let _ = handle_turn_end_event(&st, &sid, aid.as_deref(), &payload).await;
-            });
+            if tx
+                .send((
+                    session_id.clone(),
+                    agent_id.map(str::to_string),
+                    data.clone(),
+                    is_error,
+                ))
+                .is_err()
+                && is_error
+            {
+                if let Ok(mut pending) = pending_errors.lock() {
+                    if let Some(count) = pending.get_mut(&session_id.0) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            pending.remove(&session_id.0);
+                        }
+                    }
+                }
+            }
         },
     ));
     let stderr_state = state.clone();

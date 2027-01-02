@@ -3062,6 +3062,7 @@ impl EventSink for WsSink {
         // observation, volatile stream append, and live fanout per `(sessionId, helperId)` lane
         // BEFORE presence effects. Helper updates never mutate foreground turn activity/presence.
         let mut pending_presence_sync: Option<(nexus_contracts::SessionId, nexus_contracts::Presence, bool)> = None;
+        let mut notify_foreground_parent_turn_end = false;
         if let (
             Some(store),
             WsEvent::AgentUpdate {
@@ -3204,6 +3205,17 @@ impl EventSink for WsSink {
                 admission,
                 TurnAdmission::LateAfterEnd | TurnAdmission::StandaloneSettlement
             );
+            if *kind == nexus_contracts::AgentUpdateKind::TurnEnd
+                && helper_key.is_empty()
+                && !preserve_active_foreground
+                && !is_non_turn_compaction
+                && data
+                    .get("_syntheticStop")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+            {
+                notify_foreground_parent_turn_end = true;
+            }
 
             // 2. Step stamping (never overwrites Core's authoritative `turnId`, and never clears
             //    an unrelated active foreground turn's open step cache on a standalone settlement).
@@ -3535,16 +3547,16 @@ impl EventSink for WsSink {
             );
         }
         let _ = self.tx.send(WsSink::to_notification(&event));
-        if let (
-            Some(_),
-            WsEvent::AgentUpdate {
-                session_id,
-                kind: nexus_contracts::AgentUpdateKind::TurnEnd,
-                data,
-            },
-        ) = (&self.store, &event)
-        {
-            if data.get("_syntheticStop").and_then(serde_json::Value::as_bool) != Some(true) {
+        if notify_foreground_parent_turn_end {
+            if let (
+                Some(_),
+                WsEvent::AgentUpdate {
+                    session_id,
+                    kind: nexus_contracts::AgentUpdateKind::TurnEnd,
+                    data,
+                },
+            ) = (&self.store, &event)
+            {
                 let observer = self
                     .turn_end_sign_in_observer
                     .lock()
