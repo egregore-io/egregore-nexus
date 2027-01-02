@@ -2848,6 +2848,10 @@ mod tests {
         let canonical = "https://claude.ai/oauth/authorize?code=true&client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=s1%2Bs2";
         let shared_cases: &[(&str, String)] = &[
             ("plain", canonical.to_string()),
+            (
+                "cmd_escaped_query_and_split_percent_codes",
+                "https://claude.ai/oauth/authorize^?code^=true^&client_id^=abc^&redirect_uri^=http^%^3A^%^2F^%^2Flocalhost%^3A54321%^2Fcallback^&state^=s1^%^2Bs2".to_string(),
+            ),
             ("quoted", format!("\"{canonical}\"")),
             ("double_quoted", format!("\"\"{canonical}\"\"")),
             ("single_quoted", format!("'{canonical}'")),
@@ -2909,6 +2913,9 @@ mod tests {
         // Malicious backslashes, unknown caret escapes, and secrets hidden behind cmd escapes
         // must still be rejected.
         for rejected in [
+            "https://login.loc^alhost/auth^?redirect_uri^=http^%^3A^%^2F^%^2Flocalhost%^3A54321%^2Fcallback",
+            "https://login.example/auth^?redirect_uri^=http^%^3A^%^2F^%^2Flocalhost%^3A54321%^2Fcallback^&access_to^ken^=secret123",
+            "https://login.example/auth^?redirect_uri^=http^%^3A^%^2F^%^2Flocalhost.evil.test%^3A54321%^2Fcallback",
             "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&x=a\\b",
             "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&x=a^b",
             "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback^&access_token^=secret123",
