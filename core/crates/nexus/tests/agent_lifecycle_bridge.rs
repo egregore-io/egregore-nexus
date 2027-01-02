@@ -764,12 +764,12 @@ async fn storage_list_is_local_operator_only_and_never_accepts_paths() {
     let denied = read(Some(agent_caller("agent-one", "s_one", "a_one")), json!({})).await;
     assert!(denied.error.is_some());
     // This integration test runs without a controlling TTY; verify parameter validation and
-    // payload shape with only the TTY check disabled on the throwaway daemon.
-    state
-        .process_identity_policy
-        .write()
-        .unwrap()
-        .enforce_operator_tty = false;
+    // payload shape with non-TTY provenance checks disabled on the throwaway daemon.
+    {
+        let mut policy = state.process_identity_policy.write().unwrap();
+        policy.enforce_operator_tty = false;
+        policy.enforce_provenance_kind = false;
+    }
     let invalid = read(Some(local_operator_caller()), json!({"path":"elsewhere"})).await;
     assert_eq!(invalid.error.unwrap().code, codes::INVALID_PARAMS);
     let reply = read(Some(local_operator_caller()), json!({})).await;
