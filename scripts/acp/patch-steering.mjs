@@ -1,14 +1,14 @@
-// Deterministic, fail-closed Nexus `_session/steering` patches for bundled ACP adapters.
-// Throws if an upstream anchor is missing or non-unique so upgrades never silently drop steering.
+// Deterministic, fail-closed Nexus patches for bundled ACP adapters.
+// Throws if an upstream anchor is missing or non-unique so upgrades never silently drop a patch.
 
 function replaceExactlyOnce(source, target, replacement, label) {
   const first = source.indexOf(target);
   if (first === -1) {
-    throw new Error(`ACP steering patch anchor not found: ${label}`);
+    throw new Error(`ACP patch anchor not found: ${label}`);
   }
   const second = source.indexOf(target, first + target.length);
   if (second !== -1) {
-    throw new Error(`ACP steering patch anchor is not unique: ${label}`);
+    throw new Error(`ACP patch anchor is not unique: ${label}`);
   }
   return source.slice(0, first) + replacement + source.slice(first + target.length);
 }
@@ -94,7 +94,7 @@ export function patchCodexAcpSteering(source) {
   return out;
 }
 
-export function patchClaudeAcpSteering(source) {
+export function patchClaudeAcp(source) {
   let out = source;
 
   // 1. Advertise `_meta.steering.supported = true` in `initialize()` response.
@@ -169,5 +169,12 @@ export function patchClaudeAcpSteering(source) {
     "claude onRequest _session/steering",
   );
 
-  return out;
+  // Automatic compaction continues the same ACP message. End the status
+  // paragraph here so the next assistant chunk starts on its own line.
+  return replaceExactlyOnce(
+    out,
+    'content: { type: "text", text: "\\n\\nCompacting completed." }',
+    'content: { type: "text", text: "\\n\\nCompacting completed.\\n\\n" }',
+    "Claude compaction completion notice",
+  );
 }
