@@ -166,6 +166,10 @@ for line in sys.stdin:
     state
         .plugin_runtime
         .set_proxy_routing_endpoint(Some("http://127.0.0.1:4101".into()));
+    state.plugin_runtime.set_proxy_routing_endpoint_for(
+        nexus::daemon::proxy_control::lifecycle::ProxySlot::Generic,
+        Some("http://127.0.0.1:4101".into()),
+    );
 
     state
 }
