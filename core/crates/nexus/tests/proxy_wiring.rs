@@ -215,10 +215,8 @@ async fn routing_policy_defaults_to_auto_and_honors_kill_switch_and_strict_flags
 
 #[tokio::test]
 async fn proxy_events_ingest_usage_and_quota_observations() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("nexus.db").to_str().unwrap())
-        .await
-        .unwrap();
+    let store = Store::open(":memory:").await.unwrap();
+    store.migrate().await.unwrap();
     let state = AppState::wire(Arc::new(store), &Config::default());
     let mut rx = state.ws.subscribe();
     let op = operator_caller();
