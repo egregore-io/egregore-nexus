@@ -400,93 +400,36 @@ fn children_with_limits(
     paths.sort();
     Ok((paths, incomplete))
 }
-fn scan_codex_home(inv: &mut Inventory, home: &Path, codex_home: &Path) {
-    let scope = codex_home
-        .strip_prefix(home)
-        .unwrap_or(codex_home)
-        .to_string_lossy();
-    inv.harness_if_present_scoped(
-        &codex_home.join("sessions"),
-        "codex",
-        "Codex",
-        &format!("codex:{scope}:sessions"),
-    );
-    inv.harness_if_present_scoped(
-        &codex_home.join("archived_sessions"),
-        "archive",
-        "Archived in Codex",
-        &format!("archive:{scope}:archived_sessions"),
-    );
-}
 fn scan_nexus_histories(inv: &mut Inventory, home: &Path) {
-    inv.harness_if_present_scoped(
-        &home.join("opencode-acp-sessions"),
-        "opencode",
-        "OpenCode",
-        "opencode:acp",
-    );
-    let opencode_plugin = home.join("opencode-plugin-sessions");
-    match fs::symlink_metadata(&opencode_plugin) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        _ => match children(&opencode_plugin, |_| true) {
-            Ok((dirs, incomplete)) => {
-                if incomplete {
-                    inv.truncated = true;
-                }
-                for dir in dirs {
-                    let opencode_home = dir.join("opencode-home");
-                    let scope = opencode_home
-                        .strip_prefix(home)
-                        .unwrap_or(&opencode_home)
-                        .to_string_lossy();
-                    inv.harness_if_present_scoped(
-                        &opencode_home,
-                        "opencode",
-                        "OpenCode",
-                        &format!("opencode:plugin:{scope}"),
-                    );
-                }
-            }
-            Err(_) => {
-                inv.truncated = true;
-                inv.add(
-                    "harness",
-                    "opencode:plugin",
-                    "OpenCode",
-                    None,
-                    Some("opencode"),
-                    None,
-                );
-            }
-        },
+    for root in nexus_harness_core::history_storage::nexus_direct_history_roots(home) {
+        inv.harness_if_present_scoped(&root.path, root.id, root.label, &root.scope);
     }
-    for (sessions_dir, include_shared) in [
-        (home.join("codex-sessions"), true),
-        (home.join("runtime/codex-sessions"), false),
-    ] {
-        match fs::symlink_metadata(&sessions_dir) {
+    for spec in nexus_harness_core::history_storage::nexus_scoped_session_dirs(home) {
+        match fs::symlink_metadata(&spec.parent) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             _ => {}
         }
-        let Ok((dirs, incomplete)) = children(&sessions_dir, |_| true) else {
+        let Ok((dirs, incomplete)) = children(&spec.parent, |_| true) else {
             inv.truncated = true;
-            inv.add("harness", "codex:private", "Codex", None, Some("codex"), None);
+            inv.add(
+                "harness",
+                spec.error_key,
+                spec.error_label,
+                None,
+                Some(spec.error_owner),
+                None,
+            );
             continue;
         };
         if incomplete {
             inv.truncated = true;
         }
         for dir in dirs {
-            if include_shared && dir.file_name().and_then(|v| v.to_str()) == Some("shared") {
-                scan_codex_home(inv, home, &dir.join("codex-home"));
-            } else {
-                scan_codex_home(inv, home, &dir.join("codex-home"));
-                scan_codex_home(inv, home, &dir.join("codex-home-proxied"));
-                scan_codex_home(inv, home, &dir.join("codex-home-session"));
+            for root in spec.expand_child(home, &dir) {
+                inv.harness_if_present_scoped(&root.path, root.id, root.label, &root.scope);
             }
         }
     }
-    scan_codex_home(inv, home, &home.join("runtime/shared/codex-bus/codex-home"));
 }
 fn manifest_agent(root: &Path) -> Option<String> {
     let path = root.join("manifest.json");
@@ -540,17 +483,8 @@ fn inventory(home: &Path, names: Option<Names>, active: Option<HashSet<String>>)
             "search",
             "Chat search",
         );
-        for (id, label, rel) in [
-            ("codex", "Codex", ".codex/sessions"),
-            ("archive", "Archived in Codex", ".codex/archived_sessions"),
-            ("claude", "Claude", ".claude/projects"),
-            (
-                "antigravity",
-                "Antigravity",
-                ".gemini/antigravity-cli/conversations",
-            ),
-        ] {
-            inv.harness(&user.join(rel), id, label);
+        for root in nexus_harness_core::history_storage::personal_history_roots(&user) {
+            inv.harness(&root.path, root.id, root.label);
         }
     } else {
         inv.add("search", "unknown", "Chat search", None, None, None);
