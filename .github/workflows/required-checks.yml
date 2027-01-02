@@ -30,5 +30,8 @@ jobs:
       - name: Architecture ownership gate
         run: ./scripts/check architecture
 
+      - name: Harness and desktop-client boundary gate
+        run: ./scripts/check boundaries
+
       - name: Release identity gate
         run: ./scripts/check release-identity

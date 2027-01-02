@@ -9,11 +9,13 @@ usage() {
   cat <<'EOF'
 Usage: scripts/nexus-boundary-gate [REPO_ROOT]
 
-Checks the harness isolation boundary:
+Checks the harness and desktop-client isolation boundaries:
   deps  - only crates/harness/* (and grandfathered manifests) may reference
           concrete harness crates or reach into crates/harness/ by path.
   names - core production sources outside crates/harness/* must not mention
           concrete harness names beyond the recorded ceilings.
+  lens  - core production sources must not add Lens-specific references
+          beyond the recorded ceilings.
 
 Ceilings in scripts/nexus-boundary-gate.allow may decrease, never increase.
 EOF
@@ -59,7 +61,7 @@ check_counts() {
     allow_seen["$key"]=1
     if ((count > ceiling)); then
       if ((ceiling == 0)); then
-        echo "boundary violation ($kind): $file has $count $what; new files must stay harness-clean" >&2
+        echo "boundary violation ($kind): $file has $count $what; new files must stay clean" >&2
       else
         echo "boundary violation ($kind): $file has $count $what; ceiling is $ceiling and may only decrease" >&2
       fi
@@ -85,14 +87,16 @@ scan_deps() {
     core 2>/dev/null || true
 }
 
-# names: concrete harness names in core production sources outside the harness
+# names / lens: pattern scan in core production sources outside the harness
 # tree. Test sources in tests/ directories, #[cfg(test)] / #[cfg(all(test, ...))]
 # items, and comments are exempt.
-scan_names() {
-  python3 - <<'PY'
-import os, re
+scan_rust_pattern() {
+  local regex="$1"
+  local flags="${2:-}"
+  python3 - "$regex" "$flags" <<'PY'
+import os, re, sys
 
-PAT = re.compile(r"\b(claude|codex|opencode|hermes|agy|antigravity)\b", re.I)
+PAT = re.compile(sys.argv[1], re.I if "i" in sys.argv[2] else 0)
 
 def skip_literal(src: str, idx: int) -> int:
     c = src[idx]
@@ -269,8 +273,17 @@ for dp, dn, fns in os.walk(base):
 PY
 }
 
+scan_names() {
+  scan_rust_pattern '\b(claude|codex|opencode|hermes|agy|antigravity)\b' 'i'
+}
+
+scan_lens() {
+  scan_rust_pattern '(?:lens-cli|lens\.store|lens-board-attribution|has_pending_lens_prompt|egregore-lens|lens-install\.json|LENS_WHO|LENS_EXE_PATH|--lens-bin|\blens_store\b)' ''
+}
+
 check_counts dep 'harness manifest reference(s)' < <(scan_deps)
 check_counts name 'harness name reference(s)' < <(scan_names)
+check_counts lens 'Lens coupling reference(s)' < <(scan_lens)
 
 for key in "${!allow_seen[@]}"; do
   if [[ "${allow_seen[$key]}" == 0 ]]; then

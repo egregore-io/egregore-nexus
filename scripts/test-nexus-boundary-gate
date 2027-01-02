@@ -150,6 +150,21 @@ echo 'nexus-harness-codex = { path = "../crates/harness/codex" }' \
   >"$fixture/core/tests/Cargo.toml"
 expect_allowed exemptions "$fixture"
 
+# New Lens coupling reference in a core production source is rejected.
+fixture="$(new_fixture lens-bleed)"
+echo 'pub const CMD: &str = "lens-cli";' >"$fixture/core/crates/nexus-common/src/lib.rs"
+expect_rejected lens-bleed "$fixture" 'core/crates/nexus-common/src/lib.rs'
+
+# Grandfathered Lens coupling ceiling may hold or shrink, never rise.
+fixture="$(new_fixture lens-ceiling)"
+printf 'pub const A: &str = "lens-cli";\npub const B: &str = "lens.store.read";\n' \
+  >"$fixture/core/crates/nexus-common/src/lib.rs"
+echo 'lens core/crates/nexus-common/src/lib.rs|2' \
+  >"$fixture/scripts/nexus-boundary-gate.allow"
+expect_allowed lens-at-ceiling "$fixture"
+printf 'pub const C: &str = "egregore-lens";\n' >>"$fixture/core/crates/nexus-common/src/lib.rs"
+expect_rejected lens-above-ceiling "$fixture" 'may only decrease'
+
 # The real repository must be green against its own allowlist.
 expect_allowed repository "$ROOT"
 
