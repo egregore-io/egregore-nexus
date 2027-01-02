@@ -173,7 +173,6 @@ fn auxiliary_origin(
     }
     match reason {
         "header_subagent" | "metadata_subagent" => "harness:subagent",
-        "header_purpose_compaction" | "metadata_purpose_compaction" => "harness:compaction",
         "header_purpose_suggestion" | "metadata_purpose_suggestion" => "harness:suggestion",
         "header_purpose_check" | "metadata_purpose_check" => "harness:check",
         "title_schema_no_tools" => "harness:title",
@@ -192,6 +191,28 @@ fn auxiliary_origin(
         }
         _ => "unknown",
     }
+}
+
+// Claude keeps the main system prompt and tools when it requests a summary.
+// Inspect only the final user block, never an instruction replayed in history.
+fn generated_compaction(summary: &AnthropicRequestSummary, prompts: &[PromptOriginRef]) -> bool {
+    let Some(block) = summary.trailing_prompt_blocks.last() else {
+        return false;
+    };
+    let text = block.trim();
+    if !text.starts_with("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.")
+        || !text.contains("Your task is to create a detailed summary of the conversation so far")
+        || !text.contains("REMINDER: Do NOT call any tools. Respond with plain text only — a <summary> block.")
+    {
+        return false;
+    }
+
+    // A client ID can belong to the interrupted turn. An admitted copy of
+    // the actual instruction, however, belongs to the person who supplied it.
+    let digest = nexus_harness_core::wire::prompt_text_sha256(text);
+    !prompts.iter().any(|p| {
+        p.text_sha256 == digest || summary.last_user_sha256.as_ref() == Some(&p.text_sha256)
+    })
 }
 
 fn classify_claude_exchange(
@@ -692,7 +713,12 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
             caller = caller.with_resolved_model(s.model.as_deref());
         }
 
-        if let Some(summary) = &mut req_summary {
+        let is_compaction = exchange.method.eq_ignore_ascii_case("POST")
+            && req_summary
+                .as_ref()
+                .is_some_and(|s| generated_compaction(s, &exchange.prompt_refs));
+
+        if let Some(summary) = req_summary.as_mut().filter(|_| !is_compaction) {
             separate_continuation(summary, state.saw_recent_compaction, &exchange.prompt_refs);
             let mut queued = Vec::new();
             for result in &summary.trailing_tool_results {
@@ -712,26 +738,37 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
             }
         }
 
-        let matched_prompt = req_summary.as_mut().and_then(|summary| {
-            nexus_harness_core::wire::match_prompt_origin_ref(
-                &exchange.prompt_refs,
-                &summary.user_message_digests,
-                summary.last_user_sha256.as_deref(),
-                &caller,
-                state,
+        let (classification, matched_prompt) = if is_compaction {
+            (
+                ExchangeClassification {
+                    kind: RequestKind::Compaction,
+                    reason: "generated_compaction",
+                },
+                None,
             )
-            .or_else(|| pasted_prompt(summary, &exchange.prompt_refs, &caller, state))
-            .or_else(|| interrupted_followup(summary, &exchange.prompt_refs, &caller, state))
-        });
+        } else {
+            let matched_prompt = req_summary.as_mut().and_then(|summary| {
+                nexus_harness_core::wire::match_prompt_origin_ref(
+                    &exchange.prompt_refs,
+                    &summary.user_message_digests,
+                    summary.last_user_sha256.as_deref(),
+                    &caller,
+                    state,
+                )
+                .or_else(|| pasted_prompt(summary, &exchange.prompt_refs, &caller, state))
+                .or_else(|| interrupted_followup(summary, &exchange.prompt_refs, &caller, state))
+            });
 
-        let classification = classify_claude_exchange(
-            exchange,
-            format,
-            req_json.as_ref(),
-            req_summary.as_ref(),
-            matched_prompt.as_ref(),
-            state,
-        );
+            let classification = classify_claude_exchange(
+                exchange,
+                format,
+                req_json.as_ref(),
+                req_summary.as_ref(),
+                matched_prompt.as_ref(),
+                state,
+            );
+            (classification, matched_prompt)
+        };
 
         let matched_prompt = matched_prompt.filter(|_| classification.kind == RequestKind::Chat);
         let parsed = if format == WireFormat::Anthropic {
@@ -744,8 +781,10 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
         let mut events = Vec::new();
         let mut recorder_pieces = Vec::new();
 
+        // The native transcript owns the tagged summary. Recording the wire
+        // exchange as well would put its text back into history as an answer.
         if matches!(classification.kind, RequestKind::Helper | RequestKind::Suggestion
-            | RequestKind::Check | RequestKind::Compaction)
+            | RequestKind::Check)
             && format == WireFormat::Anthropic
             && exchange.method.eq_ignore_ascii_case("POST")
             && classification.reason != "auxiliary_endpoint"
@@ -963,6 +1002,18 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
         let mut pending_thinking = String::new();
 
         for (mut ev, orig) in parsed.events {
+            // A compact response can carry billing and failure signals, but
+            // its generated text is never a live assistant message.
+            let orig = if classification.kind == RequestKind::Compaction {
+                match ev {
+                    NormalizedEvent::Usage { .. }
+                    | NormalizedEvent::Limit { .. }
+                    | NormalizedEvent::Error { .. } => None,
+                    _ => continue,
+                }
+            } else {
+                orig
+            };
             if let NormalizedEvent::ToolCall { tool, role, .. } = &mut ev {
                 *role = derive_tool_role(&caller.program, tool);
             }
