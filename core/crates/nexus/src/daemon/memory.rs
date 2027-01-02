@@ -32,7 +32,15 @@ pub const DEFAULT_DAEMON_MIN_WORKERS: usize = 2;
 /// and corresponding allocator arenas on high-core desktops).
 pub const DEFAULT_DAEMON_MAX_WORKERS: usize = 8;
 /// Maximum default Tokio blocking pool threads for `nexus daemon run`.
+///
+/// Linux uses `epoll` for `tokio::process` pipes, so `16` bounds glibc 64 MiB malloc arenas.
+/// On Windows, `tokio::process` pipes use blocking synchronous `NtReadFile` reads that occupy a
+/// blocking-pool thread for each silent child pipe, so a 16-thread cap starves `spawn_blocking`
+/// once ~8+ child processes are alive.
+#[cfg(not(windows))]
 pub const DEFAULT_DAEMON_MAX_BLOCKING_THREADS: usize = 16;
+#[cfg(windows)]
+pub const DEFAULT_DAEMON_MAX_BLOCKING_THREADS: usize = 128;
 /// Worker thread count for lightweight single-session/CLI invocations (`mux-host`, `mcp`, CLI).
 pub const DEFAULT_AUX_WORKERS: usize = 2;
 /// Blocking pool cap for lightweight single-session/CLI invocations.

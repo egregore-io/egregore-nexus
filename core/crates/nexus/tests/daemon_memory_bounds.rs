@@ -36,6 +36,10 @@ fn runtime_sizing_bounds_daemon_and_aux_thread_pools() {
         high_core.max_blocking_threads,
         DEFAULT_DAEMON_MAX_BLOCKING_THREADS
     );
+    assert_eq!(
+        high_core.max_blocking_threads,
+        if cfg!(windows) { 128 } else { 16 }
+    );
 
     let single_core = resolve_runtime_sizing(ProcessRuntimeMode::Daemon, 1, None, None);
     assert_eq!(single_core.worker_threads, DEFAULT_DAEMON_MIN_WORKERS);
@@ -513,4 +517,88 @@ fn gateway_publisher_preserves_pinned_watermark_across_cap_churn_and_unpins_on_d
         0,
         "after unpinning, lowest-watermark quiet session should be evicted normally"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_daemon_blocking_pool_serves_readiness_with_over_sixteen_idle_pipe_reads() {
+    let sizing = resolve_runtime_sizing(ProcessRuntimeMode::Daemon, 4, None, None);
+    assert_eq!(sizing.max_blocking_threads, 128);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(sizing.worker_threads)
+        .max_blocking_threads(sizing.max_blocking_threads)
+        .thread_keep_alive(sizing.thread_keep_alive)
+        .enable_all()
+        .build()
+        .expect("build daemon runtime");
+
+    rt.block_on(async {
+        use std::collections::{HashMap, HashSet};
+        use std::process::Stdio;
+        use nexus_store::{PluginDbEngine, PluginDbPolicy, PluginStorageTier, SqlStatement};
+        use tokio::io::AsyncReadExt;
+        use tokio::process::Command;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("nexus.db");
+        let _store = Store::open(db_path.to_str().unwrap())
+            .await
+            .expect("open store");
+        let engine = PluginDbEngine::open(&db_path).expect("open plugin db");
+        let tok = engine
+            .issue_credential(PluginDbPolicy {
+                plugin_id: "gateway".into(),
+                prefix: "gateway_".into(),
+                tier: PluginStorageTier::Privileged,
+                derived_read_tables: HashSet::new(),
+                derived_read_view_prefixes: HashMap::new(),
+                in_migration_hook: false,
+                budget_override: None,
+                read_deadline_ms: Some(250),
+            })
+            .expect("issue token");
+
+        // Spawn 10 silent child processes with both stdout and stderr piped (20 concurrent
+        // blocking pipe reads > the old 16-thread daemon cap).
+        let mut children = Vec::new();
+        let mut readers = Vec::new();
+        for _ in 0..10 {
+            let mut child = Command::new("cmd")
+                .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn silent child");
+            let mut out = child.stdout.take().expect("stdout");
+            let mut err = child.stderr.take().expect("stderr");
+            readers.push(tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let _ = out.read(&mut buf).await;
+            }));
+            readers.push(tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let _ = err.read(&mut buf).await;
+            }));
+            children.push(child);
+        }
+
+        // Give the blocking pipe reads time to enter NtReadFile/WaitForSingleObject.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let probe = engine
+            .plugin_query(&tok, SqlStatement::new("SELECT 1", vec![]), None)
+            .await
+            .expect("SELECT 1 readiness probe must succeed with 20 idle pipe reads active");
+        assert_eq!(probe.rows[0][0], json!(1));
+
+        for mut child in children {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        for reader in readers {
+            let _ = reader.await;
+        }
+    });
 }
