@@ -4985,7 +4985,7 @@ else:
             json!({ "spoolSeq": 3, "kind": "response_head", "exchangeId": "ex-join-1", "bindingId": "b-1", "attempt": 1, "status": 200, "headers": [["content-type", "text/event-stream"], ["content-encoding", "gzip"]], "ts": 1_798_610_000_002i64 }),
             json!({ "spoolSeq": 4, "kind": "response_piece", "exchangeId": "ex-join-1", "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(&sse1_gz), "ts": 1_798_610_000_003i64 }),
             json!({ "spoolSeq": 5, "kind": "exchange_end", "exchangeId": "ex-join-1", "bindingId": "b-1", "attempt": 1, "ok": true, "status": 200, "ts": 1_798_610_000_004i64 }),
-            // Interleaved quota check (must NOT emit recorder pieces or disrupt active turn)
+            // Interleaved quota check (recorded separately as harness:check without disrupting active turn)
             json!({
                 "spoolSeq": 6, "kind": "request_start", "exchangeId": "ex-join-probe", "bindingId": "b-1",
                 "binding": { "agentId": aid, "sessionId": sid.0, "program": "claude" },
@@ -5203,12 +5203,25 @@ else:
 
         // Secondary "reported" hook attempting to write the same turnId must be rejected cleanly
         // so the turn is NEVER written twice.
-        let before_batches = read_committed_batches(&cfg.hooks_root);
-        let before_events: usize = before_batches
+        let before_events: Vec<serde_json::Value> = read_committed_batches(&cfg.hooks_root)
+            .into_iter()
+            .flat_map(|b| b["events"].as_array().cloned().unwrap_or_default())
+            .collect();
+        let turn_events: Vec<&serde_json::Value> = before_events
             .iter()
-            .map(|b| b["events"].as_array().map_or(0, Vec::len))
-            .sum();
-        assert_eq!(before_events, 6, "exact 6 pieces committed for stitched Claude turn");
+            .filter(|ev| ev["document"]["data"]["turnId"].as_str() == Some(recorded_turn_id.as_str()))
+            .collect();
+        let probe_events: Vec<&serde_json::Value> = before_events
+            .iter()
+            .filter(|ev| ev["document"]["data"]["exchangeId"].as_str() == Some("ex-join-probe"))
+            .collect();
+        assert_eq!(turn_events.len(), 6, "exact 6 pieces committed for stitched Claude turn");
+        assert_eq!(probe_events.len(), 2, "quota check emits 2 auxiliary pieces");
+        for ev in &probe_events {
+            assert_eq!(ev["document"]["data"]["turnOrigin"], "harness:check");
+            assert!(ev["document"]["data"].get("turnId").is_none());
+        }
+        assert_eq!(before_events.len(), 8);
 
         // Verify `chat_turn_owners` settled cleanly (`owner='pact', incomplete=0`) via the proxy
         // "seen" path, AND emitting a competing native hook turn via `WsSink` on this
@@ -5275,7 +5288,8 @@ else:
             .map(|b| b["events"].as_array().map_or(0, Vec::len))
             .sum();
         assert_eq!(
-            after_events, 6,
+            after_events,
+            before_events.len(),
             "secondary reported source must never duplicate a proxy-owned seen turn"
         );
         let owner_count: i64 = store
@@ -5315,7 +5329,21 @@ else:
             }
         }).await.unwrap();
         let saved = fs::read_to_string(cfg.hooks_root.join("pact_records.jsonl")).unwrap();
-        assert_eq!(saved.lines().count(), 9);
+        assert_eq!(saved.lines().count(), 11);
+        let check_records = saved
+            .lines()
+            .filter(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .and_then(|rec| rec["canonicalDoc"].as_str().map(str::to_owned))
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .is_some_and(|doc| {
+                        doc["data"]["exchangeId"] == "ex-join-probe"
+                            && doc["data"]["turnOrigin"] == "harness:check"
+                    })
+            })
+            .count();
+        assert_eq!(check_records, 2);
         assert_eq!(saved.matches("native hook echo of same turn").count(), 1);
         assert_eq!(saved.matches("native hook reply echo").count(), 1);
         let mut tools = store.identity_conn().query(
