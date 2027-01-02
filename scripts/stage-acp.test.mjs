@@ -22,6 +22,14 @@ test("staged ACP adapters use the selected CLI, preserve home and verify offline
   assert.deepEqual(Object.keys(manifest).sort(), ["agy", "claude", "codex", "hermes", "opencode"]);
   assert.deepEqual(readdirSync(join(dest, "bin")).sort(), ["claude-agent-acp.mjs", "codex-acp.mjs"]);
   assert(!readdirSync(dest, { recursive: true }).some((p) => p.includes("node_modules")));
+  await t.test("Claude automatic compaction leaves the reply in its own paragraph", () => {
+    const adapter = readFileSync(join(dest, "bin", "claude-agent-acp.mjs"), "utf8");
+    // ACP appends adjacent agent_message_chunk text verbatim, including the first reply.
+    const notice = adapter.match(/text: ("[^"]*Compacting completed\.[^"]*")/);
+    assert.ok(notice, "expected the staged Claude completion notice");
+    const text = ["Compacting...", JSON.parse(notice[1]), "pap", "aya"].join("");
+    assert.deepEqual(text.split("\n\n"), ["Compacting...", "Compacting completed.", "papaya"]);
+  });
   if (process.platform !== "win32") {
     for (const [harness, key, mode] of [
       ["codex", "CODEX_PATH", "cli"],

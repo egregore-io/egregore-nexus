@@ -2,7 +2,7 @@
 // Only the build host resolves packages. The installed runtime needs Node, not npm.
 import { execFileSync } from "node:child_process";
 import { acpChecksums as checksums } from "../packages/nexus-cli/lib/native-package.mjs";
-import { patchClaudeAcpSteering, patchCodexAcpSteering } from "./acp/patch-steering.mjs";
+import { patchClaudeAcp, patchCodexAcpSteering } from "./acp/patch-steering.mjs";
 import {
   chmodSync,
   copyFileSync,
@@ -99,7 +99,7 @@ function build(work, out) {
             '\nimport {createRequire as nexusRequire} from "node:module"; const require = nexusRequire(import.meta.url);',
         },
       });
-      writeFileSync(outfile, patchClaudeAcpSteering(readFileSync(outfile, "utf8")));
+      writeFileSync(outfile, patchClaudeAcp(readFileSync(outfile, "utf8")));
       for (const file of Object.keys(result.metafile.inputs)) {
         const dep = file.match(/^node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1];
         if (
