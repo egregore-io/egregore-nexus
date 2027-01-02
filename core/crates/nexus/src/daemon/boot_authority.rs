@@ -220,9 +220,6 @@ pub(super) async fn revalidate(
     // An unlock during registration can leave the root pending. Pinning is
     // one-shot and cannot overwrite an earlier root or a replacement key.
     proofs.pin_locked_binding(session, agent, pid, ticks, (generation, &handle));
-    if proofs.locked_binding(session) != Some((agent.to_owned(), pid, ticks)) {
-        return Err(denied());
-    }
     proofs
         .retire_locked_binding(session, generation, &handle, &digest, (pid, ticks))
         .ok_or_else(denied)

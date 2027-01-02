@@ -546,16 +546,22 @@ impl SessionKeyProofRegistry {
         let roots = self.root_processes.read().ok()?;
         let mut records = self.records.write().ok()?;
         let record = records.get_mut(session)?;
-        let LockedBinding::Bound { ticket, pid, ticks, .. } = record.locked_binding.as_ref()? else {
-            return None;
-        };
         if record.verifying_key.to_bytes() != generation
             || parse_stored_client_key_sha256(handle) != Some(record.client_key_sha256)
-            || ticket != digest
-            || (*pid, *ticks) != root
             || roots.get(session) != Some(&(root.0, Some(root.1)))
         {
             return None;
+        }
+        match record.locked_binding.as_ref() {
+            // A concurrent caller already validated this exact generation.
+            None => return Some(()),
+            Some(LockedBinding::Bound { ticket, .. }) if ticket == digest => {
+                let (_, pid, ticks) = self.verified_root(session, record)?;
+                if (pid, ticks) != root {
+                    return None;
+                }
+            }
+            _ => return None,
         }
         record.locked_binding = None;
         Some(())
@@ -578,6 +584,10 @@ impl SessionKeyProofRegistry {
     pub(super) fn locked_binding(&self, session: &str) -> Option<(String, u32, u64)> {
         let records = self.records.read().ok()?;
         let record = records.get(session)?;
+        self.verified_root(session, record)
+    }
+
+    fn verified_root(&self, session: &str, record: &SessionKeyRecord) -> Option<(String, u32, u64)> {
         let LockedBinding::Bound {
             agent,
             pid,

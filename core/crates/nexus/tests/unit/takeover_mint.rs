@@ -459,6 +459,8 @@ async fn locked_session_requires_its_live_root_and_cannot_inherit_admin() {
     proofs.record_root_process(session, pid, None);
     assert!(authorize().await.is_err());
     proofs.record_root_process(session, pid, Some(ticks));
-    authorize().await.unwrap();
+    let (first, second) = tokio::join!(authorize(), authorize());
+    first.unwrap();
+    second.unwrap();
     assert!(!proofs.requires_revalidation(agent, Some(session)));
 }
