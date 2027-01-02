@@ -2012,6 +2012,10 @@ PY
 )"
   fi
 
+  if [[ -z "${custom_rec_root}" && -n "${PRE_SWITCH_RECORDING_ROOT:-}" ]]; then
+    custom_rec_root="${PRE_SWITCH_RECORDING_ROOT}"
+  fi
+
   pact_roots=("${NEXUS_HOME_DIR}/recordings" "${NEXUS_HOME_DIR}/pact")
   if [[ -n "${custom_rec_root}" && -d "${custom_rec_root}" ]]; then
     local norm_custom norm_def
@@ -2204,6 +2208,7 @@ PY
 do_dry_run() {
   verify_staged_runtime
   [[ -d "${ROLLBACK_DIR}/runtime" ]] || { echo "ERROR: rollback target ${ROLLBACK_DIR}/runtime not found" >&2; exit 1; }
+  preflight_recording_roots || exit 1
   echo "DRY-RUN OK:"
   echo "  staged:   ${STAGED_RUNTIME} (SHA256SUMS + nexus ${NEXUS_VERSION} + lens-bridge + gateway ${GATEWAY_PLUGIN_VERSION} + proxy + pact-recorder verified)"
   echo "  install:  ${RELEASE_DIR}"
@@ -2214,7 +2219,147 @@ do_dry_run() {
   show_status
 }
 
+PRE_SWITCH_VISIBLE_CHATS=0
+PRE_SWITCH_RECORDING_ROOT=""
+
+preflight_recording_roots() {
+  migrate_recording_root_config check
+}
+
+pre_migrate_toml_prefix() {
+  printf '%s.nexus-toml\n' "${1:-${JOURNAL_FILE}}"
+}
+
+restore_pre_migrate_toml() {
+  local journal_base="${1:-${JOURNAL_FILE}}"
+  local prefix bak_file absent_file written_file target
+  prefix="$(pre_migrate_toml_prefix "${journal_base}")"
+  bak_file="${prefix}.bak"
+  absent_file="${prefix}.absent"
+  written_file="${prefix}.written"
+  target="${NEXUS_HOME_DIR}/nexus.toml"
+
+  if [[ ! -f "${bak_file}" && ! -f "${absent_file}" ]]; then
+    rm -f -- "${written_file}"
+    return 0
+  fi
+
+  if [[ ! -f "${written_file}" ]]; then
+    echo "WARNING: incomplete recording-root migration marker; leaving ${target} untouched" >&2
+    rm -f -- "${bak_file}" "${absent_file}" "${written_file}"
+    return 0
+  fi
+
+  local expected_sha="" current_sha=""
+  expected_sha="$(cat "${written_file}" 2>/dev/null || true)"
+  if [[ -f "${target}" && ! -L "${target}" ]]; then
+    current_sha="$(sha256sum -- "${target}" 2>/dev/null | awk '{print $1}' || true)"
+  fi
+
+  if [[ -n "${expected_sha}" && "${current_sha}" == "${expected_sha}" ]]; then
+    if [[ -f "${absent_file}" ]]; then
+      rm -f -- "${target}"
+    elif [[ -f "${bak_file}" ]]; then
+      local tmp_restore=""
+      tmp_restore="$(mktemp "${NEXUS_HOME_DIR}/.nexus.toml.restore.XXXXXXXX")" || return 1
+      cp -p -- "${bak_file}" "${tmp_restore}" || { rm -f -- "${tmp_restore}"; return 1; }
+      mv -f -- "${tmp_restore}" "${target}" || { rm -f -- "${tmp_restore}"; return 1; }
+    fi
+    sync -f "${NEXUS_HOME_DIR}" 2>/dev/null || true
+  fi
+  rm -f -- "${bak_file}" "${absent_file}" "${written_file}"
+  return 0
+}
+
+cleanup_pre_migrate_toml() {
+  local prefix
+  prefix="$(pre_migrate_toml_prefix "${1:-${JOURNAL_FILE}}")"
+  rm -f -- "${prefix}.bak" "${prefix}.absent" "${prefix}.written"
+}
+
+verify_recording_visibility() {
+  local target_label="$1"
+  local nexus_home="${NEXUS_HOME_DIR}"
+  local before_count="${PRE_SWITCH_VISIBLE_CHATS:-0}"
+  local before_root="${PRE_SWITCH_RECORDING_ROOT:-${nexus_home}/recordings}"
+  local check_out=""
+  if ! check_out="$(python3 - "${nexus_home}" "${before_count}" "${before_root}" <<'PY'
+import os
+import stat
+import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None
+
+nexus_home, before_raw, before_root = sys.argv[1:4]
+before_count = int(before_raw)
+target = os.path.join(nexus_home, "nexus.toml")
+active_root = os.path.join(nexus_home, "recordings")
+
+if os.path.islink(target):
+    print(f"ERROR: refusing to follow symlink {target}", file=sys.stderr)
+    sys.exit(1)
+if os.path.exists(target):
+    if tomllib is None:
+        print(f"ERROR: Python tomllib (3.11+) or tomli is required to read {target}", file=sys.stderr)
+        sys.exit(1)
+    with open(target, "r", encoding="utf-8") as fh:
+        doc = tomllib.loads(fh.read())
+    rec = doc.get("recording")
+    if isinstance(rec, dict) and "root" in rec:
+        val = rec["root"]
+        if not isinstance(val, str) or not val.startswith("/"):
+            print(f"ERROR: invalid [recording].root in {target}: {val!r}", file=sys.stderr)
+            sys.exit(1)
+        active_root = val
+
+if os.path.islink(active_root):
+    print(f"ERROR: active recording folder is a symlink: {active_root}", file=sys.stderr)
+    sys.exit(1)
+
+if not os.path.exists(active_root):
+    after_count = 0
+elif not os.path.isdir(active_root):
+    print(f"ERROR: active recording folder is not a directory: {active_root}", file=sys.stderr)
+    sys.exit(1)
+else:
+    after_count = 0
+    def on_err(exc):
+        raise exc
+    for _dp, _dn, fns in os.walk(active_root, onerror=on_err):
+        for fn in fns:
+            if fn.endswith(".pact"):
+                after_count += 1
+
+if after_count < before_count:
+    print(
+        f"ERROR: active recording folder {active_root} has {after_count} chat(s), "
+        f"fewer than {before_count} before the switch (previous folder: {before_root}). "
+        f"No recordings were moved, merged, or deleted.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print(f"{after_count}\t{active_root}")
+PY
+)"; then
+    set_last_failure "recording_root_visibility" "active recording folder exposes fewer chats than before the switch (${before_count} in ${before_root})"
+    return 1
+  fi
+  local after_count="" active_root=""
+  IFS=$'\t' read -r after_count active_root <<< "${check_out}"
+  echo "  chats:    ${after_count} visible in ${active_root} (>= ${before_count} before switch)"
+  log_step "recording_visibility_ok:${after_count}>=${before_count}" 0
+  return 0
+}
+
 migrate_recording_root_config() {
+  local op_mode="${1:-migrate}"
+  local journal_base="${2:-}"
   local nexus_home="${NEXUS_HOME_DIR}"
   local systemd_user_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
   local live_env=""
@@ -2223,7 +2368,8 @@ migrate_recording_root_config() {
   fi
 
   local migrate_out=""
-  if ! migrate_out="$(_NEXUS_GW_LIVE_ENV="${live_env}" python3 - "${nexus_home}" "${systemd_user_dir}" "${HOME}" <<'PY'
+  if ! migrate_out="$(_NEXUS_GW_LIVE_ENV="${live_env}" _NEXUS_TOML_JOURNAL_BASE="${journal_base}" python3 - "${op_mode}" "${nexus_home}" "${systemd_user_dir}" "${HOME}" <<'PY'
+import hashlib
 import json
 import os
 import re
@@ -2239,20 +2385,67 @@ except ModuleNotFoundError:
     except ModuleNotFoundError:
         tomllib = None
 
-nexus_home, systemd_user_dir, home_dir = sys.argv[1:4]
+op_mode, nexus_home, systemd_user_dir, home_dir = sys.argv[1:5]
+write_toml = (op_mode == "migrate")
 live_env = os.environ.get("_NEXUS_GW_LIVE_ENV", "")
 target = os.path.join(nexus_home, "nexus.toml")
+default_root = os.path.join(nexus_home, "recordings")
+
+def canon_path(path: str) -> str:
+    if os.path.exists(path):
+        return os.path.realpath(path)
+    return os.path.normpath(os.path.abspath(path))
+
+def count_pact_chats(path: str) -> tuple[bool, int]:
+    if not os.path.exists(path) and not os.path.islink(path):
+        return False, 0
+    if os.path.islink(path) or not os.path.isdir(path):
+        print(f"ERROR: recording folder is not a regular directory: {path}", file=sys.stderr)
+        sys.exit(1)
+    total = 0
+    def on_err(exc):
+        raise exc
+    try:
+        for _dp, _dn, fns in os.walk(path, onerror=on_err):
+            for fn in fns:
+                if fn.endswith(".pact"):
+                    total += 1
+    except OSError as exc:
+        print(f"ERROR: cannot read recording folder {path}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    return True, total
+
+def fail_conflict(folder_a: str, count_a: int, folder_b: str, count_b: int, reason: str) -> None:
+    print(
+        "ERROR: recording folder conflict — stopping before changing any files or stopping services.\n"
+        f"  Folder A: {folder_a} ({count_a} chat(s))\n"
+        f"  Folder B: {folder_b} ({count_b} chat(s))\n"
+        f"  Why: {reason} Nexus can only read one recording folder at a time.\n"
+        "  No recordings were moved, merged, or deleted.\n"
+        "  What to do:\n"
+        "    1. Back up both folders.\n"
+        "    2. Put the chats you want to keep in a single folder (do this manually if both have chats).\n"
+        "    3. Make NEXUS_RECORDING_ROOT in nexus-gateway.service (and any drop-ins) match [recording].root in\n"
+        f"       {target} (or remove the override if using {default_root}).\n"
+        "    4. Run the installer again.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 # Refuse symlinks or non-regular files at the target path before touching services.
 if os.path.islink(target):
     print(f"ERROR: refusing to follow symlink {target}", file=sys.stderr)
     sys.exit(1)
 existing_text = ""
-if os.path.exists(target):
+existing_toml_root = None
+existing_file_present = os.path.exists(target)
+existing_mode = None
+if existing_file_present:
     st = os.lstat(target)
     if not stat.S_ISREG(st.st_mode):
         print(f"ERROR: {target} is not a regular file", file=sys.stderr)
         sys.exit(1)
+    existing_mode = stat.S_IMODE(st.st_mode)
     with open(target, "r", encoding="utf-8") as fh:
         existing_text = fh.read()
 
@@ -2274,8 +2467,11 @@ if existing_text:
             print(f"ERROR: existing [recording] in {target} is not a TOML table", file=sys.stderr)
             sys.exit(1)
         if "root" in existing_recording:
-            print("preserved")
-            sys.exit(0)
+            raw_root = existing_recording["root"]
+            if not isinstance(raw_root, str) or "\x00" in raw_root or "\n" in raw_root or "\r" in raw_root or not raw_root.startswith("/"):
+                print(f"ERROR: existing [recording].root in {target} must be an absolute path: {raw_root!r}", file=sys.stderr)
+                sys.exit(1)
+            existing_toml_root = raw_root
 elif tomllib is None:
     print(
         f"ERROR: Python tomllib (3.11+) or tomli is required to validate {target}",
@@ -2673,25 +2869,61 @@ if root is None and not unset_root and not saw_root_in_unit and live_env.strip()
         pass
 
 if root is None:
-    root = os.path.join(nexus_home, "recordings")
+    root = default_root
     source = "default"
 
 if "\x00" in root or "\n" in root or "\r" in root or not root.startswith("/"):
     print(f"ERROR: invalid NEXUS_RECORDING_ROOT (must be absolute path): {root!r}", file=sys.stderr)
     sys.exit(1)
 
+if existing_toml_root is not None:
+    _toml_exists, toml_count = count_pact_chats(existing_toml_root)
+    if source != "default" and canon_path(root) != canon_path(existing_toml_root):
+        _unit_exists, unit_count = count_pact_chats(root)
+        if unit_count > 0:
+            fail_conflict(
+                existing_toml_root,
+                toml_count,
+                root,
+                unit_count,
+                "The Gateway service points to a different folder that already contains chats.",
+            )
+    print(f"preserved:{toml_count}:{existing_toml_root}")
+    sys.exit(0)
+
 # Never write a missing directory as the configured setting or create an empty one.
 # For a missing non-default custom Gateway archive, fail closed before stopping services so
 # the upgraded daemon/Gateway cannot silently switch to default $NEXUS_HOME/recordings and split history.
-default_root = os.path.join(nexus_home, "recordings")
 if not os.path.isdir(root):
-    if source != "default" and os.path.normpath(root) != os.path.normpath(default_root):
+    if source != "default" and canon_path(root) != canon_path(default_root):
+        _def_exists, def_count = count_pact_chats(default_root)
+        extra = f" Default folder {default_root} currently has {def_count} chat(s)." if def_count > 0 else ""
         print(
-            f"ERROR: configured Gateway NEXUS_RECORDING_ROOT does not exist: {root}",
+            f"ERROR: configured Gateway NEXUS_RECORDING_ROOT does not exist: {root}.{extra}",
             file=sys.stderr,
         )
         sys.exit(1)
-    print(f"skipped_missing:{source}:{root}")
+    print(f"skipped_missing:0:{source}:{root}")
+    sys.exit(0)
+
+if source != "default" and canon_path(root) != canon_path(default_root):
+    _def_exists, def_count = count_pact_chats(default_root)
+    _unit_exists, unit_count = count_pact_chats(root)
+    if def_count > 0:
+        if unit_count > 0:
+            reason = "Both the default recordings folder and the Gateway NEXUS_RECORDING_ROOT folder contain chats."
+        else:
+            reason = (
+                "Importing the Gateway NEXUS_RECORDING_ROOT folder into [recording].root "
+                "would hide the existing chats in the default recordings folder."
+            )
+        fail_conflict(default_root, def_count, root, unit_count, reason)
+    chat_count = unit_count
+else:
+    _def_exists, chat_count = count_pact_chats(root)
+
+if not write_toml:
+    print(f"would_write:{chat_count}:{source}:{root}")
     sys.exit(0)
 
 escaped_root = json.dumps(root, ensure_ascii=False)
@@ -2752,39 +2984,116 @@ if updated_doc.get("recording", {}).get("root") != root:
     sys.exit(1)
 
 os.makedirs(nexus_home, mode=0o700, exist_ok=True)
+updated_bytes = updated_text.encode("utf-8")
+journal_base = os.environ.get("_NEXUS_TOML_JOURNAL_BASE", "").strip()
+
+def fsync_dir(path: str) -> None:
+    try:
+        dfd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+if journal_base:
+    prefix = f"{journal_base}.nexus-toml"
+    bak_path = f"{prefix}.bak"
+    absent_path = f"{prefix}.absent"
+    written_path = f"{prefix}.written"
+    os.makedirs(os.path.dirname(journal_base), mode=0o700, exist_ok=True)
+    for stale in (bak_path, absent_path, written_path):
+        try:
+            os.unlink(stale)
+        except FileNotFoundError:
+            pass
+    if existing_file_present:
+        bfd = os.open(bak_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(bfd, "wb") as bfh:
+            with open(target, "rb") as orig_fh:
+                bfh.write(orig_fh.read())
+            bfh.flush()
+            os.fsync(bfh.fileno())
+        os.chmod(bak_path, existing_mode)
+    else:
+        afd = os.open(absent_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(afd, "wb") as afh:
+            afh.flush()
+            os.fsync(afh.fileno())
+    wfd = os.open(written_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(wfd, "wb") as wfh:
+        wfh.write((hashlib.sha256(updated_bytes).hexdigest() + "\n").encode("ascii"))
+        wfh.flush()
+        os.fsync(wfh.fileno())
+    fsync_dir(os.path.dirname(journal_base))
 
 fd, tmp_path = tempfile.mkstemp(prefix=".nexus.toml.", dir=nexus_home)
 try:
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, "wb") as fh:
-        fh.write(updated_text.encode("utf-8"))
+        fh.write(updated_bytes)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp_path, target)
+    fsync_dir(nexus_home)
 except BaseException:
     try:
         os.unlink(tmp_path)
     except OSError:
         pass
+    if journal_base:
+        prefix = f"{journal_base}.nexus-toml"
+        for stale in (f"{prefix}.bak", f"{prefix}.absent", f"{prefix}.written"):
+            try:
+                os.unlink(stale)
+            except OSError:
+                pass
     raise
 
-print(f"wrote:{source}:{root}")
+print(f"wrote:{chat_count}:{source}:{root}")
 PY
 )"; then
-    set_last_failure "recording_root_migration" "failed to migrate [recording].root in ${nexus_home}/nexus.toml"
-    echo "ERROR: failed to migrate [recording].root in ${nexus_home}/nexus.toml" >&2
+    set_last_failure "recording_root_migration" "failed to validate or migrate [recording].root in ${nexus_home}/nexus.toml"
+    echo "ERROR: failed to validate or migrate [recording].root in ${nexus_home}/nexus.toml" >&2
     return 1
   fi
 
+  local out_kind="" out_count="0" out_rest="" out_root=""
   case "${migrate_out}" in
-    preserved)
-      log_step "recording_root_preserved" 0
+    preserved:*)
+      out_rest="${migrate_out#preserved:}"
+      out_count="${out_rest%%:*}"
+      out_root="${out_rest#*:}"
+      PRE_SWITCH_VISIBLE_CHATS="${out_count}"
+      PRE_SWITCH_RECORDING_ROOT="${out_root}"
+      [[ "${op_mode}" == "check" ]] || log_step "recording_root_preserved" 0
       ;;
     skipped_missing:*)
-      log_step "recording_root_skipped_missing:${migrate_out#skipped_missing:}" 0
+      out_rest="${migrate_out#skipped_missing:}"
+      out_count="${out_rest%%:*}"
+      out_rest="${out_rest#*:}"
+      out_root="${out_rest#*:}"
+      PRE_SWITCH_VISIBLE_CHATS="${out_count}"
+      PRE_SWITCH_RECORDING_ROOT="${out_root}"
+      [[ "${op_mode}" == "check" ]] || log_step "recording_root_skipped_missing:${out_rest}" 0
+      ;;
+    would_write:*)
+      out_rest="${migrate_out#would_write:}"
+      out_count="${out_rest%%:*}"
+      out_rest="${out_rest#*:}"
+      out_root="${out_rest#*:}"
+      PRE_SWITCH_VISIBLE_CHATS="${out_count}"
+      PRE_SWITCH_RECORDING_ROOT="${out_root}"
       ;;
     wrote:*)
-      log_step "recording_root_migrated:${migrate_out#wrote:}" 0
+      out_rest="${migrate_out#wrote:}"
+      out_count="${out_rest%%:*}"
+      out_rest="${out_rest#*:}"
+      out_root="${out_rest#*:}"
+      PRE_SWITCH_VISIBLE_CHATS="${out_count}"
+      PRE_SWITCH_RECORDING_ROOT="${out_root}"
+      log_step "recording_root_migrated:${out_rest}" 0
       ;;
   esac
 }
@@ -2967,6 +3276,9 @@ PY
   elif [[ "$actual" != "$previous" ]]; then
     return 1
   fi
+  if [[ "$phase" != REPAIRING && "$mode" == install ]]; then
+    restore_pre_migrate_toml "$JOURNAL_FILE" || return 1
+  fi
   if [[ -L "$NEXUS_HOME_DIR/plugins" ]]; then
     digest=""
     write_switch_journal RESTARTING "$mode" "$previous" "$target" || return 1
@@ -3076,6 +3388,7 @@ switch_release() {
   }
   if [[ "$mode" == install ]]; then
     verify_staged_runtime
+    preflight_recording_roots || exit 1
   fi
   confirm_warning "$mode Nexus $label replacing ${previous##*/}"
   if [[ "$mode" == install ]]; then
@@ -3084,7 +3397,6 @@ switch_release() {
     cp -a "$STAGED_RUNTIME/." "$stage/"
     chmod -R u+rwX,go-rwx "$stage"
     (cd "$stage" && sha256sum --check --strict --quiet SHA256SUMS)
-    migrate_recording_root_config
     if [[ -d "$target/runtime" ]]; then
       mv -T "$target/runtime" "$stage.previous"
     fi
@@ -3117,6 +3429,11 @@ switch_release() {
     backup_pre_switch_state pre-rollback-backup
   fi
   drain_recordings "$previous"
+  if [[ "$mode" == install ]]; then
+    # Re-check conflicts and capture the baseline after old services are stopped
+    # and drained, then persist pre-migration nexus.toml markers under recovery.
+    migrate_recording_root_config migrate "$JOURNAL_FILE" || exit 1
+  fi
   bind_plugin_root "$previous"
   digest="$(generation_digest "$previous")"
   PROGRAM_BACKUP="$(mktemp -d "$NEXUS_HOME_DIR/plugins/.switch.XXXXXXXX")"
@@ -3133,13 +3450,15 @@ switch_release() {
   if ! start_and_wait_stack "$label" "$deadline" "$start" ||
      ! wait_daemon_ready "$label" "$deadline" "$start" ||
      ! wait_gateway_health "$label" "$deadline" "$start" ||
-     ! verify_post_switch_with_retry "$label" "$deadline" "$start"; then
+     ! verify_post_switch_with_retry "$label" "$deadline" "$start" ||
+     ! { [[ "$mode" != install ]] || verify_recording_visibility "$label"; }; then
     report_last_failure "$mode"
     exit 1
   fi
   sync -f "$target"
   check_selected_generation "$target" "$digest"
   write_switch_journal COMMITTED "$mode" "$previous" "$target" "$digest"
+  cleanup_pre_migrate_toml
   trap - INT TERM EXIT
   log_step "${mode}_done" 0 "$label"
   echo "COMMITTED: $label selected and healthy"

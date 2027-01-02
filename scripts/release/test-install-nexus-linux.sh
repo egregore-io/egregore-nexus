@@ -49,7 +49,7 @@ make_fixture() {
   local selected=rel-old
   case "$name" in case3|case4) selected=rel-new ;; esac
   ln -sfnT "$base/state/$selected" "$base/state/current"
-  printf '#!/usr/bin/env bash\necho "%s" >> "%s/systemctl.log"\nif [[ "$2" == show ]]; then echo ActiveState=inactive; echo MainPID=0; echo ControlPID=0; echo ControlGroup=; fi\nexit 0\n' '$*' "$base" > "$base/bin/systemctl"
+  printf '#!/usr/bin/env bash\necho "%s" >> "%s/systemctl.log"\nif [[ "$2" == show ]]; then if [[ "$*" == *--property=MainPID*--value* ]]; then echo 0; elif [[ "$*" == *--property=Environment*--value* ]]; then :; else echo ActiveState=inactive; echo MainPID=0; echo ControlPID=0; echo ControlGroup=; fi; fi\nexit 0\n' '$*' "$base" > "$base/bin/systemctl"
   chmod +x "$base/bin/systemctl"
   echo "$base"
 }
@@ -757,6 +757,7 @@ chmod +x "$B21/bin/systemctl"
 RC21="$(run_harness case21 "$B21" '
   STOP_TIMEOUT_SECS=1
   verify_staged_runtime() { :; }
+  preflight_running_gateway() { return 0; }
   confirm_warning() { :; }
   mkdir -p "$RELEASE_DIR/runtime.staging"
   do_install
@@ -1174,6 +1175,8 @@ b="$(trial_fixture reload)"
 rc="$(run_harness reload "$b" "$trial_setup"'
   systemctl() {
     if [[ "$2" == daemon-reload ]]; then return 1; fi
+    if [[ "$*" == *--property=MainPID*--value* ]]; then echo 0; return 0; fi
+    if [[ "$*" == *--property=Environment*--value* ]]; then return 0; fi
     echo ActiveState=inactive; echo MainPID=0; echo ControlPID=0; echo ControlGroup=
   }
   do_install
@@ -1378,5 +1381,293 @@ rc="$(run_harness retry "$b" "$trial_setup do_install")"
 grep -q SWAPPING "$b/state/rel-new/switch-journal.json"
 ! grep -q START "$b/output.log" || exit 1
 echo "PASS missing previous runtime blocks restart"
+
+# Case: default recordings has chats while Gateway unit names an empty external root.
+b="$(make_fixture root-conflict-default-vs-empty)"
+mkdir -p "$b/xdg/systemd/user" "$b/home/recordings/hooks/s1" "$b/home/recordings/hooks/s2" "$b/external"
+: > "$b/home/recordings/hooks/s1/agent.pact"
+: > "$b/home/recordings/hooks/s2/agent.pact"
+cat > "$b/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${b}/external"
+EOF
+rc="$(run_harness root_conflict_empty "$b" '
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  verify_staged_runtime() { :; }
+  preflight_running_gateway() { return 0; }
+  confirm_warning() { :; }
+  do_install
+')"
+[[ "$rc" -ne 0 ]] || { echo "FAIL root-conflict-empty: expected refusal"; cat "$b/output.log"; exit 1; }
+local_home="${b}/home"
+grep -Fq "${local_home}/recordings (2 chat(s))" "$b/output.log" || { echo "FAIL root-conflict-empty: missing default path/count"; cat "$b/output.log"; exit 1; }
+grep -Fq "${b}/external (0 chat(s))" "$b/output.log" || { echo "FAIL root-conflict-empty: missing external path/count"; cat "$b/output.log"; exit 1; }
+grep -Fq "No recordings were moved, merged, or deleted." "$b/output.log" || { echo "FAIL root-conflict-empty: missing safety assurance"; cat "$b/output.log"; exit 1; }
+! grep -q '^--user stop' "$b/systemctl.log" 2>/dev/null || { echo "FAIL root-conflict-empty: stopped services"; exit 1; }
+[[ ! -e "$b/home/nexus.toml" ]] || { echo "FAIL root-conflict-empty: wrote nexus.toml"; exit 1; }
+[[ -f "$b/home/recordings/hooks/s1/agent.pact" && -f "$b/home/recordings/hooks/s2/agent.pact" ]] || { echo "FAIL root-conflict-empty: modified recordings"; exit 1; }
+echo "PASS default chats vs empty Gateway recording root refused before stop/write"
+
+# Case: both default recordings and Gateway unit external root contain chats.
+b="$(make_fixture root-conflict-both)"
+mkdir -p "$b/xdg/systemd/user" "$b/home/recordings/hooks/a1" "$b/home/recordings/hooks/a2" \
+  "$b/external/hooks/e1" "$b/external/hooks/e2" "$b/external/hooks/e3"
+: > "$b/home/recordings/hooks/a1/agent.pact"
+: > "$b/home/recordings/hooks/a2/agent.pact"
+: > "$b/external/hooks/e1/agent.pact"
+: > "$b/external/hooks/e2/agent.pact"
+: > "$b/external/hooks/e3/agent.pact"
+cat > "$b/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${b}/external"
+EOF
+rc="$(run_harness root_conflict_both "$b" '
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  verify_staged_runtime() { :; }
+  preflight_running_gateway() { return 0; }
+  confirm_warning() { :; }
+  do_install
+')"
+[[ "$rc" -ne 0 ]] || { echo "FAIL root-conflict-both: expected refusal"; cat "$b/output.log"; exit 1; }
+local_home="${b}/home"
+grep -Fq "${local_home}/recordings (2 chat(s))" "$b/output.log" || { echo "FAIL root-conflict-both: missing default path/count"; cat "$b/output.log"; exit 1; }
+grep -Fq "${b}/external (3 chat(s))" "$b/output.log" || { echo "FAIL root-conflict-both: missing external path/count"; cat "$b/output.log"; exit 1; }
+grep -Fq "Both the default recordings folder and the Gateway NEXUS_RECORDING_ROOT folder contain chats." "$b/output.log" || { echo "FAIL root-conflict-both: missing dual-root reason"; cat "$b/output.log"; exit 1; }
+! grep -q '^--user stop' "$b/systemctl.log" 2>/dev/null || { echo "FAIL root-conflict-both: stopped services"; exit 1; }
+[[ ! -e "$b/home/nexus.toml" ]] || { echo "FAIL root-conflict-both: wrote nexus.toml"; exit 1; }
+echo "PASS both recording roots populated refused before stop/write"
+
+# Case: empty default recordings with populated Gateway unit root migrates cleanly and passes visibility check.
+b="$(make_fixture root-single-external)"
+mkdir -p "$b/xdg/systemd/user" "$b/home/recordings" \
+  "$b/external/hooks/e1" "$b/external/hooks/e2" "$b/external/hooks/e3"
+: > "$b/external/hooks/e1/agent.pact"
+: > "$b/external/hooks/e2/agent.pact"
+: > "$b/external/hooks/e3/agent.pact"
+cat > "$b/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${b}/external"
+EOF
+rc="$(run_harness root_single_external "$b" '
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  verify_staged_runtime() { :; }
+  preflight_running_gateway() { return 0; }
+  confirm_warning() { :; }
+  backup_pre_switch_state() { :; }
+  snapshot_pre_switch_plugins() { :; }
+  mkdir -p "$RELEASE_DIR/runtime.staging"
+  start_and_wait_stack() { return 0; }
+  wait_daemon_ready() { return 0; }
+  wait_gateway_health() { return 0; }
+  verify_post_switch_with_retry() { return 0; }
+  do_install
+')"
+[[ "$rc" -eq 0 ]] || { echo "FAIL root-single-external: expected rc=0, got $rc"; cat "$b/output.log"; exit 1; }
+grep -Fq "chats:    3 visible in ${b}/external (>= 3 before switch)" "$b/output.log" || { echo "FAIL root-single-external: missing visibility output"; cat "$b/output.log"; exit 1; }
+grep -Fq "root = \"${b}/external\"" "$b/home/nexus.toml" || { echo "FAIL root-single-external: missing migrated root"; exit 1; }
+echo "PASS sole populated Gateway recording root migrates cleanly and passes visibility check"
+
+# Case: existing [recording].root conflicts with populated Gateway unit root.
+b="$(make_fixture root-conflict-existing-toml)"
+mkdir -p "$b/xdg/systemd/user" "$b/toml-root/hooks/t1" "$b/external/hooks/e1" "$b/external/hooks/e2"
+: > "$b/toml-root/hooks/t1/agent.pact"
+: > "$b/external/hooks/e1/agent.pact"
+: > "$b/external/hooks/e2/agent.pact"
+printf '[recording]\nroot = "%s/toml-root"\n' "$b" > "$b/home/nexus.toml"
+chmod 600 "$b/home/nexus.toml"
+cat > "$b/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${b}/external"
+EOF
+rc="$(run_harness root_conflict_toml_unit "$b" '
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  preflight_recording_roots
+')"
+[[ "$rc" -ne 0 ]] || { echo "FAIL root-conflict-toml-unit: expected refusal"; cat "$b/output.log"; exit 1; }
+grep -Fq "${b}/toml-root (1 chat(s))" "$b/output.log" && grep -Fq "${b}/external (2 chat(s))" "$b/output.log" || { echo "FAIL root-conflict-toml-unit: missing paths/counts"; cat "$b/output.log"; exit 1; }
+echo "PASS existing [recording].root conflicts with populated Gateway unit root"
+
+# Case: post-switch visible chat drop rolls back automatically and restores nexus.toml.
+b="$(trial_fixture root-visibility-rollback)"
+mkdir -p "$b/home/recordings/hooks/c1" "$b/home/recordings/hooks/c2"
+: > "$b/home/recordings/hooks/c1/agent.pact"
+: > "$b/home/recordings/hooks/c2/agent.pact"
+rc="$(run_harness root_visibility_rollback "$b" "$trial_setup"'
+  verify_post_switch_with_retry() {
+    rm -f "$NEXUS_HOME_DIR/recordings/hooks/c2/agent.pact"
+    return 0
+  }
+  do_install
+')"
+[[ "$rc" -ne 0 ]] || { echo "FAIL root-visibility-rollback: expected rollback on dropped chat count"; cat "$b/output.log"; exit 1; }
+grep -Fq "fewer than 2 before the switch" "$b/output.log" || { echo "FAIL root-visibility-rollback: missing drop message"; cat "$b/output.log"; exit 1; }
+assert_selected "$b" old
+[[ ! -e "$b/home/nexus.toml" ]] || { echo "FAIL root-visibility-rollback: did not restore absent nexus.toml"; exit 1; }
+! ls "$b/home"/.nexus.toml.pre-switch.* >/dev/null 2>&1 || { echo "FAIL root-visibility-rollback: leaked temp backup"; exit 1; }
+! ls "$b/state/rel-new"/switch-journal.json.nexus-toml.* >/dev/null 2>&1 || { echo "FAIL root-visibility-rollback: leaked migration marker"; exit 1; }
+echo "PASS post-switch visible chat drop triggers automatic rollback and restores nexus.toml"
+
+# Case: final .pact appearing in default root during stop/drain is caught before writing nexus.toml.
+b="$(trial_fixture root-late-default-chat)"
+mkdir -p "$b/xdg/systemd/user" "$b/home/recordings" "$b/external"
+cat > "$b/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${b}/external"
+EOF
+rc="$(run_harness root_late_default_chat "$b" "$trial_setup"'
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  stop_services_and_confirm_stopped() {
+    mkdir -p "$NEXUS_HOME_DIR/recordings/hooks/late"
+    : > "$NEXUS_HOME_DIR/recordings/hooks/late/agent.pact"
+    return 0
+  }
+  do_install
+')"
+[[ "$rc" -ne 0 ]] || { echo "FAIL root-late-default-chat: expected refusal"; cat "$b/output.log"; exit 1; }
+local_home="${b}/home"
+grep -Fq "${local_home}/recordings (1 chat(s))" "$b/output.log" || { echo "FAIL root-late-default-chat: missing late default chat count"; cat "$b/output.log"; exit 1; }
+grep -Fq "${b}/external (0 chat(s))" "$b/output.log" || { echo "FAIL root-late-default-chat: missing external count"; cat "$b/output.log"; exit 1; }
+[[ ! -e "$b/home/nexus.toml" ]] || { echo "FAIL root-late-default-chat: wrote nexus.toml despite late default chat"; exit 1; }
+assert_selected "$b" old
+grep -q ROLLED_BACK "$b/state/rel-new/switch-journal.json" || { echo "FAIL root-late-default-chat: did not recover old generation"; exit 1; }
+echo "PASS late default chat during stop/drain refused before writing nexus.toml"
+
+# Case: check_backup_space failure leaves no installer-written nexus.toml on old generation.
+b="$(trial_fixture root-space-fail-no-toml)"
+mkdir -p "$b/xdg/systemd/user" "$b/home/recordings" "$b/external"
+cat > "$b/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${b}/external"
+EOF
+rc="$(run_harness root_space_fail_no_toml "$b" "$trial_setup"'
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  check_backup_space() { echo "forced space failure" >&2; return 1; }
+  do_install
+')"
+[[ "$rc" -ne 0 ]] || { echo "FAIL root-space-fail-no-toml: expected failure"; cat "$b/output.log"; exit 1; }
+[[ ! -e "$b/home/nexus.toml" ]] || { echo "FAIL root-space-fail-no-toml: left new nexus.toml on old generation"; exit 1; }
+! ls "$b/state/rel-new"/switch-journal.json.nexus-toml.* >/dev/null 2>&1 || { echo "FAIL root-space-fail-no-toml: leaked migration marker"; exit 1; }
+assert_selected "$b" old
+echo "PASS backup space failure leaves nexus.toml untouched on old generation"
+
+# Case: interruption after migration restores installer-written nexus.toml, but preserves user edits.
+b="$(trial_fixture root-interrupt-restore)"
+mkdir -p "$b/xdg/systemd/user" "$b/home/recordings" "$b/external"
+cat > "$b/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${b}/external"
+EOF
+rc="$(run_harness root_interrupt_kill "$b" "$trial_setup"'
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  bind_plugin_root() { kill -KILL "$BASHPID"; }
+  do_install
+')"
+[[ "$rc" == 137 ]] || { echo "FAIL root-interrupt-kill: expected 137, got $rc"; cat "$b/output.log"; exit 1; }
+[[ -f "$b/home/nexus.toml" ]] || { echo "FAIL root-interrupt-kill: expected migrated nexus.toml before recovery"; exit 1; }
+rc="$(run_harness root_interrupt_recover "$b" "$trial_setup"'
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  do_install
+')"
+[[ "$rc" -eq 0 ]] || { echo "FAIL root-interrupt-recover: expected rc=0, got $rc"; cat "$b/output.log"; exit 1; }
+assert_selected "$b" new
+grep -Fq "root = \"${b}/external\"" "$b/home/nexus.toml" || { echo "FAIL root-interrupt-recover: missing migrated root after retry"; exit 1; }
+! ls "$b/state/rel-new"/switch-journal.json.nexus-toml.* >/dev/null 2>&1 || { echo "FAIL root-interrupt-recover: leaked migration marker"; exit 1; }
+
+b="$(trial_fixture root-interrupt-preserve-edit)"
+mkdir -p "$b/xdg/systemd/user" "$b/home/recordings" "$b/external"
+cat > "$b/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${b}/external"
+EOF
+rc="$(run_harness root_interrupt_edit_kill "$b" "$trial_setup"'
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  bind_plugin_root() { kill -KILL "$BASHPID"; }
+  do_install
+')"
+[[ "$rc" == 137 ]] || { echo "FAIL root-interrupt-edit-kill: expected 137, got $rc"; exit 1; }
+printf '# operator edit\n[peer]\nallow_talk_links = true\n' > "$b/home/nexus.toml"
+rc="$(run_harness root_interrupt_edit_recover "$b" "$trial_setup"'
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  do_install
+')"
+[[ "$rc" -eq 0 ]] || { echo "FAIL root-interrupt-edit-recover: expected rc=0, got $rc"; cat "$b/output.log"; exit 1; }
+grep -Fq '# operator edit' "$b/home/nexus.toml" || { echo "FAIL root-interrupt-edit-recover: overwrote operator edit"; exit 1; }
+grep -Fq "root = \"${b}/external\"" "$b/home/nexus.toml" || { echo "FAIL root-interrupt-edit-recover: missing migrated root after retry"; exit 1; }
+
+b="$(trial_fixture root-interrupt-rollback-clean)"
+mkdir -p "$b/xdg/systemd/user" "$b/home/recordings" "$b/external"
+cat > "$b/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${b}/external"
+EOF
+rc="$(run_harness root_interrupt_clean_kill "$b" "$trial_setup"'
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  bind_plugin_root() { kill -KILL "$BASHPID"; }
+  do_install
+')"
+[[ "$rc" == 137 ]] || { echo "FAIL root-interrupt-clean-kill: expected 137, got $rc"; exit 1; }
+rc="$(run_harness root_interrupt_clean_recover "$b" "$trial_setup"'
+  recover_interrupted_journal_if_any
+')"
+[[ "$rc" -eq 0 ]] || { echo "FAIL root-interrupt-clean-recover: expected rc=0, got $rc"; cat "$b/output.log"; exit 1; }
+assert_selected "$b" old
+[[ ! -e "$b/home/nexus.toml" ]] || { echo "FAIL root-interrupt-clean-recover: left installer-written nexus.toml after recovery"; exit 1; }
+! ls "$b/state/rel-new"/switch-journal.json.nexus-toml.* >/dev/null 2>&1 || { echo "FAIL root-interrupt-clean-recover: leaked migration marker"; exit 1; }
+echo "PASS interruption recovery restores only installer-written nexus.toml and preserves operator edits"
+
+# Case: visibility failure followed by recovery stop failure leaves rel-new config and markers intact.
+b="$(trial_fixture root-visibility-stop-fail)"
+mkdir -p "$b/xdg/systemd/user" "$b/home/recordings" "$b/external/hooks/e1" "$b/external/hooks/e2"
+: > "$b/external/hooks/e1/agent.pact"
+: > "$b/external/hooks/e2/agent.pact"
+cat > "$b/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${b}/external"
+EOF
+rc="$(run_harness root_visibility_stop_fail "$b" "$trial_setup"'
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  stop_calls=0
+  stop_services_and_confirm_stopped() {
+    stop_calls=$((stop_calls + 1))
+    if [[ "$stop_calls" -ge 2 ]]; then return 1; fi
+    return 0
+  }
+  verify_post_switch_with_retry() {
+    rm -f "'"$b"'/external/hooks/e2/agent.pact"
+    return 0
+  }
+  do_install
+')"
+[[ "$rc" -ne 0 ]] || { echo "FAIL root-visibility-stop-fail: expected failure"; cat "$b/output.log"; exit 1; }
+assert_selected "$b" new
+[[ -f "$b/home/nexus.toml" ]] || { echo "FAIL root-visibility-stop-fail: restored nexus.toml before recovery stop succeeded"; exit 1; }
+grep -Fq "root = \"${b}/external\"" "$b/home/nexus.toml" || { echo "FAIL root-visibility-stop-fail: altered nexus.toml on rel-new"; exit 1; }
+[[ -f "$b/state/rel-new/switch-journal.json.nexus-toml.written" ]] || { echo "FAIL root-visibility-stop-fail: removed markers before recovery stop succeeded"; exit 1; }
+echo "PASS visibility failure leaves new generation config and markers intact when recovery stop fails"
+
+# Case: empty existing nexus.toml is restored empty with its original mode after interruption recovery.
+b="$(trial_fixture root-interrupt-empty-toml)"
+mkdir -p "$b/xdg/systemd/user" "$b/home/recordings" "$b/external"
+: > "$b/home/nexus.toml"
+chmod 640 "$b/home/nexus.toml"
+cat > "$b/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${b}/external"
+EOF
+rc="$(run_harness root_interrupt_empty_kill "$b" "$trial_setup"'
+  export XDG_CONFIG_HOME="'"$b"'/xdg"
+  bind_plugin_root() { kill -KILL "$BASHPID"; }
+  do_install
+')"
+[[ "$rc" == 137 ]] || { echo "FAIL root-interrupt-empty-kill: expected 137, got $rc"; cat "$b/output.log"; exit 1; }
+rc="$(run_harness root_interrupt_empty_recover "$b" "$trial_setup"'
+  recover_interrupted_journal_if_any
+')"
+[[ "$rc" -eq 0 ]] || { echo "FAIL root-interrupt-empty-recover: expected rc=0, got $rc"; cat "$b/output.log"; exit 1; }
+assert_selected "$b" old
+[[ -f "$b/home/nexus.toml" && ! -s "$b/home/nexus.toml" ]] || { echo "FAIL root-interrupt-empty-recover: did not restore empty nexus.toml"; exit 1; }
+[[ "$(stat -c '%a' "$b/home/nexus.toml")" == "640" ]] || { echo "FAIL root-interrupt-empty-recover: lost original mode 640"; exit 1; }
+! ls "$b/state/rel-new"/switch-journal.json.nexus-toml.* >/dev/null 2>&1 || { echo "FAIL root-interrupt-empty-recover: leaked migration marker"; exit 1; }
+echo "PASS empty existing nexus.toml restored empty with original mode after interruption recovery"
 
 echo "INSTALLER_FAILURE_PATH_TESTS_PASS"
