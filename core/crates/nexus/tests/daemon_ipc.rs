@@ -2604,6 +2604,10 @@ async fn command_fits_default_worker_stack(kind: &str, params: serde_json::Value
 fn headed_rebind_through_worker_fits_default_stack() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
+    let nexus_home = temp.path().join("nexus-home");
+    let work_dir = temp.path().join("workspace");
+    std::fs::create_dir(&nexus_home).unwrap();
+    std::fs::create_dir(&work_dir).unwrap();
     let bin = temp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let fake = bin.join("claude");
@@ -2612,7 +2616,7 @@ fn headed_rebind_through_worker_fits_default_stack() {
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.display());
     with_test_env_vars(
-        &[("PATH", Some(&path)), ("NEXUS_HOME", temp.path().to_str())],
+        &[("PATH", Some(&path)), ("NEXUS_HOME", nexus_home.to_str())],
         || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -2633,7 +2637,7 @@ fn headed_rebind_through_worker_fits_default_stack() {
                 caller_agent_id:None, caller_client_key:None, caller_principal_id:None,
                 caller_kind:Some("local.human".into()), caller_tier:Some("admin".into()),
                 idempotency_key:None, created_at:nexus_common::now(),
-                request_json:serde_json::json!({"kind":"claude","name":"stack-rebind","headless":false,"backend":"pty","cwd":temp.path()}).to_string(),
+                request_json:serde_json::json!({"kind":"claude","name":"stack-rebind","headless":false,"backend":"pty","cwd":work_dir}).to_string(),
             }).await.unwrap();
             let worker = command_worker::spawn(state.clone());
             let row = tokio::time::timeout(Duration::from_secs(10), async {
