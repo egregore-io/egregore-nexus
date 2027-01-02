@@ -143,12 +143,13 @@ async fn four_step_activity_reconcile_across_proxy_bg_subagent_and_idle() {
         Some("busy")
     );
 
-    // Step 4: subagent finishes -> flips cleanly to online (idle)
+    // Step 4: subagent finishes -> held busy inside the 5 s window before returning to online.
     state.subagents.clear_runtime(&sid.0);
     state.reconcile_activity_liveness_once().await;
     assert_eq!(
         Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap().presence.as_deref(),
-        Some("online")
+        Some("busy"),
+        "presence stays busy immediately after last activity inside the 5 s hold window"
     );
 }
 
@@ -205,6 +206,7 @@ fn wedge_check_requires_confirming_evidence_and_reports_plain_fact_otherwise() {
             direct_transcript_or_hook_active: false,
             live_background_tasks: 0,
             live_subagents: 0,
+            busy_hold_active: false,
         }),
         ActivityStatus::Idle
     );

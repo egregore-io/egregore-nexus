@@ -21,6 +21,11 @@ use serde::{Deserialize, Serialize};
 /// Cadence for the shared activity-based liveness pass (5 seconds).
 pub const DEFAULT_ACTIVITY_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Hold window keeping an agent `busy` after its last observed activity before returning to `idle`
+/// (`online`), so the status dot does not flicker between steps of a single turn.
+/// Shared by `activity_liveness` and `authoritative_idle` (single setting, never hard-coded twice).
+pub const DEFAULT_BUSY_IDLE_HOLD_MS: i64 = 5_000;
+
 /// Active window for direct non-proxy transcript/hook activity when no explicit turn-end has
 /// closed the turn yet.
 pub const DEFAULT_DIRECT_ACTIVITY_WINDOW_MS: i64 = 15_000;
@@ -49,6 +54,8 @@ pub enum ActivityStatus {
     BusyBackgroundTask,
     /// Step 3: live subagent running.
     BusySubagent,
+    /// Hold window after recent activity before flipping back to idle.
+    BusyHold,
     /// Step 4: no active work -> idle.
     Idle,
 }
@@ -57,7 +64,10 @@ impl ActivityStatus {
     /// Map the 4-step activity status to Nexus `Presence`.
     pub const fn as_presence(self) -> Presence {
         match self {
-            Self::BusyModelOrTool | Self::BusyBackgroundTask | Self::BusySubagent => Presence::Busy,
+            Self::BusyModelOrTool
+            | Self::BusyBackgroundTask
+            | Self::BusySubagent
+            | Self::BusyHold => Presence::Busy,
             Self::Idle => Presence::Online,
         }
     }
@@ -68,6 +78,7 @@ impl ActivityStatus {
             Self::BusyModelOrTool => "model_or_tool",
             Self::BusyBackgroundTask => "background_task",
             Self::BusySubagent => "subagent",
+            Self::BusyHold => "busy_hold",
             Self::Idle => "idle",
         }
     }
@@ -90,13 +101,17 @@ pub struct ActivitySnapshot {
     pub live_background_tasks: usize,
     /// Count of live subagents for this runtime (T-1184).
     pub live_subagents: usize,
+    /// True when no live signal is active right now, but activity occurred within
+    /// [`DEFAULT_BUSY_IDLE_HOLD_MS`].
+    pub busy_hold_active: bool,
 }
 
 /// Pure 4-step activity-based liveness decision shared across all harnesses:
 /// 1. proxy model request, tool call, active turn in progress, or direct transcript/hook activity -> `BusyModelOrTool`
 /// 2. background task running -> `BusyBackgroundTask`
 /// 3. subagent running -> `BusySubagent`
-/// 4. else -> `Idle`
+/// 4. recent activity inside `DEFAULT_BUSY_IDLE_HOLD_MS` -> `BusyHold`
+/// 5. else -> `Idle`
 pub const fn evaluate_activity_liveness(snapshot: &ActivitySnapshot) -> ActivityStatus {
     if snapshot.proxy_request_active
         || snapshot.tool_call_active
@@ -108,6 +123,8 @@ pub const fn evaluate_activity_liveness(snapshot: &ActivitySnapshot) -> Activity
         ActivityStatus::BusyBackgroundTask
     } else if snapshot.live_subagents > 0 {
         ActivityStatus::BusySubagent
+    } else if snapshot.busy_hold_active {
+        ActivityStatus::BusyHold
     } else {
         ActivityStatus::Idle
     }
@@ -128,6 +145,7 @@ struct SessionActivityRecord {
     turn_in_progress: bool,
     last_direct_activity_ms: Option<i64>,
     last_progress_ms: Option<i64>,
+    last_busy_ms: Option<i64>,
 }
 
 impl SessionActivityRecord {
@@ -175,6 +193,7 @@ impl ActivityLivenessTracker {
             rec.seen_proxy_traffic = true;
             rec.proxy_request_started_ms = Some(ts_ms);
             rec.last_progress_ms = Some(ts_ms);
+            rec.last_busy_ms = Some(ts_ms);
         });
     }
 
@@ -184,6 +203,7 @@ impl ActivityLivenessTracker {
             rec.seen_proxy_traffic = true;
             rec.proxy_request_started_ms = None;
             rec.last_progress_ms = Some(ts_ms);
+            rec.last_busy_ms = Some(ts_ms);
         });
     }
 
@@ -203,6 +223,7 @@ impl ActivityLivenessTracker {
                 rec.unnamed_tool_call_depth = rec.unnamed_tool_call_depth.saturating_add(1);
             }
             rec.last_progress_ms = Some(ts_ms);
+            rec.last_busy_ms = Some(ts_ms);
         });
     }
 
@@ -224,6 +245,7 @@ impl ActivityLivenessTracker {
                 rec.active_tool_calls.clear();
             }
             rec.last_progress_ms = Some(ts_ms);
+            rec.last_busy_ms = Some(ts_ms);
         });
     }
 
@@ -261,6 +283,7 @@ impl ActivityLivenessTracker {
             rec.turn_in_progress = true;
             rec.last_direct_activity_ms = Some(ts_ms);
             rec.last_progress_ms = Some(ts_ms);
+            rec.last_busy_ms = Some(ts_ms);
         });
     }
 
@@ -269,6 +292,7 @@ impl ActivityLivenessTracker {
         self.with_record(session_id, |rec| {
             rec.last_direct_activity_ms = Some(ts_ms);
             rec.last_progress_ms = Some(ts_ms);
+            rec.last_busy_ms = Some(ts_ms);
         });
     }
 
@@ -280,6 +304,7 @@ impl ActivityLivenessTracker {
             rec.unnamed_tool_call_depth = 0;
             rec.turn_in_progress = false;
             rec.last_direct_activity_ms = None;
+            rec.last_busy_ms = None;
             rec.last_progress_ms = Some(ts_ms);
         });
     }
@@ -373,7 +398,7 @@ impl ActivityLivenessTracker {
         live_background_tasks: usize,
         live_subagents: usize,
     ) -> ActivitySnapshot {
-        let map = self
+        let mut map = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -404,6 +429,31 @@ impl ActivityLivenessTracker {
         } else {
             native_turn_open
         };
+        let active_now = proxy_request_active
+            || tool_call_active
+            || turn_in_progress
+            || direct_transcript_or_hook_active
+            || live_background_tasks > 0
+            || live_subagents > 0;
+        let busy_hold_active = if acp_verified_idle {
+            false
+        } else if active_now {
+            if !map.contains_key(session_id) && map.len() >= MAX_TRACKED_SESSIONS {
+                if let Some(evict_key) = map
+                    .iter()
+                    .min_by_key(|(_, r)| r.last_progress_ms.unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&evict_key);
+                }
+            }
+            let entry = map.entry(session_id.to_string()).or_default();
+            entry.last_busy_ms = Some(now_ms);
+            false
+        } else {
+            rec.and_then(|r| r.last_busy_ms)
+                .is_some_and(|ts| now_ms.saturating_sub(ts) < DEFAULT_BUSY_IDLE_HOLD_MS)
+        };
         ActivitySnapshot {
             proxy_request_active,
             tool_call_active,
@@ -411,6 +461,7 @@ impl ActivityLivenessTracker {
             direct_transcript_or_hook_active,
             live_background_tasks,
             live_subagents,
+            busy_hold_active,
         }
     }
 }
@@ -428,6 +479,7 @@ mod tests {
             direct_transcript_or_hook_active: false,
             live_background_tasks: 2,
             live_subagents: 1,
+            busy_hold_active: false,
         };
         assert_eq!(evaluate_activity_liveness(&s1), ActivityStatus::BusyModelOrTool);
         assert_eq!(evaluate_activity_liveness(&s1).as_presence(), Presence::Busy);
@@ -463,10 +515,47 @@ mod tests {
         let mid = tracker.snapshot_for_session("s_par", now + 600, false, false, 0, 0);
         assert_eq!(evaluate_activity_liveness(&mid), ActivityStatus::BusyModelOrTool);
 
-        // Second tool completes -> Idle
+        // Second tool completes -> stays held Busy inside the 5 s window, then goes Idle.
         tracker.record_tool_call_finished("s_par", Some("tc_2"), now + 900);
-        let done = tracker.snapshot_for_session("s_par", now + 1_000, false, false, 0, 0);
+        let held = tracker.snapshot_for_session("s_par", now + 1_000, false, false, 0, 0);
+        assert_eq!(evaluate_activity_liveness(&held), ActivityStatus::BusyHold);
+        assert_eq!(evaluate_activity_liveness(&held).as_presence(), Presence::Busy);
+        let done = tracker.snapshot_for_session(
+            "s_par",
+            now + 900 + DEFAULT_BUSY_IDLE_HOLD_MS,
+            false,
+            false,
+            0,
+            0,
+        );
         assert_eq!(evaluate_activity_liveness(&done), ActivityStatus::Idle);
+    }
+
+    #[test]
+    fn tool_calls_spaced_apart_stay_busy_until_five_seconds_after_last_activity() {
+        let tracker = ActivityLivenessTracker::new();
+        let sid = "s_hold_window";
+        let t0 = 5_000_000;
+
+        tracker.record_tool_call_started(sid, Some("step_1"), t0);
+        tracker.record_tool_call_finished(sid, Some("step_1"), t0 + 1_000);
+        // 2 s gap between steps: still busy via the 5 s hold window.
+        let gap_1 = tracker.snapshot_for_session(sid, t0 + 3_000, false, false, 0, 0);
+        assert_eq!(evaluate_activity_liveness(&gap_1), ActivityStatus::BusyHold);
+        assert_eq!(evaluate_activity_liveness(&gap_1).as_presence(), Presence::Busy);
+
+        tracker.record_tool_call_started(sid, Some("step_2"), t0 + 3_200);
+        tracker.record_tool_call_finished(sid, Some("step_2"), t0 + 4_500);
+        // 3 s after step_2 finishes: still busy.
+        let gap_2 = tracker.snapshot_for_session(sid, t0 + 7_500, false, false, 0, 0);
+        assert_eq!(evaluate_activity_liveness(&gap_2), ActivityStatus::BusyHold);
+        // 4,999 ms after step_2 finishes: still busy.
+        let edge_busy = tracker.snapshot_for_session(sid, t0 + 9_499, false, false, 0, 0);
+        assert_eq!(evaluate_activity_liveness(&edge_busy), ActivityStatus::BusyHold);
+        // 5,000 ms after last activity: returns to idle (online).
+        let edge_idle = tracker.snapshot_for_session(sid, t0 + 9_500, false, false, 0, 0);
+        assert_eq!(evaluate_activity_liveness(&edge_idle), ActivityStatus::Idle);
+        assert_eq!(evaluate_activity_liveness(&edge_idle).as_presence(), Presence::Online);
     }
 
     #[test]

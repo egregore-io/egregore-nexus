@@ -24,7 +24,8 @@ use crate::daemon::idle::{has_live_background_work, split_live_background_work};
 
 pub const SESSION_IDLE_CHANGED_EVENT: &str = "session.idle.changed";
 pub const SESSION_IDLE_BUS_TOPIC: &str = "sys.session.idle";
-pub const DEFAULT_IDLE_SETTLE_MS: u64 = 3_000;
+pub const DEFAULT_IDLE_SETTLE_MS: u64 =
+    crate::daemon::activity_liveness::DEFAULT_BUSY_IDLE_HOLD_MS as u64;
 
 /// Request payload for daemon IPC `"session.idle_status"`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
