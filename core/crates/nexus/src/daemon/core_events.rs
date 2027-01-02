@@ -1934,11 +1934,30 @@ impl CoreEventHub {
         {
             state.finished_steps.clear();
         }
-        state
-            .finished_steps
-            .entry(turn_key)
-            .or_default()
-            .insert(step_number, None);
+        let active_turn_ids: Vec<String> = state
+            .open_turns
+            .iter()
+            .filter_map(|((sid, hid, tid), turn)| {
+                if sid != session_id || hid.as_deref() != helper_id {
+                    return None;
+                }
+                let owns_step = turn.step == Some(step_number)
+                    || turn
+                        .frames
+                        .iter()
+                        .any(|frame| frame.get("step").and_then(Value::as_u64) == Some(step_number));
+                if owns_step {
+                    tid.clone().or_else(|| turn.turn_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let entry = state.finished_steps.entry(turn_key).or_default();
+        entry.insert(step_number, None);
+        for tid in &active_turn_ids {
+            entry.insert(step_number, Some(tid.as_str()));
+        }
     }
 
     /// Publish an agent presence/status transition.
