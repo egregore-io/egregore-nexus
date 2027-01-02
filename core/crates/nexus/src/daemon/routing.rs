@@ -1562,6 +1562,11 @@ pub(crate) async fn live_authority(
         .await
         .map_err(|e| contract_to_rpc(&e.to_contract_error()))?
     else {
+        if let Some(session) = session_id {
+            super::boot_authority::revalidate(
+                state, agent_id, session, super::boot_authority::Binding::Local,
+            ).await?;
+        }
         return super::boot_authority::cap(state, agent_id, session_id, method, None);
     };
     if binding.status == nexus_store::repos::SessionBindingStatus::Archived {
@@ -1598,6 +1603,11 @@ pub(crate) async fn live_authority(
         }
     }
     let current = (binding.tier_version > 0).then(|| binding.effective_tier());
+    if let Some(session) = session_id.or(binding.active_session_id.as_deref()) {
+        super::boot_authority::revalidate(
+            state, agent_id, session, super::boot_authority::Binding::External,
+        ).await?;
+    }
     super::boot_authority::cap(state, agent_id, session_id, method, current)
 }
 
