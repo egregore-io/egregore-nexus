@@ -743,3 +743,58 @@ async fn live_agent_health_delivers_snapshot_and_deduplicates_unchanged_updates(
     assert_eq!(cleared["data"]["discrepancies"], json!([]));
     clear_tracked_only(&sid);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_list_is_local_operator_only_and_never_accepts_paths() {
+    let (dir, ipc, state) = start_test_daemon("boot-inventory").await;
+    let sock = ipc.endpoint().path.clone();
+    let token = ipc.endpoint().token.clone();
+    seed_agent(&state, "a_one", "s_one", "agent-one").await;
+    let recording = dir.path().join("recordings/hooks/nexus_agent_one");
+    std::fs::create_dir_all(&recording).unwrap();
+    let manifest = br#"{"agent_id":"a_one"}"#;
+    std::fs::write(recording.join("manifest.json"), manifest).unwrap();
+    let opencode = dir.path().join("opencode-acp-sessions/proj-private/agent-one");
+    std::fs::create_dir_all(&opencode).unwrap();
+    std::fs::write(opencode.join("opencode.db"), b"opencode-db").unwrap();
+    let codex = dir.path().join("codex-sessions/sess-private/codex-home/sessions");
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::write(codex.join("rollout.jsonl"), b"codex-rollout").unwrap();
+    let read = |caller, params| send_ipc_query(&sock, &token, caller, "storage.list", params);
+    let denied = read(Some(agent_caller("agent-one", "s_one", "a_one")), json!({})).await;
+    assert!(denied.error.is_some());
+    // This integration test runs inside a non-TTY script harness; verify parameter validation and
+    // payload shape with process-identity enforcement in log-only mode on the throwaway daemon.
+    {
+        let mut policy = state.process_identity_policy.write().unwrap();
+        *policy = nexus::daemon::process_identity::ProcessIdentityPolicy::log_only();
+    }
+    let invalid = read(Some(local_operator_caller()), json!({"path":"elsewhere"})).await;
+    assert_eq!(
+        invalid.error.as_ref().unwrap().code,
+        codes::INVALID_PARAMS,
+        "unexpected error: {:?}",
+        invalid.error
+    );
+    let reply = read(Some(local_operator_caller()), json!({})).await;
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    let result = reply.result.unwrap();
+    assert_eq!(result["incomplete"], false);
+    let rows = result["entries"].as_array().unwrap();
+    let agent = rows.iter().find(|r| r["key"] == "recording:agent:a_one").unwrap();
+    assert_eq!(agent["bytes"], manifest.len());
+    assert_eq!(agent["files"], 1);
+    assert_eq!(agent["label"], "agent-one");
+    assert_eq!(
+        rows.iter().filter(|r| r["owner"] == "opencode").count(),
+        1
+    );
+    assert_eq!(
+        rows.iter().filter(|r| r["owner"] == "codex").count(),
+        1
+    );
+    let rendered = result.to_string();
+    for secret in [dir.path().to_str().unwrap(), "proj-private", "sess-private"] {
+        assert!(!rendered.contains(secret), "leaked {secret}");
+    }
+}

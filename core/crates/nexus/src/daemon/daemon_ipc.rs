@@ -43,6 +43,7 @@ pub use plugin_control::parse_home_only_from_proc_environ;
 mod plugin_db;
 mod plugin_mcp;
 mod session_bindings;
+mod storage;
 
 use crate::daemon::plugin_calls;
 use crate::daemon::AppState;
@@ -4111,6 +4112,17 @@ async fn handle_query(
     }
     if plugin_mcp::is_plugin_mcp_method(&method) {
         return plugin_mcp::handle_query(state, request_id, caller, &method, params).await;
+    }
+    if method == "storage.list" {
+        if let Err((code, msg)) = Box::pin(check_strict_local_operator_provenance(
+            state, caller.as_ref(), provenance, probe, &method,
+        )).await {
+            return failure(request_id, code, msg);
+        }
+        if params != json!({}) {
+            return failure(request_id, codes::INVALID_PARAMS, "storage.list takes no arguments");
+        }
+        return Box::pin(storage::list(state, request_id)).await;
     }
     if local_bridge::is_local_bridge_method(&method) {
         return local_bridge::handle_query(state, request_id, caller, &method, params).await;

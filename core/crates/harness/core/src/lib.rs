@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use thiserror::Error;
 
+pub mod history_storage;
 pub mod hooks;
 pub mod native_executable;
 pub mod native_resume;
