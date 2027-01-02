@@ -24,6 +24,7 @@
     "lib/path-guidance.mjs",
     "lib/path-setup.mjs",
     "lib/platform-target.mjs",
+    "lib/windows-commands.mjs",
     "scripts/postinstall.mjs",
     "scripts/check-version.mjs",
     "lib/native-package.mjs"

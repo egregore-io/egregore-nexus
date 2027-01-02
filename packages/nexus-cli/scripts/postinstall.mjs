@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { materializeNativeBinary } from "../lib/native-package.mjs";
 import { pathGuidance } from "../lib/path-guidance.mjs";
 import { persistNpmPath } from "../lib/path-setup.mjs";
+import { startNexusDirectly } from "../lib/windows-commands.mjs";
 
 // This must precede old updater verification, which has already captured this facade's
 // canonical native pathname. Native failures are installation failures, never PATH-guidance noise.
@@ -61,6 +62,9 @@ try {
 try {
   if (isGlobalInstall(process.env)) {
     const prefix = globalPrefix(process.env);
+    if (process.platform === "win32" && prefix && materializedBinary) {
+      startNexusDirectly({ prefix, nativeBinary: materializedBinary, nodeBinary: process.execPath });
+    }
     const context = {
       platform: process.platform,
       shell: process.env.SHELL || userInfo().shell,

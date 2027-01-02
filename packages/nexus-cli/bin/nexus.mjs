@@ -82,17 +82,27 @@ function checkOutdatedRunningDaemon(argv) {
 
 checkOutdatedRunningDaemon(process.argv.slice(2));
 
-const child = spawnSync(executable, process.argv.slice(2), {
-  stdio: "inherit",
-  env: npmInstallContext({
-    defaultPackageName: "@egregore/nexus-cli",
-    defaultPackageRoot: packageRoot,
-    defaultLauncherPath: launcherPath,
-    nativeBinary: executable,
-    env: process.env,
-  }),
-  windowsHide: false,
+const env = npmInstallContext({
+  defaultPackageName: "@egregore/nexus-cli",
+  defaultPackageRoot: packageRoot,
+  defaultLauncherPath: launcherPath,
+  nativeBinary: executable,
+  env: process.env,
 });
+
+// Nexus lets a person start an agent only right from their shell. So Node makes way for it where it can.
+const temporary = ["exec", "dlx"].includes(process.env.npm_command ?? "");
+if (!temporary && process.platform !== "win32" && typeof process.execve === "function") {
+  process.execve(executable, [executable, ...process.argv.slice(2)], env);
+}
+
+const child = spawnSync(executable, process.argv.slice(2), { stdio: "inherit", env, windowsHide: false });
+if (child.status && process.stdin.isTTY && ["launch", "resume"].includes(process.argv[2])) {
+  const remedy = temporary ? "Install it with `npm install --global @egregore/nexus` and start `nexus` itself."
+    : process.platform === "win32" ? "Install it again without --ignore-scripts, and open a new terminal."
+    : `Node ${process.versions.node} cannot make way for it. Use a current Node 22 or 24.`;
+  process.stderr.write(`If Nexus took you for a script: Node stands between your terminal and Nexus. ${remedy}\n`);
+}
 if (child.error) throw child.error;
 if (child.signal) {
   process.kill(process.pid, child.signal);
