@@ -1574,7 +1574,7 @@ for mpath in sorted((stage / "plugins").glob("*/nexus-plugin.json")):
 VERIFY_MANIFESTS
   local ver
   ver="$("${STAGED_RUNTIME}/bin/nexus" --version)"
-  [[ "${ver}" == "nexus ${NEXUS_VERSION}" ]] || { echo "ERROR: expected 'nexus ${NEXUS_VERSION}', got '${ver}'" >&2; exit 1; }
+  [[ "${ver}" == "nexus ${NEXUS_VERSION}" || "${ver}" == "nexus ${NEXUS_VERSION} ("*")" ]] || { echo "ERROR: expected 'nexus ${NEXUS_VERSION}' (or commit-stamped), got '${ver}'" >&2; exit 1; }
   [[ -f "${STAGED_RUNTIME}/plugins/known-bundled-digests.json" ]] || { echo "ERROR: missing plugins/known-bundled-digests.json" >&2; exit 1; }
   grep -q 'chosen_at' "${STAGED_RUNTIME}/gateway/dist-gateway/headless.mjs" || { echo "ERROR: headless.mjs missing chosen_at migration" >&2; exit 1; }
   grep -q '"version": "'"${GATEWAY_PLUGIN_VERSION}"'"' "${STAGED_RUNTIME}/gateway/nexus-plugin.json.template" || { echo "ERROR: gateway manifest template missing ${GATEWAY_PLUGIN_VERSION} version" >&2; exit 1; }

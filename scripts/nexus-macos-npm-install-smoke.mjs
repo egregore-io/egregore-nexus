@@ -395,7 +395,8 @@ export function runSmoke(options, dependencies = {}) {
     const wrapperReal = io.realpathSync(wrapper);
     if (wrapperReal !== io.realpathSync(join(installedUmbrella.directory, 'bin/nexus.mjs'))) throw new Error('installed prefix/bin/nexus does not resolve to installed umbrella launcher');
     receipt.cliVersion = command(wrapper, ['--version']);
-    if (receipt.cliVersion.stdout !== `nexus ${options.version}\n`) throw new Error('installed nexus --version stdout must exactly match expected version plus newline');
+    const escapedVer = options.version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!new RegExp(`^nexus ${escapedVer}(?: \\([^\\s)]+\\))?\\n$`).test(receipt.cliVersion.stdout)) throw new Error('installed nexus --version stdout must match expected version (with optional build revision) plus newline');
     if (receipt.cliVersion.stderr !== '') throw new Error('installed nexus --version stderr must be empty');
     const artifacts = options.mode === 'candidate' ? candidateArtifacts : receipt.packages.map((pkg) => {
       const spec = `${pkg.name}@${pkg.version}`;

@@ -86,13 +86,18 @@ fn gateway_delivery_mode_rejects_unknown_values_at_the_cli_boundary() {
 }
 
 #[test]
-fn public_cli_reports_only_the_release_version() {
+fn public_cli_reports_release_version_and_build_revision() {
     let command = Cli::command();
     assert_eq!(command.get_version(), Some(env!("CARGO_PKG_VERSION")));
     let long = command
         .get_long_version()
-        .expect("release CLI must expose its release version");
-    assert_eq!(long, env!("CARGO_PKG_VERSION"));
+        .expect("release CLI must expose its release version and build revision");
+    let expected = format!(
+        "{} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("NEXUS_BUILD_REVISION")
+    );
+    assert_eq!(long, expected);
 }
 
 #[test]

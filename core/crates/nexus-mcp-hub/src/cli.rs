@@ -39,10 +39,13 @@ const AGENT_SESSION_GUARD_VARS: [&str; 5] = [
     "NEXUS_RUNTIME_ID",
 ];
 
+const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("NEXUS_BUILD_REVISION"), ")");
+
 #[derive(Parser, Debug)]
 #[command(
     name = "nexus-mcp-hub",
     version,
+    long_version = LONG_VERSION,
     about = "Per-machine Nexus MCP Hub plugin (single MCP server, plugin IPC control plane)"
 )]
 pub struct Cli {

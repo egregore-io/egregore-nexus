@@ -2151,15 +2151,35 @@ fn run_non_windows(config: TrayConfig) -> ExitCode {
     }
 }
 
+fn tray_version_output(args: &[OsString]) -> Option<String> {
+    if args.len() != 1 {
+        return None;
+    }
+    match args[0].to_str() {
+        Some("--version") => Some(format!(
+            "nexus-tray {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            env!("NEXUS_BUILD_REVISION")
+        )),
+        Some("-V") => Some(format!("nexus-tray {}", env!("CARGO_PKG_VERSION"))),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
+    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    if let Some(version_line) = tray_version_output(&raw_args) {
+        println!("{version_line}");
+        return ExitCode::SUCCESS;
+    }
     #[cfg(target_os = "linux")]
     {
-        return nexus::linux_tray::run_from_args(env::args_os().skip(1));
+        return nexus::linux_tray::run_from_args(raw_args);
     }
     #[cfg(not(target_os = "linux"))]
     {
         let current_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("nexus-tray"));
-        let config = match parse_args(env::args_os().skip(1), &current_exe) {
+        let config = match parse_args(raw_args, &current_exe) {
             Ok(cfg) => cfg,
             Err(err) => {
                 eprintln!("nexus-tray: {err}");
@@ -2555,6 +2575,22 @@ mod tests {
         assert_eq!(calls[0]["call"]["params"]["userInitiated"], json!(true));
 
         server.abort();
+    }
+
+    #[test]
+    fn tray_version_output_includes_build_revision_on_long_flag() {
+        let long = tray_version_output(&[OsString::from("--version")]).expect("--version output");
+        assert_eq!(
+            long,
+            format!(
+                "nexus-tray {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("NEXUS_BUILD_REVISION")
+            )
+        );
+        let short = tray_version_output(&[OsString::from("-V")]).expect("-V output");
+        assert_eq!(short, format!("nexus-tray {}", env!("CARGO_PKG_VERSION")));
+        assert!(tray_version_output(&[OsString::from("--restart")]).is_none());
     }
 
     #[test]
