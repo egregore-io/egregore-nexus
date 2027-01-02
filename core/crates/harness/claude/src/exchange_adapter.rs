@@ -195,11 +195,24 @@ fn auxiliary_origin(
 
 // Claude keeps the main system prompt and tools when it requests a summary.
 // Inspect only the final user block, never an instruction replayed in history.
-fn generated_compaction(summary: &AnthropicRequestSummary, prompts: &[PromptOriginRef]) -> bool {
-    let Some(block) = summary.trailing_prompt_blocks.last() else {
+fn generated_compaction(
+    summary: &AnthropicRequestSummary,
+    request: &Value,
+    prompts: &[PromptOriginRef],
+) -> bool {
+    // Headless Claude sends plain string content for both manual and automatic
+    // compaction. last_user_text can point into history after a tool result.
+    let block = summary.trailing_prompt_blocks.last().map(String::as_str).or_else(|| {
+        let messages = request.get("messages")?.as_array()?;
+        let last = messages.iter().rev().find(|msg| msg["role"] != "system")?;
+        if last["role"] != "user" {
+            return None;
+        }
+        last["content"].as_str()
+    });
+    let Some(text) = block.map(str::trim) else {
         return false;
     };
-    let text = block.trim();
     if !text.starts_with("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.")
         || !text.contains("Your task is to create a detailed summary of the conversation so far")
         || !text.contains("REMINDER: Do NOT call any tools. Respond with plain text only — a <summary> block.")
@@ -716,7 +729,8 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
         let is_compaction = exchange.method.eq_ignore_ascii_case("POST")
             && req_summary
                 .as_ref()
-                .is_some_and(|s| generated_compaction(s, &exchange.prompt_refs));
+                .zip(req_json.as_ref())
+                .is_some_and(|(s, request)| generated_compaction(s, request, &exchange.prompt_refs));
 
         if let Some(summary) = req_summary.as_mut().filter(|_| !is_compaction) {
             separate_continuation(summary, state.saw_recent_compaction, &exchange.prompt_refs);
