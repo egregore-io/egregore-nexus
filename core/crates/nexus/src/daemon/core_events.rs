@@ -749,9 +749,10 @@ impl SubscriberDelivery {
 type TurnKey = (String, Option<String>);
 type OpenTurnKey = (String, Option<String>, Option<String>);
 
-/// Per-step finalization scope: tracks either a step-wide watermark (`any_turn = true`, used when
-/// no `turn_id` was supplied) or the exact stamped `turn_id`s finalized at that step number so a
-/// later distinct turn reusing the same step number is never silently dropped.
+/// Per-step finalization scope: `any_turn` suppresses late untagged pieces for a step once an
+/// untagged turn finishes it, while `turn_ids` tracks exact stamped `turn_id`s finalized at that
+/// step so a later distinct stamped turn reusing the same step number is never silently dropped
+/// (even if an earlier untagged turn finished that step).
 #[derive(Default)]
 struct FinishedStepEntry {
     any_turn: bool,
@@ -763,12 +764,9 @@ impl FinishedStepEntry {
     const MAX_TURN_IDS: usize = 64;
 
     fn matches(&self, turn_id: Option<&str>) -> bool {
-        if self.any_turn {
-            return true;
-        }
         match turn_id {
             Some(tid) => self.turn_ids.contains(tid),
-            None => !self.turn_ids.is_empty(),
+            None => self.any_turn || !self.turn_ids.is_empty(),
         }
     }
 
@@ -778,9 +776,6 @@ impl FinishedStepEntry {
                 self.any_turn = true;
             }
             Some(tid) => {
-                if self.any_turn {
-                    return;
-                }
                 if self.turn_ids.insert(tid.to_string()) {
                     self.turn_order.push_back(tid.to_string());
                     while self.turn_order.len() > Self::MAX_TURN_IDS {

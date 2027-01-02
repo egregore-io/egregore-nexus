@@ -1871,6 +1871,7 @@ fn group_pact_rows_into_turns(
         let mut seen_seq_payloads: HashMap<u64, (String, Value)> = HashMap::new();
         let mut seq_conflict = false;
         let mut explicit_incomplete = false;
+        let mut explicit_dropped = false;
         let mut committed_end_n: Option<u64> = None;
         let mut first_step: Option<u64> = None;
         let mut last_step: Option<u64> = None;
@@ -1895,9 +1896,21 @@ fn group_pact_rows_into_turns(
             if turn_started_at == 0 && ts > 0 {
                 turn_started_at = ts;
             }
+            let row_dropped = data.get("dropped").and_then(Value::as_bool) == Some(true)
+                || doc.get("dropped").and_then(Value::as_bool) == Some(true)
+                || data
+                    .get("droppedCount")
+                    .or_else(|| data.get("dropped_count"))
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0);
+            if row_dropped {
+                explicit_dropped = true;
+                explicit_incomplete = true;
+            }
             if data.get("incomplete").and_then(Value::as_bool) == Some(true)
-                || data.get("dropped").and_then(Value::as_bool) == Some(true)
+                || doc.get("incomplete").and_then(Value::as_bool) == Some(true)
                 || data.get("incompleteContinuation").and_then(Value::as_bool) == Some(true)
+                || data.get("status").and_then(Value::as_str) == Some("incomplete")
             {
                 explicit_incomplete = true;
             }
@@ -2368,6 +2381,12 @@ fn group_pact_rows_into_turns(
         }
         if !missing_pieces.is_empty() {
             turn_obj["missingPieces"] = json!(missing_pieces);
+        }
+        if explicit_incomplete {
+            turn_obj["incomplete"] = json!(true);
+        }
+        if explicit_dropped {
+            turn_obj["dropped"] = json!(true);
         }
 
         let first_piece_seq = seen_seq_payloads.keys().copied().min();
@@ -4375,8 +4394,16 @@ fn audit_turn_in_single_recording(
         }
 
         if data.get("incomplete").and_then(Value::as_bool) == Some(true)
+            || doc.get("incomplete").and_then(Value::as_bool) == Some(true)
             || data.get("incompleteContinuation").and_then(Value::as_bool) == Some(true)
             || data.get("dropped").and_then(Value::as_bool) == Some(true)
+            || doc.get("dropped").and_then(Value::as_bool) == Some(true)
+            || data
+                .get("droppedCount")
+                .or_else(|| data.get("dropped_count"))
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0)
+            || data.get("status").and_then(Value::as_str) == Some("incomplete")
         {
             audit.marked_incomplete = true;
         }

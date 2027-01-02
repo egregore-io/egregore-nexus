@@ -2225,3 +2225,76 @@ async fn idle_compaction_does_not_open_turn_or_stick_busy_while_mid_turn_compact
         "compaction inside a running turn must stay numbered 1..=5 of that turn"
     );
 }
+
+#[test]
+fn stamped_turn_id_is_never_filtered_by_legacy_finished_step() {
+    let hub = CoreEventHub::new();
+    // An untagged legacy turn finishing step 10 marks `any_turn` for step 10.
+    assert!(hub.publish_live_piece(
+        Some("a1".into()),
+        "s_step_reuse",
+        None,
+        None,
+        Some("claude".into()),
+        "text",
+        Some(10),
+        None,
+        None,
+        Some(1),
+        1_000,
+        json!({ "text": "legacy untagged turn" }),
+    ));
+    assert!(hub.publish_live_piece(
+        Some("a1".into()),
+        "s_step_reuse",
+        None,
+        None,
+        Some("claude".into()),
+        "turn_end",
+        Some(10),
+        None,
+        None,
+        Some(2),
+        1_001,
+        json!({ "ok": true }),
+    ));
+
+    // Late legacy untagged piece for finished step 10 is still suppressed.
+    assert!(
+        !hub.publish_live_piece(
+            Some("a1".into()),
+            "s_step_reuse",
+            None,
+            None,
+            Some("claude".into()),
+            "text",
+            Some(10),
+            None,
+            None,
+            Some(3),
+            1_002,
+            json!({ "text": "late legacy untagged" }),
+        ),
+        "untagged legacy piece for finished step should still be filtered"
+    );
+
+    // A fresh stamped turn reusing step 10 MUST NOT be dropped even after an untagged turn
+    // finalized step 10.
+    assert!(
+        hub.publish_live_piece(
+            Some("a1".into()),
+            "s_step_reuse",
+            None,
+            None,
+            Some("claude".into()),
+            "text",
+            Some(10),
+            None,
+            Some("turn-b".into()),
+            Some(4),
+            1_003,
+            json!({ "text": "fresh stamped turn", "pieceSeq": 1 }),
+        ),
+        "stamped turn_id must never be filtered out by legacy finished_steps"
+    );
+}

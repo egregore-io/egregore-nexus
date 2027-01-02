@@ -5241,3 +5241,85 @@ async fn mixed_sqlite_and_sliced_pact_turn_preserves_all_older_pieces_once() {
         );
     }
 }
+
+#[tokio::test]
+async fn pact_turn_carries_incomplete_and_dropped_flags_from_rows() {
+    let fx = PactTestFixture::create();
+    let store = migrated().await;
+    insert_session(&store, "sess_drop_flags", "ag_drop_flags", "dropflags").await;
+
+    fx.write_pact_rows(
+        "ag_drop_flags",
+        "sess_drop_flags",
+        &[
+            mk_row(
+                1,
+                0,
+                "rec_inc_1",
+                "text",
+                json!({ "turnId": "turn-drop-1", "pieceSeq": 1, "text": "partial reply" }),
+            ),
+            mk_row(
+                1,
+                1,
+                "rec_inc_2",
+                "turn_end",
+                json!({
+                    "turnId": "turn-drop-1",
+                    "pieceSeq": 2,
+                    "pieceCount": 2,
+                    "ok": true,
+                    "incomplete": true,
+                    "dropped": true,
+                    "droppedCount": 1
+                }),
+            ),
+            mk_row(
+                2,
+                0,
+                "rec_dc_1",
+                "text",
+                json!({ "turnId": "turn-drop-2", "pieceSeq": 1, "text": "count only" }),
+            ),
+            mk_row(
+                2,
+                1,
+                "rec_dc_2",
+                "turn_end",
+                json!({
+                    "turnId": "turn-drop-2",
+                    "pieceSeq": 2,
+                    "pieceCount": 2,
+                    "ok": true,
+                    "droppedCount": 3
+                }),
+            ),
+        ],
+    );
+
+    let state = fx.state_with(store);
+    let page = call_rpc(
+        &state,
+        "session.history",
+        json!({ "sessionId": "sess_drop_flags", "limitTurns": 5 }),
+    )
+    .await;
+    let turns = page["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+
+    // Turns are returned newest-first (`turn-drop-2` then `turn-drop-1`).
+    let t2 = &turns[0];
+    assert_eq!(t2["turnId"], "turn-drop-2");
+    assert_eq!(
+        t2["complete"], false,
+        "droppedCount > 0 must mark turn incomplete"
+    );
+    assert_eq!(t2["incomplete"], true);
+    assert_eq!(t2["dropped"], true);
+
+    let t1 = &turns[1];
+    assert_eq!(t1["turnId"], "turn-drop-1");
+    assert_eq!(t1["complete"], false);
+    assert_eq!(t1["incomplete"], true);
+    assert_eq!(t1["dropped"], true);
+}
