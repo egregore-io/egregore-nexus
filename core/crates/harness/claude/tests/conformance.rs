@@ -84,17 +84,17 @@ fn generated_summary_never_answers_a_pending_prompt() {
         .insert("clientMessageId".into(), "pending".into());
     let body = |text: &str| {
         json!({
-        "system": [{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK."}],
-        "tools": [{"name":"Read"}], "max_tokens":32000, "stream":true,
-        "messages":[
-            {"role":"user","content":"Reply only cherry"},
-            {"role":"assistant","content":"cherry"},
-            {"role":"user","content":[
-                {"type":"text","text":"<system-reminder>sample</system-reminder>"},
-                {"type":"text","text":text}
-            ]}
-        ]
-    }).to_string().into_bytes()
+            "system": [{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK."}],
+            "tools": [{"name":"Read"}], "max_tokens":32000, "stream":true,
+            "messages":[
+                {"role":"user","content":"Reply only cherry"},
+                {"role":"assistant","content":"cherry"},
+                {"role":"user","content":[
+                    {"type":"text","text":"<system-reminder>sample</system-reminder>"},
+                    {"type":"text","text":text}
+                ]}
+            ]
+        }).to_string().into_bytes()
     };
     let adapter = ClaudeExchangeAdapter::new();
     request.request_body = body(&generated);
@@ -111,6 +111,8 @@ fn generated_summary_never_answers_a_pending_prompt() {
         assert!(out.events.is_empty() && out.matched_prompt.is_none() && out.turn_id.is_none());
         assert_eq!(out.recorder_pieces.len(), 1);
         assert_eq!(out.recorder_pieces[0].kind, AgentUpdateKind::Compaction);
+        assert!(lane.saw_recent_compaction);
+        assert_eq!(lane.main_awaiting_tool_result, active);
         assert_eq!(lane.active_turn_id, before.active_turn_id);
         assert_eq!(lane.pending_tool_call_ids, before.pending_tool_call_ids);
         assert!(!lane.is_client_message_consumed("pending"));
