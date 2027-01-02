@@ -86,7 +86,7 @@ pub(super) async fn bind_root(
 ) -> Result<(), RpcError> {
     let proofs = &state.session_key_proofs;
     let (agent, generation) = proofs.pending_generation(&session.0).ok_or_else(denied)?;
-    let (pid, ticks, handle) = live_root(state, session, &agent).await?;
+    let (pid, ticks, handle) = live_root(state, session, &agent, Binding::External).await?;
     if !state.session_mints.is_owner_key_locked() {
         return Err(denied());
     }
@@ -97,10 +97,18 @@ pub(super) async fn bind_root(
     Ok(())
 }
 
+/// The binding table is populated by external identity modules. Local
+/// sessions without a module still have a signed head and a process ledger.
+pub(super) enum Binding {
+    Local,
+    External,
+}
+
 async fn live_root(
     state: &AppState,
     session: &nexus_contracts::SessionId,
     agent: &str,
+    expected: Binding,
 ) -> Result<(u32, u64, String), RpcError> {
     use nexus_contracts::{Kind, Locality};
     use nexus_store::repos::{
@@ -136,11 +144,22 @@ async fn live_root(
         .await
         .map_err(|_| denied())?
         .ok_or_else(denied)?;
-    let binding = SessionBindings::new(&state.store)
+    match SessionBindings::new(&state.store)
         .get(agent)
         .await
         .map_err(|_| denied())?
-        .ok_or_else(denied)?;
+    {
+        Some(binding)
+            if matches!(expected, Binding::External)
+                && binding.status == SessionBindingStatus::Active
+                && binding.active_session_id.as_deref() == Some(session.0.as_str())
+                && !binding
+                    .key_id
+                    .as_deref()
+                    .is_some_and(|id| binding.is_key_revoked(id)) => {}
+        None if matches!(expected, Binding::Local) => {}
+        _ => return Err(denied()),
+    }
     let Some((pid, Some(ticks))) = proofs.root_process(&session.0) else {
         return Err(denied());
     };
@@ -148,12 +167,6 @@ async fn live_root(
         || runtime.stopped_at.is_some()
         || runtime.agent_id != agent
         || runtime.os_pid != Some(i64::from(pid))
-        || binding.status != SessionBindingStatus::Active
-        || binding.active_session_id.as_deref() != Some(session.0.as_str())
-        || binding
-            .key_id
-            .as_deref()
-            .is_some_and(|id| binding.is_key_revoked(id))
         || pid == 0
         || ticks == 0
         || nexus_common::process_ids::process_identity_for_pid(pid)
@@ -172,6 +185,7 @@ pub(super) async fn revalidate(
     state: &AppState,
     agent: &str,
     session: &str,
+    expected: Binding,
 ) -> Result<(), RpcError> {
     use super::session_mint::{current_verified_ticket_digest, verify_mint_record};
     use nexus_store::repos::SessionMints;
@@ -180,6 +194,12 @@ pub(super) async fn revalidate(
     let Some(generation) = proofs.locked_generation(session, agent) else {
         return Ok(());
     };
+    if !matches!(
+        state.session_mints.owner_key_state(),
+        OwnerKeyState::Unlocked { .. }
+    ) {
+        return Ok(()); // cap still enforces the locked policy
+    }
     let repo = SessionMints::new(&state.store);
     if repo
         .find_pending_signature(session)
@@ -213,7 +233,7 @@ pub(super) async fn revalidate(
         .map_err(|_| denied())?
         .ok_or_else(denied)?;
     let sid = nexus_contracts::SessionId(session.to_owned());
-    let (pid, ticks, handle) = live_root(state, &sid, agent).await?;
+    let (pid, ticks, handle) = live_root(state, &sid, agent, expected).await?;
     if !may_issue_hub_token(state) {
         return Err(denied());
     }

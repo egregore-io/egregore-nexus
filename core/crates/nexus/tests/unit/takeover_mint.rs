@@ -454,6 +454,10 @@ async fn locked_session_requires_its_live_root_and_cannot_inherit_admin() {
     assert!(!proofs.requires_revalidation(agent, None));
     authorize().await.unwrap();
 
+    // Local desktop launches have no external identity module. As on a
+    // real reboot, start with a fresh key and no cached binding or root.
+    store.identity_conn().execute("DELETE FROM session_bindings", ()).await.unwrap();
+    proofs.revoke_session(session);
     proofs.mint_session_key(dir.path(), session, "test-client").unwrap();
     assert!(proofs.prepare_locked_binding(session, agent, "test-client"));
     proofs.record_root_process(session, pid, None);
