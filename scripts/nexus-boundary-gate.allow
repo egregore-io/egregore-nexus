@@ -158,3 +158,19 @@ name core/crates/nexus/src/harness_registry.rs|2
 name core/crates/nexus/src/main.rs|9
 name core/crates/nexus/src/names.rs|2
 name core/crates/nexus/src/operator_provenance.rs|96
+
+# Desktop-client (Lens) coupling ceilings in Nexus core (shrink-only).
+lens core/crates/nexus-store/src/lib.rs|2
+lens core/crates/nexus/src/bin/nexus_tray.rs|1
+lens core/crates/nexus/src/daemon/app.rs|3
+lens core/crates/nexus/src/daemon/app/presence_lifecycle.rs|4
+lens core/crates/nexus/src/daemon/auth_sign_in.rs|7
+lens core/crates/nexus/src/daemon/consumer_bus.rs|1
+lens core/crates/nexus/src/daemon/daemon_ipc.rs|6
+lens core/crates/nexus/src/daemon/daemon_ipc/desktop_peer.rs|2
+lens core/crates/nexus/src/daemon/daemon_ipc/lens_store.rs|19
+lens core/crates/nexus/src/daemon/daemon_ipc/windows_desktop.rs|3
+lens core/crates/nexus/src/daemon/handle_binding/gateway_node.rs|3
+lens core/crates/nexus/src/daemon/plugin_runtime.rs|1
+lens core/crates/nexus/src/linux_tray.rs|4
+lens core/crates/nexus/src/operator_provenance.rs|1
