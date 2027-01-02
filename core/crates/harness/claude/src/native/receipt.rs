@@ -161,7 +161,7 @@ fn matches_unwrapped(expected: &str, observed: &str) -> bool {
 }
 
 /// The text inside `[\n\n]<pasted_content id="ID">\n…\n</pasted_content id="ID">[\n]`.
-fn pasted_content(observed: &str) -> Option<&str> {
+pub(crate) fn pasted_content(observed: &str) -> Option<&str> {
     envelope_body(observed.strip_prefix("\n\n").unwrap_or(observed))
 }
 
