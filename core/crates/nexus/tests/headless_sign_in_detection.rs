@@ -113,6 +113,48 @@ async fn create_headless_session(state: &AppState, sid: &SessionId, harness: &st
         .unwrap();
 }
 
+async fn wire_settled_state(store: Arc<Store>) -> AppState {
+    // Seed a sentinel agent row before AppState::wire so we can deterministically wait for
+    // spawn_boot_respawn's async reconcile_boot_presume_dead pass to finish before creating
+    // the test's non-transport-backed session rows.
+    let sentinel = SessionId("s_boot_presume_dead_sentinel".to_string());
+    Sessions::new(&store)
+        .create(NewSession {
+            session_id: sentinel.clone(),
+            name: Some("boot-sentinel".to_string()),
+            agent: Some("claude".to_string()),
+            kind: "agent".to_string(),
+            role: None,
+            tier: "agent".to_string(),
+            harness_session_id: None,
+            client_key: None,
+            cwd: Some("/tmp".to_string()),
+            project: "default".to_string(),
+            transport: Some("acp".to_string()),
+        })
+        .await
+        .unwrap();
+    let state = AppState::wire(store, &Config::default());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(row) = Sessions::new(&state.store)
+            .find_by_session_id(&sentinel)
+            .await
+            .unwrap()
+        {
+            if row.presence.as_deref() == Some("offline") {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for initial boot presume-dead reconciliation"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    state
+}
+
 #[tokio::test]
 async fn acp_auth_errors_and_stderr_raise_and_clear_needs_you() {
     let dir = tempfile::tempdir().unwrap();
@@ -122,7 +164,7 @@ async fn acp_auth_errors_and_stderr_raise_and_clear_needs_you() {
         .await
         .unwrap();
     store.migrate().await.unwrap();
-    let state = AppState::wire(Arc::new(store), &Config::default());
+    let state = wire_settled_state(Arc::new(store)).await;
 
     // 1. Headless codex OperatorAction auth error -> marks needs_setup + forwards Needs-you.
     let sid_codex = SessionId("s_codex_headless_auth".to_string());
@@ -255,7 +297,7 @@ async fn post_acceptance_turn_end_error_raises_deduplicates_ignores_generic_and_
         .await
         .unwrap();
     store.migrate().await.unwrap();
-    let state = AppState::wire(Arc::new(store), &Config::default());
+    let state = wire_settled_state(Arc::new(store)).await;
 
     let sid = SessionId("s_claude_turn_end_auth".to_string());
     create_headless_session(&state, &sid, "claude").await;
