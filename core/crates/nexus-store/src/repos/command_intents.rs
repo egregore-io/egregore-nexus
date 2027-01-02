@@ -1400,6 +1400,9 @@ impl<'a> CommandIntents<'a> {
                 || self
                     .has_claimed_prompt_for_target(now, &candidate, target.as_ref())
                     .await?
+                || self
+                    .has_blocking_compact_for_target(now, &candidate, target.as_ref())
+                    .await?
             {
                 continue;
             }
@@ -1456,6 +1459,9 @@ impl<'a> CommandIntents<'a> {
                         .await?)
                 || self
                     .has_claimed_prompt_for_target(now, &candidate, target.as_ref())
+                    .await?
+                || self
+                    .has_blocking_compact_for_target(now, &candidate, target.as_ref())
                     .await?
             {
                 continue;
@@ -2061,6 +2067,54 @@ impl<'a> CommandIntents<'a> {
         for claimed in active {
             if self
                 .resolve_target_session(&claimed)
+                .await?
+                .as_ref()
+                .is_some_and(|row| row.session_id.0 == target_session_id)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// True when the same target session has an active (`claimed`, unexpired) `harness.compact`
+    /// or a pending `harness.compact` queued before `candidate`. Guarantees a waiting compaction
+    /// runs before any prompt that arrived after it and prevents prompts from racing compaction.
+    async fn has_blocking_compact_for_target(
+        &self,
+        now: i64,
+        candidate: &CommandIntentRow,
+        target: Option<&SessionRow>,
+    ) -> Result<bool, NexusError> {
+        let Some(target_session_id) = target.map(|row| row.session_id.0.as_str()) else {
+            return Ok(false);
+        };
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM command_intents WHERE kind = ?1 \
+                     AND ((status = 'claimed' AND lease_until > ?2) \
+                       OR (status = 'pending' AND (created_at < ?3 \
+                           OR (created_at = ?3 AND rowid < (SELECT rowid FROM command_intents WHERE command_id = ?4)))))"
+                ),
+                params![
+                    crate::command_kinds::harness::COMPACT,
+                    now,
+                    candidate.created_at,
+                    candidate.command_id.as_str(),
+                ],
+            )
+            .await
+            .map_err(store_err)?;
+        let mut compacts = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            compacts.push(row_to_command_intent(&row)?);
+        }
+        for compact in compacts {
+            if self
+                .resolve_target_session(&compact)
                 .await?
                 .as_ref()
                 .is_some_and(|row| row.session_id.0 == target_session_id)

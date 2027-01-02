@@ -1375,6 +1375,9 @@ struct TurnActivity {
     /// Keyed compaction episode tracking for ACP bridges that emit synthetic compaction notices
     /// instead of a native compaction notification.
     compaction: Mutex<AcpCompactionState>,
+    /// Most recent observed context window usage (`usage.used`) and monotonic update sequence so
+    /// manual ACP compactions can report before/after context size when the harness emits it.
+    last_context_used_tokens: Mutex<(Option<u64>, u64)>,
     /// In-flight ACP tool calls (`Pending` / `InProgress`) scoped to the active connection and
     /// active turn so long-running silent commands suspend inactivity/quiescence waits until they
     /// finish, turn scope ends, or the connection disconnects.
@@ -1438,9 +1441,11 @@ const CODEX_ACP_COMPACTION_DEDUP_WINDOW: Duration = Duration::from_secs(5);
 
 struct ManualCompactionEpisode {
     operation_id: String,
-    source: &'static str,
+    source: String,
     started_at_ms: u64,
     started_emitted: bool,
+    pre_tokens: Option<u64>,
+    pre_usage_seq: u64,
 }
 
 #[derive(Default)]
@@ -1456,8 +1461,8 @@ struct ManualCompactionGuard<'a> {
 }
 
 impl<'a> ManualCompactionGuard<'a> {
-    fn arm(updates: &'a TurnActivity, source: &'static str) -> Self {
-        updates.arm_manual_compaction(source);
+    fn arm(updates: &'a TurnActivity, source: impl Into<String>) -> Self {
+        updates.arm_manual_compaction(source.into());
         Self {
             updates,
             armed: true,
@@ -1467,6 +1472,11 @@ impl<'a> ManualCompactionGuard<'a> {
 
     fn emit_started(&self) {
         self.updates.emit_armed_manual_compaction_started();
+    }
+
+    fn complete(&mut self, fallback_post_tokens: Option<u64>) {
+        self.armed = false;
+        self.updates.complete_manual_compaction(fallback_post_tokens);
     }
 
     fn disarm(&mut self) {
@@ -1624,6 +1634,7 @@ impl TurnActivity {
             advertised_commands: Mutex::new(None),
             harness,
             compaction: Mutex::new(AcpCompactionState::default()),
+            last_context_used_tokens: Mutex::new((None, 0)),
             pending_tool_calls: Mutex::new(PendingToolCallScope::default()),
         }
     }
@@ -1787,14 +1798,41 @@ impl TurnActivity {
         self.harness.as_ref().is_some_and(|h| h.as_str() == "codex")
     }
 
-    fn arm_manual_compaction(&self, source: &'static str) {
+    fn manual_compaction_source(&self) -> String {
+        if self.is_codex_acp() {
+            CODEX_ACP_COMPACTION_SOURCE.to_string()
+        } else {
+            format!(
+                "{}-acp",
+                self.harness
+                    .as_ref()
+                    .map(|h| h.as_str())
+                    .unwrap_or("headless")
+            )
+        }
+    }
+
+    fn record_context_used_tokens(&self, tokens: u64) {
+        let mut slot = self.last_context_used_tokens.lock().unwrap();
+        slot.0 = Some(tokens);
+        slot.1 = slot.1.saturating_add(1);
+    }
+
+    fn current_context_usage(&self) -> (Option<u64>, u64) {
+        *self.last_context_used_tokens.lock().unwrap()
+    }
+
+    fn arm_manual_compaction(&self, source: String) {
+        let (pre_tokens, pre_usage_seq) = self.current_context_usage();
         let mut state = self.compaction.lock().unwrap();
         state.last_ended_at = None;
         state.manual = Some(ManualCompactionEpisode {
-            operation_id: format!("codex-acp-{}", uuid::Uuid::new_v4().simple()),
+            operation_id: format!("{source}-{}", uuid::Uuid::new_v4().simple()),
             source,
             started_at_ms: unix_timestamp_ms(),
             started_emitted: false,
+            pre_tokens,
+            pre_usage_seq,
         });
     }
 
@@ -1808,15 +1846,70 @@ impl TurnActivity {
                 return;
             }
             ep.started_emitted = true;
+            let mut data = serde_json::json!({
+                "operationId": ep.operation_id,
+                "phase": "started",
+                "source": ep.source,
+                "trigger": "manual",
+                "startedAt": ep.started_at_ms,
+            });
+            if let Some(pre) = ep.pre_tokens {
+                data["preTokens"] = serde_json::json!(pre);
+            }
             StreamEvent {
                 kind: nexus_contracts::AgentUpdateKind::Compaction,
-                data: serde_json::json!({
-                    "operationId": ep.operation_id,
-                    "phase": "started",
-                    "source": ep.source,
-                    "trigger": "manual",
-                    "startedAt": ep.started_at_ms,
-                }),
+                data,
+            }
+        };
+        self.reset_block_ids();
+        self.push_event(event);
+    }
+
+    fn complete_manual_compaction(&self, fallback_post_tokens: Option<u64>) {
+        let ended_at_ms = unix_timestamp_ms();
+        let (latest_tokens, latest_seq) = self.current_context_usage();
+        let event = {
+            let mut state = self.compaction.lock().unwrap();
+            let Some(ep) = state.manual.take() else {
+                return;
+            };
+            if !ep.started_emitted {
+                return;
+            }
+            state.last_ended_at = Some(std::time::Instant::now());
+            let post_tokens = if latest_seq > ep.pre_usage_seq {
+                latest_tokens
+            } else {
+                fallback_post_tokens
+            };
+            let duration_ms = ended_at_ms.saturating_sub(ep.started_at_ms);
+            info!(
+                target: "nexus_agent::acp",
+                source = %ep.source,
+                operation_id = %ep.operation_id,
+                pre_tokens = ?ep.pre_tokens,
+                post_tokens = ?post_tokens,
+                duration_ms,
+                "ACP manual compaction completed"
+            );
+            let mut data = serde_json::json!({
+                "operationId": ep.operation_id,
+                "phase": "ended",
+                "source": ep.source,
+                "trigger": "manual",
+                "startedAt": ep.started_at_ms,
+                "endedAt": ended_at_ms,
+                "durationMs": duration_ms,
+            });
+            if let Some(pre) = ep.pre_tokens {
+                data["preTokens"] = serde_json::json!(pre);
+            }
+            if let Some(post) = post_tokens {
+                data["postTokens"] = serde_json::json!(post);
+            }
+            StreamEvent {
+                kind: nexus_contracts::AgentUpdateKind::Compaction,
+                data,
             }
         };
         self.reset_block_ids();
@@ -1839,6 +1932,13 @@ impl TurnActivity {
         if !ep.started_emitted {
             return;
         }
+        warn!(
+            target: "nexus_agent::acp",
+            source = %ep.source,
+            operation_id = %ep.operation_id,
+            detail = ?detail,
+            "ACP manual compaction cleared without completing"
+        );
         let mut data = serde_json::json!({
             "operationId": ep.operation_id,
             "phase": "cleared",
@@ -1860,21 +1960,34 @@ impl TurnActivity {
     fn record_codex_acp_compaction(&self) {
         self.reset_block_ids();
         let ended_at_ms = unix_timestamp_ms();
+        let (latest_tokens, latest_seq) = self.current_context_usage();
         let event = {
             let mut state = self.compaction.lock().unwrap();
             if let Some(ep) = state.manual.take() {
                 state.last_ended_at = Some(std::time::Instant::now());
+                let post_tokens = if latest_seq > ep.pre_usage_seq {
+                    latest_tokens
+                } else {
+                    None
+                };
+                let mut data = serde_json::json!({
+                    "operationId": ep.operation_id,
+                    "phase": "ended",
+                    "source": ep.source,
+                    "trigger": "manual",
+                    "startedAt": ep.started_at_ms,
+                    "endedAt": ended_at_ms,
+                    "durationMs": ended_at_ms.saturating_sub(ep.started_at_ms),
+                });
+                if let Some(pre) = ep.pre_tokens {
+                    data["preTokens"] = serde_json::json!(pre);
+                }
+                if let Some(post) = post_tokens {
+                    data["postTokens"] = serde_json::json!(post);
+                }
                 Some(StreamEvent {
                     kind: nexus_contracts::AgentUpdateKind::Compaction,
-                    data: serde_json::json!({
-                        "operationId": ep.operation_id,
-                        "phase": "ended",
-                        "source": ep.source,
-                        "trigger": "manual",
-                        "startedAt": ep.started_at_ms,
-                        "endedAt": ended_at_ms,
-                        "durationMs": ended_at_ms.saturating_sub(ep.started_at_ms),
-                    }),
+                    data,
                 })
             } else if state
                 .last_ended_at
@@ -1998,6 +2111,9 @@ impl TurnActivity {
                 "ignoring stale tool call notification from prior turn"
             );
             return;
+        }
+        if let SessionUpdate::UsageUpdate(usage) = update {
+            self.record_context_used_tokens(usage.used);
         }
         if let SessionUpdate::AvailableCommandsUpdate(commands) = update {
             *self.advertised_commands.lock().unwrap() = Some(
@@ -5087,7 +5203,24 @@ impl AcpEngine {
     /// command. Fails closed when the session does not advertise it, so `/compact` is never
     /// delivered as ordinary model text.
     pub async fn compact_via_advertised_command(&self) -> Result<(), AdapterInjectError> {
+        self.compact_via_advertised_command_with_owned_live_relay(None)
+            .await
+    }
+
+    /// Like [`AcpEngine::compact_via_advertised_command`], attaching an owned live relay so
+    /// keyed `AgentUpdateKind::Compaction` lifecycle events stream out as compaction runs.
+    pub async fn compact_via_advertised_command_with_owned_live_relay(
+        &self,
+        owned_live_relay: Option<
+            Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+        >,
+    ) -> Result<(), AdapterInjectError> {
         const ADVERTISEMENT_WAIT: Duration = Duration::from_secs(3);
+        info!(
+            target: "nexus_agent::acp",
+            harness = ?self.harness,
+            "starting headless ACP compact via advertised command"
+        );
         let deadline = tokio::time::Instant::now() + ADVERTISEMENT_WAIT;
         let advertised = loop {
             // `touch()` wakes with `notify_waiters`, which only reaches enabled futures: enable
@@ -5103,11 +5236,16 @@ impl AcpEngine {
             }
         };
         if !advertised {
+            warn!(
+                target: "nexus_agent::acp",
+                harness = ?self.harness,
+                "headless ACP compact refused: session does not advertise compact command"
+            );
             return Err(AdapterInjectError::Contract(NexusError::Adapter(
                 "this harness session does not advertise an ACP compact command".into(),
             )));
         }
-        self.inject("/compact".to_string()).await
+        self.compact_with_slash_command(owned_live_relay).await
     }
 
     pub async fn inject(&self, prompt: String) -> Result<(), AdapterInjectError> {
@@ -5257,10 +5395,10 @@ impl AcpEngine {
             "sending ACP session/prompt; awaiting permitted turn-completion evidence"
         );
         let expected_prompt = prompt.clone();
-        let mut manual_compaction_guard = if manual_compaction && self.updates.is_codex_acp() {
+        let mut manual_compaction_guard = if manual_compaction {
             Some(ManualCompactionGuard::arm(
                 &self.updates,
-                CODEX_ACP_COMPACTION_SOURCE,
+                self.updates.manual_compaction_source(),
             ))
         } else {
             None
@@ -5664,6 +5802,18 @@ impl AcpEngine {
                             provider_input_observed,
                             "ACP turn-end received (StopReason); reply stream complete"
                         );
+                        if let Some(guard) = manual_compaction_guard.as_mut() {
+                            if response.stop_reason == StopReason::Cancelled {
+                                guard.set_detail("Compaction was cancelled.");
+                            } else if !self.updates.is_codex_acp() {
+                                let fallback_post = response
+                                    .usage
+                                    .as_ref()
+                                    .map(|usage| usage.input_tokens)
+                                    .filter(|&tokens| tokens > 0);
+                                guard.complete(fallback_post);
+                            }
+                        }
                         (
                             Ok(if response.stop_reason == StopReason::Cancelled {
                                 self.updates.mark_live_cancelled();

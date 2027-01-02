@@ -3998,6 +3998,11 @@ async fn route_request_inner(
             )
             .await?;
             hold_compact_until_foreground_turn_ends(state, &session).map_err(|error| {
+                tracing::info!(
+                    session_id = %session.0,
+                    action_id = %action_id,
+                    "compact held until foreground turn finishes"
+                );
                 let outcome = action_outcome_for_error(
                     action_id.clone(),
                     NonMessageActionCode::Compact,
@@ -4007,11 +4012,24 @@ async fn route_request_inner(
                 );
                 rpc_error_with_action_outcome(error, outcome)
             })?;
+            tracing::info!(
+                session_id = %session.0,
+                action_id = %action_id,
+                has_instructions = r.instructions.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                "starting context compaction"
+            );
             state
                 .agent
                 .compact_with_instructions(&session, r.instructions.as_deref())
                 .await
                 .map_err(|e| {
+                    tracing::warn!(
+                        session_id = %session.0,
+                        action_id = %action_id,
+                        code = e.code,
+                        error = %e.message,
+                        "context compaction failed"
+                    );
                     let rpc = contract_to_rpc(&e);
                     let outcome = action_outcome_for_error(
                         action_id.clone(),
@@ -4022,6 +4040,11 @@ async fn route_request_inner(
                     );
                     rpc_error_with_action_outcome(rpc, outcome)
                 })?;
+            tracing::info!(
+                session_id = %session.0,
+                action_id = %action_id,
+                "context compaction finished"
+            );
             let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Compact)
                 .with_session(session.clone());
             Ok(attach_action_outcome(

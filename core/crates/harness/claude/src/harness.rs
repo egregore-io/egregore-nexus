@@ -1850,6 +1850,15 @@ impl Adapter for ClaudeAdapter {
         self.engine.compact_via_advertised_command().await
     }
 
+    async fn compact_with_owned_live_relay(
+        &self,
+        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), AdapterInjectError> {
+        self.engine
+            .compact_via_advertised_command_with_owned_live_relay(Some(on_turn_owned))
+            .await
+    }
+
     async fn steer_active_turn(
         &self,
         prompt: String,
