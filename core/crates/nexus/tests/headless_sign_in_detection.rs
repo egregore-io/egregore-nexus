@@ -11,7 +11,7 @@ use nexus::daemon::auth_sign_in::{
 use nexus::daemon::AppState;
 use nexus_common::Config;
 use nexus_contracts::ports::{ContractError, InjectError, OperatorAction, ProviderError};
-use nexus_contracts::{HarnessId, SessionId};
+use nexus_contracts::{AgentUpdateKind, EventSink, HarnessId, SessionId, WsEvent};
 use nexus_store::repos::{NewSession, Sessions};
 use nexus_store::Store;
 
@@ -193,4 +193,84 @@ async fn acp_auth_errors_and_stderr_raise_and_clear_needs_you() {
             std::env::remove_var("NEXUS_LENS_CLI_BIN");
         }
     }
+}
+
+#[tokio::test]
+async fn post_acceptance_claude_turn_end_not_logged_in_raises_needs_you() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("lens-cli.log");
+    let fake_cli = dir.path().join("lens-cli");
+    fs::write(
+        &fake_cli,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let prev_cli = std::env::var_os("NEXUS_LENS_CLI_BIN");
+    unsafe {
+        std::env::set_var("NEXUS_LENS_CLI_BIN", &fake_cli);
+    }
+
+    let store = Store::open(dir.path().join("nexus.db").to_str().unwrap())
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let state = AppState::wire(Arc::new(store), &Config::default());
+
+    let sid = SessionId("s_claude_signed_out_turn_end".to_string());
+    create_headless_session(&state, &sid, "claude").await;
+
+    // Emit the exact post-acceptance shape produced by service.rs when a signed-out
+    // Claude ACP session fails its turn with "Not logged in · Please run /login".
+    state
+        .ws
+        .emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({ "text": "hello" }),
+        })
+        .await;
+    state
+        .ws
+        .emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: serde_json::json!({
+                "outcome": "error",
+                "reason": "native_error",
+                "code": -32000,
+                "message": "Not logged in · Please run /login"
+            }),
+        })
+        .await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let row = Sessions::new(&state.store)
+        .find_by_session_id(&sid)
+        .await
+        .unwrap()
+        .unwrap();
+    let logged = fs::read_to_string(&log_file).unwrap_or_default();
+
+    unsafe {
+        if let Some(prev) = prev_cli {
+            std::env::set_var("NEXUS_LENS_CLI_BIN", prev);
+        } else {
+            std::env::remove_var("NEXUS_LENS_CLI_BIN");
+        }
+    }
+
+    assert_eq!(
+        row.presence.as_deref(),
+        Some("needs_setup"),
+        "post-acceptance Claude TurnEnd auth error must transition session to needs_setup"
+    );
+    assert!(
+        logged.contains("--dedupe-key sign-in:claude:s_claude_signed_out_turn_end"),
+        "expected sign-in attention for signed-out Claude TurnEnd error, got: {logged}"
+    );
 }
