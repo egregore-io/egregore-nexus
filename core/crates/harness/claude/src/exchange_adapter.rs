@@ -202,20 +202,26 @@ fn generated_compaction(
 ) -> bool {
     // Headless Claude sends plain string content for both manual and automatic
     // compaction. last_user_text can point into history after a tool result.
-    let block = summary.trailing_prompt_blocks.last().map(String::as_str).or_else(|| {
-        let messages = request.get("messages")?.as_array()?;
-        let last = messages.iter().rev().find(|msg| msg["role"] != "system")?;
-        if last["role"] != "user" {
-            return None;
-        }
-        last["content"].as_str()
-    });
+    let block = summary
+        .trailing_prompt_blocks
+        .last()
+        .map(String::as_str)
+        .or_else(|| {
+            let messages = request.get("messages")?.as_array()?;
+            let last = messages.iter().rev().find(|msg| msg["role"] != "system")?;
+            if last["role"] != "user" {
+                return None;
+            }
+            last["content"].as_str()
+        });
     let Some(text) = block.map(str::trim) else {
         return false;
     };
     if !text.starts_with("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.")
         || !text.contains("Your task is to create a detailed summary of the conversation so far")
-        || !text.contains("REMINDER: Do NOT call any tools. Respond with plain text only — a <summary> block.")
+        || !text.contains(
+            "REMINDER: Do NOT call any tools. Respond with plain text only — a <summary> block.",
+        )
     {
         return false;
     }

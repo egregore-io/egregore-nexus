@@ -149,6 +149,16 @@ fn generated_summary_never_answers_a_pending_prompt() {
             assert_eq!(lane.completed_turn_count, 1);
         }
     }
+    request.request_body = json!({"messages":[
+        {"role":"user","content":generated},
+        {"role":"assistant","content":"previous answer"},
+        {"role":"system","content":"context"}
+    ]})
+    .to_string()
+    .into_bytes();
+    let out = adapter.translate_exchange(&request, &mut AdapterLaneState::default());
+    assert_ne!(out.request_kind, RequestKind::Compaction);
+
     for (literal, scalar) in [
         (task, false),
         (&generated, false),
