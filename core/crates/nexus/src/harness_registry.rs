@@ -200,6 +200,11 @@ pub fn harness_registry_by_id(id: &HarnessId) -> &'static dyn HarnessContract {
     registry().get(id.as_str()).copied().unwrap_or(&OTHER)
 }
 
+/// Resolve request-local attribution without changing the shared binding.
+pub(crate) fn proxy_helper_id<'a>(program: &str, headers: &'a [(String, String)]) -> Option<&'a str> {
+    registry().get(&program.to_ascii_lowercase())?.proxy_helper_id(headers)
+}
+
 /// Inspect harness output across all registered harness contracts for a held-conversation
 /// conflict (e.g. a background copy of the same native session blocking resume) (`T-1520`).
 pub fn detect_held_conversation_in_output(

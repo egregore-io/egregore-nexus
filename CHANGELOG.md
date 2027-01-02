@@ -19,6 +19,7 @@
 - The Lens store in Nexus (`lens.store.*`, `/api/v1/lens/store/*`) is closed: calls answer "not available", and its database is no longer created.
 
 ### Fixed
+- Codex subagent replies and compaction summaries stay with the subagent when it shares the parent’s proxy connection.
 - A phone sending a first message to a native ACP agent can receive a write receipt before the agent starts answering. Retrying with the same message ID reuses that receipt.
 - You can read previously saved chats with the Gateway off, even if your recordings are in a custom folder. If Nexus cannot read the archive, it shows an error. While the Gateway is off, new chats and replies are not saved yet.
 - The first confirmed process exit takes the agent offline and prompts report the exit.

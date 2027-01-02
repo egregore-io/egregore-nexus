@@ -1119,13 +1119,6 @@ pub(super) async fn handle_query(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let step_helper_id = eval_params
-                .pointer("/binding/labels/helperId")
-                .or_else(|| eval_params.pointer("/binding/helperId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
             let step_turn_id = eval_params
                 .pointer("/binding/labels/turnId")
                 .or_else(|| eval_params.pointer("/binding/turnId"))
@@ -1155,6 +1148,23 @@ pub(super) async fn handle_query(
                         .collect()
                 })
                 .unwrap_or_default();
+            let step_helper_id = eval_params
+                .pointer("/binding/labels/helperId")
+                .or_else(|| eval_params.pointer("/binding/labels/helper_id"))
+                .or_else(|| eval_params.pointer("/binding/helperId"))
+                .or_else(|| eval_params.pointer("/binding/helper_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let program = eval_params
+                        .pointer("/binding/program")
+                        .or_else(|| eval_params.pointer("/binding/harness"))
+                        .or_else(|| eval_params.get("harness"))?
+                        .as_str()?;
+                    crate::harness_registry::proxy_helper_id(program, &step_headers)
+                })
+                .map(str::to_owned);
             match state.plugin_runtime.dispatch_proxy_request(eval_params).await {
                 Ok(mut decision) => {
                     if let Some(ref sid) = eval_session_id {

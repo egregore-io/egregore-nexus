@@ -100,6 +100,23 @@ impl Harness for CodexHarness {
         "codex"
     }
 
+    /// Codex shares a proxy binding across threads. The window generation
+    /// changes on compaction, so only the thread part identifies the child.
+    /// This is a recording label, never a caller identity.
+    fn proxy_helper_id<'a>(&self, headers: &'a [(String, String)]) -> Option<&'a str> {
+        use nexus_harness_core::wire::header_value;
+
+        let parent = header_value(headers, "x-codex-parent-thread-id")?;
+        let window = header_value(headers, "x-codex-window-id")?;
+        let (thread, generation) = window.rsplit_once(':')?;
+        generation.parse::<u64>().ok()?;
+        let valid = |id: &str| {
+            !id.is_empty() && id.len() <= 128
+                && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        };
+        (valid(parent) && valid(thread) && thread != parent).then_some(thread)
+    }
+
     fn headed_runtime_kind(&self) -> HeadedRuntimeKind {
         HeadedRuntimeKind::CodexAppServer
     }

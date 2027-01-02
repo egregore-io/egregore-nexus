@@ -588,8 +588,18 @@ impl RawStreamHub {
                 step: existing_step,
                 ..
             } => {
-                let (resolved_caller, session_id, agent_id, headed) =
+                let (mut resolved_caller, session_id, agent_id, headed) =
                     self.resolve_caller(state, binding_id, caller.as_ref()).await;
+                // Label only this exchange. The next request on this binding may be the parent.
+                if !resolved_caller.labels.contains_key("helperId") {
+                    let helper = resolved_caller.labels.get("helper_id").cloned().or_else(|| {
+                        crate::harness_registry::proxy_helper_id(&resolved_caller.program, headers)
+                            .map(str::to_owned)
+                    });
+                    if let Some(id) = helper {
+                        resolved_caller.labels.insert("helperId".into(), id);
+                    }
+                }
                 let stamped = if let Some(stamp) = existing_step.clone() {
                     Some(stamp)
                 } else if let Some(ref sid) = session_id {
