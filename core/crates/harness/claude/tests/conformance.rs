@@ -82,23 +82,30 @@ fn generated_summary_never_answers_a_pending_prompt() {
         .caller
         .labels
         .insert("clientMessageId".into(), "pending".into());
-    let body = |text: &str| {
+    // Headless manual and automatic compaction send a JSON string.
+    // Other clients send an array of content blocks.
+    let body = |text: &str, scalar: bool| {
+        let content = if scalar {
+            json!(text)
+        } else {
+            json!([
+                {"type":"text","text":"<system-reminder>sample</system-reminder>"},
+                {"type":"text","text":text}
+            ])
+        };
         json!({
             "system": [{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK."}],
             "tools": [{"name":"Read"}], "max_tokens":32000, "stream":true,
             "messages":[
                 {"role":"user","content":"Reply only cherry"},
                 {"role":"assistant","content":"cherry"},
-                {"role":"user","content":[
-                    {"type":"text","text":"<system-reminder>sample</system-reminder>"},
-                    {"type":"text","text":text}
-                ]}
+                {"role":"user","content":content}
             ]
         }).to_string().into_bytes()
     };
     let adapter = ClaudeExchangeAdapter::new();
-    request.request_body = body(&generated);
-    for active in [false, true] {
+    for (active, scalar) in [(false, false), (true, false), (false, true), (true, true)] {
+        request.request_body = body(&generated, scalar);
         let mut lane = AdapterLaneState::default();
         if active {
             lane.active_turn_id = Some("running".into());
@@ -120,9 +127,12 @@ fn generated_summary_never_answers_a_pending_prompt() {
         if active {
             let mut next = request.clone();
             next.exchange_id = "continuation".into();
-            next.request_body = json!({"messages":[{"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"tool","content":"done"}
-            ]}]})
+            // A summary instruction in history must not swallow a later tool reply.
+            next.request_body = json!({"messages":[
+                {"role":"user","content":generated},
+                {"role":"assistant","content":[{"type":"tool_use","id":"tool","name":"Read","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"tool","content":"done"}]}
+            ]})
             .to_string()
             .into_bytes();
             let resumed = adapter.translate_exchange(&next, &mut lane);
@@ -139,8 +149,23 @@ fn generated_summary_never_answers_a_pending_prompt() {
             assert_eq!(lane.completed_turn_count, 1);
         }
     }
-    for literal in [task, generated.as_str()] {
-        request.request_body = body(literal);
+    request.request_body = json!({"messages":[
+        {"role":"user","content":generated},
+        {"role":"assistant","content":"previous answer"},
+        {"role":"system","content":"context"}
+    ]})
+    .to_string()
+    .into_bytes();
+    let out = adapter.translate_exchange(&request, &mut AdapterLaneState::default());
+    assert_ne!(out.request_kind, RequestKind::Compaction);
+
+    for (literal, scalar) in [
+        (task, false),
+        (&generated, false),
+        (task, true),
+        (&generated, true),
+    ] {
+        request.request_body = body(literal, scalar);
         request.prompt_refs[0].text_sha256 = prompt_text_sha256(literal);
         let out = adapter.translate_exchange(&request, &mut AdapterLaneState::default());
         assert_eq!(out.request_kind, RequestKind::Chat);
