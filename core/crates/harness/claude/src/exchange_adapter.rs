@@ -964,6 +964,18 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
         let mut pending_thinking = String::new();
 
         for (mut ev, orig) in parsed.events {
+            // A compact response can carry billing and failure signals, but
+            // its generated text is never a live assistant message.
+            let orig = if classification.kind == RequestKind::Compaction {
+                match ev {
+                    NormalizedEvent::Usage { .. }
+                    | NormalizedEvent::Limit { .. }
+                    | NormalizedEvent::Error { .. } => None,
+                    _ => continue,
+                }
+            } else {
+                orig
+            };
             if let NormalizedEvent::ToolCall { tool, role, .. } = &mut ev {
                 *role = derive_tool_role(&caller.program, tool);
             }

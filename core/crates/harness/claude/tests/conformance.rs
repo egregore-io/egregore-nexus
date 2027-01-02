@@ -102,6 +102,7 @@ fn generated_summary_never_answers_a_pending_prompt() {
         let mut lane = AdapterLaneState::default();
         if active {
             lane.active_turn_id = Some("running".into());
+            lane.active_turn_client_message_id = Some("pending".into());
             lane.main_awaiting_tool_result = true;
             lane.pending_tool_call_ids.insert("tool".into());
         }
@@ -116,6 +117,27 @@ fn generated_summary_never_answers_a_pending_prompt() {
         assert_eq!(lane.active_turn_id, before.active_turn_id);
         assert_eq!(lane.pending_tool_call_ids, before.pending_tool_call_ids);
         assert!(!lane.is_client_message_consumed("pending"));
+        if active {
+            let mut next = request.clone();
+            next.exchange_id = "continuation".into();
+            next.request_body = json!({"messages":[{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"tool","content":"done"}
+            ]}]})
+            .to_string()
+            .into_bytes();
+            let resumed = adapter.translate_exchange(&next, &mut lane);
+            assert_eq!(resumed.turn_id, before.active_turn_id);
+            assert!(lane.is_client_message_consumed("pending"));
+            assert_eq!(
+                resumed
+                    .recorder_pieces
+                    .iter()
+                    .filter(|p| p.kind == AgentUpdateKind::Text)
+                    .count(),
+                1
+            );
+            assert_eq!(lane.completed_turn_count, 1);
+        }
     }
     for literal in [task, generated.as_str()] {
         request.request_body = body(literal);
