@@ -186,8 +186,8 @@ async fn start_mock_proxy(
                                     "/nexus/v1/renew" => ProxyControlOperation::Renew,
                                     "/nexus/v1/rebind" => ProxyControlOperation::Rebind,
                                     "/nexus/v1/retire" => ProxyControlOperation::Retire,
-                                    "/nexus/v1/witness/next" => ProxyControlOperation::WitnessNext,
-                                    "/nexus/v1/witness/ack" => ProxyControlOperation::WitnessAck,
+                                    "/nexus/v1/witness.next" => ProxyControlOperation::WitnessNext,
+                                    "/nexus/v1/witness.ack" => ProxyControlOperation::WitnessAck,
                                     _ => ProxyControlOperation::Health,
                                 };
                                 let verified = sign_control(
@@ -604,7 +604,19 @@ async fn legacy_and_generic_proxies_run_side_by_side_with_per_agent_choice_and_l
             .unwrap();
     }
 
-    // Leave agent_legacy_one on default (legacy); switch agent_generic_two to generic.
+    // Explicitly select legacy for agent_legacy_one and generic for agent_generic_two.
+    handle_mode_set_rpc(
+        &state,
+        &op,
+        ProxyModeSetRequest {
+            enabled: None,
+            agent_id: Some("agent_legacy_one".into()),
+            proxy_choice: Some("legacy".into()),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
     handle_mode_set_rpc(
         &state,
         &op,
@@ -844,6 +856,18 @@ async fn slot_aware_proxy_enabled_isolates_legacy_and_generic_agents() {
             .await
             .unwrap();
     }
+    handle_mode_set_rpc(
+        &state,
+        &op,
+        ProxyModeSetRequest {
+            enabled: None,
+            agent_id: Some("agent_slot_legacy".into()),
+            proxy_choice: Some("legacy".into()),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
     handle_mode_set_rpc(
         &state,
         &op,
@@ -1120,7 +1144,21 @@ async fn exchange_stop_targets_only_owning_agent_slot_without_cross_slot_fallbac
         .await
         .unwrap();
 
-    // Register a stream binding + exchange owned by `agent_on_legacy` (default slot = Legacy).
+    let op = local_operator();
+    handle_mode_set_rpc(
+        &state,
+        &op,
+        ProxyModeSetRequest {
+            enabled: None,
+            agent_id: Some("agent_on_legacy".into()),
+            proxy_choice: Some("legacy".into()),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Register a stream binding + exchange owned by `agent_on_legacy` (explicitly on Legacy).
     let ex_id = new_proxy_opaque_id();
     let binding_id = new_proxy_opaque_id();
     state.proxy_raw_stream.register_binding(
@@ -1159,7 +1197,6 @@ async fn exchange_stop_targets_only_owning_agent_slot_without_cross_slot_fallbac
 
     // Stopping that exchange MUST target Legacy ONLY (and fail because Legacy is absent, never
     // silently routing to the Generic slot!).
-    let op = local_operator();
     let err = handle_exchange_stop_rpc(
         &state,
         &op,
@@ -2547,6 +2584,10 @@ async fn ten_running_agents_resume_after_proxy_kill_with_zero_startup_503() {
                 tier: Some("agent".into()),
                 owner: None,
             })
+            .await
+            .unwrap();
+        nexus_store::repos::Metadata::new(&state.store)
+            .set_agent_proxy_choice(&aid, "legacy")
             .await
             .unwrap();
         let route = prepare_claude_proxy_route(&state, &aid, &sid.0, &sid.0)
