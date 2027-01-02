@@ -1877,89 +1877,23 @@ impl ModelReporting {
             return false;
         };
 
-        let mut windows = Vec::new();
-        let mut seen_ids = HashSet::new();
-        for (idx, raw) in raw_windows.iter().take(16).enumerate() {
-            let Some(obj) = raw.as_object() else {
-                continue;
-            };
-            let raw_id = obj
-                .get("window")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("quota");
-            let candidate_id = if seen_ids.contains(raw_id) {
-                format!("{raw_id}-{idx}")
-            } else {
-                raw_id.to_string()
-            };
-            let Ok(window_id) = TelemetryId::new(candidate_id.chars().take(64).collect::<String>())
-            else {
-                continue;
-            };
-            let used_pct = obj
-                .get("usedPercent")
-                .and_then(serde_json::Value::as_f64)
-                .filter(|v| v.is_finite() && *v >= 0.0);
-            let rem_pct = used_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
-            let remaining_requests = obj
-                .get("remainingRequests")
-                .or_else(|| obj.get("remainingAmount"))
-                .and_then(serde_json::Value::as_f64)
-                .filter(|v| v.is_finite() && *v >= 0.0);
-            let remaining_tokens = obj
-                .get("remainingTokens")
-                .and_then(serde_json::Value::as_f64)
-                .filter(|v| v.is_finite() && *v >= 0.0);
-            let resets_at = obj
-                .get("resetsAtUnixSec")
-                .and_then(serde_json::Value::as_i64)
-                .filter(|&s| s > 0)
-                .and_then(|s| TelemetryTimestamp::new(s.saturating_mul(1000)).ok());
-            let window_seconds = obj
-                .get("windowSeconds")
-                .and_then(serde_json::Value::as_u64)
-                .filter(|&s| s > 0)
-                .and_then(|s| TelemetryCounter::new(s).ok());
-            let (units, used, remaining, used_percent, remaining_percent) =
-                if let (Some(up), Some(rp)) = (used_pct, rem_pct) {
-                    (
-                        units_pct.clone(),
-                        None,
-                        None,
-                        TelemetryQuantity::new(up).ok(),
-                        TelemetryQuantity::new(rp).ok(),
-                    )
-                } else if let Some(rem) = remaining_requests.or(remaining_tokens) {
-                    (
-                        units_count.clone(),
-                        None,
-                        TelemetryQuantity::new(rem).ok(),
-                        None,
-                        None,
-                    )
-                } else {
-                    continue;
-                };
-            let win = QuotaWindow {
-                window_id: window_id.clone(),
-                units,
-                used,
-                remaining,
-                limit: None,
-                used_percent,
-                remaining_percent,
-                resets_at,
-                window_seconds,
-            };
-            if win.validate().is_ok() && seen_ids.insert(window_id.as_str().to_string()) {
-                windows.push(win);
-            }
-        }
+        let active_model = selected_model_id(&state.report).map(str::to_string);
+        let windows = project_gating_proxy_quota_windows(
+            raw_windows,
+            active_model.as_deref(),
+            &units_pct,
+            &units_count,
+        );
         if windows.is_empty() {
             return false;
         }
+        tracing::debug!(
+            source = source.as_str(),
+            runtime = %runtime.0,
+            active_model = active_model.as_deref().unwrap_or(""),
+            windows = ?windows.iter().map(|w| w.window_id.as_str()).collect::<Vec<_>>(),
+            "projected gating proxy quota windows"
+        );
 
         let effective_account_ref = account_ref
             .map(str::trim)
@@ -3600,4 +3534,436 @@ fn invalid(message: impl Into<String>) -> NexusError {
 }
 fn internal(message: impl Into<String>) -> NexusError {
     NexusError::Internal(message.into())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuotaWindowScopeMatch {
+    /// Applies across all models on the account (e.g., global 5h / 7d / primary / secondary).
+    Global,
+    /// Pool or model-scoped bucket matching the runtime's active model.
+    MatchesActive,
+    /// Scoped to a different pool or model that does not gate the active model.
+    OtherModel,
+    /// Pool/model-scoped bucket when the runtime has not yet reported an active model.
+    ScopedUnknownActive,
+}
+
+fn normalized_alpha_tokens(raw: &str) -> Vec<String> {
+    raw.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn pool_matches_active_model(pool: &str, active_model: &str) -> bool {
+    if proxy_model_matches_selected(active_model, pool) {
+        return true;
+    }
+    let pool_norm = pool.trim().to_ascii_lowercase();
+    let model_norm = normalize_model_family(active_model);
+    if pool_norm.is_empty() || model_norm.is_empty() {
+        return false;
+    }
+    let pool_tokens = normalized_alpha_tokens(&pool_norm);
+    let model_tokens = normalized_alpha_tokens(&model_norm);
+    // Distinct sub-family qualifiers must not cross-match (e.g., Gemini Flash != Gemini Pro,
+    // Claude Sonnet != Claude Opus, Claude Haiku != Claude Opus).
+    for qualifier in [
+        "flash", "pro", "ultra", "lite", "opus", "sonnet", "haiku", "mini", "nano", "codex",
+        "neon", "carbon", "helium", "hydrogen",
+    ] {
+        let pool_has = pool_tokens.iter().any(|t| t == qualifier);
+        let model_has = model_tokens.iter().any(|t| t == qualifier);
+        if pool_has && !model_has {
+            return false;
+        }
+    }
+    for family in ["gemini", "claude", "gpt", "o1", "o3", "o4", "opus", "sonnet", "haiku"] {
+        let pool_has = pool_tokens.iter().any(|t| t == family);
+        let model_has = model_tokens.iter().any(|t| t == family);
+        if pool_has && model_has {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_generic_vendor_prefix(prefix: &str) -> bool {
+    matches!(
+        prefix.trim().to_ascii_lowercase().as_str(),
+        "claude" | "codex" | "google" | "antigravity" | "agy" | "openai" | "anthropic"
+    )
+}
+
+fn window_scoped_model(raw_id: &str) -> Option<&str> {
+    let trimmed = raw_id.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(suffix) = lower.strip_prefix("7d_").or_else(|| lower.strip_prefix("5h_")) {
+        if !suffix.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if let Some((prefix, _rest)) = trimmed.split_once(" · ") {
+        let p = prefix.trim();
+        if !p.is_empty() && !is_generic_vendor_prefix(p) {
+            return Some(p);
+        }
+    }
+    if let Some((prefix, _rest)) = trimmed.split_once('/') {
+        let p = prefix.trim();
+        if !p.is_empty() && !is_generic_vendor_prefix(p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn classify_proxy_quota_window_scope(
+    active_model: Option<&str>,
+    raw_id: &str,
+    pool: Option<&str>,
+    model_id: Option<&str>,
+    models: &[String],
+) -> QuotaWindowScopeMatch {
+    let lower_id = raw_id.trim().to_ascii_lowercase();
+    let inferred_scope = window_scoped_model(raw_id);
+    let has_explicit_scope =
+        pool.is_some() || model_id.is_some() || !models.is_empty() || inferred_scope.is_some();
+
+    if !has_explicit_scope {
+        return QuotaWindowScopeMatch::Global;
+    }
+
+    if matches!(lower_id.as_str(), "7d_oauth_apps" | "extra_usage")
+        && pool.is_none()
+        && model_id.is_none()
+        && models.is_empty()
+    {
+        return QuotaWindowScopeMatch::Global;
+    }
+
+    let Some(active) = active_model else {
+        return QuotaWindowScopeMatch::ScopedUnknownActive;
+    };
+
+    if !models.is_empty() {
+        return if models.iter().any(|m| proxy_model_matches_selected(active, m)) {
+            QuotaWindowScopeMatch::MatchesActive
+        } else {
+            QuotaWindowScopeMatch::OtherModel
+        };
+    }
+
+    if let Some(mid) = model_id {
+        return if proxy_model_matches_selected(active, mid) {
+            QuotaWindowScopeMatch::MatchesActive
+        } else {
+            QuotaWindowScopeMatch::OtherModel
+        };
+    }
+
+    if let Some(p) = pool {
+        return if pool_matches_active_model(p, active) {
+            QuotaWindowScopeMatch::MatchesActive
+        } else {
+            QuotaWindowScopeMatch::OtherModel
+        };
+    }
+
+    if let Some(scoped_id) = inferred_scope {
+        let target = scoped_id
+            .strip_prefix("7d_")
+            .or_else(|| scoped_id.strip_prefix("7D_"))
+            .or_else(|| scoped_id.strip_prefix("5h_"))
+            .or_else(|| scoped_id.strip_prefix("5H_"))
+            .unwrap_or(scoped_id);
+        return if pool_matches_active_model(target, active) {
+            QuotaWindowScopeMatch::MatchesActive
+        } else {
+            QuotaWindowScopeMatch::OtherModel
+        };
+    }
+
+    QuotaWindowScopeMatch::Global
+}
+
+fn is_more_constrained_window(candidate: &QuotaWindow, existing: &QuotaWindow) -> bool {
+    let cand_rem = candidate.remaining_percent.map(|q| q.get());
+    let exist_rem = existing.remaining_percent.map(|q| q.get());
+    match (cand_rem, exist_rem) {
+        (Some(c), Some(e)) => {
+            if (c - e).abs() > f64::EPSILON {
+                return c < e;
+            }
+        }
+        (Some(_), None) => return true,
+        (None, Some(_)) => return false,
+        (None, None) => {}
+    }
+    let cand_used = candidate.used_percent.map(|q| q.get());
+    let exist_used = existing.used_percent.map(|q| q.get());
+    match (cand_used, exist_used) {
+        (Some(c), Some(e)) if (c - e).abs() > f64::EPSILON => return c > e,
+        _ => {}
+    }
+    match (candidate.resets_at, existing.resets_at) {
+        (Some(c), Some(e)) => c.get() < e.get(),
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// Project raw proxy quota windows into validated, labeled, gating-only `QuotaWindow` rows:
+/// - Filters out pool/model-scoped buckets that do not gate `active_model`.
+/// - Preserves pool/model labels so distinct pools never collide into numbered suffixes.
+/// - Merges unlabeled duplicate window IDs by retaining the most constrained bucket.
+pub(crate) fn project_gating_proxy_quota_windows(
+    raw_windows: &[serde_json::Value],
+    active_model: Option<&str>,
+    units_pct: &TelemetryId,
+    units_count: &TelemetryId,
+) -> Vec<QuotaWindow> {
+    let mut windows: Vec<QuotaWindow> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+
+    for raw in raw_windows.iter().take(16) {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let raw_id = obj
+            .get("window")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("quota");
+        let pool = obj
+            .get("pool")
+            .or_else(|| obj.get("groupName"))
+            .or_else(|| obj.get("group_name"))
+            .or_else(|| obj.get("groupId"))
+            .or_else(|| obj.get("label"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let model_id = obj
+            .get("modelId")
+            .or_else(|| obj.get("model_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let models: Vec<String> = obj
+            .get("models")
+            .or_else(|| obj.get("modelIds"))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .take(16)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let scope = classify_proxy_quota_window_scope(active_model, raw_id, pool, model_id, &models);
+        if scope == QuotaWindowScopeMatch::OtherModel {
+            continue;
+        }
+
+        let scope_prefix = pool.or(model_id);
+        let candidate_id = match scope_prefix {
+            Some(prefix)
+                if !raw_id.eq_ignore_ascii_case(prefix)
+                    && !raw_id.contains(" · ")
+                    && !raw_id
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{}/", prefix.to_ascii_lowercase())) =>
+            {
+                format!("{prefix} · {raw_id}")
+            }
+            _ => raw_id.to_string(),
+        };
+        let Ok(window_id) = TelemetryId::new(candidate_id.chars().take(64).collect::<String>())
+        else {
+            continue;
+        };
+
+        let exhausted_flag = obj
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("exhausted"));
+        let used_pct = obj
+            .get("usedPercent")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .or(if exhausted_flag { Some(100.0) } else { None });
+        let rem_pct = used_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
+        let remaining_requests = obj
+            .get("remainingRequests")
+            .or_else(|| obj.get("remainingAmount"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let remaining_tokens = obj
+            .get("remainingTokens")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let resets_at = obj
+            .get("resetsAtUnixSec")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|&s| s > 0)
+            .and_then(|s| TelemetryTimestamp::new(s.saturating_mul(1000)).ok());
+        let window_seconds = obj
+            .get("windowSeconds")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&s| s > 0)
+            .and_then(|s| TelemetryCounter::new(s).ok());
+        let (units, used, remaining, used_percent, remaining_percent) =
+            if let (Some(up), Some(rp)) = (used_pct, rem_pct) {
+                (
+                    units_pct.clone(),
+                    None,
+                    None,
+                    TelemetryQuantity::new(up).ok(),
+                    TelemetryQuantity::new(rp).ok(),
+                )
+            } else if let Some(rem) = remaining_requests.or(remaining_tokens) {
+                (
+                    units_count.clone(),
+                    None,
+                    TelemetryQuantity::new(rem).ok(),
+                    None,
+                    None,
+                )
+            } else {
+                continue;
+            };
+        let win = QuotaWindow {
+            window_id: window_id.clone(),
+            units,
+            used,
+            remaining,
+            limit: None,
+            used_percent,
+            remaining_percent,
+            resets_at,
+            window_seconds,
+        };
+        if win.validate().is_err() {
+            continue;
+        }
+        let key = window_id.as_str().to_string();
+        if let Some(&existing_idx) = index_by_id.get(&key) {
+            if is_more_constrained_window(&win, &windows[existing_idx]) {
+                windows[existing_idx] = win;
+            }
+        } else {
+            index_by_id.insert(key, windows.len());
+            windows.push(win);
+        }
+    }
+    windows
+}
+
+#[cfg(test)]
+mod proxy_quota_window_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn filters_antigravity_pools_to_active_model_and_never_emits_unnamed_suffixes() {
+        let units_pct = TelemetryId::new("percent").unwrap();
+        let units_count = TelemetryId::new("count").unwrap();
+        let raw = vec![
+            json!({
+                "window": "Gemini 3 Pro · weekly",
+                "usedPercent": 51.03,
+                "windowSeconds": 604800,
+                "resetsAtUnixSec": 1800600000
+            }),
+            json!({
+                "window": "Gemini 3 Pro · 5h",
+                "usedPercent": 100.0,
+                "status": "exhausted",
+                "windowSeconds": 18000,
+                "resetsAtUnixSec": 1800000669
+            }),
+            json!({
+                "window": "Gemini 3 Flash · weekly",
+                "usedPercent": 0.0,
+                "windowSeconds": 604800,
+                "resetsAtUnixSec": 1800600000
+            }),
+            json!({
+                "window": "Gemini 3 Flash · 5h",
+                "usedPercent": 0.0,
+                "windowSeconds": 18000,
+                "resetsAtUnixSec": 1800018000
+            }),
+        ];
+
+        let pro_windows = project_gating_proxy_quota_windows(
+            &raw,
+            Some("gemini-3.1-pro-high"),
+            &units_pct,
+            &units_count,
+        );
+        assert_eq!(pro_windows.len(), 2);
+        assert_eq!(pro_windows[0].window_id.as_str(), "Gemini 3 Pro · weekly");
+        assert_eq!(pro_windows[1].window_id.as_str(), "Gemini 3 Pro · 5h");
+        assert_eq!(pro_windows[1].remaining_percent.unwrap().get(), 0.0);
+        assert!(!pro_windows
+            .iter()
+            .any(|w| w.window_id.as_str().contains("Flash")));
+        assert!(!pro_windows
+            .iter()
+            .any(|w| w.window_id.as_str().ends_with("-2") || w.window_id.as_str().ends_with("-3")));
+    }
+
+    #[test]
+    fn filters_claude_model_scoped_buckets_to_active_model() {
+        let units_pct = TelemetryId::new("percent").unwrap();
+        let units_count = TelemetryId::new("count").unwrap();
+        let raw = vec![
+            json!({ "window": "5h", "usedPercent": 42.0, "windowSeconds": 18000 }),
+            json!({ "window": "7d", "usedPercent": 51.0, "windowSeconds": 604800 }),
+            json!({ "window": "7d_opus", "usedPercent": 88.0, "windowSeconds": 604800 }),
+            json!({ "window": "7d_sonnet", "usedPercent": 0.0, "windowSeconds": 604800 }),
+        ];
+
+        let opus_windows = project_gating_proxy_quota_windows(
+            &raw,
+            Some("claude-opus-4-6"),
+            &units_pct,
+            &units_count,
+        );
+        let ids: Vec<&str> = opus_windows.iter().map(|w| w.window_id.as_str()).collect();
+        assert_eq!(ids, vec!["5h", "7d", "7d_opus"]);
+    }
+
+    #[test]
+    fn legacy_unlabeled_duplicate_buckets_merge_to_tightest_without_numbered_suffixes() {
+        let units_pct = TelemetryId::new("percent").unwrap();
+        let units_count = TelemetryId::new("count").unwrap();
+        let raw = vec![
+            json!({ "window": "weekly", "usedPercent": 51.03 }),
+            json!({ "window": "5h", "usedPercent": 47.94 }),
+            json!({ "window": "weekly", "usedPercent": 0.0 }),
+            json!({ "window": "5h", "usedPercent": 100.0, "resetsAtUnixSec": 1800000669 }),
+        ];
+
+        let merged = project_gating_proxy_quota_windows(
+            &raw,
+            Some("gemini-3.1-pro"),
+            &units_pct,
+            &units_count,
+        );
+        let ids: Vec<&str> = merged.iter().map(|w| w.window_id.as_str()).collect();
+        assert_eq!(ids, vec!["weekly", "5h"]);
+        assert!((merged[0].used_percent.unwrap().get() - 51.03).abs() < 0.01);
+        assert_eq!(merged[1].remaining_percent.unwrap().get(), 0.0);
+    }
 }
