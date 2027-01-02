@@ -1934,7 +1934,7 @@ impl CoreEventHub {
         {
             state.finished_steps.clear();
         }
-        let active_turn_ids: Vec<String> = state
+        let mut active_turn_ids: Vec<String> = state
             .open_turns
             .iter()
             .filter_map(|((sid, hid, tid), turn)| {
@@ -1953,10 +1953,14 @@ impl CoreEventHub {
                 }
             })
             .collect();
+        active_turn_ids.sort();
+        active_turn_ids.dedup();
         let entry = state.finished_steps.entry(turn_key).or_default();
         entry.insert(step_number, None);
-        for tid in &active_turn_ids {
-            entry.insert(step_number, Some(tid.as_str()));
+        // Only suppress a stamped turn on untagged step finalization when a single unambiguous
+        // open stamped turn owns that step; skip ambiguous overlapping stamped owners.
+        if active_turn_ids.len() == 1 {
+            entry.insert(step_number, Some(active_turn_ids[0].as_str()));
         }
     }
 
@@ -4033,6 +4037,113 @@ mod tests {
                 (Some("t1".to_string()), Some("turn_end".to_string())),
                 (Some("t2".to_string()), Some("text".to_string())),
                 (Some("t2".to_string()), Some("tool_call".to_string())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_mark_step_finished_does_not_drop_overlapping_stamped_turns() {
+        let hub = Arc::new(CoreEventHub::new());
+        let (sub, _snap) = hub.subscribe(all_live_filter(Some(vec!["s_overlap_multi"])));
+
+        // Open two distinct stamped turns A and B on the same step 7 in one session/helper.
+        assert!(hub.publish_live_piece(
+            Some("a1".into()),
+            "s_overlap_multi",
+            None,
+            None,
+            Some("fixture".into()),
+            "text",
+            Some(7),
+            None,
+            Some("turn-a".into()),
+            Some(1),
+            1000,
+            json!({ "text": "from A" }),
+        ));
+        assert!(hub.publish_live_piece(
+            Some("a1".into()),
+            "s_overlap_multi",
+            None,
+            None,
+            Some("fixture".into()),
+            "text",
+            Some(7),
+            None,
+            Some("turn-b".into()),
+            Some(2),
+            1001,
+            json!({ "text": "from B" }),
+        ));
+
+        // Untagged step finalization has two stamped owners for step 7 -> ambiguous.
+        hub.mark_step_finished("s_overlap_multi", None, 7);
+
+        // Late untagged piece on step 7 is still suppressed.
+        assert!(!hub.publish_live_piece(
+            Some("a1".into()),
+            "s_overlap_multi",
+            None,
+            None,
+            Some("fixture".into()),
+            "text",
+            Some(7),
+            None,
+            None,
+            Some(3),
+            1002,
+            json!({ "text": "late untagged" }),
+        ));
+
+        // Neither overlapping stamped turn may be dropped by the ambiguous step mark.
+        assert!(hub.publish_live_piece(
+            Some("a1".into()),
+            "s_overlap_multi",
+            None,
+            None,
+            Some("fixture".into()),
+            "text",
+            Some(7),
+            None,
+            Some("turn-b".into()),
+            Some(4),
+            1003,
+            json!({ "text": "more from B" }),
+        ));
+        assert!(hub.publish_live_piece(
+            Some("a1".into()),
+            "s_overlap_multi",
+            None,
+            None,
+            Some("fixture".into()),
+            "text",
+            Some(7),
+            None,
+            Some("turn-a".into()),
+            Some(5),
+            1004,
+            json!({ "text": "more from A" }),
+        ));
+
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            match sub.next().await {
+                SubscriberDelivery::Frame { frame, .. } => {
+                    received.push((
+                        frame.data["turnId"].as_str().map(str::to_string),
+                        frame.data["payload"]["text"].as_str().map(str::to_string),
+                    ));
+                }
+                other => panic!("expected frame, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            received,
+            vec![
+                (Some("turn-a".to_string()), Some("from A".to_string())),
+                (Some("turn-b".to_string()), Some("from B".to_string())),
+                (Some("turn-b".to_string()), Some("more from B".to_string())),
+                (Some("turn-a".to_string()), Some("more from A".to_string())),
             ]
         );
     }
