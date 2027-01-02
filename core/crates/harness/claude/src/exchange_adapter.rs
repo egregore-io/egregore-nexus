@@ -162,6 +162,7 @@ fn auxiliary_request_blocks(body: &Value, origin: &str) -> Vec<(AgentUpdateKind,
 /// Only explicit metadata and established structural signatures identify
 /// internal work. Text heuristics used for routing are not attribution.
 fn auxiliary_origin(
+    kind: RequestKind,
     reason: &str,
     exchange: &RawProxyExchange,
     body: &Value,
@@ -175,8 +176,17 @@ fn auxiliary_origin(
         "header_subagent" | "metadata_subagent" => "harness:subagent",
         "header_purpose_compaction" | "metadata_purpose_compaction" => "harness:compaction",
         "header_purpose_suggestion" | "metadata_purpose_suggestion" => "harness:suggestion",
-        "header_purpose_check" | "metadata_purpose_check" => "harness:check",
+        "header_purpose_check" | "metadata_purpose_check" | "tiny_max_tokens_no_tools" => {
+            "harness:check"
+        }
         "title_schema_no_tools" => "harness:title",
+        "metadata_query_source" => match kind {
+            RequestKind::Check => "harness:check",
+            RequestKind::Compaction => "harness:compaction",
+            RequestKind::Suggestion => "harness:suggestion",
+            RequestKind::Helper => "harness:helper",
+            _ => "unknown",
+        },
         "header_purpose_helper" | "metadata_purpose_helper" => {
             let purpose = if reason == "header_purpose_helper" {
                 header_value(&exchange.request_headers, "x-nexus-purpose")
@@ -713,7 +723,12 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
             && classification.reason != "auxiliary_endpoint"
         {
             if let Some(body) = req_json.as_ref() {
-                let origin = auxiliary_origin(classification.reason, exchange, body);
+                let origin = auxiliary_origin(
+                    classification.kind,
+                    classification.reason,
+                    exchange,
+                    body,
+                );
                 recorder_pieces = nexus_harness_core::wire::auxiliary::record_auxiliary_blocks(
                     exchange, origin, auxiliary_request_blocks(body, origin), &parsed.events,
                 );
@@ -1957,7 +1972,7 @@ mod tests {
         let out_probe = adapter.translate_exchange(&probe_ex, &mut state);
         assert_eq!(out_probe.request_kind, RequestKind::Check);
         assert_eq!(out_probe.recorder_pieces[0].kind, AgentUpdateKind::UserInput);
-        assert_eq!(out_probe.recorder_pieces[0].data["turnOrigin"], "unknown");
+        assert_eq!(out_probe.recorder_pieces[0].data["turnOrigin"], "harness:check");
         assert!(out_probe.recorder_pieces.iter().all(|p| p.data.get("turnId").is_none()));
 
         // Same tiny body, but delivered by Nexus with a matching prompt ref -> primary Chat!
