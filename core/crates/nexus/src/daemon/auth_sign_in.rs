@@ -1661,8 +1661,62 @@ impl crate::daemon::routing_turn_exec::TurnSignInHook for DaemonTurnSignInHook {
     }
 }
 
-/// Wire daemon-level headless sign-in detection onto `RoutingTurnExecutor` and `nexus-agent`
-/// `drain_stderr` (T-1738).
+/// Inspect a terminal `TurnEnd` event payload for post-acceptance sign-in failures (only when
+/// `outcome == "error"` and the message text itself matches sign-in detection — never from
+/// `reason == "native_error"` alone) or clear an active sign-in wait on normal completion.
+pub async fn handle_turn_end_event(
+    state: &AppState,
+    session_id: &SessionId,
+    agent_id: Option<&str>,
+    data: &serde_json::Value,
+) -> bool {
+    let outcome = data
+        .get("outcome")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let status = data
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let reason = data
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if outcome == "error" {
+        let Some(message) = data
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        return report_from_session_text(state, session_id, None, agent_id, message).await;
+    }
+    let interrupted = matches!(
+        outcome.as_str(),
+        "interrupted" | "cancelled" | "canceled" | "aborted" | "stopped"
+    ) || matches!(
+        status.as_str(),
+        "interrupted" | "cancelled" | "canceled" | "aborted" | "stopped"
+    ) || matches!(
+        reason.as_str(),
+        "interrupted" | "cancelled" | "canceled" | "aborted" | "stopped"
+    );
+    if !interrupted {
+        return clear_sign_in_if_active(state, session_id, "Turn completed").await;
+    }
+    false
+}
+
+/// Wire daemon-level headless sign-in detection onto `RoutingTurnExecutor`, `WsSink` terminal
+/// `TurnEnd` events, and `nexus-agent` `drain_stderr`.
 pub(crate) fn install_headless_sign_in_observers(
     state: &AppState,
     turn_hook_slot: &Arc<OnceLock<Arc<dyn crate::daemon::routing_turn_exec::TurnSignInHook>>>,
@@ -1670,6 +1724,47 @@ pub(crate) fn install_headless_sign_in_observers(
     let _ = turn_hook_slot.set(Arc::new(DaemonTurnSignInHook {
         state: state.clone(),
     }));
+    let turn_end_state = state.clone();
+    state.ws.attach_turn_end_sign_in_observer(Arc::new(
+        move |session_id: &SessionId, agent_id: Option<&str>, data: &serde_json::Value| {
+            let outcome = data
+                .get("outcome")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let is_error = outcome == "error";
+            if is_error
+                && data
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                return;
+            }
+            if !is_error {
+                let has_active = active_map()
+                    .lock()
+                    .ok()
+                    .is_some_and(|map| map.contains_key(&session_id.0));
+                if !has_active {
+                    return;
+                }
+            }
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let st = turn_end_state.clone();
+            let sid = session_id.clone();
+            let aid = agent_id.map(str::to_string);
+            let payload = data.clone();
+            handle.spawn(async move {
+                let _ = handle_turn_end_event(&st, &sid, aid.as_deref(), &payload).await;
+            });
+        },
+    ));
     let stderr_state = state.clone();
     nexus_agent::adapter::set_harness_stderr_observer(Some(Arc::new(
         move |harness: &str, agent_id: Option<&str>, session_id: Option<&str>, line: &str| {

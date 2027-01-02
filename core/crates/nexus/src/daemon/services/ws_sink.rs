@@ -952,6 +952,15 @@ pub struct WsSink {
     session_agent_ids: Arc<Mutex<HashMap<String, String>>>,
     /// Optional shared listener registry for durable `message.settled` plugin hook notices.
     settled_listeners: Arc<Mutex<Option<Arc<crate::daemon::plugin_hooks::MessageListeners>>>>,
+    /// Optional callback invoked after `TurnEnd` leaves the lane lock so daemon sign-in
+    /// observers can inspect post-acceptance terminal errors and clear active sign-in waits.
+    turn_end_sign_in_observer: Arc<
+        Mutex<
+            Option<
+                Arc<dyn Fn(&nexus_contracts::SessionId, Option<&str>, &serde_json::Value) + Send + Sync>,
+            >,
+        >,
+    >,
     /// Per-`(sessionId, helperId)` authoritative Core turn identity and `1..=n` piece sequencer.
     turn_registry: Arc<Mutex<TurnLaneRegistry>>,
     /// Per-`(sessionId, helperId)` async mutex serializing turn admission, piece numbering,
@@ -985,6 +994,7 @@ impl WsSink {
             core_events: Arc::new(Mutex::new(None)),
             session_agent_ids: Arc::new(Mutex::new(HashMap::new())),
             settled_listeners: Arc::new(Mutex::new(None)),
+            turn_end_sign_in_observer: Arc::new(Mutex::new(None)),
             turn_registry: Arc::new(Mutex::new(TurnLaneRegistry::default())),
             lane_locks: Arc::new(Mutex::new(HashMap::new())),
             proxy_turn_decisions: Arc::new(Mutex::new(HashMap::new())),
@@ -1834,6 +1844,18 @@ impl WsSink {
     ) {
         if let Ok(mut slot) = self.activity_liveness.lock() {
             *slot = Some(tracker);
+        }
+    }
+
+    /// Attach the daemon sign-in observer invoked on non-synthetic `TurnEnd` events.
+    pub fn attach_turn_end_sign_in_observer(
+        &self,
+        observer: Arc<
+            dyn Fn(&nexus_contracts::SessionId, Option<&str>, &serde_json::Value) + Send + Sync,
+        >,
+    ) {
+        if let Ok(mut slot) = self.turn_end_sign_in_observer.lock() {
+            *slot = Some(observer);
         }
     }
 
@@ -3513,6 +3535,36 @@ impl EventSink for WsSink {
             );
         }
         let _ = self.tx.send(WsSink::to_notification(&event));
+        if let (
+            Some(_),
+            WsEvent::AgentUpdate {
+                session_id,
+                kind: nexus_contracts::AgentUpdateKind::TurnEnd,
+                data,
+            },
+        ) = (&self.store, &event)
+        {
+            if data.get("_syntheticStop").and_then(serde_json::Value::as_bool) != Some(true) {
+                let observer = self
+                    .turn_end_sign_in_observer
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                if let Some(observer) = observer {
+                    let agent_id = self
+                        .session_agent_ids
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(&session_id.0).cloned())
+                        .or_else(|| {
+                            data.get("agentId")
+                                .and_then(serde_json::Value::as_str)
+                                .map(ToOwned::to_owned)
+                        });
+                    observer(session_id, agent_id.as_deref(), data);
+                }
+            }
+        }
         if let Some(status_event) = derived_status_event {
             if let (
                 Some(hub),
