@@ -614,11 +614,18 @@ fn interrupted_followup(
     let digest = nexus_harness_core::wire::prompt_text_sha256(prompt);
     let origin = nexus_harness_core::wire::match_prompt_origin_ref(
         refs, &summary.user_message_digests, Some(&digest), caller, state,
-    )?;
+    );
+    if origin.is_none() {
+        let mut candidate = summary.clone();
+        candidate.trailing_prompt_blocks.remove(0);
+        let origin = pasted_prompt(&mut candidate, refs, caller, state)?;
+        *summary = candidate;
+        return Some(origin);
+    }
     summary.last_user_text = Some(prompt.clone());
     summary.last_user_sha256 = Some(digest);
     summary.trailing_prompt_blocks.remove(0);
-    Some(origin)
+    origin
 }
 
 fn attach_exchange_fields(
@@ -1324,6 +1331,17 @@ mod tests {
                 response_chunks: vec![br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"answer"}],"stop_reason":"end_turn"}"#.to_vec()],
                 ..Default::default()
             };
+            let mut literal = request.clone();
+            literal.prompt_refs.push(reference("literal", &paste));
+            let exact = adapter.translate_exchange(&literal, &mut AdapterLaneState::default());
+            assert_eq!(exact.matched_prompt.unwrap().client_message_id, "literal");
+            let mut invalid = request.clone();
+            invalid.request_body = make_messages_req(
+                "Test", json!([{"role":"user","content":paste.replacen("p1", "p2", 1)}]),
+                json!([]), 1024, false,
+            );
+            assert!(adapter.translate_exchange(&invalid, &mut AdapterLaneState::default())
+                .matched_prompt.is_none());
             let mut state = AdapterLaneState::default();
             let first = adapter.translate_exchange(&request, &mut state);
             assert_eq!(first.recorder_pieces[0].data["text"], prompt);
@@ -1384,6 +1402,15 @@ mod tests {
         assert_eq!(inputs[0].data["text"], prompt);
         assert_eq!(out.recorder_pieces.last().unwrap().data["clientMessageId"], "new");
         assert!(adapter.translate_exchange(&request, &mut state).matched_prompt.is_none());
+
+        let mut pasted = request.clone();
+        pasted.request_body = body(json!([
+            {"type":"text","text":marker},
+            {"type":"text","text":"<pasted_content id=\"p1\">\ntry again\n</pasted_content id=\"p1\">"}
+        ]));
+        let resumed = adapter.translate_exchange(&pasted, &mut AdapterLaneState::default());
+        assert_eq!(resumed.recorder_pieces[0].data["text"], prompt);
+        assert_eq!(resumed.recorder_pieces[0].data["clientMessageId"], "old");
 
         // A matching whole message wins. A marker typed in prose stays literal.
         request.prompt_refs.push(reference("full", &whole));
