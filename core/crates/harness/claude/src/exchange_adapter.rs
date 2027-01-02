@@ -559,6 +559,36 @@ fn separate_continuation(
         .map(nexus_harness_core::wire::prompt_text_sha256);
 }
 
+// Try the literal wire text first. A paste may claim an admitted prompt only
+// for a fresh occurrence. Keep the original history digests for replay checks.
+fn pasted_prompt(
+    summary: &mut AnthropicRequestSummary,
+    refs: &[PromptOriginRef],
+    caller: &ExchangeCaller,
+    state: &AdapterLaneState,
+) -> Option<PromptOriginRef> {
+    let observed = match summary.trailing_prompt_blocks.as_slice() {
+        [] if summary.trailing_tool_results.is_empty() => summary.last_user_text.as_deref()?,
+        [block] => block,
+        _ => return None,
+    };
+    let normalized = nexus_common::input_receipt::normalize_line_endings(observed);
+    let inner = crate::native::receipt::pasted_content(normalized.trim_start_matches('\n'))?;
+    let digest = nexus_harness_core::wire::prompt_text_sha256(inner);
+    let origin = nexus_harness_core::wire::match_prompt_origin_ref(
+        refs,
+        &summary.user_message_digests,
+        Some(&digest),
+        caller,
+        state,
+    )?;
+    let prompt = inner.to_owned();
+    summary.last_user_text = Some(prompt.clone());
+    summary.last_user_sha256 = Some(digest);
+    summary.trailing_prompt_blocks = vec![prompt];
+    Some(origin)
+}
+
 // After Stop, Claude can prepend its interruption marker as a separate
 // text block to the next user request. Only unwrap a verified new prompt.
 // Retain the original occurrence digests so a replay cannot spend another ID.
@@ -683,6 +713,7 @@ impl ModelExchangeAdapter for ClaudeExchangeAdapter {
                 &caller,
                 state,
             )
+            .or_else(|| pasted_prompt(summary, &exchange.prompt_refs, &caller, state))
             .or_else(|| interrupted_followup(summary, &exchange.prompt_refs, &caller, state))
         });
 
@@ -1262,6 +1293,50 @@ mod tests {
             "messages": messages,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn pasted_prompt_matches_once_per_occurrence_with_and_without_images() {
+        let adapter = ClaudeExchangeAdapter::new();
+        let prompt = "line one\nline two";
+        let reference = |id: &str, text: &str| PromptOriginRef {
+            client_message_id: id.into(),
+            text_sha256: nexus_harness_core::wire::prompt_text_sha256(text),
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        };
+        let paste = format!("\n\n<pasted_content id=\"p1\">\n{prompt}\n</pasted_content id=\"p1\">\n");
+        for content in [
+            json!(paste),
+            json!([{"type":"image","source":{"type":"base64","data":"AQ=="}},
+                   {"type":"text","text":paste}]),
+        ] {
+            let user = json!({"role":"user","content":content});
+            let mut request = RawProxyExchange {
+                exchange_id: "paste".into(),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                status: Some(200),
+                caller: claude_caller(),
+                request_body: make_messages_req("Test", json!([user]), json!([]), 1024, false),
+                prompt_refs: vec![reference("one", prompt), reference("two", prompt)],
+                response_chunks: vec![br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"answer"}],"stop_reason":"end_turn"}"#.to_vec()],
+                ..Default::default()
+            };
+            let mut state = AdapterLaneState::default();
+            let first = adapter.translate_exchange(&request, &mut state);
+            assert_eq!(first.recorder_pieces[0].data["text"], prompt);
+            assert_eq!(first.recorder_pieces.last().unwrap().data["clientMessageId"], "one");
+            assert!(adapter.translate_exchange(&request, &mut state).matched_prompt.is_none());
+            request.exchange_id = "another".into();
+            request.request_body = make_messages_req(
+                "Test", json!([user, {"role":"assistant","content":"answer"}, user]),
+                json!([]), 1024, false,
+            );
+            let second = adapter.translate_exchange(&request, &mut state);
+            assert_eq!(second.matched_prompt.unwrap().client_message_id, "two");
+        }
     }
 
     #[test]
