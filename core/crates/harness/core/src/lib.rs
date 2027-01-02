@@ -351,6 +351,11 @@ pub trait Harness: Send + Sync {
     /// keys must remain identical across platforms.
     fn agent_token(&self) -> &'static str;
 
+    /// Stable child recording lane for a request sharing its parent's proxy binding.
+    fn proxy_helper_id<'a>(&self, _headers: &'a [(String, String)]) -> Option<&'a str> {
+        None
+    }
+
     /// Runtime integration profile for headed launches.
     fn headed_runtime_kind(&self) -> HeadedRuntimeKind {
         HeadedRuntimeKind::Screen

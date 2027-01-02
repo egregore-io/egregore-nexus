@@ -144,8 +144,7 @@ impl CapturedProxyExchange {
             .filter(|s| !s.is_empty())
     }
 
-    /// Extract the binding's helper ID (if this exchange belongs to a labeled helper/subagent
-    /// lane rather than the main session).
+    /// Explicit binding labels take precedence over per-request child metadata.
     pub fn helper_id(&self) -> Option<&str> {
         self.binding
             .pointer("/labels/helperId")
@@ -155,6 +154,12 @@ impl CapturedProxyExchange {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                crate::harness_registry::proxy_helper_id(
+                    self.program()?,
+                    &self.request_headers,
+                )
+            })
     }
 }
 
