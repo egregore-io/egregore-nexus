@@ -24,6 +24,8 @@ export function directCmd(text, parts) {
     `REM ${MARK}`,
     `SET "_nexus=%dp0%\\${back(parts.native)}"`,
     'SET "_home=%NEXUS_HOME%"',
+    // The same order as in bin/nexus.mjs, or the note of a waiting daemon is looked for in the wrong place.
+    'IF NOT DEFINED _home IF DEFINED HOME SET "_home=%HOME%\\.nexus"',
     'IF NOT DEFINED _home SET "_home=%USERPROFILE%\\.nexus"',
     'IF NOT EXIST "%_nexus%" GOTO npm',
     `IF EXIST "%_home%\\${PENDING}" GOTO npm`,
@@ -43,7 +45,7 @@ export function directPs1(text, parts) {
     "",
     `# ${MARK}`,
     `$nexus="$basedir/${parts.native}"`,
-    '$nexusHome=if ($env:NEXUS_HOME) { $env:NEXUS_HOME } else { "$env:USERPROFILE/.nexus" }',
+    '$nexusHome=if ($env:NEXUS_HOME) { $env:NEXUS_HOME } elseif ($env:HOME) { "$env:HOME/.nexus" } else { "$env:USERPROFILE/.nexus" }',
     `if ((Test-Path -LiteralPath $nexus) -and -not (Test-Path -LiteralPath "$nexusHome/${PENDING}")) {`,
     "  $set=[ordered]@{",
     ...details(parts).map(([name, value, path]) => `    ${name}=${path ? `"$basedir/${value}"` : `"${value}"`}`),

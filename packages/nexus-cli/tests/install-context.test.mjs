@@ -95,6 +95,32 @@ test("npm's Windows commands start nexus.exe and stay npm's own", async () => {
   } finally { rmSync(prefix, { recursive: true, force: true }); }
 });
 
+test("the Windows commands leave the start to npm while an older daemon waits", { skip: process.platform !== "win32" }, async () => {
+  const npm = createRequire(join(dirname(npmCli()), "../package.json"));
+  const prefix = mkdtempSync(join(tmpdir(), "nexus windows start "));
+  const launcher = join(prefix, "node_modules/@egregore/nexus/bin/nexus.mjs");
+  const native = join(prefix, "node_modules/@egregore/nexus/node_modules/@egregore/nexus-cli/native/nexus.exe");
+  const [home, profile] = ["home", "profile"].map((name) => join(prefix, name));
+  try {
+    for (const directory of [dirname(launcher), dirname(native), join(home, ".nexus"), profile]) mkdirSync(directory, { recursive: true });
+    writeFileSync(launcher, '#!/usr/bin/env node\nconsole.log("through npm");process.exit(7);\n');
+    copyFileSync(process.execPath, native);
+    await npm("cmd-shim")(launcher, join(prefix, "nexus"));
+    startNexusDirectly({ prefix, nativeBinary: native, nodeBinary: process.execPath });
+    const report = join(prefix, "report.mjs");
+    writeFileSync(report, "console.log(process.env.NEXUS_MANAGED_PACKAGE, process.argv[2]);process.exit(7);");
+    const env = { ...process.env, HOME: home, USERPROFILE: profile, NEXUS_HOME: "" };
+    const start = () => [["cmd.exe", "/d", "/c", "nexus.cmd"], ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "nexus.ps1"]]
+      .map(([program, ...args]) => {
+        const result = spawnSync(program, [...args, "report.mjs", "two words"], { cwd: prefix, encoding: "utf8", env });
+        return `${result.stdout.trim()} ${result.status}`;
+      });
+    assert.deepEqual(start(), ["@egregore/nexus two words 7", "@egregore/nexus two words 7"]);
+    writeFileSync(join(home, ".nexus/.daemon-upgrade-pending.json"), "{}");
+    assert.deepEqual(start(), ["through npm 7", "through npm 7"]);
+  } finally { rmSync(prefix, { recursive: true, force: true }); }
+});
+
 function runLauncher(launcher, overrides = {}) {
   const directory = mkdtempSync(join(tmpdir(), "nexus-install-context-"));
   const executable = join(directory, "fake-nexus");
