@@ -76,7 +76,14 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
-static MEASURE_LOCK: Mutex<()> = Mutex::new(());
+// Serialize tests in this binary because `CountingAlloc` is process-global; holding this guard
+// for each test body keeps sibling-thread allocations (such as large fixture builders) out of
+// `measure_heap` while still counting every thread spawned by the measured operation itself.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_test() -> std::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Clone, Copy)]
 struct HeapMeasurement {
@@ -85,7 +92,6 @@ struct HeapMeasurement {
 }
 
 fn measure_heap<R>(f: impl FnOnce() -> R) -> (R, HeapMeasurement) {
-    let _guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let base_live = LIVE_BYTES.load(Ordering::SeqCst);
     let base_total = TOTAL_ALLOC_BYTES.load(Ordering::SeqCst);
     PEAK_LIVE_BYTES.store(base_live, Ordering::SeqCst);
@@ -183,6 +189,7 @@ fn write_large_claude_hooks(path: &Path, session_id: &str, transcript_path: &Pat
 
 #[test]
 fn antigravity_adopted_baseline_streams_large_hook_log_in_bounded_memory() {
+    let _test_guard = lock_test();
     let tmp = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -247,6 +254,7 @@ fn antigravity_adopted_baseline_streams_large_hook_log_in_bounded_memory() {
 
 #[test]
 fn claude_resume_harvest_streams_large_hook_log_in_bounded_memory() {
+    let _test_guard = lock_test();
     let tmp = tempfile::tempdir().unwrap();
     let session_id = "claude-sess-mem-repro-1";
     let transcript_path = tmp.path().join("claude-transcript.jsonl");
@@ -279,6 +287,7 @@ fn claude_resume_harvest_streams_large_hook_log_in_bounded_memory() {
 
 #[test]
 fn claude_capture_response_source_streams_large_hook_log_in_bounded_memory() {
+    let _test_guard = lock_test();
     let tmp = tempfile::tempdir().unwrap();
     let session_id = "claude-sess-capture-repro-1";
     let transcript_path = tmp.path().join("claude-transcript.jsonl");
@@ -314,6 +323,7 @@ fn claude_capture_response_source_streams_large_hook_log_in_bounded_memory() {
 
 #[test]
 fn transcript_archive_streams_large_tail_in_bounded_memory() {
+    let _test_guard = lock_test();
     let tmp = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -388,6 +398,7 @@ fn transcript_archive_streams_large_tail_in_bounded_memory() {
 
 #[test]
 fn claude_resume_harvest_streaming_preserves_multiline_malformed_and_ambiguity_rules() {
+    let _test_guard = lock_test();
     use nexus_harness_claude::native::resume::HarvestError;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -505,6 +516,7 @@ fn claude_resume_harvest_streaming_preserves_multiline_malformed_and_ambiguity_r
 
 #[test]
 fn antigravity_find_revive_spec_short_circuits_large_hook_log() {
+    let _test_guard = lock_test();
     let tmp = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
