@@ -5455,6 +5455,28 @@ else:
             truncated: false,
             ts_ms: 1_798_600_101_000,
         };
+        // Codex shares the parent's binding. Compaction changes the window
+        // generation, but both answers must stay on the same child thread.
+        for (generation, text) in [(0, "child summary"), (1, "child answer")] {
+            let child = CapturedProxyExchange {
+                exchange_id: format!("child-{generation}"),
+                binding: ex_main1.binding.clone(),
+                request_headers: vec![
+                    ("x-openai-subagent".into(), "collab_spawn".into()),
+                    ("X-Codex-Parent-Thread-Id".into(), "parent-thread".into()),
+                    ("x-codex-window-id".into(), format!("child-thread:{generation}")),
+                ],
+                response_chunks: vec![helper_resp.replace("helper reply", text).into_bytes()],
+                ..ex_helper.clone()
+            };
+            let plan = handler_iso.plan_exchange(&child);
+            assert!(plan.pieces.iter().any(|p| p.data["text"] == text));
+            assert_eq!(plan.helper_id, "child-thread");
+            assert!(plan.pieces.iter().all(|p| p.data["helperId"] == "child-thread"
+                && p.data.get("clientMessageId").is_none()));
+            plan.commit_state.unwrap()();
+        }
+
         let plan_h = handler_iso.plan_exchange(&ex_helper);
         assert!(
             plan_h
