@@ -13,10 +13,15 @@ set -euo pipefail
 #   ROLLBACK_ID         Installed release identifier for the baseline stage
 #   NEXUS_VERSION       Target semver string (e.g. 0.3.9)
 #   NEXUS_BIN           Path to built nexus-linux-x64 binary
+#   TRAY_BIN            Path to built nexus-tray-linux-x64 binary
+#   MCP_HUB_BIN         Path to built nexus-mcp-hub-linux-x64 binary
 #   GATEWAY_TGZ         Path to built gateway.tgz archive
 # Optional env vars:
 #   NEXUS_REPO          Path to egregore-nexus git repo (default: repo root)
-#   ACCOUNTS_BIN        Path to built nexus-accounts-linux-x64 binary
+#   GATEWAY_SRC_SHA     Full commit SHA for gateway/ (default: FULL_SHA)
+#   TRAY_SHA            Full commit SHA for bin/nexus-tray (default: FULL_SHA)
+#   MCP_HUB_SHA         Full commit SHA for nexus-mcp-hub (default: FULL_SHA)
+#   ACCOUNTS_BIN        Path to built nexus-accounts-linux-x64 binary (requires ACCOUNTS_SHA)
 #   ACCOUNTS_SHA        Commit SHA stamp for accounts plugin
 #   MAX_GLIBC           Maximum allowed GLIBC version (default: 2.35)
 #   FROM_GW_VERSION     Baseline gateway plugin template version (e.g. 0.3.4)
@@ -39,7 +44,12 @@ BASE_STAGE="${BASE_STAGE:?set BASE_STAGE}"
 ROLLBACK_ID="${ROLLBACK_ID:?set ROLLBACK_ID}"
 NEXUS_VERSION="${NEXUS_VERSION:?set NEXUS_VERSION}"
 NEXUS_BIN="${NEXUS_BIN:?set NEXUS_BIN}"
+TRAY_BIN="${TRAY_BIN:?set TRAY_BIN}"
+MCP_HUB_BIN="${MCP_HUB_BIN:?set MCP_HUB_BIN}"
 GATEWAY_TGZ="${GATEWAY_TGZ:?set GATEWAY_TGZ}"
+GATEWAY_SRC_SHA="${GATEWAY_SRC_SHA:-}"
+TRAY_SHA="${TRAY_SHA:-}"
+MCP_HUB_SHA="${MCP_HUB_SHA:-}"
 ACCOUNTS_BIN="${ACCOUNTS_BIN:-}"
 ACCOUNTS_SHA="${ACCOUNTS_SHA:-}"
 MAX_GLIBC="${MAX_GLIBC:-2.35}"
@@ -63,7 +73,7 @@ SOURCE_TREE="$(git -C "$NEXUS_REPO" rev-parse --verify "${FULL_SHA}^{tree}")"
 RELEASE_ID="desktop-${NEXUS_VERSION//./}-next-${SHORT_SHA}"
 
 for req in "$ASSEMBLE_SCRIPT" "$VERIFY_SCRIPT" "$INSTALL_TEMPLATE" \
-           "$NEXUS_BIN" "$GATEWAY_TGZ" "${BASE_STAGE}/bin/nexus"; do
+           "$NEXUS_BIN" "$TRAY_BIN" "$MCP_HUB_BIN" "$GATEWAY_TGZ" "${BASE_STAGE}/bin/nexus"; do
   [[ -e "$req" ]] || { echo "ERROR: missing required file: $req" >&2; exit 1; }
 done
 command -v readelf >/dev/null || { echo "ERROR: readelf not found in PATH" >&2; exit 1; }
@@ -86,8 +96,13 @@ BASE_STAGE="$BASE_STAGE" \
 OUT_STAGE="$OUT_STAGE" \
 NEXUS_VERSION="$NEXUS_VERSION" \
 NEXUS_SRC_SHA="$FULL_SHA" \
+GATEWAY_SRC_SHA="${GATEWAY_SRC_SHA:-$FULL_SHA}" \
+TRAY_SHA="${TRAY_SHA:-$FULL_SHA}" \
+MCP_HUB_SHA="${MCP_HUB_SHA:-$FULL_SHA}" \
 NEXUS_REPO="$NEXUS_REPO" \
 NEXUS_BIN="$NEXUS_BIN" \
+TRAY_BIN="$TRAY_BIN" \
+MCP_HUB_BIN="$MCP_HUB_BIN" \
 GATEWAY_TGZ="$GATEWAY_TGZ" \
 ACCOUNTS_BIN="$ACCOUNTS_BIN" \
 ACCOUNTS_SHA="$ACCOUNTS_SHA" \
@@ -167,6 +182,9 @@ lock_patch = {
     },
     "linuxX64Release": {
         "sourceCommit": full_sha,
+        "gatewaySourceCommit": (stage / "GATEWAY-COMMIT").read_text().strip(),
+        "traySourceCommit": (stage / "TRAY-COMMIT").read_text().strip(),
+        "mcpHubSourceCommit": (stage / "MCP-HUB-COMMIT").read_text().strip(),
         "checksumsSha256": sha256_file(stage / "SHA256SUMS"),
         "acpChecksumsSha256": sha256_file(stage / "acp" / "SHA256SUMS"),
     },
