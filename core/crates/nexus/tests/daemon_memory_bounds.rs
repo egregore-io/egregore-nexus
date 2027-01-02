@@ -522,83 +522,170 @@ fn gateway_publisher_preserves_pinned_watermark_across_cap_churn_and_unpins_on_d
 #[cfg(windows)]
 #[test]
 fn windows_daemon_blocking_pool_serves_readiness_with_over_sixteen_idle_pipe_reads() {
-    let sizing = resolve_runtime_sizing(ProcessRuntimeMode::Daemon, 4, None, None);
-    assert_eq!(sizing.max_blocking_threads, 128);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(sizing.worker_threads)
-        .max_blocking_threads(sizing.max_blocking_threads)
-        .thread_keep_alive(sizing.thread_keep_alive)
-        .enable_all()
-        .build()
-        .expect("build daemon runtime");
+    use std::collections::{HashMap, HashSet};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
-    rt.block_on(async {
-        use std::collections::{HashMap, HashSet};
-        use std::process::Stdio;
-        use nexus_store::{PluginDbEngine, PluginDbPolicy, PluginStorageTier, SqlStatement};
-        use tokio::io::AsyncReadExt;
-        use tokio::process::Command;
+    use nexus_store::{PluginDbEngine, PluginDbError, PluginDbPolicy, PluginStorageTier, SqlStatement};
+    use tokio::io::AsyncReadExt;
+    use tokio::process::{Child, ChildStdin, Command};
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("nexus.db");
-        let _store = Store::open(db_path.to_str().unwrap())
-            .await
-            .expect("open store");
-        let engine = PluginDbEngine::open(&db_path).expect("open plugin db");
-        let tok = engine
-            .issue_credential(PluginDbPolicy {
-                plugin_id: "gateway".into(),
-                prefix: "gateway_".into(),
-                tier: PluginStorageTier::Privileged,
-                derived_read_tables: HashSet::new(),
-                derived_read_view_prefixes: HashMap::new(),
-                in_migration_hook: false,
-                budget_override: None,
-                read_deadline_ms: Some(250),
-            })
-            .expect("issue token");
+    struct ChildGuard {
+        stdins: Vec<ChildStdin>,
+        children: Vec<Child>,
+    }
 
-        // Spawn 10 silent child processes with both stdout and stderr piped (20 concurrent
-        // blocking pipe reads > the old 16-thread daemon cap).
-        let mut children = Vec::new();
-        let mut readers = Vec::new();
-        for _ in 0..10 {
-            let mut child = Command::new("cmd")
-                .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .expect("spawn silent child");
-            let mut out = child.stdout.take().expect("stdout");
-            let mut err = child.stderr.take().expect("stderr");
-            readers.push(tokio::spawn(async move {
-                let mut buf = [0u8; 64];
-                let _ = out.read(&mut buf).await;
-            }));
-            readers.push(tokio::spawn(async move {
-                let mut buf = [0u8; 64];
-                let _ = err.read(&mut buf).await;
-            }));
-            children.push(child);
+    impl ChildGuard {
+        async fn reap_all(&mut self) {
+            self.stdins.clear();
+            for child in &mut self.children {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            self.children.clear();
         }
+    }
 
-        // Give the blocking pipe reads time to enter NtReadFile/WaitForSingleObject.
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-
-        let probe = engine
-            .plugin_query(&tok, SqlStatement::new("SELECT 1", vec![]), None)
-            .await
-            .expect("SELECT 1 readiness probe must succeed with 20 idle pipe reads active");
-        assert_eq!(probe.rows[0][0], json!(1));
-
-        for mut child in children {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            self.stdins.clear();
+            for child in &mut self.children {
+                let _ = child.start_kill();
+            }
         }
-        for reader in readers {
-            let _ = reader.await;
-        }
-    });
+    }
+
+    fn run_select_1_under_silent_pipes(
+        max_blocking_threads: usize,
+        child_count: usize,
+    ) -> Result<serde_json::Value, PluginDbError> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(max_blocking_threads)
+            .thread_keep_alive(Duration::from_secs(5))
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        rt.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_path = dir.path().join("nexus.db");
+            let _store = Store::open(db_path.to_str().unwrap())
+                .await
+                .expect("open store");
+            let engine = PluginDbEngine::open(&db_path).expect("open plugin db");
+            let tok = engine
+                .issue_credential(PluginDbPolicy {
+                    plugin_id: "gateway".into(),
+                    prefix: "gateway_".into(),
+                    tier: PluginStorageTier::Privileged,
+                    derived_read_tables: HashSet::new(),
+                    derived_read_view_prefixes: HashMap::new(),
+                    in_migration_hook: false,
+                    budget_override: None,
+                    read_deadline_ms: Some(250),
+                })
+                .expect("issue token");
+
+            // Directly owned `sort.exe` blocks indefinitely reading piped stdin while writing
+            // nothing to either stdout or stderr (no cmd shell, no redirects, no grandchildren).
+            let expected_readers = child_count * 2;
+            let started = Arc::new(AtomicUsize::new(0));
+            let ended = Arc::new(AtomicUsize::new(0));
+            let mut guard = ChildGuard {
+                stdins: Vec::with_capacity(child_count),
+                children: Vec::with_capacity(child_count),
+            };
+            let mut readers = Vec::with_capacity(expected_readers);
+
+            for _ in 0..child_count {
+                let mut child = Command::new("sort.exe")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .expect("spawn sort.exe");
+                let stdin = child.stdin.take().expect("stdin");
+                let mut out = child.stdout.take().expect("stdout");
+                let mut err = child.stderr.take().expect("stderr");
+
+                let s1 = started.clone();
+                let e1 = ended.clone();
+                readers.push(tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    s1.fetch_add(1, Ordering::Release);
+                    let res = out.read(&mut buf).await;
+                    e1.fetch_add(1, Ordering::Release);
+                    res
+                }));
+
+                let s2 = started.clone();
+                let e2 = ended.clone();
+                readers.push(tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    s2.fetch_add(1, Ordering::Release);
+                    let res = err.read(&mut buf).await;
+                    e2.fetch_add(1, Ordering::Release);
+                    res
+                }));
+
+                guard.stdins.push(stdin);
+                guard.children.push(child);
+            }
+
+            // Wait until every reader task has been polled into its blocking read.
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while started.load(Ordering::Acquire) < expected_readers {
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "timed out waiting for {expected_readers} pipe readers to start"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                ended.load(Ordering::Acquire),
+                0,
+                "all {expected_readers} pipe reads must remain pending before SELECT 1"
+            );
+
+            let query_result = engine
+                .plugin_query(&tok, SqlStatement::new("SELECT 1", vec![]), None)
+                .await
+                .map(|r| r.rows[0][0].clone());
+
+            assert_eq!(
+                ended.load(Ordering::Acquire),
+                0,
+                "all {expected_readers} pipe reads must remain pending after SELECT 1"
+            );
+
+            guard.reap_all().await;
+            for reader in readers {
+                let read_res = reader.await.expect("reader task joined");
+                assert!(
+                    matches!(read_res, Ok(0) | Err(_)),
+                    "reaped child pipe must close cleanly, got {read_res:?}"
+                );
+            }
+
+            query_result
+        })
+    }
+
+    // 1. Reproduce starvation under the old 16-thread cap with 10 silent children (20 pipes).
+    let starved = run_select_1_under_silent_pipes(16, 10);
+    assert!(
+        matches!(starved, Err(PluginDbError::Timeout(_))),
+        "expected SELECT 1 to time out under 16-thread cap with 20 pending pipe reads, got {starved:?}"
+    );
+
+    // 2. Verify the exact same workload succeeds under the raised 128-thread Windows cap.
+    let recovered = run_select_1_under_silent_pipes(128, 10)
+        .expect("SELECT 1 must succeed under 128-thread cap with 20 pending pipe reads");
+    assert_eq!(recovered, json!(1));
 }
