@@ -72,10 +72,8 @@ async fn usage_observed_records_numeric_tokens_and_sanitized_model_in_structured
     let subscriber = build_non_blocking_subscriber(Some("info"), std::io::sink());
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("nexus.db").to_str().unwrap())
-        .await
-        .unwrap();
+    let store = Store::open(":memory:").await.unwrap();
+    store.migrate().await.unwrap();
     let state = AppState::wire(Arc::new(store), &Config::default());
     let op = operator_caller();
 
@@ -188,10 +186,8 @@ async fn usage_observed_survives_restrictive_daemon_rust_log_filter() {
     );
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("nexus.db").to_str().unwrap())
-        .await
-        .unwrap();
+    let store = Store::open(":memory:").await.unwrap();
+    store.migrate().await.unwrap();
     let state = AppState::wire(Arc::new(store), &Config::default());
     let op = operator_caller();
 
