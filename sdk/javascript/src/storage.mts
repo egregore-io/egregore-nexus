@@ -13,13 +13,16 @@ export interface StorageEntry {
 }
 export interface StorageSnapshot {
   readonly measuredAt: number;
+  readonly incomplete: boolean;
   readonly entries: readonly StorageEntry[];
 }
 
 const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 function decode(value: unknown): StorageSnapshot {
   const data = value as StorageSnapshot;
-  if (!count(data?.measuredAt) || !Array.isArray(data.entries)) throw new TypeError('Invalid storage snapshot');
+  if (!count(data?.measuredAt) || typeof data.incomplete !== 'boolean' || !Array.isArray(data.entries)) {
+    throw new TypeError('Invalid storage snapshot');
+  }
   const keys = new Set<string>();
   const entries = data.entries.map((item: StorageEntry) => {
     const { key, kind, label, owner, bytes, files, modifiedAt, inUse, former } = item;
@@ -32,7 +35,11 @@ function decode(value: unknown): StorageSnapshot {
     keys.add(key);
     return Object.freeze({ key, kind, label, owner, bytes, files, modifiedAt, inUse, former });
   });
-  return Object.freeze({ measuredAt: data.measuredAt, entries: Object.freeze(entries) });
+  return Object.freeze({
+    measuredAt: data.measuredAt,
+    incomplete: data.incomplete,
+    entries: Object.freeze(entries),
+  });
 }
 
 /** Local operator inventory. No caller-supplied filesystem paths. */

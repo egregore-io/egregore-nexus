@@ -206,30 +206,57 @@ impl Inventory {
     // Only filenames and metadata are needed. Do not open conversation contents or
     // expose encoded project paths to the display.
     fn harness(&mut self, root: &Path, id: &str, label: &str) {
+        self.harness_scoped(root, id, label, id, true);
+    }
+    fn harness_if_present_scoped(&mut self, root: &Path, id: &str, label: &str, scope: &str) {
+        match fs::symlink_metadata(root) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => self.harness_scoped(root, id, label, scope, false),
+        }
+    }
+    fn harness_scoped(
+        &mut self,
+        root: &Path,
+        id: &str,
+        label: &str,
+        scope: &str,
+        emit_empty: bool,
+    ) {
         use sha2::{Digest, Sha256};
         let mut files = Vec::new();
         let safe = root
             .ancestors()
             .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && plain(&m)));
-        if !safe
-            || collect_history(root, &mut files, &mut self.walk.visits, 0).is_err()
-            || files.is_empty()
-        {
-            self.add(
-                "harness",
-                id,
-                label,
-                if safe
-                    && files.is_empty()
-                    && fs::read_dir(root).is_ok_and(|mut r| r.next().is_none())
-                {
-                    Some(root)
-                } else {
-                    None
-                },
-                Some(id),
-                None,
-            );
+        let collected = if safe {
+            collect_history(root, &mut files, &mut self.walk.visits, 0)
+        } else {
+            Err(io::Error::other("unsafe history root"))
+        };
+        let scope_key = if scope == id {
+            id.to_owned()
+        } else {
+            format!("{id}:{:x}", Sha256::digest(scope.as_bytes()))
+        };
+        if collected.is_err() {
+            self.truncated = true;
+            self.add("harness", &scope_key, label, None, Some(id), None);
+            return;
+        }
+        if files.is_empty() {
+            if emit_empty {
+                self.add(
+                    "harness",
+                    &scope_key,
+                    label,
+                    if safe && fs::read_dir(root).is_ok_and(|mut r| r.next().is_none()) {
+                        Some(root)
+                    } else {
+                        None
+                    },
+                    Some(id),
+                    None,
+                );
+            }
             return;
         }
         files.sort();
@@ -239,7 +266,11 @@ impl Inventory {
                 break;
             }
             let relative = file.strip_prefix(root).expect("history child");
-            let digest = Sha256::digest(relative.as_os_str().as_encoded_bytes());
+            let mut hasher = Sha256::new();
+            hasher.update(scope.as_bytes());
+            hasher.update([0]);
+            hasher.update(relative.as_os_str().as_encoded_bytes());
+            let digest = hasher.finalize();
             self.add(
                 "harness",
                 &format!("{id}:{digest:x}"),
@@ -251,10 +282,16 @@ impl Inventory {
         }
     }
     fn children(&mut self, root: &Path, kind: &str, label: &str) {
-        let Ok(paths) = children(root) else {
+        let Ok((paths, incomplete)) = children(root, |id| {
+            kind != "recording" || id.starts_with("nexus_agent_") || id.starts_with("nexus_hook_")
+        }) else {
+            self.truncated = true;
             self.add(kind, "unknown", label, None, None, None);
             return;
         };
+        if incomplete {
+            self.truncated = true;
+        }
         let mut recordings = BTreeMap::<String, Vec<PathBuf>>::new();
         for path in paths {
             let Some(id) = path.file_name().and_then(|v| v.to_str()) else {
@@ -262,9 +299,6 @@ impl Inventory {
                 continue;
             };
             if kind == "recording" {
-                if !id.starts_with("nexus_agent_") && !id.starts_with("nexus_hook_") {
-                    continue;
-                }
                 if let Some(agent) = manifest_agent(&path) {
                     recordings.entry(agent).or_default().push(path);
                 } else {
@@ -313,7 +347,15 @@ fn collect_history(
     }
     Ok(())
 }
-fn children(root: &Path) -> io::Result<Vec<PathBuf>> {
+fn children(root: &Path, keep: impl Fn(&str) -> bool) -> io::Result<(Vec<PathBuf>, bool)> {
+    children_with_limits(root, MAX_ITEMS, MAX_VISITS, keep)
+}
+fn children_with_limits(
+    root: &Path,
+    max_items: usize,
+    max_visits: usize,
+    keep: impl Fn(&str) -> bool,
+) -> io::Result<(Vec<PathBuf>, bool)> {
     if !root
         .ancestors()
         .all(|a| fs::symlink_metadata(a).is_ok_and(|m| plain(&m) && m.is_dir()))
@@ -321,18 +363,94 @@ fn children(root: &Path) -> io::Result<Vec<PathBuf>> {
         return Err(io::Error::other("unknown directory"));
     }
     let mut paths = Vec::new();
-    for (index, e) in fs::read_dir(root)?.enumerate() {
-        if index >= MAX_ITEMS {
-            return Err(io::Error::other("measurement limit"));
+    let mut visits = 0usize;
+    let mut incomplete = false;
+    for entry in fs::read_dir(root)? {
+        visits += 1;
+        if visits > max_visits {
+            incomplete = true;
+            break;
         }
-        let e = e?;
-        if e.file_type()?.is_dir() && plain(&fs::symlink_metadata(e.path())?) {
-            paths.push(e.path());
+        let Ok(entry) = entry else {
+            incomplete = true;
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            incomplete = true;
+            continue;
+        };
+        let path = entry.path();
+        if !ft.is_dir() || !fs::symlink_metadata(&path).is_ok_and(|m| plain(&m) && m.is_dir()) {
+            continue;
         }
+        let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+            incomplete = true;
+            continue;
+        };
+        if !keep(name) {
+            continue;
+        }
+        if paths.len() >= max_items {
+            incomplete = true;
+            break;
+        }
+        paths.push(path);
     }
 
     paths.sort();
-    Ok(paths)
+    Ok((paths, incomplete))
+}
+fn scan_codex_home(inv: &mut Inventory, home: &Path, codex_home: &Path) {
+    let scope = codex_home
+        .strip_prefix(home)
+        .unwrap_or(codex_home)
+        .to_string_lossy();
+    inv.harness_if_present_scoped(
+        &codex_home.join("sessions"),
+        "codex",
+        "Codex",
+        &format!("codex:{scope}:sessions"),
+    );
+    inv.harness_if_present_scoped(
+        &codex_home.join("archived_sessions"),
+        "archive",
+        "Archived in Codex",
+        &format!("archive:{scope}:archived_sessions"),
+    );
+}
+fn scan_nexus_histories(inv: &mut Inventory, home: &Path) {
+    inv.harness_if_present_scoped(
+        &home.join("opencode-acp-sessions"),
+        "opencode",
+        "OpenCode",
+        "opencode:acp",
+    );
+    for (sessions_dir, include_shared) in [
+        (home.join("codex-sessions"), true),
+        (home.join("runtime/codex-sessions"), false),
+    ] {
+        match fs::symlink_metadata(&sessions_dir) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            _ => {}
+        }
+        let Ok((dirs, incomplete)) = children(&sessions_dir, |_| true) else {
+            inv.truncated = true;
+            inv.add("harness", "codex:private", "Codex", None, Some("codex"), None);
+            continue;
+        };
+        if incomplete {
+            inv.truncated = true;
+        }
+        for dir in dirs {
+            if include_shared && dir.file_name().and_then(|v| v.to_str()) == Some("shared") {
+                scan_codex_home(inv, home, &dir.join("codex-home"));
+            } else {
+                scan_codex_home(inv, home, &dir.join("codex-home"));
+                scan_codex_home(inv, home, &dir.join("codex-home-proxied"));
+            }
+        }
+    }
+    scan_codex_home(inv, home, &home.join("runtime/shared/codex-bus/codex-home"));
 }
 fn manifest_agent(root: &Path) -> Option<String> {
     let path = root.join("manifest.json");
@@ -373,6 +491,8 @@ fn inventory(home: &Path, names: Option<Names>, active: Option<HashSet<String>>)
         None,
         Some(true),
     );
+    // Always scan Nexus-owned session stores inside the active daemon home (including custom homes).
+    scan_nexus_histories(&mut inv, home);
     // A custom or sealed daemon home must never fall back to personal histories.
     if let Some(user) = nexus_common::user_home_dir().filter(|u| u.join(".nexus") == home) {
         let state = std::env::var_os("XDG_STATE_HOME")
@@ -398,7 +518,7 @@ fn inventory(home: &Path, names: Option<Names>, active: Option<HashSet<String>>)
         }
     } else {
         inv.add("search", "unknown", "Chat search", None, None, None);
-        inv.add("harness", "unknown", "Agent chats", None, None, None);
+        inv.add("harness", "unknown", "Personal agent chats", None, None, None);
     }
     if let Ok(registry) = load_registry(home) {
         let mut plugins: Vec<_> = registry.plugins.into_values().collect();
@@ -422,7 +542,7 @@ fn inventory(home: &Path, names: Option<Names>, active: Option<HashSet<String>>)
     if inv.truncated {
         inv.items.insert("unknown".into(),json!({"key":"unknown","kind":"other","label":"Other storage","bytes":null,"files":null,"modifiedAt":null,"inUse":null,"owner":null,"former":false}));
     }
-    json!({"measuredAt":millis(SystemTime::now()),"entries":inv.items.into_values().collect::<Vec<_>>()})
+    json!({"measuredAt":millis(SystemTime::now()),"incomplete":inv.truncated,"entries":inv.items.into_values().collect::<Vec<_>>()})
 }
 
 #[cfg(test)]
@@ -518,5 +638,80 @@ mod tests {
         inv.add("logs", "missing", "Missing", None, None, None);
         assert_eq!(inv.items["logs:empty"]["bytes"], 0);
         assert!(inv.items["logs:missing"]["bytes"].is_null());
+    }
+    #[test]
+    fn custom_home_includes_opencode_and_private_codex_without_personal_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let oc_a = root.join("opencode-acp-sessions/private-proj/agent-alpha");
+        let oc_d = root.join("opencode-acp-sessions/default");
+        let cx_s = root.join("codex-sessions/sess-alpha/codex-home/sessions/2027/01/01");
+        let cx_a = root.join("codex-sessions/sess-alpha/codex-home-proxied/archived_sessions");
+        let cx_shared = root.join("codex-sessions/shared/codex-home/sessions");
+        let cx_legacy = root.join("runtime/codex-sessions/legacy-one/codex-home/sessions");
+        for dir in [&oc_a, &oc_d, &cx_s, &cx_a, &cx_shared, &cx_legacy] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(oc_a.join("opencode.db"), b"opencode-db").unwrap();
+        fs::write(oc_d.join("opencode.db"), b"default").unwrap();
+        fs::write(cx_s.join("rollout.jsonl"), b"codex-1").unwrap();
+        fs::write(cx_a.join("rollout.jsonl"), b"arch-1").unwrap();
+        fs::write(cx_shared.join("rollout.jsonl"), b"shared-1").unwrap();
+        fs::write(cx_legacy.join("rollout.jsonl"), b"legacy-1").unwrap();
+        fs::write(
+            root.join("codex-sessions/sess-alpha/codex-home/auth.json"),
+            b"secret-token",
+        )
+        .unwrap();
+
+        let data = inventory(&root, Some(HashMap::new()), Some(HashSet::new()));
+        assert_eq!(data["incomplete"], false);
+        let rows = data["entries"].as_array().unwrap();
+        let opencode: Vec<_> = rows.iter().filter(|r| r["owner"] == "opencode").collect();
+        let codex: Vec<_> = rows.iter().filter(|r| r["owner"] == "codex").collect();
+        let archive: Vec<_> = rows.iter().filter(|r| r["owner"] == "archive").collect();
+        assert_eq!(opencode.len(), 2);
+        assert_eq!(codex.len(), 3);
+        assert_eq!(archive.len(), 1);
+        let rendered = data.to_string();
+        for private in [
+            root.to_str().unwrap(),
+            "private-proj",
+            "sess-alpha",
+            "legacy-one",
+            "auth.json",
+            "secret-token",
+        ] {
+            assert!(!rendered.contains(private), "leaked {private}");
+        }
+    }
+    #[test]
+    fn mixed_root_filters_before_capping_and_marks_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for i in 0..8 {
+            fs::write(root.join(format!("noise_{i}")), b"x").unwrap();
+        }
+        fs::create_dir(root.join("other_dir")).unwrap();
+        fs::create_dir(root.join("nexus_agent_kept")).unwrap();
+        let (kept, incomplete) = children_with_limits(&root, 2, 100, |name| {
+            name.starts_with("nexus_agent_") || name.starts_with("nexus_hook_")
+        })
+        .unwrap();
+        assert!(!incomplete);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].ends_with("nexus_agent_kept"));
+
+        fs::create_dir(root.join("nexus_agent_second")).unwrap();
+        fs::create_dir(root.join("nexus_hook_third")).unwrap();
+        let (capped, overflow) = children_with_limits(&root, 2, 100, |name| {
+            name.starts_with("nexus_agent_") || name.starts_with("nexus_hook_")
+        })
+        .unwrap();
+        assert!(overflow);
+        assert_eq!(capped.len(), 2);
+
+        let (_partial, visit_overflow) = children_with_limits(&root, 10, 3, |_| true).unwrap();
+        assert!(visit_overflow);
     }
 }

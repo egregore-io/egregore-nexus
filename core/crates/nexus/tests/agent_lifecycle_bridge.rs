@@ -754,18 +754,43 @@ async fn storage_list_is_local_operator_only_and_never_accepts_paths() {
     std::fs::create_dir_all(&recording).unwrap();
     let manifest = br#"{"agent_id":"a_one"}"#;
     std::fs::write(recording.join("manifest.json"), manifest).unwrap();
+    let opencode = dir.path().join("opencode-acp-sessions/proj-private/agent-one");
+    std::fs::create_dir_all(&opencode).unwrap();
+    std::fs::write(opencode.join("opencode.db"), b"opencode-db").unwrap();
+    let codex = dir.path().join("codex-sessions/sess-private/codex-home/sessions");
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::write(codex.join("rollout.jsonl"), b"codex-rollout").unwrap();
     let read = |caller, params| send_ipc_query(&sock, &token, caller, "storage.list", params);
     let denied = read(Some(agent_caller("agent-one", "s_one", "a_one")), json!({})).await;
     assert!(denied.error.is_some());
+    // This integration test runs without a controlling TTY; verify parameter validation and
+    // payload shape with only the TTY check disabled on the throwaway daemon.
+    state
+        .process_identity_policy
+        .write()
+        .unwrap()
+        .enforce_operator_tty = false;
     let invalid = read(Some(local_operator_caller()), json!({"path":"elsewhere"})).await;
     assert_eq!(invalid.error.unwrap().code, codes::INVALID_PARAMS);
     let reply = read(Some(local_operator_caller()), json!({})).await;
     assert!(reply.error.is_none(), "{:?}", reply.error);
     let result = reply.result.unwrap();
+    assert_eq!(result["incomplete"], false);
     let rows = result["entries"].as_array().unwrap();
     let agent = rows.iter().find(|r| r["key"] == "recording:agent:a_one").unwrap();
     assert_eq!(agent["bytes"], manifest.len());
     assert_eq!(agent["files"], 1);
     assert_eq!(agent["label"], "agent-one");
-    assert!(!result.to_string().contains(dir.path().to_str().unwrap()));
+    assert_eq!(
+        rows.iter().filter(|r| r["owner"] == "opencode").count(),
+        1
+    );
+    assert_eq!(
+        rows.iter().filter(|r| r["owner"] == "codex").count(),
+        1
+    );
+    let rendered = result.to_string();
+    for secret in [dir.path().to_str().unwrap(), "proj-private", "sess-private"] {
+        assert!(!rendered.contains(secret), "leaked {secret}");
+    }
 }
