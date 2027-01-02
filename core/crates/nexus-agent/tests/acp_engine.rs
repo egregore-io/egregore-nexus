@@ -3598,6 +3598,51 @@ async fn opencode_compact_sends_the_advertised_acp_compact_command() {
     adapter.kill().await;
 }
 
+#[tokio::test]
+async fn advertised_compact_relays_keyed_lifecycle_with_after_context_size() {
+    let engine = AcpEngine::for_harness(HarnessId::new("antigravity").unwrap());
+    let mut command = fake_command();
+    command.env.extend([
+        ("FAKE_ACP_ADVERTISE_COMMANDS".to_string(), "1".to_string()),
+        ("FAKE_ACP_USAGE".to_string(), "4200,0".to_string()),
+    ]);
+    engine.spawn_and_initialize(&command).await.unwrap();
+    engine.new_session(None, &LaunchCtx::default()).await.unwrap();
+
+    let live_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let live_sink = Arc::clone(&live_events);
+    let drain_slot = Arc::new(std::sync::Mutex::new(None));
+    let drain_slot_cb = Arc::clone(&drain_slot);
+    engine
+        .compact_via_advertised_command_with_owned_live_relay(Some(Box::new(move |mut rx| {
+            let handle = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    if ev.kind == AgentUpdateKind::Compaction {
+                        live_sink.lock().unwrap().push(ev.data);
+                    }
+                }
+            });
+            *drain_slot_cb.lock().unwrap() = Some(handle);
+        })))
+        .await
+        .expect("advertised compact");
+    if let Some(handle) = drain_slot.lock().unwrap().take() {
+        handle.await.unwrap();
+    }
+    engine.kill().await;
+
+    let phases = live_events.lock().unwrap().clone();
+    assert_eq!(phases.len(), 2, "expected started + ended compaction events: {phases:?}");
+    assert_eq!(phases[0]["phase"], "started");
+    assert_eq!(phases[0]["source"], "antigravity-acp");
+    assert_eq!(phases[0]["trigger"], "manual");
+    assert_eq!(phases[1]["phase"], "ended");
+    assert_eq!(phases[1]["source"], "antigravity-acp");
+    assert_eq!(phases[1]["trigger"], "manual");
+    assert_eq!(phases[0]["operationId"], phases[1]["operationId"]);
+    assert_eq!(phases[1]["postTokens"], 4200);
+}
+
 /// A headless Codex ACP turn that emits a model update and then goes quiet for longer than
 /// `QUIESCENCE_WINDOW` (e.g. during a tool call, build, or test run) must keep holding
 /// `lock_turn` until `codex-acp` sends the authoritative `PromptResponse`. Exiting early on

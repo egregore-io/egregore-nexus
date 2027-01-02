@@ -7047,6 +7047,114 @@ async fn harness_compact_passes_live_background_work_and_waits_for_foreground_tu
 }
 
 #[tokio::test]
+async fn waiting_compact_runs_before_prompt_queued_after_it_when_turn_ends() {
+    use nexus_contracts::{EventSink, WsEvent};
+
+    let exec = Arc::new(ExactDispatchSpy::default());
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_compact_priority"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, "s_compact_priority").await;
+    let session = SessionId("s_compact_priority".into());
+
+    let turn_event = |kind| WsEvent::AgentUpdate {
+        session_id: session.clone(),
+        kind,
+        data: serde_json::json!({"text": "working"}),
+    };
+    state
+        .ws
+        .emit(turn_event(nexus_contracts::AgentUpdateKind::UserInput))
+        .await;
+
+    let repo = CommandIntents::new(&state.store);
+    let mut compact_cmd = prompt_intent(
+        "cmd_waiting_compact",
+        &operator,
+        "operator",
+        "ck_compact_priority",
+        "",
+        1,
+    );
+    compact_cmd.kind = command_kinds::harness::COMPACT.into();
+    compact_cmd.request_json = serde_json::json!({
+        "agentId": "a_exact",
+        "expectedSessionId": "s_compact_priority",
+        "name": "exact target",
+    })
+    .to_string();
+    repo.insert_pending(compact_cmd).await.unwrap();
+
+    // Hold compact behind the active turn, then queue a later operator message.
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact)
+        .await
+        .unwrap());
+    let mut later_prompt = prompt_intent(
+        "cmd_later_prompt",
+        &operator,
+        "operator",
+        "ck_compact_priority",
+        "follow-up after compact",
+        2,
+    );
+    later_prompt.request_json = serde_json::json!({
+        "agentId": "a_exact",
+        "expectedSessionId": "s_compact_priority",
+        "name": "exact target",
+        "text": "follow-up after compact",
+    })
+    .to_string();
+    repo.insert_pending(later_prompt).await.unwrap();
+
+    // Turn ends: prompt lane must yield to the waiting compact instead of jumping ahead.
+    state
+        .ws
+        .emit(turn_event(nexus_contracts::AgentUpdateKind::TurnEnd))
+        .await;
+    state.clear_prompt_retry_hold(&session);
+    assert!(
+        !process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+            .await
+            .unwrap(),
+        "prompt queued after a waiting compact must not run before compaction"
+    );
+    assert_eq!(
+        repo.get("cmd_later_prompt").await.unwrap().unwrap().status,
+        "pending"
+    );
+
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get("cmd_waiting_compact")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "done"
+    );
+
+    // Once compaction finishes, the follow-up prompt runs.
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap());
+    let order: Vec<String> = exec
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, target)| target == &session)
+        .map(|(verb, _)| verb.clone())
+        .collect();
+    assert_eq!(order, vec!["compact".to_string(), "prompt".to_string()]);
+}
+
+#[tokio::test]
 async fn slash_compact_prompt_waits_for_foreground_turn_then_compacts_once() {
     use nexus_contracts::{EventSink, WsEvent};
 

@@ -577,6 +577,15 @@ impl Adapter for AntigravityAdapter {
         self.engine.compact_via_advertised_command().await
     }
 
+    async fn compact_with_owned_live_relay(
+        &self,
+        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), AdapterInjectError> {
+        self.engine
+            .compact_via_advertised_command_with_owned_live_relay(Some(on_turn_owned))
+            .await
+    }
+
     async fn stop_active_turn(&self) -> Result<(), NexusError> {
         self.engine.stop_active_turn_native().await
     }

@@ -1553,6 +1553,9 @@ async fn complete_claimed_row_with_fence(
                     .await?;
             }
             publish(None);
+            if row_for_defer.kind == command_kinds::harness::COMPACT {
+                state.store.notify_command_intent_inserted();
+            }
         }
         Err(error)
             if row_for_defer.kind == command_kinds::harness::COMPACT
@@ -1610,6 +1613,9 @@ async fn complete_claimed_row_with_fence(
                     .await?;
             }
             publish(Some(&error));
+            if row_for_defer.kind == command_kinds::harness::COMPACT {
+                state.store.notify_command_intent_inserted();
+            }
         }
     }
     Ok(ClaimedRowDisposition::Continue)
