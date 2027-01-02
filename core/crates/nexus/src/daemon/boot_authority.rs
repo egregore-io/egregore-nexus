@@ -84,27 +84,44 @@ pub(super) async fn bind_root(
     state: &AppState,
     session: &nexus_contracts::SessionId,
 ) -> Result<(), RpcError> {
+    let proofs = &state.session_key_proofs;
+    let (agent, generation) = proofs.pending_generation(&session.0).ok_or_else(denied)?;
+    let (pid, ticks, handle) = live_root(state, session, &agent).await?;
+    if !state.session_mints.is_owner_key_locked() {
+        return Err(denied());
+    }
+    proofs.pin_locked_binding(&session.0, &agent, pid, ticks, (generation, &handle));
+    if proofs.locked_binding(&session.0) != Some((agent, pid, ticks)) {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+async fn live_root(
+    state: &AppState,
+    session: &nexus_contracts::SessionId,
+    agent: &str,
+) -> Result<(u32, u64, String), RpcError> {
     use nexus_contracts::{Kind, Locality};
     use nexus_store::repos::{
         AgentRuntimes, Agents, SessionBindingStatus, SessionBindings, Sessions,
     };
 
     let proofs = &state.session_key_proofs;
-    let (agent, generation) = proofs.pending_generation(&session.0).ok_or_else(denied)?;
     let row = Sessions::new(&state.store)
         .find_by_session_id(session)
         .await
         .map_err(|_| denied())?
         .ok_or_else(denied)?;
     if !matches!(row.entity_kind(), Ok((Locality::Local, Kind::Agent)))
-        || row.agent_id.as_deref() != Some(agent.as_str())
+        || row.agent_id.as_deref() != Some(agent)
         || row.tier == Tier::System.token()
         || row.paused
     {
         return Err(denied());
     }
     let owner = Agents::new(&state.store)
-        .find_by_id(&agent)
+        .find_by_id(agent)
         .await
         .map_err(|_| denied())?
         .ok_or_else(denied)?;
@@ -120,7 +137,7 @@ pub(super) async fn bind_root(
         .map_err(|_| denied())?
         .ok_or_else(denied)?;
     let binding = SessionBindings::new(&state.store)
-        .get(&agent)
+        .get(agent)
         .await
         .map_err(|_| denied())?
         .ok_or_else(denied)?;
@@ -137,7 +154,8 @@ pub(super) async fn bind_root(
             .key_id
             .as_deref()
             .is_some_and(|id| binding.is_key_revoked(id))
-        || !state.session_mints.is_owner_key_locked()
+        || pid == 0
+        || ticks == 0
         || nexus_common::process_ids::process_identity_for_pid(pid)
             .filter(|identity| identity.is_live)
             .and_then(|identity| identity.start_time_ticks)
@@ -145,10 +163,67 @@ pub(super) async fn bind_root(
     {
         return Err(denied());
     }
-    let handle = row.client_key.as_deref().ok_or_else(denied)?;
-    proofs.pin_locked_binding(&session.0, &agent, pid, ticks, (generation, handle));
-    if proofs.locked_binding(&session.0) != Some((agent, pid, ticks)) {
+    Ok((pid, ticks, row.client_key.ok_or_else(denied)?))
+}
+
+/// Retry on demand so either the process ledger or the signature can arrive last.
+/// A flushed queue alone says nothing about a particular session.
+pub(super) async fn revalidate(
+    state: &AppState,
+    agent: &str,
+    session: &str,
+) -> Result<(), RpcError> {
+    use super::session_mint::{current_verified_ticket_digest, verify_mint_record};
+    use nexus_store::repos::SessionMints;
+
+    let proofs = &state.session_key_proofs;
+    let Some(generation) = proofs.locked_generation(session, agent) else {
+        return Ok(());
+    };
+    let repo = SessionMints::new(&state.store);
+    if repo
+        .find_pending_signature(session)
+        .await
+        .map_err(|_| denied())?
+        .is_some()
+    {
         return Err(denied());
     }
-    Ok(())
+    let mint = repo
+        .find_by_session_id(session)
+        .await
+        .map_err(|_| denied())?
+        .ok_or_else(denied)?;
+    let head = repo
+        .get_head(agent)
+        .await
+        .map_err(|_| denied())?
+        .ok_or_else(denied)?;
+    if mint.agent_id != agent
+        || mint.retired_at_ms.is_some()
+        || head.head_session_id != session
+        || head.head_mint_id != mint.mint_id
+        || head.head_mint_hash != mint.mint_hash
+        || verify_mint_record(&mint).is_err()
+    {
+        return Err(denied());
+    }
+    let digest = current_verified_ticket_digest(&state.store, &mint)
+        .await
+        .map_err(|_| denied())?
+        .ok_or_else(denied)?;
+    let sid = nexus_contracts::SessionId(session.to_owned());
+    let (pid, ticks, handle) = live_root(state, &sid, agent).await?;
+    if !may_issue_hub_token(state) {
+        return Err(denied());
+    }
+    // An unlock during registration can leave the root pending. Pinning is
+    // one-shot and cannot overwrite an earlier root or a replacement key.
+    proofs.pin_locked_binding(session, agent, pid, ticks, (generation, &handle));
+    if proofs.locked_binding(session) != Some((agent.to_owned(), pid, ticks)) {
+        return Err(denied());
+    }
+    proofs
+        .retire_locked_binding(session, generation, &handle, &digest, (pid, ticks))
+        .ok_or_else(denied)
 }

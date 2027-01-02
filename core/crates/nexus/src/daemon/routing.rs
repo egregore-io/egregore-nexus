@@ -1598,6 +1598,11 @@ pub(crate) async fn live_authority(
         }
     }
     let current = (binding.tier_version > 0).then(|| binding.effective_tier());
+    if matches!(state.session_mints.owner_key_state(), super::session_mint::OwnerKeyState::Unlocked { .. }) {
+        if let Some(session) = session_id.or(binding.active_session_id.as_deref()) {
+            super::boot_authority::revalidate(state, agent_id, session).await?;
+        }
+    }
     super::boot_authority::cap(state, agent_id, session_id, method, current)
 }
 

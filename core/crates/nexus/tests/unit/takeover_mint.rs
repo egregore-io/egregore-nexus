@@ -423,4 +423,42 @@ async fn locked_session_requires_its_live_root_and_cannot_inherit_admin() {
         assert!(result.is_err());
         assert!(check(agent, "whoami", privileged).is_err());
     }
+
+    // Same live launch, with the signing service becoming available first
+    // or last. A signed but obsolete ticket must not lift the boot cap.
+    state.session_mints = Arc::new(SessionMintService::in_memory());
+    let authorize = || crate::daemon::routing::live_authority(
+        &state, agent, Some(session), None, "whoami",
+    );
+    runtimes.set_process_ids(session, process.ids).await.unwrap();
+    proofs.mint_session_key(dir.path(), session, "test-client").unwrap();
+    assert!(proofs.prepare_locked_binding(session, agent, "test-client"));
+    proofs.record_root_process(session, pid, Some(ticks));
+    let (_, generation) = proofs.pending_generation(session).unwrap();
+    proofs.pin_locked_binding(session, agent, pid, ticks, (generation, "test-client"));
+    assert!(authorize().await.is_err());
+    state.ensure_signed_session_mint(session, agent, "claude", "previous-client", None)
+        .await.unwrap();
+    assert!(authorize().await.is_err());
+    state.ensure_signed_session_mint(session, agent, "claude", "test-client", None)
+        .await.unwrap();
+    proofs.record_root_process(session, pid, Some(ticks + 1));
+    assert!(authorize().await.is_err());
+    proofs.record_root_process(session, pid, Some(ticks));
+    bindings.set(agent, "s_other", nexus_common::now()).await.unwrap();
+    assert!(authorize().await.is_err());
+    assert!(proofs.requires_revalidation(agent, Some(session)));
+    bindings.set(agent, session, nexus_common::now()).await.unwrap();
+    crate::daemon::routing::live_authority(&state, agent, None, None, "dm")
+        .await.unwrap();
+    assert!(!proofs.requires_revalidation(agent, None));
+    authorize().await.unwrap();
+
+    proofs.mint_session_key(dir.path(), session, "test-client").unwrap();
+    assert!(proofs.prepare_locked_binding(session, agent, "test-client"));
+    proofs.record_root_process(session, pid, None);
+    assert!(authorize().await.is_err());
+    proofs.record_root_process(session, pid, Some(ticks));
+    authorize().await.unwrap();
+    assert!(!proofs.requires_revalidation(agent, Some(session)));
 }

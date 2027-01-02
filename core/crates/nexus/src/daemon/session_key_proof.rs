@@ -41,8 +41,9 @@ pub struct SessionKeyProof {
 
 /// Strictly local evidence. Neither a durable mint nor an owner attestation.
 enum LockedBinding {
-    Pending(String),
+    Pending(String, String),
     Bound {
+        ticket: String,
         agent: String,
         pid: u32,
         ticks: u64,
@@ -53,7 +54,7 @@ enum LockedBinding {
 impl LockedBinding {
     fn agent(&self) -> &str {
         match self {
-            Self::Pending(agent) | Self::Bound { agent, .. } => agent,
+            Self::Pending(agent, _) | Self::Bound { agent, .. } => agent,
         }
     }
 }
@@ -464,14 +465,17 @@ impl SessionKeyProofRegistry {
         {
             return false;
         }
-        record.locked_binding = Some(LockedBinding::Pending(agent.to_owned()));
+        record.locked_binding = Some(LockedBinding::Pending(
+            agent.to_owned(),
+            super::session_mint::derive_ticket_sha256(client),
+        ));
         true
     }
 
     pub(super) fn pending_generation(&self, session: &str) -> Option<(String, [u8; 32])> {
         let records = self.records.read().ok()?;
         let record = records.get(session)?;
-        let LockedBinding::Pending(agent) = record.locked_binding.as_ref()? else {
+        let LockedBinding::Pending(agent, _) = record.locked_binding.as_ref()? else {
             return None;
         };
         Some((agent.clone(), record.verifying_key.to_bytes()))
@@ -495,10 +499,13 @@ impl SessionKeyProofRegistry {
         let Some(record) = records.get_mut(session) else {
             return;
         };
+        let Some(LockedBinding::Pending(id, ticket)) = &record.locked_binding else {
+            return;
+        };
         let (generation, handle) = expected;
         if generation != record.verifying_key.to_bytes()
             || parse_stored_client_key_sha256(handle) != Some(record.client_key_sha256)
-            || !matches!(&record.locked_binding, Some(LockedBinding::Pending(id)) if id == agent)
+            || id != agent
         {
             return;
         }
@@ -513,11 +520,45 @@ impl SessionKeyProofRegistry {
             key
         });
         record.locked_binding = Some(LockedBinding::Bound {
+            ticket: ticket.clone(),
             agent: agent.to_owned(),
             pid,
             ticks,
             signature: key.sign(&payload),
         });
+    }
+
+    pub(super) fn locked_generation(&self, session: &str, agent: &str) -> Option<[u8; 32]> {
+        let records = self.records.read().ok()?;
+        let record = records.get(session)?;
+        (record.locked_binding.as_ref()?.agent() == agent).then(|| record.verifying_key.to_bytes())
+    }
+
+    /// Compare the original launch with the verified ledger snapshot under both locks.
+    pub(super) fn retire_locked_binding(
+        &self,
+        session: &str,
+        generation: [u8; 32],
+        handle: &str,
+        digest: &str,
+        root: (u32, u64),
+    ) -> Option<()> {
+        let roots = self.root_processes.read().ok()?;
+        let mut records = self.records.write().ok()?;
+        let record = records.get_mut(session)?;
+        let LockedBinding::Bound { ticket, pid, ticks, .. } = record.locked_binding.as_ref()? else {
+            return None;
+        };
+        if record.verifying_key.to_bytes() != generation
+            || parse_stored_client_key_sha256(handle) != Some(record.client_key_sha256)
+            || ticket != digest
+            || (*pid, *ticks) != root
+            || roots.get(session) != Some(&(root.0, Some(root.1)))
+        {
+            return None;
+        }
+        record.locked_binding = None;
+        Some(())
     }
 
     pub(super) fn requires_revalidation(&self, agent: &str, session: Option<&str>) -> bool {
@@ -542,6 +583,7 @@ impl SessionKeyProofRegistry {
             pid,
             ticks,
             signature,
+            ..
         } = record.locked_binding.as_ref()?
         else {
             return None;
