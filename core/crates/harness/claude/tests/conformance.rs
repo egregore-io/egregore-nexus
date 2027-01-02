@@ -44,3 +44,85 @@ fn typed_model_selection_maps_to_native_configuration() {
         SlashCommandAction::QueueModelSwitch,
     );
 }
+
+#[test]
+fn generated_summary_never_answers_a_pending_prompt() {
+    use nexus_contracts::AgentUpdateKind;
+    use nexus_harness_claude::ClaudeExchangeAdapter;
+    use nexus_harness_core::wire::{
+        prompt_text_sha256, AdapterLaneState, ModelExchangeAdapter, PromptOriginRef,
+        RawProxyExchange, RequestKind,
+    };
+    use serde_json::json;
+
+    // Reduced from a Claude Code /compact request. Its regular tools and
+    // system prompt remain present. The generated instruction is a user block.
+    let task = "Your task is to create a detailed summary of the conversation so far";
+    let generated = format!(
+        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n{task}\n\
+         <summary>...</summary>\n\nREMINDER: Do NOT call any tools. Respond with plain text only — \
+         a <summary> block. Tool calls will be rejected and you will fail the task."
+    );
+    let mut request = RawProxyExchange {
+        method: "POST".into(),
+        path: "/v1/messages".into(),
+        status: Some(200),
+        exchange_id: "compact".into(),
+        prompt_refs: vec![PromptOriginRef {
+            client_message_id: "pending".into(),
+            text_sha256: prompt_text_sha256("Reply only cherry"),
+            turn_origin: Some("operator".into()),
+            is_meta: false,
+            wakeup_source: None,
+        }],
+        response_chunks: vec![br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"cherry"}],"stop_reason":"end_turn"}"#.to_vec()],
+        ..Default::default()
+    };
+    request
+        .caller
+        .labels
+        .insert("clientMessageId".into(), "pending".into());
+    let body = |text: &str| {
+        json!({
+        "system": [{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK."}],
+        "tools": [{"name":"Read"}], "max_tokens":32000, "stream":true,
+        "messages":[
+            {"role":"user","content":"Reply only cherry"},
+            {"role":"assistant","content":"cherry"},
+            {"role":"user","content":[
+                {"type":"text","text":"<system-reminder>sample</system-reminder>"},
+                {"type":"text","text":text}
+            ]}
+        ]
+    }).to_string().into_bytes()
+    };
+    let adapter = ClaudeExchangeAdapter::new();
+    request.request_body = body(&generated);
+    for active in [false, true] {
+        let mut lane = AdapterLaneState::default();
+        if active {
+            lane.active_turn_id = Some("running".into());
+            lane.main_awaiting_tool_result = true;
+            lane.pending_tool_call_ids.insert("tool".into());
+        }
+        let before = lane.clone();
+        let out = adapter.translate_exchange(&request, &mut lane);
+        assert_eq!(out.request_kind, RequestKind::Compaction);
+        assert!(out.events.is_empty() && out.matched_prompt.is_none() && out.turn_id.is_none());
+        assert_eq!(out.recorder_pieces.len(), 1);
+        assert_eq!(out.recorder_pieces[0].kind, AgentUpdateKind::Compaction);
+        assert_eq!(lane.active_turn_id, before.active_turn_id);
+        assert_eq!(lane.pending_tool_call_ids, before.pending_tool_call_ids);
+        assert!(!lane.is_client_message_consumed("pending"));
+    }
+    for literal in [task, generated.as_str()] {
+        request.request_body = body(literal);
+        request.prompt_refs[0].text_sha256 = prompt_text_sha256(literal);
+        let out = adapter.translate_exchange(&request, &mut AdapterLaneState::default());
+        assert_eq!(out.request_kind, RequestKind::Chat);
+        assert!(out
+            .recorder_pieces
+            .iter()
+            .any(|piece| piece.kind == AgentUpdateKind::Text));
+    }
+}
