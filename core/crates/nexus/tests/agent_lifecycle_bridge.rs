@@ -763,15 +763,19 @@ async fn storage_list_is_local_operator_only_and_never_accepts_paths() {
     let read = |caller, params| send_ipc_query(&sock, &token, caller, "storage.list", params);
     let denied = read(Some(agent_caller("agent-one", "s_one", "a_one")), json!({})).await;
     assert!(denied.error.is_some());
-    // This integration test runs without a controlling TTY; verify parameter validation and
-    // payload shape with non-TTY provenance checks disabled on the throwaway daemon.
+    // This integration test runs inside a non-TTY script harness; verify parameter validation and
+    // payload shape with process-identity enforcement in log-only mode on the throwaway daemon.
     {
         let mut policy = state.process_identity_policy.write().unwrap();
-        policy.enforce_operator_tty = false;
-        policy.enforce_provenance_kind = false;
+        *policy = nexus::daemon::process_identity::ProcessIdentityPolicy::log_only();
     }
     let invalid = read(Some(local_operator_caller()), json!({"path":"elsewhere"})).await;
-    assert_eq!(invalid.error.unwrap().code, codes::INVALID_PARAMS);
+    assert_eq!(
+        invalid.error.as_ref().unwrap().code,
+        codes::INVALID_PARAMS,
+        "unexpected error: {:?}",
+        invalid.error
+    );
     let reply = read(Some(local_operator_caller()), json!({})).await;
     assert!(reply.error.is_none(), "{:?}", reply.error);
     let result = reply.result.unwrap();
