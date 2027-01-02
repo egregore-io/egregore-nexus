@@ -488,18 +488,23 @@ fn trim_sign_in_url_token(raw: &str) -> &str {
 }
 
 fn normalize_cmd_url_escapes(raw: &str) -> String {
+    // cmd can quote any character, even a hex digit inside %HH. Require evidence
+    // of shell quoting so an isolated caret in ordinary text remains invalid.
+    let escaped = raw.as_bytes().windows(2).any(|pair| {
+        (pair[0] == b'^' && pair[1].is_ascii_punctuation()) || pair == b"%^"
+    });
     let bytes = raw.as_bytes();
-    // Pass 1: unescape cmd.exe caret-escaped URL/shell metacharacters (^&, ^%, ^=, ^(, ^)).
     let mut caret_clean = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'^'
-            && i + 1 < bytes.len()
-            && matches!(bytes[i + 1], b'&' | b'%' | b'=' | b'(' | b')')
-        {
-            caret_clean.push(bytes[i + 1]);
-            i += 2;
-            continue;
+        if escaped && bytes[i] == b'^' && i + 1 < bytes.len() {
+            // Two cmd layers encode ^& as ^^^&. A literal ^^ still decodes
+            // to a caret, which the URL character check rejects.
+            i += if bytes[i..].starts_with(b"^^^") && i + 3 < bytes.len() {
+                3
+            } else {
+                1
+            };
         }
         caret_clean.push(bytes[i]);
         i += 1;
@@ -1936,10 +1941,14 @@ impl AccountLoginManager {
         let mut early_exit: Option<std::process::ExitStatus> = None;
 
         loop {
+            let mut rejected_browser_address = false;
             if captured_url.is_none() {
                 if let Ok(raw_file) = fs::read_to_string(&captured_url_file) {
                     if raw_file.ends_with('\n') {
                         captured_url = extract_safe_sign_in_url_for_harness(&raw_file, harness);
+                        rejected_browser_address = harness == LoginHarness::Claude
+                            && captured_url.is_none()
+                            && raw_file.contains("https://");
                     }
                 }
             }
@@ -1963,6 +1972,14 @@ impl AccountLoginManager {
             };
             if ready {
                 break;
+            }
+
+            // A manual link on stdout can precede the browser handoff. Only a
+            // complete address from the helper establishes a rejected handoff.
+            if rejected_browser_address {
+                return Err(CaptureFailure::Error(AccountsBridgeError::unavailable(
+                    "Nexus received Claude’s sign-in address but could not verify it. Update Claude Code, then try again.",
+                )));
             }
 
             if let Some(ref mut c) = capture_guard.child {
@@ -2848,6 +2865,12 @@ mod tests {
         let canonical = "https://claude.ai/oauth/authorize?code=true&client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=s1%2Bs2";
         let shared_cases: &[(&str, String)] = &[
             ("plain", canonical.to_string()),
+            ("cmd_nested_ampersands", canonical.replace('&', "^^^&")),
+            ("cmd_quoted_letters", canonical.replace("code=", "co^de^=")),
+            (
+                "cmd_escaped_query_and_split_percent_codes",
+                "https://claude.ai/oauth/authorize^?code^=true^&client_id^=abc^&redirect_uri^=http^%^3A^%^2F^%^2Flocalhost%^3A54321%^2Fcallback^&state^=s1^%^2Bs2".to_string(),
+            ),
             ("quoted", format!("\"{canonical}\"")),
             ("double_quoted", format!("\"\"{canonical}\"\"")),
             ("single_quoted", format!("'{canonical}'")),
@@ -2909,6 +2932,10 @@ mod tests {
         // Malicious backslashes, unknown caret escapes, and secrets hidden behind cmd escapes
         // must still be rejected.
         for rejected in [
+            "https://login.example/auth^?redirect_uri^=http%3A%2F%2Flocalhost%3A54321%2Fcallback^&x^=a^^b",
+            "https://login.loc^alhost/auth^?redirect_uri^=http^%^3A^%^2F^%^2Flocalhost%^3A54321%^2Fcallback",
+            "https://login.example/auth^?redirect_uri^=http^%^3A^%^2F^%^2Flocalhost%^3A54321%^2Fcallback^&access_to^ken^=secret123",
+            "https://login.example/auth^?redirect_uri^=http^%^3A^%^2F^%^2Flocalhost.evil.test%^3A54321%^2Fcallback",
             "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&x=a\\b",
             "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&x=a^b",
             "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback^&access_token^=secret123",
@@ -3122,10 +3149,42 @@ mod tests {
             )
             .await;
 
+        // The manual link appears first even if the browser helper later receives
+        // a link with an invalid return address. Never echo either link in errors.
+        fs::write(
+            &fake_claude,
+            format!(
+                "#!/bin/sh\necho 'Paste code URL: {paste_code_url}'\n\"$BROWSER\" 'https://login.example/auth?redirect_uri=http%3A%2F%2Fremote.example%3A4567%2Freturn&state=private'\nsleep 30\n"
+            ),
+        )
+        .expect("write fake Claude browser handoff");
+        let rejected = manager
+            .spawn_and_capture_vendor_flow(
+                dir.path(),
+                None,
+                "login_claude_rejected",
+                LoginHarness::Claude,
+                &fake_claude,
+                &["auth", "login"],
+                LoginMode::Browser,
+                &prepared,
+                expires_at_ms,
+                &expires_at,
+            )
+            .await;
+
         match prev_timeout {
             Some(v) => std::env::set_var("NEXUS_LOGIN_CAPTURE_TIMEOUT_MS", v),
             None => std::env::remove_var("NEXUS_LOGIN_CAPTURE_TIMEOUT_MS"),
         }
+
+        let Err(CaptureFailure::Error(rejection)) = rejected else {
+            panic!("expected the browser handoff to be refused");
+        };
+        assert!(rejection.message.contains("could not verify"));
+        assert!(!rejection.message.contains("paste-code"));
+        assert!(!rejection.message.contains("https://"));
+        assert!(!rejection.message.contains("private"));
 
         let err = match result {
             Err(CaptureFailure::Error(e)) => e,
